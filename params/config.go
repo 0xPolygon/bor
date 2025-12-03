@@ -1300,6 +1300,11 @@ func (c *BorConfig) GetOverrideStateSyncRecord(block uint64) (int, bool) {
 	return 0, false
 }
 
+// IsDevChain reports whether c is a dev mode chain (chain id 1337), where PIP-35 gas prices are not enforced.
+func (c *ChainConfig) IsDevChain() bool {
+	return c != nil && c.ChainID != nil && c.ChainID.Cmp(big.NewInt(1337)) == 0
+}
+
 // Description returns a human-readable description of ChainConfig.
 func (c *ChainConfig) Description() string {
 	var banner string
