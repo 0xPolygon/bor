@@ -73,6 +73,7 @@ var forkExpectations = map[string]forkExpect{
 	"IsVerkleGenesis":    {inV1: false, inV2: false},
 	"IsEIP4762":          {inV1: false, inV2: false},
 	"IsOsaka":            {inV1: false, inV2: false},
+	"IsDevChain":         {inV1: false, inV2: false}, // Not a fork: dev chain id check for PIP-35 gas prices.
 
 	// State-processor-level forks that BOTH paths must gate.
 	"IsByzantium": {inV1: true, inV2: true}, // selects intermediate root vs receipt status
