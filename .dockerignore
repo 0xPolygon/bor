@@ -9,3 +9,7 @@ tests/testdata
 data/
 dist/
 cover.out
+.git
+.gocache
+.gomodcache
+prod.pprof
