@@ -110,7 +110,7 @@ func NewPeer(version uint, p *p2p.Peer, rw p2p.MsgReadWriter, txpool TxPool) *Pe
 }
 
 func newPeer(version uint, p *p2p.Peer, rw p2p.MsgReadWriter, txpool TxPool, bursts peerpolicy.BurstLimits) *Peer {
-	routed := p2p.NewRoutedMsgReadWriter(rw, nil, isBulkEthMsg)
+	routed := p2p.NewChannelRoutedMsgReadWriter(rw, nil, "eth-bulk", isBulkEthMsg)
 	peer := &Peer{
 		id:              p.ID().String(),
 		Peer:            p,
