@@ -12,4 +12,3 @@ cover.out
 .git
 .gocache
 .gomodcache
-prod.pprof
