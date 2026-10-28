@@ -7,3 +7,8 @@ Queue-offer and acceptance accounting follows the rebroadcast ticker cadence. Te
 ## Peer serving bursts
 
 Traffic burst overrides must not increase reply buffering beyond 128 slots and 32 MiB per queue. Each peer has two queues; test both at the largest accepted burst settings.
+
+## Sidecar validation
+
+- Keep socket handles platform-specific and cross-compile `p2p` for Windows when changing socket diagnostics.
+- Once a channel hello can reach the receiver, caller cancellation must not revoke an acknowledged lane. Bound the acknowledgement with its own deadline and test cancellation on both sides of the ownership transfer.

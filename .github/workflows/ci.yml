@@ -55,6 +55,13 @@ jobs:
           git diff --exit-code
           test -z "$(git ls-files --others --exclude-standard)"
 
+      - name: Check Windows networking build
+        env:
+          GOOS: windows
+          GOARCH: amd64
+          CGO_ENABLED: "0"
+        run: go build ./p2p
+
   lint:
     strategy:
       matrix:
