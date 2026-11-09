@@ -42,7 +42,7 @@ jobs:
       - name: Run diffguard
         id: diffguard
         env:
-          GOFLAGS: "-p=2"
+          GOFLAGS: "-p=1"
         shell: bash
         run: |
           # Keep diffguard's exit code when tee writes the step summary.
@@ -59,7 +59,7 @@ jobs:
             --tier1-threshold 80 \
             --tier2-threshold 60 \
             --mutation-sample-rate 20 \
-            --mutation-workers 2 \
+            --mutation-workers 4 \
             --test-timeout 5m \
             --output text \
             --fail-on error \
