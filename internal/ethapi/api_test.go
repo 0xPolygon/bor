@@ -5997,3 +5997,76 @@ func TestRPCGetTransactionReceiptRetriesCanonicalAfterPreconfMiss(t *testing.T) 
 		}
 	}
 }
+
+type testBackendStateSyncBlocks struct {
+	*testBackend
+}
+
+func withStateSyncTx(block *types.Block, err error) (*types.Block, error) {
+	if block == nil || err != nil {
+		return block, err
+	}
+
+	body := block.Body()
+	body.Transactions = append(body.Transactions, types.NewTx(&types.StateSyncTx{}))
+
+	return block.WithBody(*body), nil
+}
+
+func (b testBackendStateSyncBlocks) BlockByHash(ctx context.Context, hash common.Hash) (*types.Block, error) {
+	return withStateSyncTx(b.testBackend.BlockByHash(ctx, hash))
+}
+
+func (b testBackendStateSyncBlocks) BlockByNumber(ctx context.Context, number rpc.BlockNumber) (*types.Block, error) {
+	return withStateSyncTx(b.testBackend.BlockByNumber(ctx, number))
+}
+
+func TestAccountAtStateSyncIndex(t *testing.T) {
+	t.Parallel()
+
+	genesis := &core.Genesis{Config: params.TestChainConfig, Alloc: types.GenesisAlloc{}}
+	backend := newTestBackend(t, 2, genesis, ethash.NewFaker(), nil)
+	api := NewDebugAPI(testBackendStateSyncBlocks{backend})
+
+	block, err := backend.BlockByNumber(context.Background(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The block has no txs besides the appended state-sync tx at index 0.
+	for _, idx := range []uint64{0, 5} {
+		if _, err := api.AccountAt(context.Background(), block.Hash(), idx, common.Address{1}); err == nil || !strings.Contains(err.Error(), "state-sync") {
+			t.Fatalf("index %d: got error %v, want state-sync error", idx, err)
+		}
+	}
+}
+
+func TestCheckAccountAtIndex(t *testing.T) {
+	t.Parallel()
+
+	to := common.Address{1}
+	plain := types.NewTx(&types.LegacyTx{To: &to})
+	stateSync := types.NewTx(&types.StateSyncTx{})
+
+	tests := []struct {
+		name    string
+		txs     types.Transactions
+		index   uint64
+		wantErr bool
+	}{
+		{"no state-sync tx, in range", types.Transactions{plain, plain}, 1, false},
+		{"no state-sync tx, out of range", types.Transactions{plain, plain}, 99, false},
+		{"before state-sync tx", types.Transactions{plain, plain, stateSync}, 1, false},
+		{"at state-sync tx", types.Transactions{plain, plain, stateSync}, 2, true},
+		{"after state-sync tx", types.Transactions{plain, plain, stateSync}, 99, true},
+		{"only state-sync tx", types.Transactions{stateSync}, 0, true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := checkAccountAtIndex(tc.txs, tc.index); (err != nil) != tc.wantErr {
+				t.Fatalf("got error %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}

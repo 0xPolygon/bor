@@ -2919,6 +2919,10 @@ func (api *DebugAPI) AccountAt(ctx context.Context, blockHash common.Hash, txInd
 		return nil, fmt.Errorf("state not available for block %d", parent.NumberU64())
 	}
 
+	if err := checkAccountAtIndex(block.Transactions(), txIndex); err != nil {
+		return nil, err
+	}
+
 	// Create EVM
 	signer := types.MakeSigner(api.b.ChainConfig(), block.Number(), block.Time())
 	evm := api.b.GetEVM(ctx, stateDb, block.Header(), &vm.Config{}, nil)
@@ -2940,10 +2944,6 @@ func (api *DebugAPI) AccountAt(ctx context.Context, blockHash common.Hash, txInd
 		}
 
 		tx := block.Transactions()[idx]
-		// Skip state-sync transactions
-		if tx.Type() == types.StateSyncTxType {
-			continue
-		}
 		msg, err := core.TransactionToMessage(tx, signer, block.BaseFee())
 		if err != nil {
 			return nil, fmt.Errorf("transaction %#x failed to convert to message: %v", tx.Hash(), err)
@@ -2966,6 +2966,18 @@ func (api *DebugAPI) AccountAt(ctx context.Context, blockHash common.Hash, txInd
 	result.CodeHash = common.BytesToHash(stateDb.GetCodeHash(address).Bytes())
 
 	return result, nil
+}
+
+// checkAccountAtIndex rejects indexes that would need the effects of the
+// state-sync transaction, which AccountAt does not replay.
+func checkAccountAtIndex(txs types.Transactions, txIndex uint64) error {
+	for i, tx := range txs {
+		if tx.Type() == types.StateSyncTxType && txIndex >= uint64(i) {
+			return fmt.Errorf("state at tx index %d requires the state-sync transaction at index %d, which is not replayed", txIndex, i)
+		}
+	}
+
+	return nil
 }
 
 // NetAPI offers network related RPC methods
