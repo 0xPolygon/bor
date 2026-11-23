@@ -319,7 +319,7 @@ func (db *Database) setStateGenerator() error {
 // Update adds a new layer into the tree, if that can be linked to an existing
 // old parent. It is disallowed to insert a disk layer (the origin of all). Apart
 // from that this function will flatten the extra diff layers at bottom into disk
-// to only keep 128 diff layers in memory by default.
+// to only keep 128 diff layers in memory by default, unless ManualCap is set.
 //
 // The passed in maps(nodes, states) will be retained to avoid copying everything.
 // Therefore, these maps must not be changed afterwards.
@@ -338,16 +338,45 @@ func (db *Database) Update(root common.Hash, parentRoot common.Hash, block uint6
 	if err := db.tree.add(root, parentRoot, block, NewNodeSetWithOrigin(nodes.Nodes(), nil), states); err != nil {
 		return err
 	}
+	if db.config.ManualCap {
+		return nil
+	}
+	return db.tree.cap(root, db.diffLayerLimit())
+}
+
+// CapDiffLayers flattens the diff layers below root that exceed the configured
+// limit into the disk layer and drops the layers that don't descend from the
+// new disk layer. The root is expected to be the canonical head.
+func (db *Database) CapDiffLayers(root common.Hash) error {
+	db.lock.Lock()
+	defer db.lock.Unlock()
+
+	if err := db.modifyAllowed(); err != nil {
+		return err
+	}
+	if _, ok := db.tree.get(root).(*diskLayer); ok {
+		return nil
+	}
+	return db.tree.cap(root, db.diffLayerLimit())
+}
+
+// DiffLayers returns the number of diff layers held in memory.
+func (db *Database) DiffLayers() int {
+	return db.tree.len() - 1
+}
+
+// diffLayerLimit returns how many diff layers are kept in memory above the
+// disk layer.
+func (db *Database) diffLayerLimit() int {
 	// Keep 128 diff layers in the memory, persistent layer is 129th.
 	// - head layer is paired with HEAD state
 	// - head-1 layer is paired with HEAD-1 state
 	// - head-127 layer(bottom-most diff layer) is paired with HEAD-127 state
 	// - head-128 layer(disk layer) is paired with HEAD-128 state
-	layers := maxDiffLayers
 	if db.config.MaxDiffLayers > 0 {
-		layers = int(db.config.MaxDiffLayers)
+		return int(db.config.MaxDiffLayers)
 	}
-	return db.tree.cap(root, layers)
+	return maxDiffLayers
 }
 
 // Commit traverses downwards the layer tree from a specified layer with the

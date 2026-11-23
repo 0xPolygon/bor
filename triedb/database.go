@@ -252,6 +252,27 @@ func (db *Database) Cap(limit common.StorageSize) error {
 	return hdb.Cap(limit)
 }
 
+// CapDiffLayers flattens the diff layers below the canonical root that exceed
+// the configured limit into the disk layer.
+//
+// It's only supported by path-based database and will return an error for others.
+func (db *Database) CapDiffLayers(root common.Hash) error {
+	pdb, ok := db.backend.(*pathdb.Database)
+	if !ok {
+		return errors.New("not supported")
+	}
+	return pdb.CapDiffLayers(root)
+}
+
+// DiffLayers returns the number of in-memory diff layers. It's always zero for
+// hash-based database.
+func (db *Database) DiffLayers() int {
+	if pdb, ok := db.backend.(*pathdb.Database); ok {
+		return pdb.DiffLayers()
+	}
+	return 0
+}
+
 // Reference adds a new reference from a parent node to a child node. This function
 // is used to add reference between internal trie node and external node(e.g. storage
 // trie root), all internal trie nodes are referenced together by database itself.

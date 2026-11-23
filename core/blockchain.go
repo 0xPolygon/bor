@@ -281,6 +281,8 @@ var (
 	// Apples-to-apples A/B metric between modes.
 	witnessReadyEndToEndTimer = metrics.NewRegisteredTimer("chain/imports/witness_ready_end_to_end", nil)
 
+	stateCapFailureCounter = metrics.NewRegisteredCounter("chain/state/cap/failures", nil)
+
 	errInsertionInterrupted = errors.New("insertion is interrupted")
 	errChainStopped         = errors.New("blockchain is stopped")
 	errRewindRefused        = errors.New("rewind refused by its guard")
@@ -517,6 +519,7 @@ func (cfg *BlockChainConfig) triedbConfig(isVerkle bool) *triedb.Config {
 			PreloadRateLimit:  cfg.PreloadRateLimit,
 
 			AddressCachePersist: cfg.AddressCachePersist,
+			ManualCap:           true,
 		}
 	}
 	return config
@@ -606,6 +609,8 @@ type BlockChain struct {
 	triedb        *triedb.Database                 // The database handler for maintaining trie nodes.
 	statedb       *state.CachingDB                 // State database to reuse between imports (contains state cache)
 	txIndexer     *txIndexer                       // Transaction indexer, might be nil if not enabled
+	keepSideState bool                             // Set while re-executing ancestors whose state is needed, guarded by chainmu
+	replayChosen  bool                             // Set while those ancestors belong to the selected next head, guarded by chainmu
 
 	hc               *HeaderChain
 	rmLogsFeed       event.Feed
@@ -3091,6 +3096,7 @@ func (bc *BlockChain) writeKnownBlock(block *types.Block) error {
 	}
 
 	bc.writeHeadBlock(block)
+	bc.capCanonicalState(block.Root())
 
 	return nil
 }
@@ -3164,6 +3170,9 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 		log.Warn("Slow block batch flush", "block", block.NumberU64(), "elapsed", common.PrettyDuration(batchFlushDuration))
 	}
 
+	if bc.skipSideState(block) {
+		return nil, nil
+	}
 	// Commit all cached state changes into underlying memory database.
 	commitStart := time.Now()
 	root, stateUpdate, err := statedb.CommitWithUpdate(block.NumberU64(), bc.chainConfig.IsEIP158(block.Number()), bc.chainConfig.IsCancun(block.Number()))
@@ -3175,6 +3184,7 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 	if err != nil {
 		return []*types.Log{}, err
 	}
+	bc.capSelectedBranch(root)
 
 	rawdb.WriteBytecodeSyncLastBlock(bc.db, block.NumberU64())
 
@@ -3289,7 +3299,55 @@ func (bc *BlockChain) writeBlockAndSetHead(block *types.Block, receipts []*types
 		return NonStatTy, err
 	}
 	bc.emitPostWriteEvents(block, receipts, logs, stateSyncLogs, status, emitHeadEvent)
+	// Stateless blocks commit into a throwaway database, not bc.triedb.
+	if status == CanonStatTy && !stateless {
+		bc.capCanonicalState(block.Root())
+	}
 	return status, nil
+}
+
+// capCanonicalState caps the path-scheme layer tree from a canonical root.
+// State commits don't know fork choice, so the tree is capped here once the
+// canonical head has been selected.
+func (bc *BlockChain) capCanonicalState(root common.Hash) {
+	if bc.triedb.Scheme() != rawdb.PathScheme {
+		return
+	}
+	if err := bc.triedb.CapDiffLayers(root); err != nil {
+		stateCapFailureCounter.Inc(1)
+		log.Error("Failed to cap state layers", "root", root, "err", err)
+	}
+}
+
+// keepAncestorState makes block imports keep side state until the returned
+// function is called. chosen marks the re-executed branch as the selected next
+// head, which lets capSelectedBranch cap from it.
+func (bc *BlockChain) keepAncestorState(chosen bool) func() {
+	prevKeep, prevChosen := bc.keepSideState, bc.replayChosen
+	bc.keepSideState, bc.replayChosen = true, prevChosen || chosen
+	return func() { bc.keepSideState, bc.replayChosen = prevKeep, prevChosen }
+}
+
+// skipSideState reports whether a block that won't become the head should be
+// stored without its state, because the path-scheme layer tree already holds
+// twice the configured diff layers. insertSideChain and recoverAncestors
+// re-execute such blocks with keepSideState set once their branch is selected.
+func (bc *BlockChain) skipSideState(block *types.Block) bool {
+	if bc.keepSideState || bc.triedb.Scheme() != rawdb.PathScheme || bc.triedb.DiffLayers() < 2*int(bc.cfg.GetTriesInMemory()) {
+		return false
+	}
+	reorg, err := bc.forker.ReorgNeeded(bc.CurrentBlock(), block.Header())
+	return err == nil && !reorg
+}
+
+// capSelectedBranch caps the layer tree from a block re-executed on the branch
+// that fork choice or SetCanonical has already selected, once the tree holds
+// more than four times the configured diff layers. This bounds the replay of
+// a long branch.
+func (bc *BlockChain) capSelectedBranch(root common.Hash) {
+	if bc.replayChosen && bc.triedb.DiffLayers() > 4*int(bc.cfg.GetTriesInMemory()) {
+		bc.capCanonicalState(root)
+	}
 }
 
 // InsertChain attempts to insert the given batch of blocks in to the canonical
@@ -3993,11 +4051,12 @@ func (bc *BlockChain) insertChainWithWitnesses(chain types.Blocks, setHead bool,
 		// from. Fall back to the serial path for such blocks, and collect any
 		// in-flight SRC before the backend is swapped.
 		witnessFed := witnesses != nil && len(witnesses) > it.processed()-1 && witnesses[it.processed()-1] != nil
-		pipelineActive := bc.cfg.EnablePipelinedImportSRC && setHead && !bc.cfg.Stateless && !witnessFed
+		extendsHead := block.ParentHash() == bc.CurrentBlock().Hash() // side blocks go serial, see skipSideState
+		pipelineActive := bc.cfg.EnablePipelinedImportSRC && setHead && !bc.cfg.Stateless && !witnessFed && extendsHead
 		var pipeOpts *PipelineImportOpts
 		if pipelineActive {
 			pipeOpts = bc.buildPipelineImportOpts(block, parent)
-		} else if witnessFed {
+		} else if witnessFed || (bc.cfg.EnablePipelinedImportSRC && !extendsHead) {
 			// Nothing is in flight for this block yet, so no prefetch to
 			// interrupt — a failed flush rolls back the rejected pipelined
 			// block and aborts the insert.
@@ -4290,6 +4349,9 @@ func (bc *BlockChain) insertChainWithWitnesses(chain types.Blocks, setHead bool,
 	emitAccum()
 	// BOR
 
+	if setHead && errors.Is(err, consensus.ErrPrunedAncestor) { // parent stored without state, see skipSideState
+		return bc.insertSideChain(block, it, makeWitness)
+	}
 	stats.ignored += it.remaining()
 	return witness, it.index, err
 }
@@ -4560,6 +4622,7 @@ func (bc *BlockChain) insertSideChain(block *types.Block, it *insertIterator, ma
 	if parent == nil {
 		return nil, it.index, errors.New("missing parent")
 	}
+	defer bc.keepAncestorState(true)()
 	// Import all the pruned blocks to make the state available
 	var (
 		blocks []*types.Block
@@ -4633,6 +4696,7 @@ func (bc *BlockChain) recoverAncestors(block *types.Block, makeWitness bool) (co
 		return common.Hash{}, errors.New("missing parent")
 	}
 	// Import all the pruned blocks to make the state available
+	defer bc.keepAncestorState(false)()
 	for i := len(hashes) - 1; i >= 0; i-- {
 		// If the chain is terminating, stop processing blocks
 		if bc.insertStopped() {
@@ -4919,6 +4983,10 @@ func (bc *BlockChain) SetCanonical(head *types.Block) (common.Hash, error) {
 	}
 	defer bc.chainmu.Unlock()
 
+	defer bc.keepAncestorState(true)()
+	if err := bc.flushPendingImportSRC(true); err != nil {
+		return common.Hash{}, err
+	}
 	// Re-execute the reorged chain in case the head state is missing.
 	if !bc.HasState(head.Root()) {
 		if latestValidHash, err := bc.recoverAncestors(head, false); err != nil {
@@ -4937,6 +5005,7 @@ func (bc *BlockChain) SetCanonical(head *types.Block) (common.Hash, error) {
 	}
 
 	bc.writeHeadBlock(head)
+	bc.capCanonicalState(head.Root())
 
 	// Emit events
 	receipts, logs := bc.collectReceiptsAndLogs(head, false)
@@ -5189,6 +5258,10 @@ func (bc *BlockChain) writeBlockAndSetHeadPipelined(block *types.Block, receipts
 		return NonStatTy, err
 	}
 	bc.emitPostWriteEvents(block, receipts, logs, stateSyncLogs, status, emitHeadEvent)
+	// The miner's SRC goroutine has already committed this block's state.
+	if status == CanonStatTy {
+		bc.capCanonicalState(block.Root())
+	}
 	return status, nil
 }
 
@@ -5797,6 +5870,9 @@ func (bc *BlockChain) flushPendingImportSRC(rollback bool) error {
 	if pending.collectedErr != nil && rollback {
 		bc.recoverFailedPipelinedImport(pending)
 	}
+	if pending.collectedErr == nil && rollback {
+		bc.capCanonicalState(bc.CurrentBlock().Root)
+	}
 	return pending.collectedErr
 }
 
@@ -5825,6 +5901,7 @@ func (bc *BlockChain) collectPendingImportSRC() (common.Hash, error) {
 		bc.recoverFailedPipelinedImport(pending)
 		return common.Hash{}, pending.collectedErr
 	}
+	bc.capCanonicalState(bc.CurrentBlock().Root)
 	return pending.collectedRoot, nil
 }
 
@@ -5859,6 +5936,7 @@ func (bc *BlockChain) clearPendingImportHeadState(block *types.Block) {
 // SRC has committed the state. Replicates writeBlockWithState's GC logic.
 func (bc *BlockChain) handleImportTrieGC(root common.Hash, blockNum uint64, procTime time.Duration) {
 	bc.gcproc += procTime
+	// Path-scheme capping runs in the chainmu holder that collects this SRC.
 	if bc.triedb.Scheme() == rawdb.PathScheme {
 		return
 	}

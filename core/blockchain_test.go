@@ -23,6 +23,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	gomath "math"
 	"math/big"
 	"math/rand"
@@ -56,6 +57,7 @@ import (
 	"github.com/ethereum/go-ethereum/eth/tracers/logger"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
+	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/metrics"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
@@ -9592,5 +9594,391 @@ func TestProcessBlock_SerialRetryWithoutSharedCaches(t *testing.T) {
 		if !flag && (gotRetries != 0 || gotAccepted != 0) {
 			t.Fatalf("flag off: retries=%d accepted=%d, want 0 (serial does not read the shared caches)", gotRetries, gotAccepted)
 		}
+	}
+}
+
+// A side chain long enough to cross the path-scheme diff layer limit must not
+// push the canonical layers out of the tree when it loses fork choice, and
+// capping has to resume from the canonical head afterwards.
+func TestPathSchemeSideChainKeepsCanonicalState(t *testing.T) {
+	const layers = 128
+
+	engine := ethash.NewFaker()
+	genesis := &Genesis{
+		Config:  params.TestChainConfig,
+		BaseFee: big.NewInt(params.InitialBaseFee),
+	}
+	genDB, canonical, _ := GenerateChainWithGenesis(genesis, engine, layers+1, func(i int, b *BlockGen) {
+		b.SetCoinbase(common.Address{1})
+		b.OffsetTime(-9) // higher difficulty, so the side chain loses
+	})
+	side, _ := GenerateChain(genesis.Config, genesis.ToBlock(), engine, genDB, layers+1, func(i int, b *BlockGen) {
+		b.SetCoinbase(common.Address{2})
+	})
+
+	config := DefaultConfig().WithStateScheme(rawdb.PathScheme)
+	config.TriesInMemory = layers
+	config.SnapshotLimit = 0
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), genesis, engine, config)
+	require.NoError(t, err)
+	defer chain.Stop()
+
+	_, err = chain.InsertChain(canonical[:layers], false)
+	require.NoError(t, err)
+	head := canonical[layers-1]
+
+	_, err = chain.InsertChain(side, false)
+	require.NoError(t, err)
+	require.Equal(t, head.Hash(), chain.CurrentBlock().Hash())
+	require.True(t, chain.HasState(head.Root()), "canonical head state dropped by side chain")
+	require.True(t, chain.HasBlock(side[layers].Hash(), side[layers].NumberU64()))
+
+	_, err = chain.InsertChain(canonical[layers:], false)
+	require.NoError(t, err)
+	require.Equal(t, canonical[layers].Hash(), chain.CurrentBlock().Hash())
+	require.True(t, chain.HasState(canonical[layers].Root()))
+	require.True(t, chain.HasState(canonical[0].Root()))
+	require.False(t, chain.HasState(side[0].Root()), "tree was not capped from the canonical head")
+	require.Equal(t, layers, chain.triedb.DiffLayers())
+}
+
+// Side blocks only keep their state while the layer tree is below twice the
+// configured limit. Later ones are stored without state, and get re-executed
+// if their branch wins.
+// newPathSchemeSideBranch imports 2*layers heavy canonical blocks into a
+// path-scheme chain and returns it with a lighter side branch of sideLen blocks
+// forked inside the diff layers, plus one heavy block on top of that branch.
+func newPathSchemeSideBranch(t *testing.T, layers, sideLen int, pipelined bool) (*BlockChain, []*types.Block, []*types.Block, *types.Block) {
+	t.Helper()
+
+	engine := ethash.NewFullFaker()
+	genesis := &Genesis{
+		Config:  params.TestChainConfig,
+		BaseFee: big.NewInt(params.InitialBaseFee),
+	}
+	genDB, canonical, _ := GenerateChainWithGenesis(genesis, engine, 2*layers, func(i int, b *BlockGen) {
+		b.SetCoinbase(common.Address{1})
+		b.SetDifficulty(big.NewInt(1000))
+	})
+	side, _ := GenerateChain(genesis.Config, canonical[layers+1], engine, genDB, sideLen, func(i int, b *BlockGen) {
+		b.SetCoinbase(common.Address{2})
+		b.SetDifficulty(big.NewInt(1))
+	})
+	winner, _ := GenerateChain(genesis.Config, side[len(side)-1], engine, genDB, 1, func(i int, b *BlockGen) {
+		b.SetCoinbase(common.Address{3})
+		b.SetDifficulty(big.NewInt(100000))
+	})
+
+	config := DefaultConfig().WithStateScheme(rawdb.PathScheme)
+	config.TriesInMemory = uint64(layers)
+	config.SnapshotLimit = 0
+	config.EnablePipelinedImportSRC = pipelined
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), genesis, engine, config)
+	require.NoError(t, err)
+	t.Cleanup(chain.Stop)
+
+	_, err = chain.InsertChain(canonical, false)
+	require.NoError(t, err)
+	_, err = chain.InsertChain(side, false)
+	require.NoError(t, err)
+	return chain, canonical, side, winner[0]
+}
+
+// Side blocks only keep their state while the layer tree is below twice the
+// configured limit. Later ones are stored without state, and get re-executed
+// if their branch wins.
+func TestPathSchemeSideStateBounded(t *testing.T) {
+	t.Run("serial", func(t *testing.T) { testPathSchemeSideStateBounded(t, false) })
+	t.Run("pipelined", func(t *testing.T) { testPathSchemeSideStateBounded(t, true) })
+}
+
+func testPathSchemeSideStateBounded(t *testing.T, pipelined bool) {
+	const layers = 4
+
+	chain, canonical, side, winner := newPathSchemeSideBranch(t, layers, 3*layers, pipelined)
+	head := canonical[len(canonical)-1]
+	require.Equal(t, head.Hash(), chain.CurrentBlock().Hash())
+	require.True(t, chain.HasState(head.Root()))
+	require.Equal(t, 2*layers, chain.triedb.DiffLayers())
+	require.True(t, chain.HasState(side[layers-1].Root()))
+	require.False(t, chain.HasState(side[layers].Root()), "side state kept beyond the layer budget")
+	last := side[len(side)-1]
+	require.True(t, chain.HasBlock(last.Hash(), last.NumberU64()))
+
+	_, err := chain.InsertChain(types.Blocks{winner}, false)
+	require.NoError(t, err)
+	require.NoError(t, chain.flushPendingImportSRC(true))
+	require.Equal(t, winner.Hash(), chain.CurrentBlock().Hash())
+	require.True(t, chain.HasState(winner.Root()))
+	require.False(t, chain.HasState(head.Root()))
+	require.Equal(t, layers, chain.triedb.DiffLayers())
+}
+
+// Re-executing a long stored branch that has been selected as the next head
+// keeps the layer tree within four times the configured limit, whether the
+// replay completes or fails on its last block.
+func TestPathSchemeBranchReplayBounded(t *testing.T) {
+	const layers = 4
+
+	withBadRoot := func(block *types.Block) *types.Block {
+		header := types.CopyHeader(block.Header())
+		header.Root = common.Hash{1}
+		return types.NewBlockWithHeader(header).WithBody(*block.Body())
+	}
+	insertSideChain := func(chain *BlockChain, _ []*types.Block, target *types.Block) error {
+		_, err := chain.InsertChain(types.Blocks{target}, false)
+		return err
+	}
+	setCanonical := func(chain *BlockChain, side []*types.Block, target *types.Block) error {
+		parent := side[len(side)-1]
+		td := new(big.Int).Add(chain.GetTd(parent.Hash(), parent.NumberU64()), target.Difficulty())
+		if err := chain.writeBlockWithoutState(target, td); err != nil {
+			return err
+		}
+		_, err := chain.SetCanonical(target)
+		return err
+	}
+	for _, tt := range []struct {
+		name   string
+		replay func(*BlockChain, []*types.Block, *types.Block) error
+		bad    bool
+	}{
+		{"insert side chain", insertSideChain, false},
+		{"insert side chain, bad last block", insertSideChain, true},
+		{"set canonical", setCanonical, false},
+		{"set canonical, bad last block", setCanonical, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			chain, _, side, winner := newPathSchemeSideBranch(t, layers, 5*layers, false)
+			require.Equal(t, 2*layers, chain.triedb.DiffLayers())
+			if tt.bad {
+				// 4*layers side blocks replay on top of 2*layers layers. The
+				// tree passes 4*layers after 2*layers+1 of them and is capped
+				// back to layers; the other 2*layers-1 stack on top.
+				require.Error(t, tt.replay(chain, side, withBadRoot(winner)))
+				require.Equal(t, 3*layers-1, chain.triedb.DiffLayers())
+				return
+			}
+			require.NoError(t, tt.replay(chain, side, winner))
+			require.Equal(t, winner.Hash(), chain.CurrentBlock().Hash())
+			require.True(t, chain.HasState(winner.Root()))
+			require.Equal(t, layers, chain.triedb.DiffLayers())
+		})
+	}
+}
+
+// A replay for a block that isn't selected as the head never caps the tree
+// from that block's branch.
+func TestPathSchemeUnselectedReplayKeepsHeadState(t *testing.T) {
+	const layers = 4
+
+	chain, canonical, side, winner := newPathSchemeSideBranch(t, layers, 5*layers, false)
+	_, err := chain.InsertBlockWithoutSetHead(winner, false)
+	require.NoError(t, err)
+	head := canonical[len(canonical)-1]
+	require.Equal(t, head.Hash(), chain.CurrentBlock().Hash())
+	require.True(t, chain.HasState(head.Root()))
+	require.True(t, chain.HasState(winner.Root()))
+	require.Equal(t, 2*layers+len(side)-layers+1, chain.triedb.DiffLayers())
+}
+
+func TestSetCanonicalFlushesPendingImportSRC(t *testing.T) {
+	engine := ethash.NewFaker()
+	genesis := &Genesis{
+		Config:  params.TestChainConfig,
+		BaseFee: big.NewInt(params.InitialBaseFee),
+	}
+	_, blocks, _ := GenerateChainWithGenesis(genesis, engine, 4, func(i int, b *BlockGen) {
+		b.SetCoinbase(common.Address{1})
+	})
+	config := pipelinedConfig(rawdb.PathScheme)
+	config.SnapshotLimit = 0
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), genesis, engine, config)
+	require.NoError(t, err)
+	defer chain.Stop()
+
+	_, err = chain.InsertChain(blocks, false)
+	require.NoError(t, err)
+	chain.pendingImportSRCMu.Lock()
+	require.NotNil(t, chain.pendingImportSRC)
+	chain.pendingImportSRCMu.Unlock()
+
+	_, err = chain.SetCanonical(blocks[len(blocks)-1])
+	require.NoError(t, err)
+	chain.pendingImportSRCMu.Lock()
+	require.Nil(t, chain.pendingImportSRC)
+	chain.pendingImportSRCMu.Unlock()
+	require.True(t, chain.HasState(blocks[len(blocks)-1].Root()))
+
+	// A failed pending SRC rolls its block back and aborts SetCanonical.
+	failed := &pendingImportSRCState{
+		block:        blocks[len(blocks)-1],
+		collectedCh:  make(chan struct{}),
+		collectedErr: errors.New("root mismatch"),
+	}
+	close(failed.collectedCh)
+	chain.pendingImportSRCMu.Lock()
+	chain.pendingImportSRC = failed
+	chain.pendingImportSRCMu.Unlock()
+	_, err = chain.SetCanonical(blocks[len(blocks)-1])
+	require.ErrorContains(t, err, "root mismatch")
+	require.Equal(t, blocks[len(blocks)-2].Hash(), chain.CurrentBlock().Hash())
+}
+
+func TestPathSchemeCapsFromCanonicalHead(t *testing.T) {
+	const (
+		layers = 4
+		count  = 8
+	)
+	writeLocal := func(t *testing.T, chain *BlockChain, blocks []*types.Block) {
+		for _, block := range blocks {
+			statedb, err := chain.StateAt(chain.CurrentBlock().Root)
+			require.NoError(t, err)
+			res, err := chain.Processor().Process(block, statedb, vm.Config{}, nil, context.Background())
+			require.NoError(t, err)
+			_, err = statedb.Commit(block.NumberU64(), true, false)
+			require.NoError(t, err)
+			status, err := chain.WriteBlockAndSetHeadPipelined(block, res.Receipts, res.Logs, statedb, false, nil)
+			require.NoError(t, err)
+			require.Equal(t, CanonStatTy, status)
+		}
+	}
+	importChain := func(t *testing.T, chain *BlockChain, blocks []*types.Block) {
+		_, err := chain.InsertChain(blocks, false)
+		require.NoError(t, err)
+	}
+	for _, tt := range []struct {
+		name      string
+		pipelined bool
+		write     func(*testing.T, *BlockChain, []*types.Block)
+	}{
+		{"import", false, importChain},
+		{"pipelined import", true, importChain},
+		{"pipelined local write", false, writeLocal},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			engine := ethash.NewFaker()
+			genesis := &Genesis{
+				Config:  params.TestChainConfig,
+				BaseFee: big.NewInt(params.InitialBaseFee),
+			}
+			_, blocks, _ := GenerateChainWithGenesis(genesis, engine, count, func(i int, b *BlockGen) {
+				b.SetCoinbase(common.Address{1})
+			})
+			config := DefaultConfig().WithStateScheme(rawdb.PathScheme)
+			config.TriesInMemory = layers
+			config.SnapshotLimit = 0
+			config.EnablePipelinedImportSRC = tt.pipelined
+			chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), genesis, engine, config)
+			require.NoError(t, err)
+			defer chain.Stop()
+
+			tt.write(t, chain, blocks)
+			// A pipelined import leaves its last SRC uncollected.
+			require.LessOrEqual(t, chain.triedb.DiffLayers(), layers+1)
+			require.NoError(t, chain.flushPendingImportSRC(true))
+			require.Equal(t, layers, chain.triedb.DiffLayers())
+			require.Equal(t, blocks[count-1].Hash(), chain.CurrentBlock().Hash())
+			require.True(t, chain.HasState(blocks[count-1-layers].Root()))
+			require.False(t, chain.HasState(blocks[count-2-layers].Root()), "tree was not capped")
+		})
+	}
+}
+
+func TestPathSchemeHeadUpdatesCap(t *testing.T) {
+	const (
+		layers = 4
+		count  = 10
+	)
+	for _, tt := range []struct {
+		name    string
+		advance func(*testing.T, *BlockChain, []*types.Block)
+	}{
+		{"set canonical", func(t *testing.T, chain *BlockChain, blocks []*types.Block) {
+			for _, block := range blocks {
+				_, err := chain.InsertBlockWithoutSetHead(block, false)
+				require.NoError(t, err)
+				_, err = chain.SetCanonical(block)
+				require.NoError(t, err)
+				require.LessOrEqual(t, chain.triedb.DiffLayers(), layers)
+			}
+		}},
+		{"known blocks", func(t *testing.T, chain *BlockChain, blocks []*types.Block) {
+			for _, block := range blocks {
+				_, err := chain.InsertBlockWithoutSetHead(block, false)
+				require.NoError(t, err)
+			}
+			_, err := chain.InsertChain(blocks, false)
+			require.NoError(t, err)
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			engine := ethash.NewFaker()
+			genesis := &Genesis{
+				Config:  params.TestChainConfig,
+				BaseFee: big.NewInt(params.InitialBaseFee),
+			}
+			_, blocks, _ := GenerateChainWithGenesis(genesis, engine, count, func(i int, b *BlockGen) {
+				b.SetCoinbase(common.Address{1})
+			})
+			config := DefaultConfig().WithStateScheme(rawdb.PathScheme)
+			config.TriesInMemory = layers
+			config.SnapshotLimit = 0
+			db := rawdb.NewMemoryDatabase()
+			chain, err := NewBlockChain(db, genesis, engine, config)
+			require.NoError(t, err)
+
+			tt.advance(t, chain, blocks)
+			head := blocks[count-1]
+			require.Equal(t, head.Hash(), chain.CurrentBlock().Hash())
+			require.Equal(t, layers, chain.triedb.DiffLayers())
+			chain.Stop()
+
+			chain, err = NewBlockChain(db, genesis, engine, config)
+			require.NoError(t, err)
+			defer chain.Stop()
+			require.Equal(t, head.Hash(), chain.CurrentBlock().Hash())
+			require.True(t, chain.HasState(head.Root()))
+			require.True(t, chain.HasState(blocks[count-1-layers].Root()))
+			require.Equal(t, layers, chain.triedb.DiffLayers())
+		})
+	}
+}
+
+func TestCapCanonicalStateLogsFailures(t *testing.T) {
+	for _, tt := range []struct {
+		scheme  string
+		missing bool
+		errLogs int
+	}{
+		{rawdb.HashScheme, true, 0},
+		{rawdb.PathScheme, false, 0},
+		{rawdb.PathScheme, true, 1},
+	} {
+		t.Run(fmt.Sprintf("%s/missing=%v", tt.scheme, tt.missing), func(t *testing.T) {
+			chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), &Genesis{Config: params.TestChainConfig}, ethash.NewFaker(), DefaultConfig().WithStateScheme(tt.scheme))
+			require.NoError(t, err)
+			defer chain.Stop()
+
+			root := chain.CurrentBlock().Root
+			if tt.missing {
+				root = common.HexToHash("0xdead")
+			}
+			h := &recordingLogHandler{}
+			prev := log.Root()
+			log.SetDefault(log.NewLogger(h))
+			failures := stateCapFailureCounter.Snapshot().Count()
+			chain.capCanonicalState(root)
+			log.SetDefault(prev)
+			require.Equal(t, int64(tt.errLogs), stateCapFailureCounter.Snapshot().Count()-failures)
+
+			var errLogs int
+			for _, r := range h.records {
+				if r.Level == slog.LevelError && r.Message == "Failed to cap state layers" {
+					errLogs++
+				}
+			}
+			require.Equal(t, tt.errLogs, errLogs)
+		})
 	}
 }
