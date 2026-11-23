@@ -214,6 +214,11 @@ type signTransactionResult struct {
 // by the external signer. For non-legacy transactions, the chain ID of the
 // transaction overrides the chainID parameter.
 func (api *ExternalSigner) SignTx(account accounts.Account, tx *types.Transaction, chainID *big.Int) (*types.Transaction, error) {
+	// SendTxArgs cannot carry an authorization list.
+	if tx.Type() == types.SetCodeTxType {
+		return nil, errors.New("set-code transactions are not supported by the external signer")
+	}
+
 	data := hexutil.Bytes(tx.Data())
 
 	var to *common.MixedcaseAddress
@@ -234,7 +239,7 @@ func (api *ExternalSigner) SignTx(account accounts.Account, tx *types.Transactio
 	switch tx.Type() {
 	case types.LegacyTxType, types.AccessListTxType:
 		args.GasPrice = (*hexutil.Big)(tx.GasPrice())
-	case types.DynamicFeeTxType, types.BlobTxType, types.SetCodeTxType:
+	case types.DynamicFeeTxType, types.BlobTxType:
 		args.MaxFeePerGas = (*hexutil.Big)(tx.GasFeeCap())
 		args.MaxPriorityFeePerGas = (*hexutil.Big)(tx.GasTipCap())
 	default:
@@ -272,7 +277,55 @@ func (api *ExternalSigner) SignTx(account accounts.Account, tx *types.Transactio
 		return nil, err
 	}
 
-	return res.Tx, nil
+	return checkSignedTx(account, tx, chainID, res.Tx)
+}
+
+// checkSignedTx verifies that the transaction returned by the external signer
+// has the same signing hash and chain ID as the request and is signed by the
+// requested account.
+func checkSignedTx(account accounts.Account, want *types.Transaction, chainID *big.Int, got *types.Transaction) (*types.Transaction, error) {
+	if got == nil {
+		return nil, errors.New("external signer returned no transaction")
+	}
+
+	// The signing hash of typed txs takes the chain ID from the signer, so the
+	// requested chain ID has to be pinned separately. A zero one is left to
+	// the external signer.
+	if id := requestedChainID(want, chainID); id.Sign() != 0 && id.Cmp(got.ChainId()) != 0 {
+		return nil, fmt.Errorf("external signer returned chain id %v, requested %v", got.ChainId(), id)
+	}
+
+	signer := types.Signer(types.HomesteadSigner{})
+	if got.Protected() {
+		signer = types.LatestSignerForChainID(got.ChainId())
+	}
+
+	if signer.Hash(want) != signer.Hash(got) {
+		return nil, errors.New("external signer returned a transaction that differs from the request")
+	}
+
+	from, err := types.Sender(signer, got)
+	if err != nil {
+		return nil, fmt.Errorf("external signer returned an unrecoverable signature: %w", err)
+	}
+
+	if from != account.Address {
+		return nil, fmt.Errorf("external signer signed with %s, requested %s", from, account.Address)
+	}
+
+	return got, nil
+}
+
+func requestedChainID(tx *types.Transaction, chainID *big.Int) *big.Int {
+	if tx.Type() != types.LegacyTxType && tx.ChainId().Sign() != 0 {
+		return tx.ChainId()
+	}
+
+	if chainID == nil {
+		return new(big.Int)
+	}
+
+	return chainID
 }
 
 func (api *ExternalSigner) SignTextWithPassphrase(account accounts.Account, passphrase string, text []byte) ([]byte, error) {
