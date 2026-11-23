@@ -12,6 +12,7 @@ import (
 	pb "github.com/0xPolygon/sequence-store-proto/sequencestore/v1"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 )
 
 // classifierPublisher reads the harness store but runs no transport loop,
@@ -309,5 +310,134 @@ func TestBehindReadTrailingOurSeal(t *testing.T) {
 				t.Fatalf("open streamed = %v, want %v", streamed, !tc.wantHold)
 			}
 		})
+	}
+}
+
+// A takeover after its predecessor died between a parent's records and its
+// seal owes the store that parent: the canonical block supersedes the
+// dangling window before the new height publishes.
+func TestBuildStartBackfillsDanglingParentWindow(t *testing.T) {
+	h := startHarness(t)
+
+	first := newTestPublisher(t, h, nil)
+	sealed := publishBlock(t, first, 1, common.Hash{0xef}, 1)
+	waitHead(t, h, first, 5*time.Second)
+
+	parentTx := testTx(t, 0)
+	first.OpenBlock(2, 1700000002, sealed.Hash(), 30_000_000, fee25())
+	first.PublishTx(parentTx)
+	waitHead(t, h, first, 5*time.Second)
+	first.Close()
+
+	parent := testHeader(2, sealed.Hash())
+	chain := &fakeChain{
+		canonical: map[uint64]common.Hash{2: parent.Hash()},
+		current:   parent,
+		blocks:    map[uint64]*types.Block{2: blockFor(parent, []*types.Transaction{parentTx})},
+	}
+
+	second := newTestPublisher(t, h, chain)
+	waitFor(t, 5*time.Second, second.isAnchored)
+
+	if w := second.AdoptWindow(3, parent.Hash()); w != nil {
+		t.Fatal("a dangling parent window must not adopt")
+	}
+
+	second.mu.Lock()
+	from, to, kind := second.pendingFrom, second.pendingTo, second.hold.kind
+	second.mu.Unlock()
+
+	if from != 2 || to != 2 || kind != holdBuild {
+		t.Fatalf("the dangling parent must be owed and the build held: debt %d..%d hold %d", from, to, kind)
+	}
+
+	child := testHeader(3, parent.Hash())
+	childTx := testTx(t, 1)
+	second.OpenBlock(3, child.Time, child.ParentHash, child.GasLimit, child.BaseFee)
+	second.PublishTx(childTx)
+
+	if !second.AwaitSequenced(5*time.Second, 3, []*types.Transaction{childTx}) {
+		t.Fatal("the child was not sequenced behind the parent backfill")
+	}
+
+	second.SealBlock(blockFor(child, []*types.Transaction{childTx}))
+
+	sealedAt := func(n uint64) bool {
+		g, err := h.store.GetBlock(context.Background(), &pb.GetBlockRequest{BlockNumber: n})
+		if err != nil || len(g.GetEntries()) == 0 {
+			return false
+		}
+
+		return g.GetEntries()[len(g.GetEntries())-1].GetBlockSeal() != nil
+	}
+
+	waitFor(t, 10*time.Second, func() bool { return sealedAt(3) })
+
+	if !sealedAt(2) {
+		t.Fatal("the parent generation must be sealed before its child")
+	}
+}
+
+// The same takeover on an honest handover: the predecessor's seal of the
+// parent lands after the build start read the window open. The parent is then
+// not owed anymore, and the store keeps a single generation of it.
+func TestBuildStartSkipsBackfillOfLateSealedParent(t *testing.T) {
+	h := startHarness(t)
+
+	first := newTestPublisher(t, h, nil)
+	sealed := publishBlock(t, first, 1, common.Hash{0xef}, 1)
+	waitHead(t, h, first, 5*time.Second)
+
+	parentTx := testTx(t, 0)
+	parent := testHeader(2, sealed.Hash())
+	first.OpenBlock(2, parent.Time, parent.ParentHash, parent.GasLimit, parent.BaseFee)
+	first.PublishTx(parentTx)
+	waitHead(t, h, first, 5*time.Second)
+
+	chain := &fakeChain{
+		canonical: map[uint64]common.Hash{2: parent.Hash()},
+		current:   parent,
+		blocks:    map[uint64]*types.Block{2: blockFor(parent, []*types.Transaction{parentTx})},
+	}
+
+	second := newTestPublisher(t, h, chain)
+	waitFor(t, 5*time.Second, second.isAnchored)
+
+	if w := second.AdoptWindow(3, parent.Hash()); w != nil {
+		t.Fatal("an unsealed parent window must not adopt")
+	}
+
+	first.SealBlock(blockFor(parent, []*types.Transaction{parentTx}))
+	waitHead(t, h, first, 5*time.Second)
+
+	child := testHeader(3, parent.Hash())
+	childTx := testTx(t, 1)
+	second.OpenBlock(3, child.Time, child.ParentHash, child.GasLimit, child.BaseFee)
+	second.PublishTx(childTx)
+
+	if !second.AwaitSequenced(5*time.Second, 3, []*types.Transaction{childTx}) {
+		t.Fatal("the child was not sequenced on the late parent seal")
+	}
+
+	second.SealBlock(blockFor(child, []*types.Transaction{childTx}))
+
+	var gens []generation
+
+	waitFor(t, 10*time.Second, func() bool {
+		gens = readAllGenerations(t, h)
+
+		return len(gens) > 0 && gens[len(gens)-1].height == 3 && gens[len(gens)-1].sealed
+	})
+
+	parents := 0
+
+	for _, g := range gens {
+		if g.height == 2 {
+			parents++
+		}
+	}
+
+	if parents != 1 {
+		t.Fatalf("the late-sealed parent must keep a single generation, got %d", parents)
 	}
 }

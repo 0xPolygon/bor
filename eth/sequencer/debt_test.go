@@ -204,3 +204,159 @@ func TestCollapseMergesIntoThePendingRange(t *testing.T) {
 		t.Fatal("collapsed entries were not accounted")
 	}
 }
+
+// A dangling window names its height exactly, so it is primed even at height 1
+// and remembered for settling; a seal edge at 1 still primes nothing.
+func TestPrimeDanglingWindow(t *testing.T) {
+	cases := []struct {
+		name             string
+		info             tailInfo
+		number           uint64
+		from, to, marked uint64
+	}{
+		{name: "dangling parent", info: tailInfo{tipOpen: true, tipOpenHeight: 4}, number: 5, from: 4, to: 4, marked: 4},
+		{name: "dangling at height 1", info: tailInfo{tipOpen: true, tipOpenHeight: 1}, number: 2, from: 1, to: 1, marked: 1},
+		{name: "window at our height", info: tailInfo{tipOpen: true, tipOpenHeight: 5}, number: 5},
+		{name: "seal edge at 1", info: tailInfo{haveSeal: true, lastSealHeight: 1}, number: 2},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := barePublisher()
+			p.chain = &fakeChain{}
+
+			p.mu.Lock()
+			p.primeBackfillLocked(tc.info, tc.number)
+			from, to, marked := p.pendingFrom, p.pendingTo, p.danglingDebt
+			p.mu.Unlock()
+
+			if from != tc.from || to != tc.to || marked != tc.marked {
+				t.Fatalf("pending [%d,%d] dangling %d, want [%d,%d] dangling %d", from, to, marked, tc.from, tc.to, tc.marked)
+			}
+		})
+	}
+}
+
+// Only a decoded canonical seal at exactly the dangling height settles its
+// debt; anything else leaves the backfill owed.
+func TestSettleDanglingDebt(t *testing.T) {
+	canonical := common.Hash{0x04}
+	sealAt4 := tailInfo{sealDecoded: true, haveSeal: true, lastSealHeight: 4, lastSealHash: canonical}
+
+	cases := []struct {
+		name             string
+		info             tailInfo
+		dangling         uint64
+		pendingFrom      uint64
+		pendingTo        uint64
+		wantFrom, wantTo uint64
+	}{
+		{name: "canonical seal settles", info: sealAt4, dangling: 4, pendingFrom: 4, pendingTo: 4},
+		{name: "settles only its own height", info: sealAt4, dangling: 4, pendingFrom: 4, pendingTo: 6, wantFrom: 5, wantTo: 6},
+		{name: "no dangling debt", info: sealAt4, pendingFrom: 4, pendingTo: 4, wantFrom: 4, wantTo: 4},
+		{name: "debt starts lower", info: sealAt4, dangling: 4, pendingFrom: 3, pendingTo: 4, wantFrom: 3, wantTo: 4},
+		{name: "inferred seal", info: tailInfo{haveSeal: true, lastSealHeight: 4, lastSealHash: canonical}, dangling: 4, pendingFrom: 4, pendingTo: 4, wantFrom: 4, wantTo: 4},
+		{name: "seal at another height", info: tailInfo{sealDecoded: true, haveSeal: true, lastSealHeight: 5, lastSealHash: canonical}, dangling: 4, pendingFrom: 4, pendingTo: 4, wantFrom: 4, wantTo: 4},
+		{name: "non-canonical seal", info: tailInfo{sealDecoded: true, haveSeal: true, lastSealHeight: 4, lastSealHash: common.Hash{0x99}}, dangling: 4, pendingFrom: 4, pendingTo: 4, wantFrom: 4, wantTo: 4},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := barePublisher()
+			p.chain = &fakeChain{canonical: map[uint64]common.Hash{4: canonical}}
+			p.danglingDebt, p.pendingFrom, p.pendingTo = tc.dangling, tc.pendingFrom, tc.pendingTo
+
+			p.mu.Lock()
+			p.settleDanglingDebtLocked(tc.info)
+			from, to := p.pendingFrom, p.pendingTo
+			p.mu.Unlock()
+
+			if from != tc.wantFrom || to != tc.wantTo {
+				t.Fatalf("pending [%d,%d], want [%d,%d]", from, to, tc.wantFrom, tc.wantTo)
+			}
+		})
+	}
+}
+
+// Merged into lower standing debt, a dangling window keeps its exact height:
+// it settles once the drain reaches it, and the marker clears once the debt
+// moves past it.
+func TestDanglingDebtSurvivesMerge(t *testing.T) {
+	canonical := common.Hash{0x04}
+	sealAt4 := tailInfo{sealDecoded: true, haveSeal: true, lastSealHeight: 4, lastSealHash: canonical}
+
+	p := barePublisher()
+	p.chain = &fakeChain{canonical: map[uint64]common.Hash{4: canonical}}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.pendingFrom, p.pendingTo = 3, 6
+	p.primeBackfillLocked(tailInfo{tipOpen: true, tipOpenHeight: 4}, 5)
+
+	if p.pendingFrom != 3 || p.pendingTo != 6 || p.danglingDebt != 4 {
+		t.Fatalf("pending [%d,%d] dangling %d, want [3,6] dangling 4", p.pendingFrom, p.pendingTo, p.danglingDebt)
+	}
+
+	// Height 3 is still owed first: the seal at 4 cannot settle yet.
+	p.settleDanglingDebtLocked(sealAt4)
+
+	if p.pendingFrom != 3 || p.danglingDebt != 4 {
+		t.Fatalf("pending from %d dangling %d, want 3 and 4 before the drain reaches it", p.pendingFrom, p.danglingDebt)
+	}
+
+	p.pendingFrom = 4 // the drain delivered 3
+	p.settleDanglingDebtLocked(sealAt4)
+
+	if p.pendingFrom != 5 || p.pendingTo != 6 || p.danglingDebt != 0 {
+		t.Fatalf("pending [%d,%d] dangling %d, want [5,6] settled", p.pendingFrom, p.pendingTo, p.danglingDebt)
+	}
+}
+
+func TestDanglingDebtMarkerClearsPastTheDebt(t *testing.T) {
+	cases := []struct {
+		name                   string
+		pendingFrom, pendingTo uint64
+	}{
+		{name: "debt drained"},
+		{name: "debt advanced past it", pendingFrom: 5, pendingTo: 6},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := barePublisher()
+			p.chain = &fakeChain{}
+			p.danglingDebt, p.pendingFrom, p.pendingTo = 4, tc.pendingFrom, tc.pendingTo
+
+			p.mu.Lock()
+			p.settleDanglingDebtLocked(tailInfo{})
+			marked, from := p.danglingDebt, p.pendingFrom
+			p.mu.Unlock()
+
+			if marked != 0 || from != tc.pendingFrom {
+				t.Fatalf("dangling %d pending from %d, want the marker cleared and the debt untouched", marked, from)
+			}
+		})
+	}
+}
+
+func TestBackfillStart(t *testing.T) {
+	for name, tc := range map[string]struct {
+		info     tailInfo
+		from     uint64
+		dangling bool
+	}{
+		"decoded seal":          {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 7}, 8, false},
+		"inferred seal":         {tailInfo{haveSeal: true, lastSealHeight: 7}, 7, false},
+		"open window below":     {tailInfo{tipOpen: true, tipOpenHeight: 9}, 9, true},
+		"open window at number": {tailInfo{tipOpen: true, tipOpenHeight: 10}, 0, false},
+		"nothing in view":       {tailInfo{}, 0, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			from, dangling := backfillStart(tc.info, 10)
+			if from != tc.from || dangling != tc.dangling {
+				t.Fatalf("have (%d, %v), want (%d, %v)", from, dangling, tc.from, tc.dangling)
+			}
+		})
+	}
+}

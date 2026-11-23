@@ -325,36 +325,18 @@ func (p *Publisher) primeBackfillLocked(info tailInfo, number uint64) {
 		return
 	}
 
-	// The range is based on what this read decoded, never the accumulated
-	// storeSealedTip: the tip has carried inferred values, and even a real
-	// tip proves nothing about heights below it. An undecoded boundary
-	// (probe inference) includes the boundary height itself — it may be a
-	// partial delivery, and a duplicate generation is cheaper than a hole.
-	var from uint64
-
-	switch {
-	case info.sealDecoded:
-		from = info.lastSealHeight + 1
-	case info.haveSeal:
-		from = info.lastSealHeight
-	}
-
-	if from <= 1 {
+	from, dangling := backfillStart(info, number)
+	if from == 0 || (from == 1 && !dangling) {
 		// The store's seal edge is unknown; priming from genesis would
-		// republish the world. Leave it to the collapse machinery.
+		// republish the world. Leave it to the collapse machinery. A dangling
+		// window names its height exactly, so it is owed even at height 1.
 		return
 	}
 
-	to := number - 1
+	exact, to := from, number-1
 
 	if p.pendingFrom != 0 {
-		if p.pendingFrom < from {
-			from = p.pendingFrom
-		}
-
-		if p.pendingTo > to {
-			to = p.pendingTo
-		}
+		from, to = min(from, p.pendingFrom), max(to, p.pendingTo)
 	}
 
 	if from > to {
@@ -362,6 +344,32 @@ func (p *Publisher) primeBackfillLocked(info tailInfo, number uint64) {
 	}
 
 	p.pendingFrom, p.pendingTo = from, to
+
+	if dangling {
+		p.danglingDebt = exact
+	}
+}
+
+// backfillStart returns the lowest height a behind read shows the store owed,
+// zero when it cannot tell. The range is based on what this read decoded,
+// never the accumulated storeSealedTip: the tip has carried inferred values,
+// and even a real tip proves nothing about heights below it. An undecoded
+// boundary (probe inference) includes the boundary height itself — it may be
+// a partial delivery, and a duplicate generation is cheaper than a hole.
+func backfillStart(info tailInfo, number uint64) (from uint64, dangling bool) {
+	switch {
+	case info.sealDecoded:
+		return info.lastSealHeight + 1, false
+	case info.haveSeal:
+		return info.lastSealHeight, false
+	case info.tipOpen && info.tipOpenHeight < number:
+		// A window below us with no seal in view: its producer died before
+		// sealing it, or its seal is late (settleDanglingDebtLocked). The
+		// canonical parent supersedes it.
+		return info.tipOpenHeight, true
+	}
+
+	return 0, false
 }
 
 // holdNewLocked gates entries appended from here on while letting

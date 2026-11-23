@@ -47,6 +47,37 @@ func (p *Publisher) restoreAbandonedDebtLocked(suffix []journalItem) {
 		"from", lo, "to", hi)
 }
 
+// settleDanglingDebtLocked drops a dangling window's debt once a read decodes
+// the canonical seal at that very height. An open window only showed that its
+// seal had not landed yet: on an honest handover it is merely late, and
+// rebuilding the height then reopens it as a redundant generation. Only that
+// exact height is settled; a seal elsewhere proves nothing about it.
+func (p *Publisher) settleDanglingDebtLocked(info tailInfo) {
+	h := p.danglingDebt
+	if h != 0 && (p.pendingFrom == 0 || p.pendingFrom > h) {
+		// Drained or dropped since it was primed: the marker no longer names
+		// owed debt. Clearing on every read keeps it off every debt writer.
+		p.danglingDebt = 0
+
+		return
+	}
+
+	if h == 0 || p.pendingFrom != h || !info.sealDecoded || info.lastSealHeight != h ||
+		p.chain == nil || p.chain.GetCanonicalHash(h) != info.lastSealHash {
+		return
+	}
+
+	p.danglingDebt = 0
+
+	if p.pendingTo == h {
+		p.pendingFrom, p.pendingTo, p.pendingEntries = 0, 0, 0
+	} else {
+		p.pendingFrom = h + 1
+	}
+
+	log.Debug("Sequencer dangling window sealed by its producer, backfill settled", "number", h)
+}
+
 // abandonedSealRangeLocked returns the height range of unconfirmed sealed
 // entries behind the kept suffix — the seals a refold abandons. A zero lo
 // means there are none.
