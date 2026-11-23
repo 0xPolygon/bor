@@ -5997,3 +5997,24 @@ func TestRPCGetTransactionReceiptRetriesCanonicalAfterPreconfMiss(t *testing.T) 
 		}
 	}
 }
+
+func TestRPCGetBlockReceiptsWithoutBorTxLookup(t *testing.T) {
+	api, _, _ := setupBlocksToApiTest(t)
+
+	head := api.b.CurrentBlock()
+	withLookup, err := api.GetBlockReceipts(t.Context(), rpc.BlockNumberOrHashWithHash(head.Hash(), true))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rawdb.DeleteBorTxLookupEntry(api.b.ChainDb(), head.Hash(), head.Number.Uint64())
+
+	withoutLookup, err := api.GetBlockReceipts(t.Context(), rpc.BlockNumberOrHashWithHash(head.Hash(), true))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(withoutLookup) != len(withLookup)-1 {
+		t.Fatalf("got %d receipts, want %d", len(withoutLookup), len(withLookup)-1)
+	}
+}
