@@ -1342,18 +1342,9 @@ func readConfigFile(path string) (*Config, error) {
 		return readLegacyConfig(path)
 	}
 
-	config := &Config{
-		P2P:    &P2PConfig{PeerReputation: true, PeerIdleEviction: true, PeerIdleGracePeriod: peerpolicy.IdleTimeout, PeerIdleMaxRemovals: 1, PeerIdleReconnectCooldown: p2p.DefaultPeerIdleReconnectCooldown, PeerIdleOccupancyThreshold: p2p.DefaultPeerIdleOccupancyThreshold},
-		Cache:  &CacheConfig{},
-		Sealer: &SealerConfig{},
-		// HCL configs don't start from DefaultConfig, so an omitted
-		// filter-reload would otherwise disable reloading.
-		TxPool: &TxPoolConfig{FilterReload: time.Minute},
-		// WarmSnapshot defaults on: witness-producing nodes measure faster
-		// with it, and it is inert otherwise. The zero value would silently
-		// put HCL-configured witness nodes on the slower path.
-		Pipeline: &PipelineConfig{WarmSnapshot: true},
-	}
+	// Decode over the defaults, like readLegacyConfig does for TOML, so a
+	// field or block the file omits keeps its default instead of zero.
+	config := DefaultConfig()
 
 	if err := hclsimple.DecodeFile(path, nil, config); err != nil {
 		return nil, fmt.Errorf("failed to decode config file '%s': %v", path, err)
