@@ -258,6 +258,8 @@ func (ks *KeyStore) Delete(a accounts.Account, passphrase string) error {
 	if err == nil {
 		ks.cache.delete(a)
 		ks.refreshWallets()
+		// Drop any unlocked copy so the deleted key can't keep signing.
+		_ = ks.Lock(a.Address)
 	}
 
 	return err
@@ -352,8 +354,19 @@ func (ks *KeyStore) TimedUnlock(a accounts.Account, passphrase string, timeout t
 		return err
 	}
 
+	return ks.publishUnlocked(a, key, timeout)
+}
+
+func (ks *KeyStore) publishUnlocked(a accounts.Account, key *Key, timeout time.Duration) error {
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
+
+	// Delete removes the file before locking the account under ks.mu, so a
+	// key whose file is gone must not be published.
+	if _, err := os.Stat(a.URL.Path); err != nil {
+		zeroKey(key.PrivateKey)
+		return err
+	}
 
 	u, found := ks.unlocked[a.Address]
 	if found {

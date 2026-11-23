@@ -97,6 +97,56 @@ func TestSign(t *testing.T) {
 	}
 }
 
+func TestDeleteLocksAccount(t *testing.T) {
+	t.Parallel()
+	_, ks := tmpKeyStore(t)
+
+	a, err := ks.NewAccount("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ks.Unlock(a, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ks.Delete(a, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := ks.SignHash(accounts.Account{Address: a.Address}, testSigData); err == nil {
+		t.Fatal("deleted account can still sign")
+	}
+}
+
+func TestUnlockInFlightWhileDeleteCompletes(t *testing.T) {
+	t.Parallel()
+	_, ks := tmpKeyStore(t)
+
+	a, err := ks.NewAccount("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The decrypt phase of TimedUnlock finishes before the account is deleted.
+	a, key, err := ks.getDecryptedKey(a, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ks.Delete(a, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ks.publishUnlocked(a, key, 0); err == nil {
+		t.Fatal("deleted key was published")
+	}
+
+	if _, err := ks.SignHash(accounts.Account{Address: a.Address}, testSigData); err == nil {
+		t.Fatal("deleted account can sign")
+	}
+}
+
 func TestSignWithPassphrase(t *testing.T) {
 	t.Parallel()
 	_, ks := tmpKeyStore(t)
