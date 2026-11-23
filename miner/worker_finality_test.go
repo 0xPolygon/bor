@@ -156,3 +156,52 @@ func TestFinalityGateBlocksProduction(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 }
+
+// A finality-mismatch rewind moves the node off the chain the latch
+// confirmed. Re-arming must close the gate again, so a later milestone that
+// conflicts with the rewound chain keeps the producer from building on it.
+func TestFinalityGateRelatchesAfterRewind(t *testing.T) {
+	w, b, _ := newSequencerTestWorker(t)
+
+	head := b.chain.CurrentBlock()
+	b.setMilestone(head.Number.Uint64(), head.Hash())
+
+	if !w.finalityConfirmed() {
+		t.Fatal("gate did not open on a matching milestone")
+	}
+
+	restore := finalityGrace
+	finalityGrace = 0
+	t.Cleanup(func() { finalityGrace = restore })
+
+	// The rewind path (eth's borVerify) re-arms through the Miner.
+	(&Miner{worker: w}).RearmFinalityGrace()
+	b.setMilestone(head.Number.Uint64(), common.Hash{0xbe, 0xef})
+
+	if w.finalityConfirmed() {
+		t.Fatal("the latch survived the rewind: production reopened on a " +
+			"chain the current milestone contradicts")
+	}
+}
+
+// A confirmation that read the chain before a rewind re-armed the gate must
+// not latch after it: the chain it confirmed may be gone.
+func TestFinalityGateIgnoresConfirmationRacingARearm(t *testing.T) {
+	w, b, _ := newSequencerTestWorker(t)
+
+	head := b.chain.CurrentBlock()
+	b.setMilestone(head.Number.Uint64(), head.Hash())
+	b.onNextMilestoneRead(w.rearmFinalityGrace)
+	w.finalityConfirmed()
+
+	restore := finalityGrace
+	finalityGrace = 0
+	t.Cleanup(func() { finalityGrace = restore })
+
+	b.setMilestone(head.Number.Uint64(), common.Hash{0xbe, 0xef})
+
+	if w.finalityConfirmed() {
+		t.Fatal("a confirmation that started before the re-arm latched the gate " +
+			"open on a chain the current milestone contradicts")
+	}
+}

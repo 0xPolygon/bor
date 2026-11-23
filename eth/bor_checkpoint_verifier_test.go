@@ -764,3 +764,76 @@ func mutateHexString(in string) string {
 	}
 	return string(out)
 }
+
+// recordRearms replaces rearmFinality for one test. Not parallel: it swaps a
+// package variable.
+func recordRearms(t *testing.T, observe func(m *miner.Miner)) {
+	t.Helper()
+	restore := rearmFinality
+	rearmFinality = func(m *miner.Miner) {
+		observe(m)
+		restore(m)
+	}
+	t.Cleanup(func() { rearmFinality = restore })
+}
+
+// The finality gate is re-armed after the canonical insert and whitelist
+// purge, while the miner is still paused: a producer restarted any earlier
+// could latch on a milestone the purge then drops.
+func TestRewindPausedRearmsAfterPurgeBeforeRestart(t *testing.T) {
+	stack, ethBackend, head := startMinedBorNode(t, 20)
+	defer stack.Close()
+	// startMinedBorNode's StopMining doesn't wait for the worker to stop.
+	require.Eventually(t, func() bool { return !ethBackend.Miner().Mining() }, 10*time.Second, 50*time.Millisecond)
+	require.NoError(t, ethBackend.StartMining())
+	require.Eventually(t, ethBackend.Miner().Mining, 10*time.Second, 50*time.Millisecond)
+
+	var steps []string
+	recordRearms(t, func(m *miner.Miner) {
+		steps = append(steps, "rearm")
+		require.False(t, m.Mining(), "miner restarted before the re-arm")
+	})
+
+	rewindPaused(ethBackend, head, head-5, func() {
+		steps = append(steps, "purge")
+		require.False(t, ethBackend.Miner().Mining(), "miner running during the purge")
+	})
+
+	require.Equal(t, []string{"purge", "rearm"}, steps)
+	require.Eventually(t, ethBackend.Miner().Mining, 10*time.Second, 50*time.Millisecond, "miner not restarted")
+	ethBackend.StopMining()
+}
+
+// Verifier path: a milestone mismatch rewind re-arms the gate only after the
+// stale future milestone was purged.
+func TestMilestoneMismatchRearmsAfterPurge(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	stack, ethBackend, headBefore := startMinedBorNode(t, 20)
+	defer stack.Close()
+
+	anchor := headBefore - 10
+	dl := ethBackend.handler.downloader
+	dl.ProcessMilestone(anchor, ethBackend.BlockChain().GetBlockByNumber(anchor).Hash())
+
+	staleFutureBlock := headBefore - 5
+	staleLocalHash := ethBackend.BlockChain().GetBlockByNumber(staleFutureBlock).Hash()
+	dl.ProcessFutureMilestone(staleFutureBlock, common.HexToHash(mutateHexString(staleLocalHash.Hex()[2:])))
+
+	rearms := 0
+	recordRearms(t, func(*miner.Miner) {
+		rearms++
+		order, _, err := rawdb.ReadFutureMilestoneList(ethBackend.ChainDb())
+		require.NoError(t, err)
+		require.NotContains(t, order, staleFutureBlock, "re-armed before the stale milestone was purged")
+	})
+
+	mismatchEnd := headBefore - 3
+	bogusHash := mutateHexString(ethBackend.BlockChain().GetBlockByNumber(mismatchEnd).Hash().Hex()[2:])
+	_, err := newBorVerifier().verify(ctx, ethBackend, (*ethHandler)(ethBackend.handler), mismatchEnd-1, mismatchEnd, bogusHash, false)
+	require.ErrorIs(t, err, errHashMismatch)
+
+	require.Equal(t, anchor, ethBackend.BlockChain().CurrentBlock().Number.Uint64())
+	require.Equal(t, 1, rearms)
+}
