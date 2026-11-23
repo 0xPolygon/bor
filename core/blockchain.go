@@ -921,11 +921,16 @@ func NewBlockChain(db ethdb.Database, genesis *Genesis, engine consensus.Engine,
 			bc.logger.OnGenesisBlock(bc.genesisBlock, alloc)
 		}
 	}
+	if err := configRewindRefusal(rawdb.ReadChainConfig(db, genesisHash), chainConfig, compatErr, bc.CurrentBlock().Number.Uint64(), bc.cfg.GetTriesInMemory()); err != nil {
+		return nil, err
+	}
 	bc.setupSnapshot()
 
 	// Rewind the chain in case of an incompatible config upgrade.
 	if compatErr != nil {
-		log.Warn("Rewinding chain to upgrade configuration", "err", compatErr)
+		log.Warn("Rewinding chain to apply a changed chain config", "rule", compatErr.What,
+			"stored", compatErr.StoredBlock, "new", compatErr.NewBlock,
+			"head", bc.CurrentBlock().Number, "rewindTo", compatErr.RewindToBlock)
 		if compatErr.RewindToTime > 0 {
 			bc.SetHeadWithTimestamp(compatErr.RewindToTime)
 		} else {
@@ -972,6 +977,23 @@ func (bc *BlockChain) SetParallelStatelessImportWorkers(n int) {
 // IsParallelStatelessImportEnabled returns true if parallel stateless import is currently enabled.
 func (bc *BlockChain) IsParallelStatelessImportEnabled() bool {
 	return bc.parallelStatelessImportEnabled.Load()
+}
+
+// configRewindRefusal refuses to start a Bor chain, stored or new, whose config
+// change needs a rewind deeper than the in-memory state window. Geth rewinds
+// silently, but some Bor forks leave no trace in the blocks they cover, so a
+// node that followed past one on an older release would lose that whole range,
+// often falling back to a resync, with only a warning to show for it.
+func configRewindRefusal(stored, config *params.ChainConfig, compatErr *params.ConfigCompatError, head uint64, window uint64) error {
+	isBor := config.Bor != nil || (stored != nil && stored.Bor != nil)
+	if !isBor || compatErr == nil || compatErr.RewindToTime > 0 || head <= compatErr.RewindToBlock+window {
+		return nil
+	}
+
+	return fmt.Errorf("refusing to rewind %d blocks, from head %d to %d, to apply a changed chain config (%v): "+
+		"if this node ran past block %d on a release with the old rule, resync it, or rewind it to block %d "+
+		"(debug_setHead on the previous release) and restart",
+		head-compatErr.RewindToBlock, head, compatErr.RewindToBlock, compatErr, compatErr.RewindToBlock, compatErr.RewindToBlock)
 }
 
 // NewParallelBlockChain is similar to NewBlockChain and creates a new blockchain object,

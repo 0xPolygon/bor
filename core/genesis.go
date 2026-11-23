@@ -398,7 +398,12 @@ func SetupGenesisBlockWithOverride(db ethdb.Database, triedb *triedb.Database, g
 	// TODO(rjl493456442) better to define the comparator of chain config
 	// and short circuit if the chain config is not changed.
 	compatErr := storedCfg.CheckCompatible(newCfg, head.Number.Uint64(), head.Time)
-	if compatErr != nil && ((head.Number.Uint64() != 0 && compatErr.RewindToBlock != 0) || (head.Time != 0 && compatErr.RewindToTime != 0)) {
+	// Bor rules such as the genesis schedule keys and system contracts take
+	// effect at block 0, so on a Bor chain, or one moving to or from Bor, a
+	// rewind to genesis is still a rewind (or a refusal), not a silent config
+	// swap.
+	isBor := newCfg.Bor != nil || storedCfg.Bor != nil
+	if compatErr != nil && ((head.Number.Uint64() != 0 && (compatErr.RewindToBlock != 0 || isBor)) || (head.Time != 0 && compatErr.RewindToTime != 0)) {
 		return newCfg, ghash, compatErr, nil
 	}
 	// Don't overwrite if the old is identical to the new. It's useful

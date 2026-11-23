@@ -17,16 +17,20 @@
 package params
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"math/big"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/holiman/uint256"
 	"gotest.tools/assert"
+
+	"github.com/ethereum/go-ethereum/common"
 )
 
 func TestCheckCompatible(t *testing.T) {
@@ -1424,4 +1428,205 @@ func TestGetDynamicTargetGasPercentage_InvalidMinMax(t *testing.T) {
 			t.Errorf("TargetGasMaxPercentage=101: expected static %d, got %d", TargetGasPercentagePostDandeli, result)
 		}
 	})
+}
+
+func TestCheckCompatibleBorForks(t *testing.T) {
+	t.Parallel()
+
+	bor := func(rio, madhugiri *big.Int) *ChainConfig {
+		return &ChainConfig{Bor: &BorConfig{RioBlock: rio, MadhugiriBlock: madhugiri}}
+	}
+
+	tests := []struct {
+		name          string
+		stored, newer *ChainConfig
+		head          uint64
+		want          *ConfigCompatError
+	}{
+		{"unchanged", bor(big.NewInt(10), big.NewInt(20)), bor(big.NewInt(10), big.NewInt(20)), 100, nil},
+		{"future fork moved", bor(big.NewInt(10), big.NewInt(20)), bor(big.NewInt(10), big.NewInt(30)), 15, nil},
+		{"no bor config on either side", &ChainConfig{}, &ChainConfig{}, 100, nil},
+		{
+			"bor config removed", bor(big.NewInt(10), nil), &ChainConfig{}, 100,
+			&ConfigCompatError{What: "Bor config", StoredBlock: new(big.Int), NewBlock: new(big.Int), RewindToBlock: 0},
+		},
+		{
+			"bor config added", &ChainConfig{}, bor(big.NewInt(10), nil), 100,
+			&ConfigCompatError{What: "Bor config", StoredBlock: new(big.Int), NewBlock: new(big.Int), RewindToBlock: 0},
+		},
+		{
+			"active fork moved", bor(big.NewInt(10), big.NewInt(20)), bor(big.NewInt(10), big.NewInt(25)), 22,
+			&ConfigCompatError{What: "Bor Madhugiri fork block", StoredBlock: big.NewInt(20), NewBlock: big.NewInt(25), RewindToBlock: 19},
+		},
+		{
+			"active fork dropped", bor(big.NewInt(10), big.NewInt(20)), bor(big.NewInt(10), nil), 22,
+			&ConfigCompatError{What: "Bor Madhugiri fork block", StoredBlock: big.NewInt(20), NewBlock: nil, RewindToBlock: 19},
+		},
+		{
+			"newly scheduled in the past", bor(big.NewInt(10), nil), bor(big.NewInt(10), big.NewInt(20)), 22,
+			&ConfigCompatError{What: "Bor Madhugiri fork block", StoredBlock: nil, NewBlock: big.NewInt(20), RewindToBlock: 19},
+		},
+		{
+			"earliest conflict wins", bor(big.NewInt(10), big.NewInt(20)), bor(big.NewInt(12), big.NewInt(25)), 30,
+			&ConfigCompatError{What: "Bor Rio fork block", StoredBlock: big.NewInt(10), NewBlock: big.NewInt(12), RewindToBlock: 9},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := tt.stored.CheckCompatible(tt.newer, tt.head, 0)
+			if !reflect.DeepEqual(err, tt.want) {
+				t.Fatalf("got %v, want %v", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestCheckCompatibleBorRules(t *testing.T) {
+	t.Parallel()
+
+	addr := common.HexToAddress("0x01")
+	base := func() *BorConfig {
+		return &BorConfig{
+			Period:                          map[string]uint64{"0": 2, "100": 1},
+			Sprint:                          map[string]uint64{"0": 16},
+			Coinbase:                        map[string]string{"0": "0xaa"},
+			BlockAlloc:                      map[string]interface{}{"50": map[string]interface{}{"0x01": map[string]interface{}{"code": "0x00"}}},
+			OverrideStateSyncRecords:        map[string]int{"60": 0},
+			OverrideStateSyncRecordsInRange: []BlockRangeOverride{{StartBlock: 70, EndBlock: 80, Value: 1}},
+			OverrideValidatorSetInRange:     []BlockRangeOverrideValidatorSet{{StartBlock: 90, EndBlock: 95, Validators: []common.Address{addr}}},
+			ValidatorContract:               "0x000000000000000000000000000000000000000a",
+			StateReceiverContract:           "0x000000000000000000000000000000000000000b",
+			SkipValidatorByteCheck:          []uint64{65, 66},
+		}
+	}
+
+	const none = -1
+	tests := []struct {
+		name   string
+		mutate func(*BorConfig)
+		head   uint64
+		want   int64 // rewind target
+	}{
+		{"unchanged", func(*BorConfig) {}, 1000, none},
+		{"same schedule, redundant key", func(c *BorConfig) { c.Period["40"] = 2 }, 1000, none},
+		{"same schedule, non-canonical key", func(c *BorConfig) { delete(c.Period, "100"); c.Period["0100"] = 1 }, 1000, none},
+		{"schedule changed above head", func(c *BorConfig) { c.Period["100"] = 3 }, 99, none},
+		{"schedule changed below head", func(c *BorConfig) { c.Period["100"] = 3 }, 150, 99},
+		{"schedule changed at genesis", func(c *BorConfig) { c.Sprint["0"] = 32 }, 150, 0},
+		{"schedule key moved", func(c *BorConfig) { delete(c.Period, "100"); c.Period["120"] = 1 }, 150, 99},
+		{"string schedule changed", func(c *BorConfig) { c.Coinbase["30"] = "0xbb" }, 150, 29},
+		{"validator contract changed", func(c *BorConfig) { c.ValidatorContract = "0x1001" }, 150, 0},
+		{"state receiver contract changed", func(c *BorConfig) { c.StateReceiverContract = "0x1000" }, 150, 0},
+		{"contract address case ignored", func(c *BorConfig) { c.ValidatorContract = "0x000000000000000000000000000000000000000A" }, 150, none},
+		{"skipped byte check added", func(c *BorConfig) { c.SkipValidatorByteCheck = append(c.SkipValidatorByteCheck, 35) }, 150, 34},
+		{"skipped byte check dropped", func(c *BorConfig) { c.SkipValidatorByteCheck = c.SkipValidatorByteCheck[:1] }, 150, 65},
+		{"skipped byte checks reordered", func(c *BorConfig) { slices.Reverse(c.SkipValidatorByteCheck) }, 150, none},
+		{"code swap changed", func(c *BorConfig) { c.BlockAlloc["50"] = map[string]interface{}{} }, 150, 49},
+		{"code swap added", func(c *BorConfig) { c.BlockAlloc["55"] = map[string]interface{}{} }, 150, 54},
+		{"non-canonical code swap ignored", func(c *BorConfig) { c.BlockAlloc["055"] = map[string]interface{}{} }, 150, none},
+		{"zero override dropped", func(c *BorConfig) { delete(c.OverrideStateSyncRecords, "60") }, 150, 59},
+		{"range override changed", func(c *BorConfig) { c.OverrideStateSyncRecordsInRange[0].Value = 2 }, 150, 69},
+		{"range override appended", func(c *BorConfig) {
+			c.OverrideStateSyncRecordsInRange = append(c.OverrideStateSyncRecordsInRange, BlockRangeOverride{StartBlock: 75, EndBlock: 85})
+		}, 150, 74},
+		{"range overrides reordered", func(c *BorConfig) {
+			c.OverrideStateSyncRecordsInRange = []BlockRangeOverride{{StartBlock: 72, EndBlock: 78, Value: 3}, c.OverrideStateSyncRecordsInRange[0]}
+		}, 150, 69},
+		{"validator override dropped", func(c *BorConfig) { c.OverrideValidatorSetInRange = nil }, 150, 89},
+		{"lowest change wins", func(c *BorConfig) { c.Period["100"] = 3; c.Sprint["40"] = 32 }, 150, 39},
+		{"lowest schedule key wins", func(c *BorConfig) { c.Period["100"] = 3; c.Period["40"] = 5; c.Period["45"] = 2 }, 150, 39},
+		{"lowest code swap wins", func(c *BorConfig) { c.BlockAlloc["55"] = 1; c.BlockAlloc["52"] = 1; c.BlockAlloc["58"] = 1 }, 150, 51},
+		{"lowest skipped byte check wins", func(c *BorConfig) { c.SkipValidatorByteCheck = append(c.SkipValidatorByteCheck, 48, 42, 46) }, 150, 41},
+		{"lowest range override wins", func(c *BorConfig) {
+			c.OverrideStateSyncRecordsInRange = append(c.OverrideStateSyncRecordsInRange, BlockRangeOverride{StartBlock: 75}, BlockRangeOverride{StartBlock: 72}, BlockRangeOverride{StartBlock: 78})
+		}, 150, 71},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			newer := base()
+			tt.mutate(newer)
+			err := (&ChainConfig{Bor: base()}).CheckCompatible(&ChainConfig{Bor: newer}, tt.head, 0)
+			switch {
+			case tt.want == none && err != nil:
+				t.Fatalf("got %v, want none", err)
+			case tt.want != none && (err == nil || int64(err.RewindToBlock) != tt.want):
+				t.Fatalf("got %v, want a rewind to block %d", err, tt.want)
+			}
+		})
+	}
+}
+
+// Every persisted BorConfig field must be checked, so a new one can't be left
+// out. Only the listed runtime knobs, which a stored config never has, are
+// exempt.
+func TestCheckCompatibleCoversEveryBorField(t *testing.T) {
+	t.Parallel()
+
+	runtimeOnly := []string{
+		"TargetGasPercentage", "BaseFeeChangeDenominator", "EnableDynamicTargetGas",
+		"TargetGasMinPercentage", "TargetGasMaxPercentage", "TargetBaseFee", "BaseFeeBuffer", "BaseFeeFloor",
+	}
+	mutations := map[string]func(*BorConfig){
+		"Period":                          func(c *BorConfig) { c.Period = map[string]uint64{"0": 0, "10": 1} },
+		"ProducerDelay":                   func(c *BorConfig) { c.ProducerDelay = map[string]uint64{"0": 0, "10": 1} },
+		"Sprint":                          func(c *BorConfig) { c.Sprint = map[string]uint64{"0": 0, "10": 1} },
+		"BackupMultiplier":                func(c *BorConfig) { c.BackupMultiplier = map[string]uint64{"0": 0, "10": 1} },
+		"StateSyncConfirmationDelay":      func(c *BorConfig) { c.StateSyncConfirmationDelay = map[string]uint64{"0": 0, "10": 1} },
+		"BurntContract":                   func(c *BorConfig) { c.BurntContract = map[string]string{"0": "", "10": "0x01"} },
+		"Coinbase":                        func(c *BorConfig) { c.Coinbase = map[string]string{"0": "", "10": "0x01"} },
+		"ValidatorContract":               func(c *BorConfig) { c.ValidatorContract = "0x01" },
+		"StateReceiverContract":           func(c *BorConfig) { c.StateReceiverContract = "0x01" },
+		"OverrideStateSyncRecords":        func(c *BorConfig) { c.OverrideStateSyncRecords = map[string]int{"10": 0} },
+		"OverrideStateSyncRecordsInRange": func(c *BorConfig) { c.OverrideStateSyncRecordsInRange = []BlockRangeOverride{{StartBlock: 10}} },
+		"OverrideValidatorSetInRange":     func(c *BorConfig) { c.OverrideValidatorSetInRange = []BlockRangeOverrideValidatorSet{{StartBlock: 10}} },
+		"BlockAlloc":                      func(c *BorConfig) { c.BlockAlloc = map[string]interface{}{"10": 1} },
+		"SkipValidatorByteCheck":          func(c *BorConfig) { c.SkipValidatorByteCheck = []uint64{10} },
+	}
+
+	kind := reflect.TypeFor[BorConfig]()
+	for i := 0; i < kind.NumField(); i++ {
+		field := kind.Field(i)
+		if slices.Contains(runtimeOnly, field.Name) {
+			if field.Tag.Get("json") != "-" {
+				t.Errorf("%s: runtime-only fields must not be persisted", field.Name)
+			}
+			continue
+		}
+		newer := &BorConfig{}
+		switch mutate, ok := mutations[field.Name]; {
+		case ok:
+			mutate(newer)
+		case field.Type == reflect.TypeFor[*big.Int]() && strings.HasSuffix(field.Name, "Block"):
+			reflect.ValueOf(newer).Elem().Field(i).Set(reflect.ValueOf(big.NewInt(10)))
+		default:
+			t.Errorf("%s: not covered by the Bor compatibility check", field.Name)
+			continue
+		}
+
+		err := (&ChainConfig{Bor: &BorConfig{}}).CheckCompatible(&ChainConfig{Bor: newer}, 30, 0)
+		if err == nil || (field.Name != "ValidatorContract" && field.Name != "StateReceiverContract" && err.RewindToBlock != 9) {
+			t.Errorf("%s: got %v, want a compatibility error", field.Name, err)
+		}
+	}
+}
+
+// A stored config is a JSON round trip of the one that wrote it.
+func TestCheckCompatibleBorRulesSurviveJSON(t *testing.T) {
+	t.Parallel()
+
+	for name, cfg := range map[string]*ChainConfig{"mainnet": BorMainnetChainConfig, "amoy": AmoyChainConfig} {
+		raw, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stored ChainConfig
+		if err := json.Unmarshal(raw, &stored); err != nil {
+			t.Fatal(err)
+		}
+		if err := stored.CheckCompatible(cfg, math.MaxUint64, math.MaxUint64); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
 }

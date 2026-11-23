@@ -1834,7 +1834,7 @@ func (c *ChainConfig) checkCompatible(newcfg *ChainConfig, headNumber *big.Int, 
 	if isForkBlockIncompatible(c.OsakaBlock, newcfg.OsakaBlock, headNumber) {
 		return newBlockCompatError("Osaka fork block", c.OsakaBlock, newcfg.OsakaBlock)
 	}
-	return nil
+	return checkBorCompatible(c.Bor, newcfg.Bor, headNumber)
 }
 
 // BaseFeeChangeDenominator bounds the amount the base fee can change between blocks.
