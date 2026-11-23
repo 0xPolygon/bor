@@ -229,7 +229,9 @@ func NewEVM(blockCtx BlockContext, statedb StateDB, chainConfig *params.ChainCon
 	}
 	evm.precompiles = *activePrecompiledContracts(evm.chainRules)
 
+	evm.table = borAmsterdamInstructionSet(evm.chainRules)
 	switch {
+	case evm.table != nil: // a Bor fork with Amsterdam layered on top
 	case evm.chainRules.IsChicago:
 		evm.table = &chicagoInstructionSet
 	case evm.chainRules.IsLisovoPro:

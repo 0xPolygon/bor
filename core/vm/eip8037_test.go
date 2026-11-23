@@ -44,9 +44,6 @@ var (
 // amsterdam8037Config clones MergedTestChainConfig with Amsterdam (EIP-8037) live.
 func amsterdam8037Config() *params.ChainConfig {
 	cfg := *params.MergedTestChainConfig
-	// Without bor forks, so Amsterdam's instruction set is selected rather than
-	// shadowed by Chicago's (POS-3738).
-	cfg.Bor = nil
 	cfg.AmsterdamBlock = new(big.Int)
 	return &cfg
 }
@@ -209,10 +206,14 @@ func TestSStoreStipendExcludesReservoir(t *testing.T) {
 	if _, _, err := run8037(t, sstore(0, 1), NewGasBudget(atSentry, math.MaxUint64/2), new(uint256.Int), setSlot(0, 1)); err == nil {
 		t.Fatal("expected sentry failure with execution gas at the limit")
 	}
-	// One gas above the sentry succeeds: the cold-slot access is cheaper than the
-	// sentry, so clearing the sentry is sufficient.
-	if _, _, err := run8037(t, sstore(0, 1), NewGasBudget(atSentry+1, math.MaxUint64/2), new(uint256.Int), setSlot(0, 1)); err != nil {
-		t.Fatalf("unexpected failure one gas above the sentry: %v", err)
+	// The config runs Chicago, whose PIP-88 cold access costs more than the
+	// sentry: one gas above the sentry still fails, the full access succeeds.
+	if _, _, err := run8037(t, sstore(0, 1), NewGasBudget(atSentry+1, math.MaxUint64/2), new(uint256.Int), setSlot(0, 1)); err == nil {
+		t.Fatal("expected slot-access failure one gas above the sentry")
+	}
+	coldAccess := pushes + params.ColdSstoreCostPIP88 + params.WarmStorageReadCostEIP2929
+	if _, _, err := run8037(t, sstore(0, 1), NewGasBudget(coldAccess, math.MaxUint64/2), new(uint256.Int), setSlot(0, 1)); err != nil {
+		t.Fatalf("unexpected failure with the cold access covered: %v", err)
 	}
 }
 
