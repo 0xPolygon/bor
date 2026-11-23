@@ -1924,7 +1924,7 @@ func (s *StateDB) IntermediateRoot(deleteEmptyObjects bool) common.Hash {
 		start = time.Now()
 	}
 	if s.prefetcher != nil {
-		if trie := s.prefetcher.trie(common.Hash{}, s.originalRoot); trie == nil {
+		if trie := s.prefetcher.trie(s, common.Hash{}, s.originalRoot); trie == nil {
 			log.Error("Failed to retrieve account pre-fetcher trie")
 		} else {
 			s.trie = trie

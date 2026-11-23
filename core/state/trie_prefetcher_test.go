@@ -66,7 +66,7 @@ func TestUseAfterTerminate(t *testing.T) {
 	if err := prefetcher.prefetch(common.Hash{}, db.originalRoot, common.Address{}, nil, []common.Hash{skey}, false); err == nil {
 		t.Errorf("Prefetch succeeded after terminate: %v", err)
 	}
-	if tr := prefetcher.trie(common.Hash{}, db.originalRoot); tr == nil {
+	if tr := prefetcher.trie(db, common.Hash{}, db.originalRoot); tr == nil {
 		t.Errorf("Prefetcher returned nil trie after terminate")
 	}
 }
@@ -451,8 +451,8 @@ func TestVerklePrefetcher(t *testing.T) {
 	fetcher.prefetch(crypto.Keccak256Hash(addr.Bytes()), sRoot, addr, nil, []common.Hash{skey}, false)
 
 	fetcher.terminate(false)
-	accountTrie := fetcher.trie(common.Hash{}, root)
-	storageTrie := fetcher.trie(crypto.Keccak256Hash(addr.Bytes()), sRoot)
+	accountTrie := fetcher.trie(nil, common.Hash{}, root)
+	storageTrie := fetcher.trie(nil, crypto.Keccak256Hash(addr.Bytes()), sRoot)
 
 	rootA := accountTrie.Hash()
 	rootB := storageTrie.Hash()
@@ -701,5 +701,64 @@ func TestUsedStateCorrectAfterReport(t *testing.T) {
 		if got := len(fetcher.usedSlot); got != 2 {
 			t.Errorf("storage subfetcher %d: len(usedSlot) = %d, want 2", i, got)
 		}
+	}
+}
+
+func TestPeekWithoutOpenedTrie(t *testing.T) {
+	term := make(chan struct{})
+	close(term)
+	sf := &subfetcher{term: term}
+	if tr := sf.peek(); tr != nil {
+		t.Fatalf("peek returned %v for a subfetcher whose trie never opened", tr)
+	}
+}
+
+// Verkle resolves every account and storage lookup to one trie, so a StateDB
+// must get the same prefetched trie on each lookup or its storage writes are
+// lost from the root. Copies sharing the prefetcher still get their own.
+func TestVerklePrefetchedRootMatchesUnprefetched(t *testing.T) {
+	sdb := NewDatabase(triedb.NewDatabase(rawdb.NewMemoryDatabase(), triedb.VerkleDefaults), nil)
+	addrs := []common.Address{testrand.Address(), testrand.Address()}
+
+	base, _ := New(types.EmptyVerkleHash, sdb)
+	for _, addr := range addrs {
+		base.SetBalance(addr, uint256.NewInt(1), tracing.BalanceChangeUnspecified)
+		base.SetState(addr, common.Hash{0x01}, common.Hash{0x01})
+	}
+	root, err := base.Commit(0, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(s *StateDB, slot common.Hash) {
+		for _, addr := range addrs {
+			s.SetState(addr, slot, slot)
+		}
+	}
+
+	plain, _ := New(root, sdb)
+	write(plain, common.Hash{0x02})
+	want := plain.IntermediateRoot(true)
+
+	state, _ := New(root, sdb)
+	state.StartPrefetcher("test", nil, nil)
+	defer state.StopPrefetcher()
+	write(state, common.Hash{0x02})
+
+	cpy := state.Copy()
+	write(cpy, common.Hash{0x03})
+	cpy.IntermediateRoot(true)
+
+	if got := state.IntermediateRoot(true); got != want {
+		t.Fatalf("prefetched root %x, want %x", got, want)
+	}
+}
+
+func TestTrieMissReturnsNil(t *testing.T) {
+	db := filledStateDB()
+	prefetcher := newTriePrefetcher(db.db, db.originalRoot, "", true)
+	prefetcher.terminate(false)
+
+	if tr := prefetcher.trie(db, common.Hash{}, db.originalRoot); tr != nil {
+		t.Fatalf("got %v for a trie that was never prefetched", tr)
 	}
 }
