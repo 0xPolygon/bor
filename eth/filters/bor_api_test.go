@@ -14,13 +14,17 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 )
 
-// prunedBorTestBackend has its head at block 100, its safe and finalized
-// headers at block `final` (none when negative), and its history pruned
-// below `cutoff`.
+// prunedBorTestBackend has its header tip at block `tip` and its last full
+// block at `full` (both 100 when zero, no full block when `full` is
+// negative), its safe and finalized headers at block `final` (none when
+// negative), and its history pruned below `cutoff`.
 type prunedBorTestBackend struct {
 	*testBackend
-	cutoff uint64
-	final  int64
+	cutoff    uint64
+	final     int64
+	tip       int64
+	full      int64
+	latestErr error
 }
 
 func (b *prunedBorTestBackend) HistoryPruningCutoff() uint64 {
@@ -28,10 +32,23 @@ func (b *prunedBorTestBackend) HistoryPruningCutoff() uint64 {
 }
 
 func (b *prunedBorTestBackend) CurrentHeader() *types.Header {
-	return &types.Header{Number: big.NewInt(100)}
+	return &types.Header{Number: big.NewInt(orDefault(b.tip))}
+}
+
+func orDefault(n int64) int64 {
+	if n == 0 {
+		return 100
+	}
+	return n
 }
 
 func (b *prunedBorTestBackend) HeaderByNumber(ctx context.Context, number rpc.BlockNumber) (*types.Header, error) {
+	if number == rpc.LatestBlockNumber {
+		if b.latestErr != nil || b.full < 0 {
+			return nil, b.latestErr
+		}
+		return &types.Header{Number: big.NewInt(orDefault(b.full))}, nil
+	}
 	if number == rpc.FinalizedBlockNumber || number == rpc.SafeBlockNumber {
 		if b.final < 0 {
 			return nil, nil
@@ -201,5 +218,77 @@ func TestGetBorBlockLogsMissingFinalizedHeader(t *testing.T) {
 		if _, err := api.GetBorBlockLogs(t.Context(), crit); err == nil || err.Error() != "finalized header not found" {
 			t.Fatalf("from %v to %v: got %v, want finalized header not found", crit.FromBlock, crit.ToBlock, err)
 		}
+	}
+}
+
+func TestGetBorBlockLogsLatestIsLastFullBlock(t *testing.T) {
+	t.Parallel()
+
+	errLatest := errors.New("latest lookup failed")
+
+	tests := []struct {
+		name      string
+		full      int64
+		latestErr error
+		want      error
+	}{
+		// header tip 112, last full block 96: 90..96 fits a limit of 10,
+		// 90..112 would not.
+		{"snap sync, full block behind the header tip", 96, nil, nil},
+		{"no full block yet", -1, nil, nil},
+		{"latest lookup fails", 0, errLatest, errLatest},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			backend, _ := newTestFilterSystem(rawdb.NewMemoryDatabase(), Config{})
+			sys := NewFilterSystem(&prunedBorTestBackend{testBackend: backend, tip: 112, full: tt.full, latestErr: tt.latestErr}, Config{RangeLimit: 10})
+			api := NewFilterAPI(sys, true)
+			api.SetChainConfig(params.BorUnittestChainConfig)
+
+			logs, err := api.GetBorBlockLogs(t.Context(), FilterCriteria{FromBlock: big.NewInt(90)})
+			if !errors.Is(err, tt.want) {
+				t.Fatalf("got %v, want %v", err, tt.want)
+			}
+			if tt.want == nil && logs == nil {
+				t.Fatal("got nil logs, want an empty list")
+			}
+		})
+	}
+}
+
+func TestNewBorRangeFilterResolvedBounds(t *testing.T) {
+	t.Parallel()
+
+	finalized := big.NewInt(rpc.FinalizedBlockNumber.Int64())
+
+	tests := []struct {
+		name             string
+		crit             FilterCriteria
+		wantBegin, wantE int64
+	}{
+		{"omitted toBlock stops at the last full block", FilterCriteria{FromBlock: big.NewInt(90)}, 90, 96},
+		{"finalized to latest", FilterCriteria{FromBlock: finalized}, 10, 96},
+		{"explicit range", FilterCriteria{FromBlock: big.NewInt(20), ToBlock: big.NewInt(40)}, 20, 40},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			backend, _ := newTestFilterSystem(rawdb.NewMemoryDatabase(), Config{})
+			sys := NewFilterSystem(&prunedBorTestBackend{testBackend: backend, tip: 112, full: 96, final: 10}, Config{})
+			api := NewFilterAPI(sys, true)
+
+			filter, err := api.newBorRangeFilter(t.Context(), params.BorUnittestChainConfig.Bor, tt.crit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if filter == nil || filter.begin != tt.wantBegin || filter.end != tt.wantE {
+				t.Fatalf("got %+v, want begin %d end %d", filter, tt.wantBegin, tt.wantE)
+			}
+		})
 	}
 }

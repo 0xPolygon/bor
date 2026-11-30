@@ -47,6 +47,10 @@ func (api *FilterAPI) GetBorBlockLogs(ctx context.Context, crit FilterCriteria) 
 		if filter, err = api.newBorRangeFilter(ctx, borConfig, crit); err != nil {
 			return nil, err
 		}
+		// No full block yet, so nothing to scan.
+		if filter == nil {
+			return returnLogs(nil), nil
+		}
 	}
 
 	// Run the filter and return all the logs
@@ -84,16 +88,31 @@ func (api *FilterAPI) newBorRangeFilter(ctx context.Context, borConfig *params.B
 
 	filter := NewBorBlockLogsRangeFilter(api.sys.backend, borConfig, begin, end, crit.Addresses, crit.Topics)
 
-	// Check the heights the scan will use: safe and finalized resolve to
-	// their own headers, which can sit far behind the head.
-	head := api.sys.backend.CurrentHeader().Number.Uint64()
+	return api.checkBorRange(ctx, filter)
+}
 
-	var err error
-	if filter.begin, err = filter.resolveBlockNumber(ctx, begin, head); err != nil {
+// checkBorRange resolves the filter's bounds to the heights the scan will use
+// and applies the pruning and range limits to them. Safe and finalized resolve
+// to their own headers, which can sit far behind the head, and latest is the
+// last full block, which lags the header tip during snap sync. The filter is
+// nil when there is no full block to scan yet.
+func (api *FilterAPI) checkBorRange(ctx context.Context, filter *BorBlockLogsFilter) (*BorBlockLogsFilter, error) {
+	latest, err := api.sys.backend.HeaderByNumber(ctx, rpc.LatestBlockNumber)
+	if err != nil {
 		return nil, err
 	}
 
-	if filter.end, err = filter.resolveBlockNumber(ctx, end, head); err != nil {
+	if latest == nil {
+		return nil, nil
+	}
+
+	head := latest.Number.Uint64()
+
+	if filter.begin, err = filter.resolveBlockNumber(ctx, filter.begin, head); err != nil {
+		return nil, err
+	}
+
+	if filter.end, err = filter.resolveBlockNumber(ctx, filter.end, head); err != nil {
 		return nil, err
 	}
 
