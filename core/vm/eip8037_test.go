@@ -48,8 +48,20 @@ func amsterdam8037Config() *params.ChainConfig {
 	return &cfg
 }
 
+// plain8037Config is amsterdam8037Config without Bor forks, so the plain
+// Amsterdam table (EIP-8037 SSTORE, no PIP-88) runs.
+func plain8037Config() *params.ChainConfig {
+	cfg := amsterdam8037Config()
+	cfg.Bor = nil
+	return cfg
+}
+
 // amsterdam8037EVM builds an EVM with real value transfers and CPSB wired in.
 func amsterdam8037EVM(statedb StateDB) *EVM {
+	return amsterdam8037EVMWith(statedb, amsterdam8037Config())
+}
+
+func amsterdam8037EVMWith(statedb StateDB, cfg *params.ChainConfig) *EVM {
 	ctx := BlockContext{
 		CanTransfer: func(db StateDB, addr common.Address, amount *uint256.Int) bool {
 			return db.GetBalance(addr).Cmp(amount) >= 0
@@ -62,13 +74,18 @@ func amsterdam8037EVM(statedb StateDB) *EVM {
 		Random:           &common.Hash{},
 		CostPerStateByte: params.CostPerStateByte,
 	}
-	return NewEVM(ctx, statedb, amsterdam8037Config(), Config{})
+	return NewEVM(ctx, statedb, cfg, Config{})
 }
 
 // run8037 executes code at a contract address and returns the call's return
 // data and the resulting budget. setup mutates the pre-state (before Finalise)
 // and may fund the contract.
 func run8037(t *testing.T, code []byte, gas GasBudget, value *uint256.Int, setup func(db *state.StateDB, self common.Address)) ([]byte, GasBudget, error) {
+	t.Helper()
+	return run8037With(t, amsterdam8037Config(), code, gas, value, setup)
+}
+
+func run8037With(t *testing.T, cfg *params.ChainConfig, code []byte, gas GasBudget, value *uint256.Int, setup func(db *state.StateDB, self common.Address)) ([]byte, GasBudget, error) {
 	t.Helper()
 	self := common.BytesToAddress([]byte("self"))
 	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
@@ -78,7 +95,7 @@ func run8037(t *testing.T, code []byte, gas GasBudget, value *uint256.Int, setup
 		setup(statedb, self)
 	}
 	statedb.Finalise(params.Rules{IsEIP158: true})
-	ret, result, err := amsterdam8037EVM(statedb).Call(common.Address{}, self, nil, gas, value)
+	ret, result, err := amsterdam8037EVMWith(statedb, cfg).Call(common.Address{}, self, nil, gas, value)
 	assertBudgetSane(t, gas, result)
 	return ret, result, err
 }
@@ -214,6 +231,69 @@ func TestSStoreStipendExcludesReservoir(t *testing.T) {
 	coldAccess := pushes + params.ColdSstoreCostPIP88 + params.WarmStorageReadCostEIP2929
 	if _, _, err := run8037(t, sstore(0, 1), NewGasBudget(coldAccess, math.MaxUint64/2), new(uint256.Int), setSlot(0, 1)); err != nil {
 		t.Fatalf("unexpected failure with the cold access covered: %v", err)
+	}
+}
+
+// The state-gas outcomes of SSTORE are the same whether the plain EIP-8037
+// handler or the PIP-88 one (Chicago+Amsterdam) runs; both are checked here, as
+// the TestSStore* cases above run on the Chicago config only.
+func TestSStoreStateGasBothHandlers(t *testing.T) {
+	configs := []struct {
+		name    string
+		cfg     *params.ChainConfig
+		handler gasFunc
+	}{
+		{"eip8037", plain8037Config(), gasSStore8037And8038},
+		{"pip88", amsterdam8037Config(), gasSStorePIP88StateGas},
+	}
+	cases := []struct {
+		name      string
+		code      []byte
+		gas       GasBudget
+		setup     func(*state.StateDB, common.Address)
+		wantState int64
+		wantSpill uint64
+	}{
+		{"new slot", sstore(0, 1), hugeBudget(), nil, stateGasNewSlot, 0},
+		{"clear zero at start", append(sstore(0, 1), sstore(0, 0)...), hugeBudget(), nil, 0, 0},
+		{"clear original nonzero", sstore(0, 0), hugeBudget(), setSlot(0, 1), 0, 0},
+		{"restore original", append(sstore(0, 0), sstore(0, 1)...), hugeBudget(), setSlot(0, 1), 0, 0},
+		{"other write", sstore(0, 2), hugeBudget(), setSlot(0, 1), 0, 0},
+		{"spill at opcode", sstore(0, 1), NewGasBudget(1_000_000, 100), nil, 100, uint64(stateGasNewSlot) - 100},
+	}
+	for _, c := range configs {
+		statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+		if got := funcName(amsterdam8037EVMWith(statedb, c.cfg).table[SSTORE].dynamicGas); got != funcName(c.handler) {
+			t.Fatalf("%s: SSTORE runs %s, want %s", c.name, got, funcName(c.handler))
+		}
+		for _, tc := range cases {
+			_, res, err := run8037With(t, c.cfg, tc.code, tc.gas, new(uint256.Int), tc.setup)
+			if err != nil {
+				t.Fatalf("%s/%s: %v", c.name, tc.name, err)
+			}
+			if tc.wantSpill != 0 {
+				if res.Spilled != tc.wantSpill {
+					t.Errorf("%s/%s: spilled %d, want %d", c.name, tc.name, res.Spilled, tc.wantSpill)
+				}
+			} else if res.UsedStateGas != tc.wantState {
+				t.Errorf("%s/%s: state gas %d, want %d", c.name, tc.name, res.UsedStateGas, tc.wantState)
+			}
+		}
+	}
+}
+
+// Under the plain EIP-8037 handler the cold-slot access is cheaper than the
+// sentry, so one gas above the sentry already succeeds.
+func TestSStoreSentryPlain8037(t *testing.T) {
+	const pushes = 6
+
+	atSentry := pushes + params.SstoreSentryGasEIP2200
+	cfg := plain8037Config()
+	if _, _, err := run8037With(t, cfg, sstore(0, 1), NewGasBudget(atSentry, math.MaxUint64/2), new(uint256.Int), setSlot(0, 1)); err == nil {
+		t.Fatal("expected sentry failure with execution gas at the limit")
+	}
+	if _, _, err := run8037With(t, cfg, sstore(0, 1), NewGasBudget(atSentry+1, math.MaxUint64/2), new(uint256.Int), setSlot(0, 1)); err != nil {
+		t.Fatalf("unexpected failure one gas above the sentry: %v", err)
 	}
 }
 
