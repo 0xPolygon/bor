@@ -32,16 +32,22 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 )
 
-var closureSuffix = regexp.MustCompile(`\.func\d+$`)
+var (
+	closureSuffix = regexp.MustCompile(`(\.func\d+)+(\.\d+)*$`)
+	initPrefix    = regexp.MustCompile(`\.init\.`)
+)
 
 // funcName drops the closure index, which shifts whenever a package-level
-// closure is added anywhere in the package.
+// closure is added anywhere in the package, and the "init." that closures built
+// during package init carry only when the builder isn't inlined (it is inlined
+// differently under -cover).
 func funcName(f any) string {
 	v := reflect.ValueOf(f)
 	if v.IsNil() {
 		return "-"
 	}
-	return closureSuffix.ReplaceAllString(runtime.FuncForPC(v.Pointer()).Name(), "")
+	name := runtime.FuncForPC(v.Pointer()).Name()
+	return initPrefix.ReplaceAllString(closureSuffix.ReplaceAllString(name, ""), ".")
 }
 
 // jumpTableFingerprint hashes every operation's handlers, gas and stack bounds,
@@ -67,25 +73,25 @@ func TestShippedInstructionSetsUnchanged(t *testing.T) {
 		jt   JumpTable
 		want string
 	}{
-		{"frontier", newFrontierInstructionSet(), "2fb596c002b1d0f7a750169ac21874b39671d02af32e2c3495c9845d41baf6b7"},
-		{"homestead", newHomesteadInstructionSet(), "d73cd776994f8ec4febb7ae93170633367245bc73dd4b9721ee85f7f1f10df0c"},
-		{"tangerineWhistle", newTangerineWhistleInstructionSet(), "f5ef7d7a8bf6996efae0e5b8006a1a5d61a56c23f9655e03b82234f3a4559743"},
-		{"spuriousDragon", newSpuriousDragonInstructionSet(), "b842eb2c9541dce77c9c0441672b64c738d7c7a6eff8df7049feba49603da5d4"},
-		{"byzantium", newByzantiumInstructionSet(), "c7af71e5ed85872b11603d8ad8e941bccc649c9a7493d41bb6ac121d2079928e"},
-		{"constantinople", newConstantinopleInstructionSet(), "10541192ccdb74d25dd5d6f1da2554719ae82f374b424ca004144c2b9cebcf83"},
-		{"istanbul", newIstanbulInstructionSet(), "cf0619e9581b58a5a937a1d623c5d9470e54b804f510eefbfbc7415b92178048"},
-		{"berlin", newBerlinInstructionSet(), "8005ab1f9a0be27611ce52d058cf5acd7cfd78469e64d0095f81cab4333a3bd0"},
-		{"london", newLondonInstructionSet(), "de71987b29aa944860fbbd56c7c3f31e638f2c32689869ef60803ee3f2f65a4f"},
-		{"merge", newMergeInstructionSet(), "de71987b29aa944860fbbd56c7c3f31e638f2c32689869ef60803ee3f2f65a4f"},
-		{"shanghai", newShanghaiInstructionSet(), "ba95fc9a7a266056dae6d59df966c0cb5de9bd818809bed8097e7b22b8cb6f9e"},
-		{"cancun", newCancunInstructionSet(), "be768a2eb6a374dc57031e56639ec551e3c620e9c95cd7151d67d0d04570fff0"},
-		{"prague", newPragueInstructionSet(), "446bc7fabfa31c08a007dff28ecf5732d2b46f205c66e48747933ae3328b3d0a"},
-		{"osaka", newOsakaInstructionSet(), "3367202a0de099626539443ffa7445cb19464137fcb3b8946054632ede66abdd"},
-		{"lisovo", newLisovoInstructionSet(), "3367202a0de099626539443ffa7445cb19464137fcb3b8946054632ede66abdd"},
-		{"lisovoPro", newLisovoProInstructionSet(), "3367202a0de099626539443ffa7445cb19464137fcb3b8946054632ede66abdd"},
-		{"chicago", newChicagoInstructionSet(), "be3b943e9c23cde28a895f3f1635fb9d0651890fc22cfa6c13063670b53c526d"},
-		{"amsterdam", newAmsterdamInstructionSet(), "a35ad257cc840be8905d95c5c106da205a8ec3043fdb2a8182e8d62018813ce4"},
-		{"bogota", newBogotaInstructionSet(), "a35ad257cc840be8905d95c5c106da205a8ec3043fdb2a8182e8d62018813ce4"},
+		{"frontier", newFrontierInstructionSet(), "f7a8cd355267dcadfb4e775757ee71f4f9ab17778723608cf9869c1c1b7c7059"},
+		{"homestead", newHomesteadInstructionSet(), "b635fcb3b90663af2ebe4c7ebe531248050246d2fe53be839388eaf0a1a2b3ed"},
+		{"tangerineWhistle", newTangerineWhistleInstructionSet(), "1c5543fecba0a3c8645276d504b044a2936d5965f132dc9f2f52088d23893488"},
+		{"spuriousDragon", newSpuriousDragonInstructionSet(), "3b371a751242c49537187c099fb0db26c11506447d711ae195b845cdc1475347"},
+		{"byzantium", newByzantiumInstructionSet(), "26d8d1dd257cca22b6abf1ed6f5d747986ef176435920af0a074734b3fcef182"},
+		{"constantinople", newConstantinopleInstructionSet(), "fa39703e1f7ff78a19336dfe588aa1f8066f106a4de0e9edd842a6f8416800b4"},
+		{"istanbul", newIstanbulInstructionSet(), "2743709979cd6bf90ad76fce7887bfa3ed62f106e1d5188131dc0011a7b74e2c"},
+		{"berlin", newBerlinInstructionSet(), "404e9839c9ce4eb357adec3baed194e3358199f2da8b215f2b58a53881494b93"},
+		{"london", newLondonInstructionSet(), "7f8ce08af4a83988f9e8589735b18e87b1a19767444b28ce6418c6cf10ec965d"},
+		{"merge", newMergeInstructionSet(), "7f8ce08af4a83988f9e8589735b18e87b1a19767444b28ce6418c6cf10ec965d"},
+		{"shanghai", newShanghaiInstructionSet(), "45ad188d742efc5eb5fef78e41d0907ce14c98c84abb2315e8e3c4a0028cce0d"},
+		{"cancun", newCancunInstructionSet(), "2418c0c35180be7568d1ae88f7549bfa584b2ebdb6bcef9e63c326ab036266de"},
+		{"prague", newPragueInstructionSet(), "3561ffed4cb3bb43464fcb22d547fcffe7bc76d254d35e3e293ac091f6abb3a3"},
+		{"osaka", newOsakaInstructionSet(), "13d33f843890a70553ffe199c3844a9782360e4806fee72228733e0a3daef921"},
+		{"lisovo", newLisovoInstructionSet(), "13d33f843890a70553ffe199c3844a9782360e4806fee72228733e0a3daef921"},
+		{"lisovoPro", newLisovoProInstructionSet(), "13d33f843890a70553ffe199c3844a9782360e4806fee72228733e0a3daef921"},
+		{"chicago", newChicagoInstructionSet(), "1f26089a7ae6007690b2aee0ce9d8d5d98a2d25054e46273ecf6a5b12c06f6dd"},
+		{"amsterdam", newAmsterdamInstructionSet(), "bf0ee7180e184b2a6311338cf32d5ab968014285e01ee1f5c8234a3444590e09"},
+		{"bogota", newBogotaInstructionSet(), "bf0ee7180e184b2a6311338cf32d5ab968014285e01ee1f5c8234a3444590e09"},
 	}
 	for _, tc := range tables {
 		if got := jumpTableFingerprint(&tc.jt); got != tc.want {
