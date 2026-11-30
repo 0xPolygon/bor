@@ -10,6 +10,7 @@ import (
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
 )
 
@@ -60,6 +61,42 @@ func TestPipelinedSideBlockFailureKeepsCanonicalChain(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPipelinedRollbackDropsCachedTxLookup(t *testing.T) {
+	key, _ := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	genesis := &Genesis{
+		Config:  params.AllEthashProtocolChanges,
+		Alloc:   types.GenesisAlloc{sender: {Balance: big.NewInt(params.Ether)}},
+		BaseFee: big.NewInt(params.InitialBaseFee),
+	}
+	engine := ethash.NewFaker()
+	_, blocks, _ := GenerateChainWithGenesis(genesis, engine, 2, func(_ int, gen *BlockGen) {
+		tx, _ := types.SignTx(types.NewTransaction(gen.TxNonce(sender), common.Address{0xaa}, big.NewInt(1), params.TxGas, gen.header.BaseFee, nil),
+			types.LatestSigner(genesis.Config), key)
+		gen.AddTx(tx)
+	})
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), genesis, engine, pipelinedConfig(rawdb.HashScheme))
+	require.NoError(t, err)
+	defer chain.Stop()
+
+	bad := withRoot(blocks[0], common.HexToHash("0x01"))
+	txHash := bad.Transactions()[0].Hash()
+	_, err = chain.InsertChain(types.Blocks{bad}, false)
+	require.NoError(t, err)
+	lookup, _ := chain.GetCanonicalTransaction(txHash)
+	require.NotNil(t, lookup)
+	require.Equal(t, bad.Hash(), lookup.BlockHash)
+
+	// The next import collects the failed check and rolls the block back.
+	_, err = chain.InsertChain(blocks, false)
+	require.NoError(t, err)
+	require.Equal(t, blocks[1].Hash(), chain.CurrentBlock().Hash())
+
+	lookup, _ = chain.GetCanonicalTransaction(txHash)
+	require.NotNil(t, lookup)
+	require.Equal(t, blocks[0].Hash(), lookup.BlockHash)
 }
 
 func TestPipelinedRecoveryIgnoresNonCanonicalBlock(t *testing.T) {

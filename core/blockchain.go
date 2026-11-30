@@ -6425,15 +6425,37 @@ func (bc *BlockChain) recoverFailedPipelinedImport(p *pendingImportSRCState) {
 	// filter/subscription clients get the same retraction a reorg would send.
 	deletedLogs := bc.collectLogs(bad, true)
 
-	// writeHeadBlock only rewrites the markers of the block handed to it, and
-	// SetCurrentHeader deletes nothing, so the rejected block's canonical hash
-	// and transaction lookups would keep resolving through RPC after the head
-	// moved back. Remove them explicitly — and not just for the rejected block:
-	// SRC verification trails the insert, so a batch can publish descendants of
-	// the rejected block before its failure surfaces. Their markers must go
-	// too, or number-based lookups keep resolving blocks above the head.
+	bc.deleteCanonicalSuffix(bad.NumberU64())
+	bc.writeHeadBlock(parent)
+
+	if len(deletedLogs) > 0 {
+		bc.rmLogsFeed.Send(RemovedLogsEvent{deletedLogs})
+	}
+
+	// Subscribers were told the rejected block was head (ChainEvent, logs and
+	// ChainHeadEvent all fired before verification). Announce the parent so the
+	// txpool re-resets against committed state instead of the rejected root.
+	bc.chainHeadFeed.Send(ChainHeadEvent{Header: parent.Header()})
+
+	log.Warn("Pipelined import: rolled back rejected block",
+		"block", bad.NumberU64(), "hash", bad.Hash(), "head", parent.NumberU64())
+}
+
+// deleteCanonicalSuffix removes the canonical hashes and transaction lookups
+// from number upwards. writeHeadBlock only rewrites the markers of the block
+// handed to it, and SetCurrentHeader deletes nothing, so a rejected pipelined
+// block's markers would keep resolving through RPC after the head moved back.
+// The suffix goes too: SRC verification trails the insert, so a batch can
+// publish descendants of the rejected block before its failure surfaces.
+//
+// The lookup cache is purged under the same lock as the deletion, as in
+// reorg, so a reader can't re-cache an entry between the two.
+func (bc *BlockChain) deleteCanonicalSuffix(number uint64) {
+	bc.txLookupLock.Lock()
+	defer bc.txLookupLock.Unlock()
+
 	batch := bc.db.NewBatch()
-	for n := bad.NumberU64(); ; n++ {
+	for n := number; ; n++ {
 		hash := rawdb.ReadCanonicalHash(bc.db, n)
 		if hash == (common.Hash{}) {
 			break
@@ -6448,19 +6470,7 @@ func (bc *BlockChain) recoverFailedPipelinedImport(p *pendingImportSRCState) {
 	if err := batch.Write(); err != nil {
 		log.Crit("Failed to remove rejected pipelined block indexes", "err", err)
 	}
-	bc.writeHeadBlock(parent)
-
-	if len(deletedLogs) > 0 {
-		bc.rmLogsFeed.Send(RemovedLogsEvent{deletedLogs})
-	}
-
-	// Subscribers were told the rejected block was head (ChainEvent, logs and
-	// ChainHeadEvent all fired before verification). Announce the parent so the
-	// txpool re-resets against committed state instead of the rejected root.
-	bc.chainHeadFeed.Send(ChainHeadEvent{Header: parent.Header()})
-
-	log.Warn("Pipelined import: rolled back rejected block",
-		"block", bad.NumberU64(), "hash", bad.Hash(), "head", parent.NumberU64())
+	bc.txLookupCache.Purge()
 }
 
 // publishImportWitness persists the SRC-computed witness bytes to the
