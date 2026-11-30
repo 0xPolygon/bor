@@ -24,7 +24,7 @@ import (
 )
 
 // enablePIP88Amsterdam keeps PIP-88's storage pricing once Amsterdam is layered
-// onto a PIP-88 table. Polygon Erigon has to mirror this schedule.
+// onto a PIP-88 table.
 func enablePIP88Amsterdam(jt *JumpTable) {
 	jt[SLOAD].dynamicGas = gasSLoadPIP88
 	jt[SSTORE].dynamicGas = gasSStorePIP88StateGas
