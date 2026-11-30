@@ -25,6 +25,7 @@ import (
 	"regexp"
 	"runtime"
 	"testing"
+	"unsafe"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/state"
@@ -37,6 +38,34 @@ var (
 	initPrefix    = regexp.MustCompile(`\.init\.`)
 )
 
+// factoryNames names the gas handlers built by a shared factory. Their code
+// pointer is the factory's closure, so only the closure object, set once when
+// the package var is initialised, tells them apart.
+var factoryNames = func() map[unsafe.Pointer]string {
+	named := map[string]gasFunc{
+		"gasCall": gasCall, "gasCallCode": gasCallCode, "gasDelegateCall": gasDelegateCall, "gasStaticCall": gasStaticCall,
+		"gasCallEIP2929": gasCallEIP2929, "gasCallCodeEIP2929": gasCallCodeEIP2929,
+		"gasDelegateCallEIP2929": gasDelegateCallEIP2929, "gasStaticCallEIP2929": gasStaticCallEIP2929,
+		"gasCallEIP4762": gasCallEIP4762, "gasCallCodeEIP4762": gasCallCodeEIP4762,
+		"gasDelegateCallEIP4762": gasDelegateCallEIP4762, "gasStaticCallEIP4762": gasStaticCallEIP4762,
+		"gasCallCodeEIP7702": gasCallCodeEIP7702, "gasDelegateCallEIP7702": gasDelegateCallEIP7702, "gasStaticCallEIP7702": gasStaticCallEIP7702,
+		"gasCallCode8038": gasCallCode8038, "gasDelegateCall8038": gasDelegateCall8038, "gasStaticCall8038": gasStaticCall8038,
+		"gasSelfdestructEIP2929": gasSelfdestructEIP2929, "gasSelfdestructEIP3529": gasSelfdestructEIP3529,
+		"gasSStoreEIP2929": gasSStoreEIP2929, "gasSStoreEIP3529": gasSStoreEIP3529, "gasSStorePIP88": gasSStorePIP88,
+	}
+	m := make(map[unsafe.Pointer]string, len(named))
+	for name, f := range named {
+		m[closureObject(f)] = name
+	}
+	return m
+}()
+
+// closureObject returns the funcval a func value points to: distinct for each
+// closure a factory returns, unlike the code pointer.
+func closureObject(f any) unsafe.Pointer {
+	return (*[2]unsafe.Pointer)(unsafe.Pointer(&f))[1]
+}
+
 // funcName drops the closure index, which shifts whenever a package-level
 // closure is added anywhere in the package, and the "init." that closures built
 // during package init carry only when the builder isn't inlined (it is inlined
@@ -45,6 +74,9 @@ func funcName(f any) string {
 	v := reflect.ValueOf(f)
 	if v.IsNil() {
 		return "-"
+	}
+	if name, ok := factoryNames[closureObject(f)]; ok {
+		return name
 	}
 	name := runtime.FuncForPC(v.Pointer()).Name()
 	return initPrefix.ReplaceAllString(closureSuffix.ReplaceAllString(name, ""), ".")
@@ -73,30 +105,43 @@ func TestShippedInstructionSetsUnchanged(t *testing.T) {
 		jt   JumpTable
 		want string
 	}{
-		{"frontier", newFrontierInstructionSet(), "f7a8cd355267dcadfb4e775757ee71f4f9ab17778723608cf9869c1c1b7c7059"},
-		{"homestead", newHomesteadInstructionSet(), "b635fcb3b90663af2ebe4c7ebe531248050246d2fe53be839388eaf0a1a2b3ed"},
-		{"tangerineWhistle", newTangerineWhistleInstructionSet(), "1c5543fecba0a3c8645276d504b044a2936d5965f132dc9f2f52088d23893488"},
-		{"spuriousDragon", newSpuriousDragonInstructionSet(), "3b371a751242c49537187c099fb0db26c11506447d711ae195b845cdc1475347"},
-		{"byzantium", newByzantiumInstructionSet(), "26d8d1dd257cca22b6abf1ed6f5d747986ef176435920af0a074734b3fcef182"},
-		{"constantinople", newConstantinopleInstructionSet(), "fa39703e1f7ff78a19336dfe588aa1f8066f106a4de0e9edd842a6f8416800b4"},
-		{"istanbul", newIstanbulInstructionSet(), "2743709979cd6bf90ad76fce7887bfa3ed62f106e1d5188131dc0011a7b74e2c"},
-		{"berlin", newBerlinInstructionSet(), "404e9839c9ce4eb357adec3baed194e3358199f2da8b215f2b58a53881494b93"},
-		{"london", newLondonInstructionSet(), "7f8ce08af4a83988f9e8589735b18e87b1a19767444b28ce6418c6cf10ec965d"},
-		{"merge", newMergeInstructionSet(), "7f8ce08af4a83988f9e8589735b18e87b1a19767444b28ce6418c6cf10ec965d"},
-		{"shanghai", newShanghaiInstructionSet(), "45ad188d742efc5eb5fef78e41d0907ce14c98c84abb2315e8e3c4a0028cce0d"},
-		{"cancun", newCancunInstructionSet(), "2418c0c35180be7568d1ae88f7549bfa584b2ebdb6bcef9e63c326ab036266de"},
-		{"prague", newPragueInstructionSet(), "3561ffed4cb3bb43464fcb22d547fcffe7bc76d254d35e3e293ac091f6abb3a3"},
-		{"osaka", newOsakaInstructionSet(), "13d33f843890a70553ffe199c3844a9782360e4806fee72228733e0a3daef921"},
-		{"lisovo", newLisovoInstructionSet(), "13d33f843890a70553ffe199c3844a9782360e4806fee72228733e0a3daef921"},
-		{"lisovoPro", newLisovoProInstructionSet(), "13d33f843890a70553ffe199c3844a9782360e4806fee72228733e0a3daef921"},
-		{"chicago", newChicagoInstructionSet(), "1f26089a7ae6007690b2aee0ce9d8d5d98a2d25054e46273ecf6a5b12c06f6dd"},
-		{"amsterdam", newAmsterdamInstructionSet(), "bf0ee7180e184b2a6311338cf32d5ab968014285e01ee1f5c8234a3444590e09"},
-		{"bogota", newBogotaInstructionSet(), "bf0ee7180e184b2a6311338cf32d5ab968014285e01ee1f5c8234a3444590e09"},
+		{"frontier", newFrontierInstructionSet(), "8a1ff6ff3403057aab90e6ed7d1b424333676d1668bb7eb7fdba4a0b24cce55b"},
+		{"homestead", newHomesteadInstructionSet(), "f5a8cd20f4a4457960655f9d2d8bec9da62d6a424fa56c5a302f57da5a3d67a3"},
+		{"tangerineWhistle", newTangerineWhistleInstructionSet(), "636718d4748af08bdb704306e138f42d757aa63d6b738b7fdddbc728593c17fd"},
+		{"spuriousDragon", newSpuriousDragonInstructionSet(), "d168486ca1a8b1b7188dc1adc316abf9bd4e30a38edae1aede340e656e080e21"},
+		{"byzantium", newByzantiumInstructionSet(), "f4f1afefa105ce47b561c69072fe46cea83fe155a00b65f075c2fa539d5859bf"},
+		{"constantinople", newConstantinopleInstructionSet(), "d76b38abe19b8456f85c6c735ecc52d8e5709f7897ef1a5d908b5cace3d7947d"},
+		{"istanbul", newIstanbulInstructionSet(), "226d84690a1bc8a86f3fe8c6d247fa3b169b891092ee944176f59788b53a82f3"},
+		{"berlin", newBerlinInstructionSet(), "d9d3528a5ea891656511dea2baf41d349bd2ef1d387e20cbec37f6cdde28a165"},
+		{"london", newLondonInstructionSet(), "e01447d239cf48da6075826057b0fc42b2c487ac86f54891618ee5f81d9bc16c"},
+		{"merge", newMergeInstructionSet(), "e01447d239cf48da6075826057b0fc42b2c487ac86f54891618ee5f81d9bc16c"},
+		{"shanghai", newShanghaiInstructionSet(), "fb069e841423f0d9ce5fe1995ecce94d3393bae449676a25cf3154fb7bf35326"},
+		{"cancun", newCancunInstructionSet(), "ac0a7dce340c2ee3a632a3d92c3b756bda8bb799b74307f2427ba217e1b275e6"},
+		{"prague", newPragueInstructionSet(), "1ab7f65e1da25228cf09a7b756b85f8d17b08e1cd87860dbded20d9ed64b9686"},
+		{"osaka", newOsakaInstructionSet(), "000eff670f92afd01b87c0ed4898e610a87163dbdc7064398dc29d31be4ff268"},
+		{"lisovo", newLisovoInstructionSet(), "000eff670f92afd01b87c0ed4898e610a87163dbdc7064398dc29d31be4ff268"},
+		{"lisovoPro", newLisovoProInstructionSet(), "000eff670f92afd01b87c0ed4898e610a87163dbdc7064398dc29d31be4ff268"},
+		{"chicago", newChicagoInstructionSet(), "9254e405f67eb2fbf86649fecf947570a388e146636b4c4786aa85d6af1be2e6"},
+		{"amsterdam", newAmsterdamInstructionSet(), "1a5a682b1dd77dcf7ba6a39dfcbd05198a889e242760ee686758356dcbccc5a1"},
+		{"bogota", newBogotaInstructionSet(), "1a5a682b1dd77dcf7ba6a39dfcbd05198a889e242760ee686758356dcbccc5a1"},
 	}
 	for _, tc := range tables {
 		if got := jumpTableFingerprint(&tc.jt); got != tc.want {
 			t.Errorf("%s: fingerprint %s, want %s", tc.name, got, tc.want)
 		}
+	}
+}
+
+// The fingerprint must tell apart handlers that one factory built, such as the
+// EIP-2929 and EIP-3529 SSTORE schedules.
+func TestJumpTableFingerprintDistinguishesFactoryHandlers(t *testing.T) {
+	t.Parallel()
+
+	jt := newBerlinInstructionSet()
+	before := jumpTableFingerprint(&jt)
+	jt[SSTORE].dynamicGas = gasSStoreEIP3529
+	if jumpTableFingerprint(&jt) == before {
+		t.Fatal("swapping the SSTORE handler for another makeGasSStoreFunc closure left the fingerprint unchanged")
 	}
 }
 
