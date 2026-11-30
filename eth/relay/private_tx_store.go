@@ -34,8 +34,9 @@ type PrivateTxSetter interface {
 type TxPoolChecker func(hash common.Hash) bool
 
 type PrivateTxStore struct {
-	txs map[common.Hash]time.Time // tx hash to last updated time
-	mu  sync.RWMutex
+	txs      map[common.Hash]time.Time  // tx hash to last updated time
+	included map[common.Hash]includedTx // txs seen in a block, kept private until the inclusion settles
+	mu       sync.RWMutex
 
 	chainEventSubFn func(ch chan<- core.ChainEvent) event.Subscription
 	txPoolChecker   TxPoolChecker
@@ -49,10 +50,20 @@ type PrivateTxStore struct {
 	closeCh chan struct{}
 }
 
+// includedTx is a private tx seen in a block. A block announced by ChainEvent
+// can still be rolled back (pipelined import verifies its state root
+// afterwards), and the txpool then reinjects its transactions, so the entry
+// stays private until privateTxGracePeriod after inclusion.
+type includedTx struct {
+	addedAt    time.Time
+	includedAt time.Time
+}
+
 func NewPrivateTxStore() *PrivateTxStore {
 	store := &PrivateTxStore{
-		txs:     make(map[common.Hash]time.Time),
-		closeCh: make(chan struct{}),
+		txs:      make(map[common.Hash]time.Time),
+		included: make(map[common.Hash]includedTx),
+		closeCh:  make(chan struct{}),
 	}
 	go store.report()
 	go store.sweep()
@@ -63,6 +74,7 @@ func (s *PrivateTxStore) Add(hash common.Hash) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	delete(s.included, hash)
 	s.txs[hash] = time.Now()
 	s.txsAdded.Add(1)
 }
@@ -72,6 +84,7 @@ func (s *PrivateTxStore) Purge(hash common.Hash) {
 	defer s.mu.Unlock()
 
 	delete(s.txs, hash)
+	delete(s.included, hash)
 	s.txsPurged.Add(1)
 }
 
@@ -82,8 +95,9 @@ func (s *PrivateTxStore) IsTxPrivate(hash common.Hash) bool {
 	if _, ok := s.txs[hash]; ok {
 		return true
 	}
+	_, ok := s.included[hash]
 
-	return false
+	return ok
 }
 
 func (s *PrivateTxStore) cleanupLoop() {
@@ -114,10 +128,12 @@ func (s *PrivateTxStore) cleanup() error {
 		case event := <-chainEventCh:
 			s.mu.Lock()
 			deleted := uint64(0)
+			now := time.Now()
 			for _, tx := range event.Transactions {
-				if _, exists := s.txs[tx.Hash()]; exists {
+				if addedAt, exists := s.txs[tx.Hash()]; exists {
 					deleted++
 					delete(s.txs, tx.Hash())
+					s.included[tx.Hash()] = includedTx{addedAt: addedAt, includedAt: now}
 				}
 			}
 			s.txsDeleted.Add(deleted)
@@ -168,6 +184,8 @@ func (s *PrivateTxStore) sweep() {
 // can invoke the real eviction logic deterministically without waiting on a ticker.
 // The work is performed in three phases to minimise lock contention.
 func (s *PrivateTxStore) sweepOnce() {
+	s.sweepIncluded()
+
 	type entry struct {
 		hash    common.Hash
 		addedAt time.Time
@@ -213,6 +231,53 @@ func (s *PrivateTxStore) sweepOnce() {
 	s.txsExpired.Add(expired)
 }
 
+// sweepIncluded settles entries that have been in a block for longer than
+// privateTxGracePeriod: they are dropped, or restored as regular entries (with
+// their original add time, so the TTL still applies) if the tx is back in the
+// txpool because its block was rolled back.
+func (s *PrivateTxStore) sweepIncluded() {
+	now := time.Now()
+	s.mu.RLock()
+	settled := make(map[common.Hash]includedTx)
+	for hash, entry := range s.included {
+		if now.Sub(entry.includedAt) > privateTxGracePeriod {
+			settled[hash] = entry
+		}
+	}
+	s.mu.RUnlock()
+	if len(settled) == 0 {
+		return
+	}
+
+	inPool := s.inTxPool(settled)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for hash, entry := range settled {
+		// Skip entries re-added or re-included since the snapshot.
+		if cur, ok := s.included[hash]; !ok || cur != entry {
+			continue
+		}
+		delete(s.included, hash)
+		if inPool[hash] {
+			s.txs[hash] = entry.addedAt
+		}
+	}
+}
+
+// inTxPool reports which of the given hashes the txpool still holds. It is
+// called without the store lock held.
+func (s *PrivateTxStore) inTxPool(hashes map[common.Hash]includedTx) map[common.Hash]bool {
+	inPool := make(map[common.Hash]bool, len(hashes))
+	if s.txPoolChecker == nil {
+		return inPool
+	}
+	for hash := range hashes {
+		inPool[hash] = s.txPoolChecker(hash)
+	}
+	return inPool
+}
+
 func (s *PrivateTxStore) report() {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
@@ -221,7 +286,7 @@ func (s *PrivateTxStore) report() {
 		select {
 		case <-ticker.C:
 			s.mu.RLock()
-			storeSize := len(s.txs)
+			storeSize := len(s.txs) + len(s.included)
 			s.mu.RUnlock()
 			privateTxStoreSizeGauge.Update(int64(storeSize))
 			log.Info("[private-tx-store] stats", "len", storeSize, "added", s.txsAdded.Load(), "purged", s.txsPurged.Load(), "deleted", s.txsDeleted.Load(), "expired", s.txsExpired.Load())

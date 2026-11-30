@@ -194,8 +194,14 @@ func TestPrivateTxStoreCleanup(t *testing.T) {
 	// Give the cleanup goroutine time to process
 	time.Sleep(100 * time.Millisecond)
 
-	// Confirm that tx2 is removed from the store
-	require.Equal(t, false, store.IsTxPrivate(tx2.Hash()), "expected tx2 to be removed from store")
+	// tx2 stays private until its inclusion settles
+	require.Equal(t, true, store.IsTxPrivate(tx2.Hash()), "expected tx2 to stay private after inclusion")
+	store.mu.RLock()
+	_, live := store.txs[tx2.Hash()]
+	_, included := store.included[tx2.Hash()]
+	store.mu.RUnlock()
+	require.False(t, live, "expected tx2 to leave the live set")
+	require.True(t, included, "expected tx2 in the included set")
 
 	// Confirm that tx1 and tx3 are still present
 	require.Equal(t, true, store.IsTxPrivate(tx1.Hash()), "expected tx1 to still be in store")
@@ -203,6 +209,72 @@ func TestPrivateTxStoreCleanup(t *testing.T) {
 
 	// Ensure metrics are correctly reported
 	require.Equal(t, uint64(1), store.txsDeleted.Load(), "expected txsDeleted metric to be 1")
+}
+
+func TestPrivateTxStoreSweepIncluded(t *testing.T) {
+	t.Parallel()
+
+	settledAt := time.Now().Add(-(privateTxGracePeriod + time.Minute))
+	tests := []struct {
+		name       string
+		includedAt time.Time
+		inPool     bool
+		private    bool
+		restored   bool
+	}{
+		{name: "settled, not in pool", includedAt: settledAt, inPool: false, private: false},
+		{name: "settled, back in pool", includedAt: settledAt, inPool: true, private: true, restored: true},
+		{name: "not settled", includedAt: time.Now(), inPool: false, private: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := NewPrivateTxStore()
+			defer store.Close()
+
+			hash := common.HexToHash("0x1")
+			addedAt := time.Now().Add(-time.Minute)
+			store.mu.Lock()
+			store.included[hash] = includedTx{addedAt: addedAt, includedAt: tt.includedAt}
+			store.mu.Unlock()
+			store.SetTxPoolChecker(func(common.Hash) bool { return tt.inPool })
+
+			store.sweepOnce()
+
+			require.Equal(t, tt.private, store.IsTxPrivate(hash))
+			store.mu.RLock()
+			cur, live := store.txs[hash]
+			store.mu.RUnlock()
+			require.Equal(t, tt.restored, live)
+			if tt.restored {
+				require.True(t, cur.Equal(addedAt), "restored entry keeps its add time")
+			}
+		})
+	}
+}
+
+func TestPrivateTxStoreReAddAfterInclusion(t *testing.T) {
+	t.Parallel()
+
+	store := NewPrivateTxStore()
+	defer store.Close()
+
+	hash := common.HexToHash("0x1")
+	store.mu.Lock()
+	store.included[hash] = includedTx{includedAt: time.Now()}
+	store.mu.Unlock()
+
+	store.Add(hash)
+	store.mu.RLock()
+	_, included := store.included[hash]
+	store.mu.RUnlock()
+	require.False(t, included)
+	require.True(t, store.IsTxPrivate(hash))
+
+	store.mu.Lock()
+	store.included[hash] = includedTx{includedAt: time.Now()}
+	store.mu.Unlock()
+	store.Purge(hash)
+	require.False(t, store.IsTxPrivate(hash))
 }
 
 // TestPrivateTxStoreSweepTxPoolCheck tests that the sweep removes entries
