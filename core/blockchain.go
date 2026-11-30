@@ -6495,10 +6495,12 @@ func (bc *BlockChain) SetLastFlatDiff(diff *state.FlatDiff, blockNum uint64, par
 }
 
 // pipelinedStateCommitWaitCap bounds WaitForPipelinedStateCommit. SRC settles
-// in single-digit milliseconds; the cap only guards a pathological stall, in
-// which case the caller proceeds and fails on the trie open as it would have
-// without the wait.
+// in single-digit milliseconds; the cap only guards a pathological stall.
 const pipelinedStateCommitWaitCap = 5 * time.Second
+
+// errPipelinedStateCommitTimeout is returned when the pending SRC for a root
+// didn't settle within pipelinedStateCommitWaitCap.
+var errPipelinedStateCommitTimeout = errors.New("pipelined state commit not settled")
 
 // WaitForPipelinedStateCommit blocks until the in-flight pipelined import SRC
 // for the block with the given state root (if any) has committed. It is a
@@ -6508,6 +6510,11 @@ const pipelinedStateCommitWaitCap = 5 * time.Second
 // instead of failing transiently. The FlatDiff overlay cannot serve those
 // handlers: a proof is made of trie nodes, which do not exist until SRC
 // builds them.
+//
+// It returns nil only once the root has been verified and committed. A
+// failed SRC or root mismatch returns the collection error, and a stalled SRC
+// returns errPipelinedStateCommitTimeout: the header's root is unverified in
+// both cases, so callers can't build on or serve state at it.
 func (bc *BlockChain) WaitForPipelinedStateCommit(ctx context.Context, root common.Hash) error {
 	bc.pendingImportSRCMu.Lock()
 	p := bc.pendingImportSRC
@@ -6519,9 +6526,9 @@ func (bc *BlockChain) WaitForPipelinedStateCommit(ctx context.Context, root comm
 	defer timer.Stop()
 	select {
 	case <-p.collectedCh:
-		return nil
+		return p.collectedErr
 	case <-timer.C:
-		return nil
+		return fmt.Errorf("%w: block %d root %x", errPipelinedStateCommitTimeout, p.block.NumberU64(), root)
 	case <-ctx.Done():
 		return ctx.Err()
 	}
