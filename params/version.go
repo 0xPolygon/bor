@@ -24,7 +24,7 @@ import (
 
 const (
 	VersionMajor = 2      // Major version component of the current release
-	VersionMinor = 12     // Minor version component of the current release
+	VersionMinor = 13     // Minor version component of the current release
 	VersionPatch = 0      // Patch version component of the current release
 	VersionMeta  = "beta" // Version metadata to append to the version string
 )
