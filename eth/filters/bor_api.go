@@ -6,10 +6,13 @@ import (
 
 	ethereum "github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/history"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
 )
+
+var errNoBorSprintConfig = errors.New("bor sprint config not set, bor block log ranges are unavailable")
 
 // SetChainConfig sets chain config
 func (api *FilterAPI) SetChainConfig(chainConfig *params.ChainConfig) {
@@ -21,33 +24,25 @@ func (api *FilterAPI) GetBorBlockLogs(ctx context.Context, crit FilterCriteria) 
 		return nil, errors.New("no chain config found. Proper PublicFilterAPI initialization required")
 	}
 
+	if err := api.checkLogQueryLimits(crit); err != nil {
+		return nil, err
+	}
+
 	// get sprint from bor config
 	borConfig := api.chainConfig.Bor
 
 	var filter *BorBlockLogsFilter
 	if crit.BlockHash != nil {
+		if crit.FromBlock != nil || crit.ToBlock != nil {
+			return nil, errBlockHashWithRange
+		}
 		// Block filter requested, construct a single-shot filter
 		filter = NewBorBlockLogsFilter(api.sys.backend, borConfig, *crit.BlockHash, crit.Addresses, crit.Topics)
 	} else {
-		// Convert the RPC block numbers into internal representations
-		begin := rpc.LatestBlockNumber.Int64()
-		if crit.FromBlock != nil {
-			begin = crit.FromBlock.Int64()
-		}
-
-		end := rpc.LatestBlockNumber.Int64()
-		if crit.ToBlock != nil {
-			end = crit.ToBlock.Int64()
-		}
-		if begin > 0 && end > 0 && begin > end {
-			return nil, errInvalidBlockRange
-		}
-		head := api.sys.backend.CurrentHeader().Number.Uint64()
-		if err := checkBlockRangeLimit(begin, end, head, api.sys.cfg.RangeLimit); err != nil {
+		var err error
+		if filter, err = api.newBorRangeFilter(borConfig, crit); err != nil {
 			return nil, err
 		}
-		// Construct the range filter
-		filter = NewBorBlockLogsRangeFilter(api.sys.backend, borConfig, begin, end, crit.Addresses, crit.Topics)
 	}
 
 	// Run the filter and return all the logs
@@ -57,6 +52,42 @@ func (api *FilterAPI) GetBorBlockLogs(ctx context.Context, crit FilterCriteria) 
 	}
 
 	return returnLogs(logs), err
+}
+
+// newBorRangeFilter validates a block range the same way GetLogs does and
+// builds the bor logs filter over it.
+func (api *FilterAPI) newBorRangeFilter(borConfig *params.BorConfig, crit FilterCriteria) (*BorBlockLogsFilter, error) {
+	// The range scan steps through sprint ends, so it needs a sprint schedule
+	// (developer chains have none).
+	if borConfig == nil || len(borConfig.Sprint) == 0 {
+		return nil, errNoBorSprintConfig
+	}
+
+	// Convert the RPC block numbers into internal representations
+	begin := rpc.LatestBlockNumber.Int64()
+	if crit.FromBlock != nil {
+		begin = crit.FromBlock.Int64()
+	}
+
+	end := rpc.LatestBlockNumber.Int64()
+	if crit.ToBlock != nil {
+		end = crit.ToBlock.Int64()
+	}
+
+	if begin > 0 && end > 0 && begin > end {
+		return nil, errInvalidBlockRange
+	}
+
+	if begin >= 0 && begin < int64(api.sys.backend.HistoryPruningCutoff()) {
+		return nil, &history.PrunedHistoryError{}
+	}
+
+	head := api.sys.backend.CurrentHeader().Number.Uint64()
+	if err := checkBlockRangeLimit(begin, end, head, api.sys.cfg.RangeLimit); err != nil {
+		return nil, err
+	}
+
+	return NewBorBlockLogsRangeFilter(api.sys.backend, borConfig, begin, end, crit.Addresses, crit.Topics), nil
 }
 
 // NewDeposits send a notification each time a new deposit received from bridge.
