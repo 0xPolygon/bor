@@ -369,3 +369,28 @@ func TestWithGRPCListener(t *testing.T) {
 	// listener so the test doesn't leak.
 	srv.grpcServer.GracefulStop()
 }
+
+// The eth filter API that serves RPC must be the one with the chain config
+// set, else eth_getBorBlockLogs fails on every call.
+func TestServer_GetBorBlockLogsHasChainConfig(t *testing.T) {
+	t.Parallel()
+
+	config := DefaultConfig()
+	config.Developer.Enabled = true
+	config.Developer.Period = 2
+
+	srv, err := CreateMockServer(config)
+	require.NoError(t, err)
+
+	defer CloseMockServer(srv)
+
+	client := srv.node.Attach()
+	defer client.Close()
+
+	genesis := srv.backend.BlockChain().Genesis().Hash()
+
+	var logs []json.RawMessage
+	err = client.CallContext(context.Background(), &logs, "eth_getBorBlockLogs", map[string]any{"blockHash": genesis})
+	require.NoError(t, err)
+	require.Empty(t, logs)
+}
