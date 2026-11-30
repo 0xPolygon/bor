@@ -36,11 +36,15 @@ func (api *FilterAPI) GetBorBlockLogs(ctx context.Context, crit FilterCriteria) 
 		if crit.FromBlock != nil || crit.ToBlock != nil {
 			return nil, errBlockHashWithRange
 		}
+		// The filter reads a zero block hash as a range query.
+		if *crit.BlockHash == (common.Hash{}) {
+			return nil, errUnknownBlock
+		}
 		// Block filter requested, construct a single-shot filter
 		filter = NewBorBlockLogsFilter(api.sys.backend, borConfig, *crit.BlockHash, crit.Addresses, crit.Topics)
 	} else {
 		var err error
-		if filter, err = api.newBorRangeFilter(borConfig, crit); err != nil {
+		if filter, err = api.newBorRangeFilter(ctx, borConfig, crit); err != nil {
 			return nil, err
 		}
 	}
@@ -56,7 +60,7 @@ func (api *FilterAPI) GetBorBlockLogs(ctx context.Context, crit FilterCriteria) 
 
 // newBorRangeFilter validates a block range the same way GetLogs does and
 // builds the bor logs filter over it.
-func (api *FilterAPI) newBorRangeFilter(borConfig *params.BorConfig, crit FilterCriteria) (*BorBlockLogsFilter, error) {
+func (api *FilterAPI) newBorRangeFilter(ctx context.Context, borConfig *params.BorConfig, crit FilterCriteria) (*BorBlockLogsFilter, error) {
 	// The range scan steps through sprint ends, so it needs a sprint schedule
 	// (developer chains have none).
 	if borConfig == nil || len(borConfig.Sprint) == 0 {
@@ -78,16 +82,30 @@ func (api *FilterAPI) newBorRangeFilter(borConfig *params.BorConfig, crit Filter
 		return nil, errInvalidBlockRange
 	}
 
-	if begin >= 0 && begin < int64(api.sys.backend.HistoryPruningCutoff()) {
-		return nil, &history.PrunedHistoryError{}
-	}
+	filter := NewBorBlockLogsRangeFilter(api.sys.backend, borConfig, begin, end, crit.Addresses, crit.Topics)
 
+	// Check the heights the scan will use: safe and finalized resolve to
+	// their own headers, which can sit far behind the head.
 	head := api.sys.backend.CurrentHeader().Number.Uint64()
-	if err := checkBlockRangeLimit(begin, end, head, api.sys.cfg.RangeLimit); err != nil {
+
+	var err error
+	if filter.begin, err = filter.resolveBlockNumber(ctx, begin, head); err != nil {
 		return nil, err
 	}
 
-	return NewBorBlockLogsRangeFilter(api.sys.backend, borConfig, begin, end, crit.Addresses, crit.Topics), nil
+	if filter.end, err = filter.resolveBlockNumber(ctx, end, head); err != nil {
+		return nil, err
+	}
+
+	if uint64(filter.begin) < api.sys.backend.HistoryPruningCutoff() {
+		return nil, &history.PrunedHistoryError{}
+	}
+
+	if err := checkBlockRangeLimit(filter.begin, filter.end, head, api.sys.cfg.RangeLimit); err != nil {
+		return nil, err
+	}
+
+	return filter, nil
 }
 
 // NewDeposits send a notification each time a new deposit received from bridge.

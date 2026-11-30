@@ -393,4 +393,9 @@ func TestServer_GetBorBlockLogsHasChainConfig(t *testing.T) {
 	err = client.CallContext(context.Background(), &logs, "eth_getBorBlockLogs", map[string]any{"blockHash": genesis})
 	require.NoError(t, err)
 	require.Empty(t, logs)
+
+	// Developer chains have no sprint schedule: a zero hash must not reach the
+	// range scan.
+	err = client.CallContext(context.Background(), &logs, "eth_getBorBlockLogs", map[string]any{"blockHash": common.Hash{}})
+	require.ErrorContains(t, err, "unknown block")
 }

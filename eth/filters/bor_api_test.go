@@ -1,6 +1,7 @@
 package filters
 
 import (
+	"context"
 	"errors"
 	"math/big"
 	"testing"
@@ -10,11 +11,16 @@ import (
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/rpc"
 )
 
+// prunedBorTestBackend has its head at block 100, its safe and finalized
+// headers at block `final` (none when negative), and its history pruned
+// below `cutoff`.
 type prunedBorTestBackend struct {
 	*testBackend
 	cutoff uint64
+	final  int64
 }
 
 func (b *prunedBorTestBackend) HistoryPruningCutoff() uint64 {
@@ -23,6 +29,16 @@ func (b *prunedBorTestBackend) HistoryPruningCutoff() uint64 {
 
 func (b *prunedBorTestBackend) CurrentHeader() *types.Header {
 	return &types.Header{Number: big.NewInt(100)}
+}
+
+func (b *prunedBorTestBackend) HeaderByNumber(ctx context.Context, number rpc.BlockNumber) (*types.Header, error) {
+	if number == rpc.FinalizedBlockNumber || number == rpc.SafeBlockNumber {
+		if b.final < 0 {
+			return nil, nil
+		}
+		return &types.Header{Number: big.NewInt(b.final)}, nil
+	}
+	return b.testBackend.HeaderByNumber(ctx, number)
 }
 
 func TestGetBorBlockLogsRejectsInvalidCriteria(t *testing.T) {
@@ -46,6 +62,7 @@ func TestGetBorBlockLogsRejectsInvalidCriteria(t *testing.T) {
 	}{
 		{"block hash with fromBlock", params.BorUnittestChainConfig, 0, FilterCriteria{BlockHash: &hash, FromBlock: big.NewInt(1)}, errBlockHashWithRange},
 		{"block hash with toBlock", params.BorUnittestChainConfig, 0, FilterCriteria{BlockHash: &hash, ToBlock: big.NewInt(1)}, errBlockHashWithRange},
+		{"zero block hash", &noSprint, 0, FilterCriteria{BlockHash: &common.Hash{}}, errUnknownBlock},
 		{"too many topic positions", params.BorUnittestChainConfig, 0, FilterCriteria{BlockHash: &hash, Topics: make([][]common.Hash, maxTopics+1)}, errExceedMaxTopics},
 		{"too many addresses", params.BorUnittestChainConfig, 0, FilterCriteria{BlockHash: &hash, Addresses: make([]common.Address, 3)}, errExceedLogQueryLimit},
 		{"too many topics in a position", params.BorUnittestChainConfig, 0, FilterCriteria{FromBlock: big.NewInt(1), Topics: [][]common.Hash{make([]common.Hash, 3)}}, errExceedLogQueryLimit},
@@ -122,5 +139,67 @@ func TestGetBorBlockLogsRangeBoundaries(t *testing.T) {
 				t.Fatalf("got %v, want no error", err)
 			}
 		})
+	}
+}
+
+func TestGetBorBlockLogsResolvesSafeAndFinalized(t *testing.T) {
+	t.Parallel()
+
+	finalized := big.NewInt(rpc.FinalizedBlockNumber.Int64())
+	safe := big.NewInt(rpc.SafeBlockNumber.Int64())
+
+	tests := []struct {
+		name   string
+		from   *big.Int
+		cutoff uint64
+		limit  uint64
+		want   error
+	}{
+		// head 100, finalized 10: 90 blocks, over a limit of 50.
+		{"finalized to latest over the range limit", finalized, 0, 50, errExceedBlockRangeLimit},
+		{"safe to latest over the range limit", safe, 0, 50, errExceedBlockRangeLimit},
+		{"finalized to latest within the range limit", finalized, 0, 90, nil},
+		{"finalized below the pruning cutoff", finalized, 20, 0, &history.PrunedHistoryError{}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			backend, _ := newTestFilterSystem(rawdb.NewMemoryDatabase(), Config{})
+			sys := NewFilterSystem(&prunedBorTestBackend{testBackend: backend, cutoff: tt.cutoff, final: 10}, Config{RangeLimit: tt.limit})
+			api := NewFilterAPI(sys, true)
+			api.SetChainConfig(params.BorUnittestChainConfig)
+
+			_, err := api.GetBorBlockLogs(t.Context(), FilterCriteria{FromBlock: tt.from})
+
+			ok := errors.Is(err, tt.want)
+			if _, wantPruned := tt.want.(*history.PrunedHistoryError); wantPruned {
+				ok = errors.As(err, new(*history.PrunedHistoryError))
+			}
+			if !ok {
+				t.Fatalf("got %v, want %v", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestGetBorBlockLogsMissingFinalizedHeader(t *testing.T) {
+	t.Parallel()
+
+	finalized := big.NewInt(rpc.FinalizedBlockNumber.Int64())
+
+	for _, crit := range []FilterCriteria{
+		{FromBlock: finalized},
+		{FromBlock: big.NewInt(1), ToBlock: finalized},
+	} {
+		backend, _ := newTestFilterSystem(rawdb.NewMemoryDatabase(), Config{})
+		sys := NewFilterSystem(&prunedBorTestBackend{testBackend: backend, final: -1}, Config{})
+		api := NewFilterAPI(sys, true)
+		api.SetChainConfig(params.BorUnittestChainConfig)
+
+		if _, err := api.GetBorBlockLogs(t.Context(), crit); err == nil || err.Error() != "finalized header not found" {
+			t.Fatalf("from %v to %v: got %v, want finalized header not found", crit.FromBlock, crit.ToBlock, err)
+		}
 	}
 }
