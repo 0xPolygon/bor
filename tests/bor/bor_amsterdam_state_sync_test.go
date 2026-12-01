@@ -37,7 +37,7 @@ var depositTokenCode = []byte{
 	0x55, 0x00, // SSTORE, STOP
 }
 
-// Under Amsterdam, state syncs that deposit to new holders commit through both
+// Under Chicago + Amsterdam, state syncs that deposit to new holders commit through both
 // the serial and the parallel block processor.
 func TestStateSyncDepositToNewHolderAmsterdam(t *testing.T) {
 	t.Parallel()
@@ -56,7 +56,12 @@ func testStateSyncDepositAmsterdam(t *testing.T, parallel bool) {
 		gen.Config.Bor.StateSyncConfirmationDelay = map[string]uint64{"0": uint64(stateSyncConfirmationDelay)}
 		gen.Config.Bor.Sprint = map[string]uint64{"0": sprintSize}
 		gen.Config.Bor.MadhugiriBlock = big.NewInt(0)
-		gen.Config.AmsterdamBlock = big.NewInt(3)
+		gen.Config.Bor.MadhugiriProBlock = big.NewInt(0)
+		// Amsterdam is layered onto the Chicago table, with PIP-88 storage pricing.
+		gen.Config.Bor.LisovoBlock = big.NewInt(4)
+		gen.Config.Bor.LisovoProBlock = big.NewInt(4)
+		gen.Config.Bor.ChicagoBlock = big.NewInt(4)
+		gen.Config.AmsterdamBlock = big.NewInt(4)
 		gen.Alloc[depositTokenAddr] = types.Account{Code: depositTokenCode, Balance: new(big.Int)}
 	}
 
@@ -99,6 +104,7 @@ func testStateSyncDepositAmsterdam(t *testing.T, parallel bool) {
 		insertNewBlock(t, chain, block)
 	}
 	require.True(t, chain.Config().IsAmsterdam(block.Number()))
+	require.True(t, chain.Config().Bor.IsChicago(block.Number()))
 
 	txs := chain.GetBlockByNumber(block.NumberU64()).Transactions()
 	require.Len(t, txs, 1)
