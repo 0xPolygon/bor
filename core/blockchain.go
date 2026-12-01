@@ -5757,7 +5757,6 @@ func waitForSRCState(pending *pendingSRCState) (common.Hash, []byte, error) {
 func (bc *BlockChain) flushPendingImportSRC(rollback bool) error {
 	bc.pendingImportSRCMu.Lock()
 	pending := bc.pendingImportSRC
-	bc.pendingImportSRC = nil
 	bc.pendingImportSRCMu.Unlock()
 
 	if pending == nil {
@@ -5766,11 +5765,20 @@ func (bc *BlockChain) flushPendingImportSRC(rollback bool) error {
 
 	pipelineImportFallbackCounter.Inc(1)
 
-	// Wait for auto-collection to finish (it handles verify, witness, trie GC)
+	// Wait for auto-collection to finish (it handles verify, witness, trie GC).
+	// The entry stays registered until then, so WaitForPipelinedStateCommit
+	// keeps blocking on it instead of treating the root as settled.
 	<-pending.collectedCh
 	if pending.collectedErr != nil && rollback {
+		// Drops the entry along with the rejected block.
 		bc.recoverFailedPipelinedImport(pending)
+		return pending.collectedErr
 	}
+	bc.pendingImportSRCMu.Lock()
+	if bc.pendingImportSRC == pending {
+		bc.pendingImportSRC = nil
+	}
+	bc.pendingImportSRCMu.Unlock()
 	return pending.collectedErr
 }
 
@@ -6531,14 +6539,12 @@ var errPipelinedStateCommitTimeout = errors.New("pipelined state commit not sett
 // returns errPipelinedStateCommitTimeout: the header's root is unverified in
 // both cases, so callers can't build on or serve state at it.
 func (bc *BlockChain) WaitForPipelinedStateCommit(ctx context.Context, root common.Hash) error {
-	bc.pendingImportSRCMu.Lock()
-	p := bc.pendingImportSRC
-	bc.pendingImportSRCMu.Unlock()
-	if p == nil || p.block.Root() != root {
-		return nil
-	}
 	timer := time.NewTimer(pipelinedStateCommitWaitCap)
 	defer timer.Stop()
+	p, err := bc.pendingImportSRCForRoot(ctx, root, timer.C)
+	if p == nil || err != nil {
+		return err
+	}
 	select {
 	case <-p.verifiedCh:
 		return p.collectedErr
@@ -6546,6 +6552,39 @@ func (bc *BlockChain) WaitForPipelinedStateCommit(ctx context.Context, root comm
 		return fmt.Errorf("%w: block %d root %x", errPipelinedStateCommitTimeout, p.block.NumberU64(), root)
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+// pendingImportSRCPollInterval is how often pendingImportSRCForRoot rechecks
+// while a head is published but its SRC isn't registered yet.
+const pendingImportSRCPollInterval = time.Millisecond
+
+// pendingImportSRCForRoot returns the in-flight SRC of the block with the
+// given root, or nil if there is none. The pipelined import writes the head
+// before it registers the SRC, under the head marker; while the marker names
+// this root, it waits for the registration so the caller doesn't take an
+// unverified root for a settled one.
+func (bc *BlockChain) pendingImportSRCForRoot(ctx context.Context, root common.Hash, deadline <-chan time.Time) (*pendingImportSRCState, error) {
+	ticker := time.NewTicker(pendingImportSRCPollInterval)
+	defer ticker.Stop()
+	for {
+		bc.pendingImportSRCMu.Lock()
+		p := bc.pendingImportSRC
+		publishing := !bc.pendingImportHeadStart.IsZero() && bc.pendingImportHeadRoot == root
+		bc.pendingImportSRCMu.Unlock()
+		if !publishing {
+			if p != nil && p.block.Root() == root {
+				return p, nil
+			}
+			return nil, nil
+		}
+		select {
+		case <-ticker.C:
+		case <-deadline:
+			return nil, fmt.Errorf("%w: root %x", errPipelinedStateCommitTimeout, root)
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 }
 

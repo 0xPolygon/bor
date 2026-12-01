@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"math/big"
 	"testing"
 	"time"
@@ -74,4 +75,59 @@ func TestPipelinedCommitWaitTimesOut(t *testing.T) {
 
 	close(gate)
 	require.NoError(t, chain.WaitForPipelinedStateCommit(context.Background(), blocks[0].Root()))
+}
+
+func TestPipelinedCommitWaitCoversPublishWindow(t *testing.T) {
+	chain, _, blocks := newPipelineHelperChain(t)
+	block := blocks[0]
+
+	// The head is written, its SRC not registered yet.
+	chain.markPendingImportHeadState(block)
+	done := make(chan error, 1)
+	go func() { done <- chain.WaitForPipelinedStateCommit(context.Background(), block.Root()) }()
+	select {
+	case err := <-done:
+		t.Fatalf("wait returned (%v) before the SRC was registered", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	failed := errors.New("collect failed")
+	verified, collected := make(chan struct{}), make(chan struct{})
+	// chain.Stop flushes the pending SRC, which waits for collection.
+	t.Cleanup(func() { close(collected) })
+	chain.pendingImportSRCMu.Lock()
+	chain.pendingImportSRC = &pendingImportSRCState{block: block, collectedCh: collected, verifiedCh: verified, collectedErr: failed}
+	chain.pendingImportSRCMu.Unlock()
+	chain.clearPendingImportHeadState(block)
+	close(verified)
+
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, failed)
+	case <-time.After(5 * time.Second):
+		t.Fatal("wait did not return after the SRC was registered")
+	}
+}
+
+func TestPipelinedFlushKeepsEntryUntilCollected(t *testing.T) {
+	chain, _, blocks := newPipelineHelperChain(t)
+	collected := make(chan struct{})
+	pending := &pendingImportSRCState{block: blocks[0], collectedCh: collected, verifiedCh: make(chan struct{})}
+	chain.pendingImportSRCMu.Lock()
+	chain.pendingImportSRC = pending
+	chain.pendingImportSRCMu.Unlock()
+
+	done := make(chan error, 1)
+	go func() { done <- chain.flushPendingImportSRC(true) }()
+	time.Sleep(20 * time.Millisecond)
+	chain.pendingImportSRCMu.Lock()
+	registered := chain.pendingImportSRC == pending
+	chain.pendingImportSRCMu.Unlock()
+	require.True(t, registered, "entry dropped before collection finished")
+
+	close(collected)
+	require.NoError(t, <-done)
+	chain.pendingImportSRCMu.Lock()
+	defer chain.pendingImportSRCMu.Unlock()
+	require.Nil(t, chain.pendingImportSRC)
 }
