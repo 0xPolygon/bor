@@ -644,6 +644,8 @@ type worker struct {
 	stallWatch *producerStallWatch // Reports when this node, as the span producer, stops announcing blocks
 
 	heavyWarm *heavyWarmer // Warms heavy pool txs on arrival; nil when disabled
+
+	budgetStartHook func(env *environment) // test hook: a budgeted tx is about to run
 }
 
 //nolint:staticcheck
@@ -936,6 +938,9 @@ func (w *worker) commitWithBudget(env *environment, tx *types.Transaction, budge
 		env.evm.SetInterrupt(prev)
 	}()
 
+	if w.budgetStartHook != nil {
+		w.budgetStartHook(env)
+	}
 	logs, err := w.commitTransaction(env, tx)
 	deadline := (prev != nil && prev.Load()) || w.blockTimedOut(env)
 
