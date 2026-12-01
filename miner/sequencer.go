@@ -51,8 +51,13 @@ func (w *worker) sequencerOpen(work *environment) {
 // to the sequence store as they arrive instead of waiting for the next
 // slot (continuous building). An adopted window seeds the block first.
 func (w *worker) fillBlock(interrupt *atomic.Int32, work *environment, genParams *generateParams) error {
+	fillStart := time.Now()
+	defer func() { work.fill.window = time.Since(fillStart) }()
+
 	if genParams.adoption != nil {
+		seedStart := time.Now()
 		w.seedAdopted(work, genParams.adoption)
+		work.fill.seed += time.Since(seedStart)
 
 		if genParams.adoption.Complete {
 			return nil
@@ -109,6 +114,8 @@ func sequencerActive(bor *params.BorConfig, number *big.Int) bool {
 // confirmed there. Two blocks at one height is precisely what leaves
 // consumers holding revoked preconfirmations.
 func (w *worker) sealBarrier(work *environment) bool {
+	defer sealBarrierTimer.UpdateSince(time.Now())
+
 	if !w.sequencingActive(work.header.Number) {
 		return true
 	}
@@ -261,7 +268,9 @@ func (w *worker) fillUntilAnnounce(interrupt *atomic.Int32, work *environment, g
 			return nil
 		}
 
+		sleepStart := time.Now()
 		time.Sleep(min(remaining, poll))
+		work.fill.idle += time.Since(sleepStart)
 
 		if err := w.haltFill(interrupt, work.header.Number); err != nil {
 			return err
