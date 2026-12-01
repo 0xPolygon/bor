@@ -283,6 +283,10 @@ type environment struct {
 	// builds, otherwise one timer can abort another build.
 	buildInterrupt *buildInterruptState
 
+	// budgetInterrupts counts per-tx cold budget interrupts in this block
+	// (see heavyWarmer.budgetCapReached).
+	budgetInterrupts int
+
 	header   *types.Header
 	txs      []*types.Transaction
 	receipts []*types.Receipt
@@ -349,6 +353,7 @@ func (env *environment) copy() *environment {
 		signer:             env.signer,
 		state:              env.state.Copy(),
 		tcount:             env.tcount,
+		budgetInterrupts:   env.budgetInterrupts,
 		stateSyncReserve:   env.stateSyncReserve,
 		coinbase:           env.coinbase,
 		buildInterrupt:     newBuildInterruptState(),
@@ -873,6 +878,31 @@ func (w *worker) heavyDeferAllowed(env *environment) bool {
 	}
 
 	return w.sequencerPoll(env.header.Number) > 0
+}
+
+// commitWithBudget commits tx, under a per-tx cold budget when budget > 0.
+// The budgeted run uses its own EVM interrupt flag, which also fires when the
+// flag the EVM had before (the block deadline) fires; that flag is restored
+// afterwards in all cases. budgetFired reports an interrupt caused by the
+// budget alone (the tx was reverted by commitTransaction).
+func (w *worker) commitWithBudget(env *environment, tx *types.Transaction, budget time.Duration) ([]*types.Log, bool, error) {
+	if budget <= 0 {
+		logs, err := w.commitTransaction(env, tx)
+		return logs, false, err
+	}
+
+	prev := env.evm.Interrupt()
+	timer := startTxBudget(budget, prev)
+	env.evm.SetInterrupt(timer.Flag())
+	defer func() {
+		timer.Stop()
+		env.evm.SetInterrupt(prev)
+	}()
+
+	logs, err := w.commitTransaction(env, tx)
+	deadline := (prev != nil && prev.Load()) || w.blockTimedOut(env)
+
+	return logs, errors.Is(err, vm.ErrInterrupt) && !deadline, err
 }
 
 // blockTimedOut reports whether the build's deadline interrupt has fired.
@@ -2006,6 +2036,9 @@ mainloop:
 
 				continue
 			}
+			if budget > 0 && w.heavyWarm.budgetCapReached(env.budgetInterrupts) {
+				budget = 0
+			}
 			txBudget = budget
 		}
 		// Start executing the transaction
@@ -2017,20 +2050,8 @@ mainloop:
 
 		// Capture gas pool before execution so we can compute freed gas afterwards.
 		gasPoolBefore := env.gasPool.Gas()
-		var budgetTimer *txBudgetTimer
-		blockFlag, _ := w.interruptStateForEnv(env)
-		if txBudget > 0 {
-			budgetTimer = startTxBudget(txBudget, blockFlag)
-			env.evm.SetInterrupt(budgetTimer.Flag())
-		}
-		logs, err := w.commitTransaction(env, tx)
+		logs, budgetFired, err := w.commitWithBudget(env, tx, txBudget)
 		txDuration := time.Since(lastCommitStart)
-		budgetFired := false
-		if budgetTimer != nil {
-			budgetTimer.Stop()
-			env.evm.SetInterrupt(blockFlag)
-			budgetFired = errors.Is(err, vm.ErrInterrupt) && !blockFlag.Load() && !w.blockTimedOut(env)
-		}
 
 		// Set mock delay (if any) between transactions for tests
 		time.Sleep(time.Duration(w.mockTxDelay) * time.Millisecond)
@@ -2087,6 +2108,7 @@ mainloop:
 		case budgetFired:
 			// The tx ran past its cold budget: reverted by commitTransaction.
 			// Queue it for a warm and move on to the next transaction.
+			env.budgetInterrupts++
 			w.heavyWarm.onBudgetInterrupt(tx, env.header.BaseFee, env.signer, w.minerTip())
 			log.Debug("Transaction exceeded its cold budget, queued for a warm", "hash", ltx.Hash, "budget", txBudget)
 			txs.Pop()

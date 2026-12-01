@@ -231,6 +231,11 @@ func (evm *EVM) SetInterrupt(interrupt *atomic.Bool) {
 	evm.interrupt = interrupt
 }
 
+// Interrupt returns the interrupt flag set with SetInterrupt.
+func (evm *EVM) Interrupt() *atomic.Bool {
+	return evm.interrupt
+}
+
 // NewEVM constructs an EVM instance with the supplied block context, state
 // database and several configs. It meant to be used throughout the entire
 // state transition of a block, with the transaction context switched as
