@@ -85,7 +85,8 @@ func GetSystemMessage(toAddress common.Address, data []byte) Callmsg {
 // Bor system message runs with from Amsterdam, like upstream's system calls get.
 // EIP-8037 prices a new slot far above PIP-88, and a bridge deposit to a new
 // holder no longer fits the receiver's gas without it. The reservoir is shared
-// by every call frame and isn't bounded by the receiver's gas, so it stays small.
+// by every call frame and isn't bounded by the receiver's gas, so it stays small:
+// slots past it are paid from the receiver's gas at the full EIP-8037 price.
 const systemMessageStateSlots = 4
 
 // systemMessageBudget returns the gas a Bor system message runs with: the
@@ -96,6 +97,17 @@ func systemMessageBudget(evm *vm.EVM, gas uint64) vm.GasBudget {
 	}
 
 	return vm.NewGasBudget(gas, systemMessageStateSlots*evm.Context.CostPerStateByte*params.StorageCreationSize)
+}
+
+// finaliseSystemMessage commits a system message's writes. Before Amsterdam that
+// happens only on error. From Amsterdam every message is finalised, like a
+// transaction, so the next one sees these writes as committed: otherwise clearing
+// a slot an earlier message created would refund state gas that message paid,
+// more than the clearing message's budget holds.
+func finaliseSystemMessage(state vm.StateDB, rules params.Rules, err error) {
+	if err != nil || rules.IsAmsterdam {
+		state.Finalise(rules)
+	}
 }
 
 func ApplyMessage(
@@ -142,10 +154,7 @@ func ApplyMessage(
 		log.Error("message execution failed on contract", "err", err)
 	}
 
-	// Update the state with pending changes
-	if err != nil {
-		state.Finalise(vmenv.GetRules())
-	}
+	finaliseSystemMessage(state, vmenv.GetRules(), err)
 
 	gasUsed := gasLeft.Used(budget)
 
@@ -163,10 +172,7 @@ func ApplyBorMessage(vmenv *vm.EVM, msg Callmsg) (*core.ExecutionResult, error) 
 		budget,
 		uint256.NewInt(msg.Value().Uint64()),
 	)
-	// Update the state with pending changes
-	if err != nil {
-		vmenv.StateDB.Finalise(vmenv.GetRules())
-	}
+	finaliseSystemMessage(vmenv.StateDB, vmenv.GetRules(), err)
 
 	gasUsed := gasLeft.Used(budget)
 

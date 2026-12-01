@@ -167,3 +167,49 @@ func TestSystemMessageReservoirIsBounded(t *testing.T) {
 	require.Equal(t, int64(100*stateGasPerSlot), left.UsedStateGas)
 	require.Equal(t, uint64(100-systemMessageStateSlots)*stateGasPerSlot, left.Spilled)
 }
+
+// storeWord0 stores calldata word 0 into slot 0.
+var storeWord0 = []byte{0x60, 0x00, 0x35, 0x60, 0x00, 0x55, 0x00}
+
+// From Amsterdam each message's writes are committed before the next, so a sync
+// that clears a slot an earlier sync in the block created reports sane gas.
+// Before Amsterdam successful messages stay uncommitted, as they always have.
+func TestSystemMessagesFinalisedFromAmsterdam(t *testing.T) {
+	for _, amsterdam := range []bool{false, true} {
+		t.Run(map[bool]string{false: "chicago", true: "amsterdam"}[amsterdam], func(t *testing.T) {
+			cfg := amsterdamChainConfig(amsterdam)
+			statedb := newStateDBWithCode(t, map[common.Address][]byte{stateReceiverAddr: storeWord0})
+			one := common.BigToHash(big.NewInt(1))
+
+			_, err := ApplyMessage(context.Background(), GetSystemMessage(stateReceiverAddr, one.Bytes()), statedb, newTestHeader(), cfg, &stubChainContext{cfg: cfg}, vm.Config{})
+			require.NoError(t, err)
+			committed := statedb.GetCommittedState(stateReceiverAddr, common.Hash{})
+			if amsterdam {
+				require.Equal(t, one, committed)
+			} else {
+				require.Equal(t, common.Hash{}, committed)
+			}
+
+			gasUsed, err := ApplyMessage(context.Background(), GetSystemMessage(stateReceiverAddr, common.Hash{}.Bytes()), statedb, newTestHeader(), cfg, &stubChainContext{cfg: cfg}, vm.Config{})
+			require.NoError(t, err)
+			require.Less(t, gasUsed, uint64(100_000))
+			require.Equal(t, common.Hash{}, statedb.GetState(stateReceiverAddr, common.Hash{}))
+		})
+	}
+}
+
+// ApplyBorMessage, which the state-sync trace replay uses, finalises the same way.
+func TestApplyBorMessageFinalisedFromAmsterdam(t *testing.T) {
+	one := common.BigToHash(big.NewInt(1))
+	for _, amsterdam := range []bool{false, true} {
+		statedb := newStateDBWithCode(t, map[common.Address][]byte{stateReceiverAddr: storeWord0})
+		result, err := ApplyBorMessage(evmAt(amsterdamChainConfig(amsterdam), statedb), GetSystemMessage(stateReceiverAddr, one.Bytes()))
+		require.NoError(t, err)
+		require.NoError(t, result.Err)
+		want := common.Hash{}
+		if amsterdam {
+			want = one
+		}
+		require.Equal(t, want, statedb.GetCommittedState(stateReceiverAddr, common.Hash{}), "amsterdam=%v", amsterdam)
+	}
+}
