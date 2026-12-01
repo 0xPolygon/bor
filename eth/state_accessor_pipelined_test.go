@@ -43,7 +43,8 @@ func TestHashStateWaitsForPipelinedCommit(t *testing.T) {
 	require.NoError(t, err)
 	statedb, release, err := eth.hashState(context.Background(), blocks[0], 0, nil, true, false)
 	require.NoError(t, err)
-	require.NotNil(t, statedb)
+	// The committed root itself, not the overlay rooted at the parent.
+	require.Equal(t, blocks[0].Root(), statedb.IntermediateRoot(true))
 	release()
 
 	// The next block's root check fails, so its state must not be served.

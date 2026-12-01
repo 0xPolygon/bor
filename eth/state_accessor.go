@@ -59,8 +59,10 @@ func (eth *Ethereum) hashState(ctx context.Context, block *types.Block, reexec u
 		}
 		// The state is available in live database, create a reference
 		// on top to prevent garbage collection and return a release
-		// function to deref it.
-		if statedb, err = eth.blockchain.StateAt(block.Root()); err == nil {
+		// function to deref it. Open the committed root itself rather than
+		// StateAt, which keeps serving the overlay (rooted at the parent, which
+		// the reference doesn't pin) until the next import.
+		if statedb, err = state.New(block.Root(), eth.blockchain.StateCache()); err == nil {
 			eth.blockchain.TrieDB().Reference(block.Root(), common.Hash{})
 			return statedb, func() {
 				eth.blockchain.TrieDB().Dereference(block.Root())
