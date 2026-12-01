@@ -1,6 +1,7 @@
 package miner
 
 import (
+	"container/heap"
 	"math/big"
 	"sync/atomic"
 	"testing"
@@ -44,6 +45,16 @@ func TestTxBudgetTimerForwardsBlockDeadline(t *testing.T) {
 	require.Eventually(t, tb.Flag().Load, time.Second, time.Millisecond, "block deadline must interrupt a budgeted tx")
 }
 
+func TestTxBudgetTickBoundsDeadlineLag(t *testing.T) {
+	t.Parallel()
+
+	// The block deadline reaches a budgeted tx within one tick: keep it small
+	// for production budgets, and never below the floor for tiny ones.
+	require.LessOrEqual(t, txBudgetTick(100*time.Millisecond), time.Millisecond)
+	require.LessOrEqual(t, txBudgetTick(time.Hour), time.Millisecond)
+	require.Equal(t, txBudgetMinTick, txBudgetTick(time.Microsecond))
+}
+
 func TestTxBudgetTimerStopBeforeLimit(t *testing.T) {
 	t.Parallel()
 
@@ -54,6 +65,26 @@ func TestTxBudgetTimerStopBeforeLimit(t *testing.T) {
 
 	time.Sleep(60 * time.Millisecond)
 	require.False(t, tb.Flag().Load(), "a stopped budget never fires")
+}
+
+// isWarm reports whether hash had a finished warm recently (test helper).
+func (w *heavyWarmer) isWarm(hash common.Hash) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return w.isWarmLocked(hash)
+}
+
+// dequeueLocked removes hash from the queue, as a worker picking it up would
+// (test helper). Caller holds mu.
+func (w *heavyWarmer) dequeueLocked(hash common.Hash) {
+	it, ok := w.queued[hash]
+	if !ok {
+		return
+	}
+	heap.Remove(&w.queue, it.index)
+	delete(w.queued, hash)
+	w.releaseSender(it.from)
 }
 
 func budgetTestWarmer(t *testing.T) *heavyWarmer {
@@ -297,6 +328,137 @@ func TestCommitTransactionsBudgetInterruptsColdTxAndContinues(t *testing.T) {
 	w.heavyWarm.markWarm(loop.Hash())
 	got = commit()
 	require.True(t, got[loop.Hash()], "warm tx runs free")
+}
+
+// budgetWorker builds a worker with continuous building on and a warmer with
+// the given config, plus a commit helper that builds a fresh block from txs
+// (grouped by sender, in order) and returns the env.
+func budgetWorker(t *testing.T, cfg heavyWarmConfig) (*worker, func(txs ...*types.Transaction) *environment) {
+	t.Helper()
+
+	chainConfig := *ethashChainConfig
+	borConfig := *chainConfig.Bor
+	borConfig.RioBlock = big.NewInt(0)
+	chainConfig.Bor = &borConfig
+
+	w, backend, cleanup := newTestWorker(t, DefaultTestConfig(), &chainConfig, ethash.NewFaker(), rawdb.NewMemoryDatabase(), false, 0)
+	t.Cleanup(cleanup)
+	w.heavyWarm = newHeavyWarmer(cfg, &chainConfig, backend.chain, backend.txPool, w.minerTip, nil)
+	w.sequencer = &recordingSequencer{refresh: 100 * time.Millisecond}
+	w.running.Store(true)
+	t.Cleanup(func() { w.running.Store(false) })
+
+	signer := types.LatestSigner(&chainConfig)
+	commit := func(txs ...*types.Transaction) *environment {
+		parent := backend.chain.CurrentBlock()
+		statedb, _, prefetchReader, processReader, err := backend.chain.StateAtWithReaders(parent.Root)
+		require.NoError(t, err)
+		work, err := w.prepareWork(&generateParams{
+			timestamp:      uint64(time.Now().Add(5 * time.Second).Unix()),
+			coinbase:       testBankAddress,
+			parentHash:     parent.Hash(),
+			statedb:        statedb,
+			prefetchReader: prefetchReader,
+			processReader:  processReader,
+		}, false)
+		require.NoError(t, err)
+		work.header.ActualTime = time.Now().Add(5 * time.Second)
+
+		groups := make(map[common.Address][]*txpool.LazyTransaction)
+		for _, tx := range txs {
+			from, err := types.Sender(signer, tx)
+			require.NoError(t, err)
+			groups[from] = append(groups[from], &txpool.LazyTransaction{
+				Hash: tx.Hash(), Tx: tx, Time: tx.Time(),
+				GasFeeCap: uint256.MustFromBig(tx.GasFeeCap()), GasTipCap: uint256.MustFromBig(tx.GasTipCap()),
+				Gas: tx.Gas(),
+			})
+		}
+		var baseFee *uint256.Int
+		if work.header.BaseFee != nil {
+			baseFee = uint256.MustFromBig(work.header.BaseFee)
+		}
+		plain := newTransactionsByPriceAndNonce(signer, groups, baseFee, nil)
+		blobs := newTransactionsByPriceAndNonce(signer, nil, baseFee, nil)
+		require.NoError(t, w.commitTransactions(work, plain, blobs, nil, nil))
+
+		return work
+	}
+	return w, commit
+}
+
+func included(env *environment, tx *types.Transaction) bool {
+	for _, got := range env.txs {
+		if got.Hash() == tx.Hash() {
+			return true
+		}
+	}
+	return false
+}
+
+func TestCommitTransactionsBlockDeadlineIsNotABudgetHit(t *testing.T) {
+	t.Parallel()
+
+	cfg := testWarmConfig()
+	cfg.gas = 30_000_000
+	cfg.deferMax = time.Hour
+	cfg.txBudget = time.Hour // only the block deadline can stop the loop
+	w, commit := budgetWorker(t, cfg)
+
+	signer := types.LatestSigner(w.chainConfig)
+	price := func(n int64) *big.Int { return big.NewInt(n * params.InitialBaseFee) }
+	loop := types.MustSignNewTx(testBankKey, signer, &types.LegacyTx{
+		Nonce: 0, Value: big.NewInt(0), Gas: 4_000_000, GasPrice: price(10), Data: loopInitCode,
+	})
+	next := types.MustSignNewTx(testBankKey, signer, &types.LegacyTx{
+		Nonce: 1, To: &testUserAddress, Value: big.NewInt(1), Gas: params.TxGas, GasPrice: price(10),
+	})
+
+	deadline := time.AfterFunc(time.Millisecond, func() { w.interruptBlockBuilding.Store(true) })
+	defer deadline.Stop()
+	defer w.interruptBlockBuilding.Store(false)
+
+	env := commit(loop, next)
+
+	require.False(t, included(env, loop), "the deadline stopped the loop tx")
+	require.False(t, included(env, next), "the build stops after a deadline interrupt")
+	require.False(t, queuedHashes(w.heavyWarm)[loop.Hash()], "a deadline kill is not queued as a budget hit")
+	w.heavyWarm.mu.Lock()
+	_, hit := w.heavyWarm.budgetHit[loop.Hash()]
+	w.heavyWarm.mu.Unlock()
+	require.False(t, hit, "a deadline kill is not recorded as a budget hit")
+	require.Same(t, &w.interruptBlockBuilding, env.evm.Interrupt(), "the EVM gets its original interrupt flag back")
+}
+
+func TestCommitTransactionsBudgetCapPerBlock(t *testing.T) {
+	t.Parallel()
+
+	cfg := testWarmConfig()
+	cfg.gas = 30_000_000
+	cfg.deferMax = time.Hour
+	cfg.txBudget = time.Millisecond
+	cfg.budgetPerBlock = 1
+	w, commit := budgetWorker(t, cfg)
+
+	signer := types.LatestSigner(w.chainConfig)
+	price := func(n int64) *big.Int { return big.NewInt(n * params.InitialBaseFee) }
+	fund := types.MustSignNewTx(testBankKey, signer, &types.LegacyTx{
+		Nonce: 0, To: &testUserAddress, Value: big.NewInt(1e17), Gas: params.TxGas, GasPrice: price(10),
+	})
+	bankLoop := types.MustSignNewTx(testBankKey, signer, &types.LegacyTx{
+		Nonce: 1, Value: big.NewInt(0), Gas: 4_000_000, GasPrice: price(10), Data: loopInitCode,
+	})
+	userLoop := types.MustSignNewTx(testUserKey, signer, &types.LegacyTx{
+		Nonce: 0, Value: big.NewInt(0), Gas: 4_000_000, GasPrice: price(5), Data: loopInitCode,
+	})
+
+	// One block: fund (21k gas), bank loop (interrupted, reverted: no gas),
+	// user loop (4M gas, fits the 4.7M test gas limit).
+	env := commit(fund, bankLoop, userLoop)
+	require.True(t, included(env, fund))
+	require.False(t, included(env, bankLoop), "first cold tx in the block: interrupted by the budget")
+	require.Equal(t, 1, env.budgetInterrupts)
+	require.True(t, included(env, userLoop), "cap reached: the next cold tx runs without a budget and is included")
 }
 
 func TestHeavyWarmShouldDeferHonorsFirstBudgetInterrupt(t *testing.T) {

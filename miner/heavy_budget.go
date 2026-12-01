@@ -17,9 +17,21 @@ import (
 // cold reads. The EVM still checks a single flag per opcode.
 
 const (
+	// The block deadline reaches a budgeted tx within one tick, so the tick
+	// is kept at or below txBudgetMaxTick.
 	txBudgetMinTick = 100 * time.Microsecond
-	txBudgetMaxTick = 5 * time.Millisecond
+	txBudgetMaxTick = time.Millisecond
+
+	// heavyWarmBudgetPerBlock caps the budget interrupts per block: a budget
+	// interrupt reverts the tx, so its sender pays nothing for the builder
+	// time it used. After the cap, cold txs run without a budget (and pay).
+	heavyWarmBudgetPerBlock = 4
 )
+
+// txBudgetTick is the polling period of a budget timer.
+func txBudgetTick(limit time.Duration) time.Duration {
+	return min(max(limit/10, txBudgetMinTick), txBudgetMaxTick)
+}
 
 // txBudgetTimer owns the interrupt flag of one budgeted transaction.
 type txBudgetTimer struct {
@@ -34,7 +46,7 @@ type txBudgetTimer struct {
 func startTxBudget(limit time.Duration, block *atomic.Bool) *txBudgetTimer {
 	t := &txBudgetTimer{quit: make(chan struct{}), done: make(chan struct{})}
 
-	tick := min(max(limit/10, txBudgetMinTick), txBudgetMaxTick)
+	tick := txBudgetTick(limit)
 	deadline := time.Now().Add(limit)
 
 	go func() {

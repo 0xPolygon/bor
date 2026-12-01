@@ -105,6 +105,8 @@ type heavyWarmConfig struct {
 	deferMax  time.Duration // longest the builder waits on a running warm
 	maxRun    time.Duration // a warm run is cancelled after this
 	txBudget  time.Duration // per-tx cold budget under continuous building (0 = off)
+
+	budgetPerBlock int // max budget interrupts per block (0 = no cap)
 }
 
 func heavyWarmConfigFrom(c *Config) heavyWarmConfig {
@@ -116,6 +118,8 @@ func heavyWarmConfigFrom(c *Config) heavyWarmConfig {
 		deferMax:  c.HeavyWarmDeferMax,
 		maxRun:    heavyWarmMaxRun,
 		txBudget:  c.HeavyWarmTxBudget,
+
+		budgetPerBlock: heavyWarmBudgetPerBlock,
 	}
 	if hc.gas == 0 {
 		hc.gas = DefaultConfig.HeavyWarmGas
@@ -522,14 +526,6 @@ func (w *heavyWarmer) markWarm(hash common.Hash) {
 	pruneMemory(w.done)
 }
 
-// isWarm reports whether hash had a finished warm recently.
-func (w *heavyWarmer) isWarm(hash common.Hash) bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	return w.isWarmLocked(hash)
-}
-
 // isWarmLocked is isWarm with mu held. A finished warm older than
 // heavyWarmMemoryTTL no longer counts (its state may be cold again) and is
 // dropped.
@@ -576,18 +572,6 @@ func pruneMemory(m map[common.Hash]time.Time) {
 	}
 }
 
-// dequeueLocked removes hash from the queue (if queued). Caller holds mu.
-func (w *heavyWarmer) dequeueLocked(hash common.Hash) {
-	it, ok := w.queued[hash]
-	if !ok {
-		return
-	}
-	heap.Remove(&w.queue, it.index)
-	delete(w.queued, hash)
-	w.releaseSender(it.from)
-	heavyWarmQueueGauge.Update(int64(len(w.queue)))
-}
-
 // budgetFor is the per-tx cold budget rule. It returns the budget to run the
 // tx with (0 = run without a budget) and whether to skip it for this pass:
 //   - disabled, prefetched in this build, or a finished warm: run free;
@@ -622,6 +606,12 @@ func (w *heavyWarmer) budgetFor(hash common.Hash, prefetched bool) (time.Duratio
 		return 0, true
 	}
 	return 0, false
+}
+
+// budgetCapReached reports whether a block with n budget interrupts already
+// spent its share: then cold txs run without a budget.
+func (w *heavyWarmer) budgetCapReached(n int) bool {
+	return w != nil && w.cfg.budgetPerBlock > 0 && n >= w.cfg.budgetPerBlock
 }
 
 // onBudgetInterrupt records a per-tx budget interrupt (the first time is
