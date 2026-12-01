@@ -56,11 +56,7 @@ func plain8037Config() *params.ChainConfig {
 	return cfg
 }
 
-// amsterdam8037EVM builds an EVM with real value transfers and CPSB wired in.
-func amsterdam8037EVM(statedb StateDB) *EVM {
-	return amsterdam8037EVMWith(statedb, amsterdam8037Config())
-}
-
+// amsterdam8037EVMWith builds an EVM with real value transfers and CPSB wired in.
 func amsterdam8037EVMWith(statedb StateDB, cfg *params.ChainConfig) *EVM {
 	ctx := BlockContext{
 		CanTransfer: func(db StateDB, addr common.Address, amount *uint256.Int) bool {
