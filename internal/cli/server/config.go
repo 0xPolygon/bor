@@ -522,6 +522,11 @@ type SealerConfig struct {
 	HeavyWarmDeferMax    time.Duration `hcl:"-,optional" toml:"-"`
 	HeavyWarmDeferMaxRaw string        `hcl:"heavywarm-defermax,optional" toml:"heavywarm-defermax,optional"`
 
+	// HeavyWarmTxBudget is the per-transaction cold budget under continuous building: a transaction
+	// that is not warm yet is interrupted after this and queued for a warm (0 = off)
+	HeavyWarmTxBudget    time.Duration `hcl:"-,optional" toml:"-"`
+	HeavyWarmTxBudgetRaw string        `hcl:"heavywarm-txbudget,optional" toml:"heavywarm-txbudget,optional"`
+
 	// DisablePendingBlock disables the pending block creation loop on non block producer nodes. When
 	// set, 'pending' block will be unavailable for RPC queries. This won't apply for block producer
 	// nodes.
@@ -1086,6 +1091,7 @@ func DefaultConfig() *Config {
 			HeavyWarmQueue:           256,
 			HeavyWarmPerSender:       4,
 			HeavyWarmDeferMax:        800 * time.Millisecond,
+			HeavyWarmTxBudget:        0, // Disabled by default
 			TargetGasPercentage:      0, // Initialize to 0, will be set from CLI or remain 0 (meaning use default)
 			BaseFeeChangeDenominator: 0, // Initialize to 0, will be set from CLI or remain 0 (meaning use default)
 			DisablePendingBlock:      false,
@@ -1309,6 +1315,7 @@ func (c *Config) fillTimeDurations() error {
 		{"miner.recommit", &c.Sealer.Recommit, &c.Sealer.RecommitRaw},
 		{"miner.blocktime", &c.Sealer.BlockTime, &c.Sealer.BlockTimeRaw},
 		{"miner.heavywarm.defermax", &c.Sealer.HeavyWarmDeferMax, &c.Sealer.HeavyWarmDeferMaxRaw},
+		{"miner.heavywarm.txbudget", &c.Sealer.HeavyWarmTxBudget, &c.Sealer.HeavyWarmTxBudgetRaw},
 		{"jsonrpc.timeouts.read", &c.JsonRPC.HttpTimeout.ReadTimeout, &c.JsonRPC.HttpTimeout.ReadTimeoutRaw},
 		{"jsonrpc.timeouts.readheader", &c.JsonRPC.HttpTimeout.ReadHeaderTimeout, &c.JsonRPC.HttpTimeout.ReadHeaderTimeoutRaw},
 		{"jsonrpc.timeouts.write", &c.JsonRPC.HttpTimeout.WriteTimeout, &c.JsonRPC.HttpTimeout.WriteTimeoutRaw},
@@ -1551,6 +1558,7 @@ func (c *Config) buildEth(stack *node.Node, accountManager *accounts.Manager) (*
 		n.Miner.HeavyWarmQueue = c.Sealer.HeavyWarmQueue
 		n.Miner.HeavyWarmPerSender = c.Sealer.HeavyWarmPerSender
 		n.Miner.HeavyWarmDeferMax = c.Sealer.HeavyWarmDeferMax
+		n.Miner.HeavyWarmTxBudget = c.Sealer.HeavyWarmTxBudget
 		n.Miner.DisablePendingBlock = c.Sealer.DisablePendingBlock
 
 		// Validate prefetch gas limit percentage

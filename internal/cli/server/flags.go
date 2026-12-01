@@ -500,6 +500,13 @@ func (c *Command) Flags(config *Config) *flagset.Flagset {
 		Default: c.cliConfig.Sealer.HeavyWarmDeferMax,
 		Group:   "Sealer",
 	})
+	f.DurationFlag(&flagset.DurationFlag{
+		Name:    "miner.heavywarm.txbudget",
+		Usage:   "With continuous building, interrupt a transaction that is not warm yet after this long and queue it for a warm (0 = off)",
+		Value:   &c.cliConfig.Sealer.HeavyWarmTxBudget,
+		Default: c.cliConfig.Sealer.HeavyWarmTxBudget,
+		Group:   "Sealer",
+	})
 	f.BoolFlag(&flagset.BoolFlag{
 		Name:    "miner.enableDynamicGasLimit",
 		Usage:   "Enable dynamic gas limit adjustment based on base fee",

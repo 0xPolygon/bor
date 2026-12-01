@@ -875,6 +875,11 @@ func (w *worker) heavyDeferAllowed(env *environment) bool {
 	return w.sequencerPoll(env.header.Number) > 0
 }
 
+// blockTimedOut reports whether the build's deadline interrupt has fired.
+func (w *worker) blockTimedOut(env *environment) bool {
+	return w.interruptBlockBuilding.Load() || (env.buildInterrupt != nil && env.buildInterrupt.timedOut.Load())
+}
+
 // minerTip returns the current minimum miner tip.
 func (w *worker) minerTip() *uint256.Int {
 	w.mu.RLock()
@@ -1978,11 +1983,30 @@ mainloop:
 		// a later pass of the same block applies it warm. shouldDefer stops
 		// skipping after HeavyWarmDeferMax, so a slow warm cannot keep the
 		// tx out; heavyDeferAllowed limits skipping to continuous building.
-		if w.heavyDeferAllowed(env) && w.heavyWarm.shouldDefer(tx) {
+		deferAllowed := w.heavyDeferAllowed(env)
+		if deferAllowed && w.heavyWarm.shouldDefer(tx) {
 			log.Trace("Deferring heavy transaction while its warm runs", "hash", ltx.Hash)
 			txs.Pop()
 
 			continue
+		}
+		// Per-tx cold budget: a tx that is not warm yet runs with its own
+		// interrupt (budget or block deadline); one interrupted before waits
+		// for its warm. Plain transfers are never budgeted.
+		var txBudget time.Duration
+		if deferAllowed && tx.Gas() > params.TxGas {
+			prefetched := false
+			if env.prefetchedTxHashes != nil {
+				_, prefetched = env.prefetchedTxHashes.Load(tx.Hash())
+			}
+			budget, skip := w.heavyWarm.budgetFor(tx.Hash(), prefetched)
+			if skip {
+				log.Trace("Skipping transaction while its warm runs after a budget interrupt", "hash", ltx.Hash)
+				txs.Pop()
+
+				continue
+			}
+			txBudget = budget
 		}
 		// Start executing the transaction
 		lastCommitStart = time.Now()
@@ -1993,8 +2017,20 @@ mainloop:
 
 		// Capture gas pool before execution so we can compute freed gas afterwards.
 		gasPoolBefore := env.gasPool.Gas()
+		var budgetTimer *txBudgetTimer
+		blockFlag, _ := w.interruptStateForEnv(env)
+		if txBudget > 0 {
+			budgetTimer = startTxBudget(txBudget, blockFlag)
+			env.evm.SetInterrupt(budgetTimer.Flag())
+		}
 		logs, err := w.commitTransaction(env, tx)
 		txDuration := time.Since(lastCommitStart)
+		budgetFired := false
+		if budgetTimer != nil {
+			budgetTimer.Stop()
+			env.evm.SetInterrupt(blockFlag)
+			budgetFired = errors.Is(err, vm.ErrInterrupt) && !blockFlag.Load() && !w.blockTimedOut(env)
+		}
 
 		// Set mock delay (if any) between transactions for tests
 		time.Sleep(time.Duration(w.mockTxDelay) * time.Millisecond)
@@ -2047,6 +2083,13 @@ mainloop:
 					}
 				}
 			}
+
+		case budgetFired:
+			// The tx ran past its cold budget: reverted by commitTransaction.
+			// Queue it for a warm and move on to the next transaction.
+			w.heavyWarm.onBudgetInterrupt(tx, env.header.BaseFee, env.signer, w.minerTip())
+			log.Debug("Transaction exceeded its cold budget, queued for a warm", "hash", ltx.Hash, "budget", txBudget)
+			txs.Pop()
 
 		case errors.Is(err, vm.ErrInterrupt):
 			// Timeout interrupt surfaced from EVM execution for this tx.
