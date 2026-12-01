@@ -1,6 +1,7 @@
 package miner
 
 import (
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -52,12 +53,13 @@ func TestFillStatsCloneIsDeep(t *testing.T) {
 	var s fillStats
 
 	s.recordPass(fillPass{active: time.Millisecond, gas: 1, txs: 1})
+	s.recordPass(fillPass{active: time.Millisecond, gas: 2, txs: 1})
 
 	c := s.clone()
+	s.passes[0].gas = 99 // in place: a shallow copy would see this
 	s.recordPass(fillPass{active: time.Millisecond})
-	s.passes[0].gas = 99
 
-	if len(c.passes) != 1 || c.passes[0].gas != 1 {
+	if len(c.passes) != 2 || c.passes[0].gas != 1 {
 		t.Fatalf("clone shares state with the original: %+v", c.passes)
 	}
 }
@@ -92,8 +94,8 @@ func TestFillUtilization(t *testing.T) {
 		t.Fatalf("utilization with no window = %d, want 0", got)
 	}
 
-	// Clock jitter can push busy a hair over the window; cap at 100.
-	if got := utilizationPct(121*time.Millisecond, 120*time.Millisecond); got != 100 {
+	// Clock jitter can push busy over the window; cap at 100.
+	if got := utilizationPct(150*time.Millisecond, 120*time.Millisecond); got != 100 {
 		t.Fatalf("utilization over window = %d, want 100", got)
 	}
 }
@@ -161,6 +163,10 @@ func TestFillBlockLoopRecordsPassesAndIdle(t *testing.T) {
 
 	if f.window <= 0 || f.busy() >= f.window {
 		t.Fatalf("busy %v must be below window %v", f.busy(), f.window)
+	}
+
+	if f.pending <= 0 || f.pending > f.active {
+		t.Fatalf("pending %v must be inside pass time %v", f.pending, f.active)
 	}
 
 	if f.busy()+f.idle > f.window {
@@ -433,5 +439,142 @@ func TestExecutionActiveEmittedOnlyAfterWrite(t *testing.T) {
 
 	if workerExecutionActiveTimer.Snapshot().Count() != before+1 {
 		t.Fatal("execution_active not emitted after the write")
+	}
+}
+
+// Every fill metric carries the value of its own field: a dropped or
+// swapped Update must show up as a wrong delta. Timers and histograms are
+// cumulative, so the sum delta is exact even with other emitters around.
+func TestEmitFillMetricsValues(t *testing.T) {
+	metrics.Enable()
+
+	w, _, _ := newSequencerTestWorker(t)
+
+	work, err := w.prepareWork(&generateParams{coinbase: testBankAddress}, false)
+	if err != nil {
+		t.Fatalf("prepareWork: %v", err)
+	}
+
+	header := types.CopyHeader(work.header)
+	header.GasUsed = 160_000_000
+	block := types.NewBlockWithHeader(header)
+
+	tk := &task{
+		state:           work.state,
+		finalizeElapsed: time.Millisecond,
+		fill: fillStats{
+			seed:    3 * time.Millisecond,
+			idle:    97 * time.Millisecond,
+			window:  120 * time.Millisecond,
+			pending: 2 * time.Millisecond,
+		},
+	}
+	tk.fill.recordPass(fillPass{active: 11 * time.Millisecond, gas: 160_000_000, txs: 7})
+	tk.fill.recordPass(fillPass{active: 0})
+
+	type sumOf func() int64
+
+	timerSum := func(tm *metrics.Timer) sumOf { return func() int64 { return tm.Snapshot().Sum() } }
+	histSum := func(h metrics.Histogram) sumOf { return func() int64 { return h.Snapshot().Sum() } }
+
+	want := []struct {
+		name  string
+		sum   sumOf
+		delta int64
+	}{
+		{"fill/active", timerSum(fillActiveTimer), int64(11 * time.Millisecond)},
+		{"fill/seed", timerSum(fillSeedTimer), int64(3 * time.Millisecond)},
+		{"fill/idle", timerSum(fillIdleTimer), int64(97 * time.Millisecond)},
+		{"fill/window", timerSum(fillWindowTimer), int64(120 * time.Millisecond)},
+		{"fill/pending", timerSum(fillPendingTimer), int64(2 * time.Millisecond)},
+		{"fill/utilization", histSum(fillUtilizationHistogram), 11}, // 14ms busy of 120ms
+		{"fill/passes", histSum(fillPassesHistogram), 2},
+		{"fill/passes_productive", histSum(fillProductiveHistogram), 1},
+		{"fill/pass/active", timerSum(fillPassActiveTimer), int64(11 * time.Millisecond)},
+		{"fill/pass/gas", histSum(fillPassGasHistogram), 160_000_000},
+		{"fill/pass/txs", histSum(fillPassTxsHistogram), 7},
+		{"execution_active", timerSum(workerExecutionActiveTimer), int64(15 * time.Millisecond)}, // busy 14 + finalize 1
+	}
+
+	before := make([]int64, len(want))
+	for i, m := range want {
+		before[i] = m.sum()
+	}
+
+	workerMgaspsActiveTimer.Snapshot() // drain the ResettingTimer
+
+	emitFillMetrics(tk, block, time.Millisecond)
+
+	for i, m := range want {
+		if got := m.sum() - before[i]; got != m.delta {
+			t.Errorf("%s delta = %d, want %d", m.name, got, m.delta)
+		}
+	}
+
+	// 160M gas over busy 14ms + finalize 1ms + write 1ms = 16ms → 10000 Mgas/s.
+	if got := workerMgaspsActiveTimer.Snapshot().Max(); got != 10000 {
+		t.Errorf("mgasps_active = %d, want 10000", got)
+	}
+}
+
+// executionActive subtracts each read and overhead term exactly once.
+func TestExecutionActiveSubtractsEachTerm(t *testing.T) {
+	t.Parallel()
+
+	w, _, _ := newSequencerTestWorker(t)
+
+	work, err := w.prepareWork(&generateParams{coinbase: testBankAddress}, false)
+	if err != nil {
+		t.Fatalf("prepareWork: %v", err)
+	}
+
+	s := work.state
+	s.SnapshotAccountReads = 1 * time.Millisecond
+	s.AccountReads = 2 * time.Millisecond
+	s.SnapshotStorageReads = 4 * time.Millisecond
+	s.StorageReads = 8 * time.Millisecond
+	s.BorConsensusTime = 16 * time.Millisecond
+
+	tk := &task{
+		state:                s,
+		finalizeElapsed:      10 * time.Millisecond,
+		intermediateRootTime: 32 * time.Millisecond,
+		fill:                 fillStats{window: time.Second, seed: 50 * time.Millisecond},
+	}
+	tk.fill.recordPass(fillPass{active: 100 * time.Millisecond})
+
+	// 100 + 50 + 10 - (1+2+4+8) - 16 - 32 = 97ms
+	if got, ok := executionActive(tk); !ok || got != 97*time.Millisecond {
+		t.Fatalf("executionActive = %v,%v, want 97ms,true", got, ok)
+	}
+}
+
+// commit carries the fill stats and the FinalizeAndAssemble time onto the
+// sealing task; mgasps_active and execution_active both need them.
+func TestCommitCarriesFillOntoTask(t *testing.T) {
+	t.Parallel()
+
+	w, _, rec := newSequencerTestWorker(t)
+	rec.refresh = 0
+
+	tasks := make(chan *task, 4)
+	w.newTaskHook = func(tk *task) { tasks <- tk }
+	w.skipSealHook = func(*task) bool { return true }
+	w.running.Store(true)
+
+	var prefetch atomic.Bool
+	w.buildAndCommitBlock(nil, true, &generateParams{coinbase: testBankAddress, timestamp: uint64(time.Now().Unix())}, &prefetch)
+
+	select {
+	case tk := <-tasks:
+		if tk.finalizeElapsed <= 0 {
+			t.Fatalf("finalizeElapsed = %v, want > 0", tk.finalizeElapsed)
+		}
+
+		if tk.fill.window <= 0 || len(tk.fill.passes) != 1 {
+			t.Fatalf("task fill = %+v, want the filled block's stats", tk.fill)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("built block never reached the task channel")
 	}
 }
