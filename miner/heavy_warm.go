@@ -69,6 +69,17 @@ var (
 	heavyWarmQueueGauge        = metrics.NewRegisteredGauge("worker/heavywarm/queue", nil)
 	heavyWarmDeferredMeter     = metrics.NewRegisteredMeter("worker/heavywarm/deferred", nil)
 	heavyWarmColdAfterMaxMeter = metrics.NewRegisteredMeter("worker/heavywarm/coldaftermax", nil)
+
+	heavyWarmBudgetInterruptMeter = metrics.NewRegisteredMeter("worker/heavywarm/budget/interrupted", nil)
+	heavyWarmBudgetSkipMeter      = metrics.NewRegisteredMeter("worker/heavywarm/budget/skipped", nil)
+	heavyWarmBudgetExpiredMeter   = metrics.NewRegisteredMeter("worker/heavywarm/budget/expired", nil)
+)
+
+const (
+	// heavyWarmMemoryTTL bounds how long a finished warm and a budget
+	// interrupt are remembered; heavyWarmMemoryMax bounds the entries.
+	heavyWarmMemoryTTL = 2 * time.Minute
+	heavyWarmMemoryMax = 8192
 )
 
 // warmChain is the part of the blockchain the warmer reads.
@@ -92,6 +103,7 @@ type heavyWarmConfig struct {
 	perSender int           // max queued + running warms per sender
 	deferMax  time.Duration // longest the builder waits on a running warm
 	maxRun    time.Duration // a warm run is cancelled after this
+	txBudget  time.Duration // per-tx cold budget under continuous building (0 = off)
 }
 
 func heavyWarmConfigFrom(c *Config) heavyWarmConfig {
@@ -102,6 +114,7 @@ func heavyWarmConfigFrom(c *Config) heavyWarmConfig {
 		perSender: c.HeavyWarmPerSender,
 		deferMax:  c.HeavyWarmDeferMax,
 		maxRun:    heavyWarmMaxRun,
+		txBudget:  c.HeavyWarmTxBudget,
 	}
 	if hc.gas == 0 {
 		hc.gas = DefaultConfig.HeavyWarmGas
@@ -117,6 +130,9 @@ func heavyWarmConfigFrom(c *Config) heavyWarmConfig {
 	}
 	if hc.deferMax < 0 {
 		hc.deferMax = 0
+	}
+	if hc.txBudget < 0 {
+		hc.txBudget = 0
 	}
 	return hc
 }
@@ -184,6 +200,9 @@ type heavyWarmer struct {
 	senders map[common.Address]int // queued + running per sender
 	seq     uint64
 
+	done      map[common.Hash]time.Time // finished warms (the tx's state is cached)
+	budgetHit map[common.Hash]time.Time // first per-tx budget interrupt
+
 	txsCh chan core.NewTxsEvent
 	sub   event.Subscription
 	quit  chan struct{}
@@ -201,6 +220,8 @@ func newHeavyWarmer(cfg heavyWarmConfig, chainConfig *params.ChainConfig, chain 
 		minTip:      minTip,
 		active:      active,
 		queued:      make(map[common.Hash]*warmItem),
+		done:        make(map[common.Hash]time.Time),
+		budgetHit:   make(map[common.Hash]time.Time),
 		running:     make(map[common.Hash]time.Time),
 		senders:     make(map[common.Address]int),
 		quit:        make(chan struct{}),
@@ -410,7 +431,10 @@ func (w *heavyWarmer) workLoop() {
 		w.mu.Unlock()
 
 		heavyWarmQueueWaitTimer.UpdateSince(it.queuedAt)
-		w.warm(it.tx)
+		ran := w.warm(it.tx)
+		if ran {
+			w.markWarm(hash)
+		}
 
 		w.mu.Lock()
 		delete(w.running, hash)
@@ -424,19 +448,21 @@ func (w *heavyWarmer) workLoop() {
 }
 
 // warm executes tx once on a fresh StateDB at the head and discards the
-// result. Only the caches it fills matter.
-func (w *heavyWarmer) warm(tx *types.Transaction) {
+// result. Only the caches it fills matter. It reports whether the run went
+// through (completed or reverted), i.e. the tx's state is now cached.
+func (w *heavyWarmer) warm(tx *types.Transaction) (ran bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			heavyWarmErrorMeter.Mark(1)
 			log.Error("Heavy-tx warm panicked", "hash", tx.Hash(), "err", r)
+			ran = false
 		}
 	}()
 
 	// Already included or evicted: nothing left to warm for.
 	if !w.pool.Has(tx.Hash()) {
 		heavyWarmGoneMeter.Mark(1)
-		return
+		return false
 	}
 
 	start := time.Now()
@@ -446,19 +472,19 @@ func (w *heavyWarmer) warm(tx *types.Transaction) {
 	// cannot take is not worth the disk reads now.
 	if header.BaseFee != nil && tx.GasFeeCapIntCmp(header.BaseFee) < 0 {
 		heavyWarmDropFeeMeter.Mark(1)
-		return
+		return false
 	}
 
 	st, err := w.chain.StateAt(head.Root)
 	if err != nil {
 		heavyWarmErrorMeter.Mark(1)
-		return
+		return false
 	}
 	signer := types.MakeSigner(w.chainConfig, header.Number, header.Time)
 	msg, err := core.TransactionToMessage(tx, signer, header.BaseFee)
 	if err != nil {
 		heavyWarmErrorMeter.Mark(1)
-		return
+		return false
 	}
 	// A warm must touch the state the tx reads, never fail on fee or nonce
 	// checks (the pool may hold earlier nonces of the same sender).
@@ -476,11 +502,121 @@ func (w *heavyWarmer) warm(tx *types.Transaction) {
 	switch {
 	case evm.Cancelled():
 		heavyWarmCancelledMeter.Mark(1)
+		return false
 	case err != nil:
-		// Consensus-level failure (e.g. balance too low for the gas). The
-		// reads done before it still warmed the caches.
+		// Consensus-level failure (e.g. balance too low for the gas). Only
+		// the reads before it were warmed.
 		heavyWarmErrorMeter.Mark(1)
+		return false
 	}
+	return true
+}
+
+// markWarm remembers that hash's state was warmed by a finished run.
+func (w *heavyWarmer) markWarm(hash common.Hash) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.done[hash] = time.Now()
+	pruneMemory(w.done)
+}
+
+// isWarm reports whether hash had a finished warm recently.
+func (w *heavyWarmer) isWarm(hash common.Hash) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	_, ok := w.done[hash]
+	return ok
+}
+
+// pruneMemory drops entries older than heavyWarmMemoryTTL once m is over
+// heavyWarmMemoryMax, and the oldest half if that is not enough.
+func pruneMemory(m map[common.Hash]time.Time) {
+	if len(m) <= heavyWarmMemoryMax {
+		return
+	}
+	now := time.Now()
+	for h, t := range m {
+		if now.Sub(t) > heavyWarmMemoryTTL {
+			delete(m, h)
+		}
+	}
+	if len(m) <= heavyWarmMemoryMax {
+		return
+	}
+	cut := now.Add(-heavyWarmMemoryTTL / 2)
+	for h, t := range m {
+		if t.Before(cut) || len(m) > heavyWarmMemoryMax {
+			delete(m, h)
+		}
+	}
+}
+
+// dequeueLocked removes hash from the queue (if queued). Caller holds mu.
+func (w *heavyWarmer) dequeueLocked(hash common.Hash) {
+	it, ok := w.queued[hash]
+	if !ok {
+		return
+	}
+	heap.Remove(&w.queue, it.index)
+	delete(w.queued, hash)
+	w.releaseSender(it.from)
+	heavyWarmQueueGauge.Update(int64(len(w.queue)))
+}
+
+// budgetFor is the per-tx cold budget rule. It returns the budget to run the
+// tx with (0 = run without a budget) and whether to skip it for this pass:
+//   - disabled, prefetched in this build, or a finished warm: run free;
+//   - never interrupted: run with the budget;
+//   - interrupted before and its warm is queued or running: skip, unless
+//     deferMax has passed since the first interrupt;
+//   - interrupted before and the warm was dropped or deferMax passed: run
+//     free (cold), so the rule can never keep a tx out.
+func (w *heavyWarmer) budgetFor(hash common.Hash, prefetched bool) (time.Duration, bool) {
+	if w == nil || w.cfg.txBudget <= 0 || prefetched {
+		return 0, false
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if _, ok := w.done[hash]; ok {
+		return 0, false
+	}
+	first, hit := w.budgetHit[hash]
+	if !hit {
+		return w.cfg.txBudget, false
+	}
+	if time.Since(first) >= w.cfg.deferMax {
+		heavyWarmBudgetExpiredMeter.Mark(1)
+		return 0, false
+	}
+	_, queued := w.queued[hash]
+	_, running := w.running[hash]
+	if queued || running {
+		heavyWarmBudgetSkipMeter.Mark(1)
+		return 0, true
+	}
+	return 0, false
+}
+
+// onBudgetInterrupt records a per-tx budget interrupt (the first time is
+// kept) and queues tx for a warm whatever its gas, with the usual admission.
+func (w *heavyWarmer) onBudgetInterrupt(tx *types.Transaction, baseFee *big.Int, signer types.Signer, minTip *uint256.Int) {
+	if w == nil {
+		return
+	}
+	heavyWarmBudgetInterruptMeter.Mark(1)
+
+	w.mu.Lock()
+	if _, ok := w.budgetHit[tx.Hash()]; !ok {
+		w.budgetHit[tx.Hash()] = time.Now()
+		pruneMemory(w.budgetHit)
+	}
+	w.mu.Unlock()
+
+	w.offer(tx, baseFee, signer, minTip)
 }
 
 // runningFor reports whether hash has a warm running now, and for how long.

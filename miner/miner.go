@@ -166,6 +166,7 @@ type Config struct {
 	HeavyWarmQueue     int           // Max queued warms (lowest fee evicted first)
 	HeavyWarmPerSender int           // Max queued + running warms per sender
 	HeavyWarmDeferMax  time.Duration // Longest the builder skips a heavy tx whose warm is running (0 = never skip)
+	HeavyWarmTxBudget  time.Duration // Per-tx cold budget under continuous building: interrupt a not-yet-warm tx after this and queue it for a warm (0 = off)
 
 	DisablePendingBlock bool // Disable the pending block creation loop on non block producer nodes
 }
@@ -197,6 +198,7 @@ var DefaultConfig = Config{
 	HeavyWarmQueue:     256,
 	HeavyWarmPerSender: 4,
 	HeavyWarmDeferMax:  800 * time.Millisecond,
+	HeavyWarmTxBudget:  0,
 
 	DisablePendingBlock: false,
 }

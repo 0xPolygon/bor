@@ -394,6 +394,8 @@ The ```bor server``` command runs the Bor client.
 
 - ```miner.heavywarm.queue```: Maximum number of queued heavy-transaction warms (lowest fee evicted first) (default: 256)
 
+- ```miner.heavywarm.txbudget```: With continuous building, interrupt a transaction that is not warm yet after this long and queue it for a warm (0 = off) (default: 0s)
+
 - ```miner.heavywarm.workers```: Number of concurrent heavy-transaction warm runs (default: 4)
 
 - ```miner.interruptcommit```: Interrupt block commit when block creation time is passed (default: true)
