@@ -414,12 +414,30 @@ func TestCommitTransactionsBlockDeadlineIsNotABudgetHit(t *testing.T) {
 		Nonce: 1, To: &testUserAddress, Value: big.NewInt(1), Gas: params.TxGas, GasPrice: price(10),
 	})
 
-	deadline := time.AfterFunc(time.Millisecond, func() { w.interruptBlockBuilding.Store(true) })
-	defer deadline.Stop()
-	defer w.interruptBlockBuilding.Store(false)
+	// Fire the block deadline only once the budgeted loop tx is executing.
+	var (
+		started       atomic.Bool
+		budgetFlagSet atomic.Bool
+		deadline      *time.Timer
+	)
+	w.budgetStartHook = func(env *environment) {
+		if started.Swap(true) {
+			return
+		}
+		budgetFlagSet.Store(env.evm.Interrupt() != &w.interruptBlockBuilding)
+		deadline = time.AfterFunc(200*time.Microsecond, func() { w.interruptBlockBuilding.Store(true) })
+	}
+	defer func() {
+		if deadline != nil {
+			deadline.Stop()
+		}
+		w.interruptBlockBuilding.Store(false)
+	}()
 
 	env := commit(loop, next)
 
+	require.True(t, started.Load(), "the loop tx ran under a budget")
+	require.True(t, budgetFlagSet.Load(), "the budgeted tx ran with its own interrupt flag")
 	require.False(t, included(env, loop), "the deadline stopped the loop tx")
 	require.False(t, included(env, next), "the build stops after a deadline interrupt")
 	require.False(t, queuedHashes(w.heavyWarm)[loop.Hash()], "a deadline kill is not queued as a budget hit")
