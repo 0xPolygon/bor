@@ -21,24 +21,28 @@ import (
 var (
 	// workerMgaspsActiveTimer is gas / (busy + finalize + write), encoded
 	// like worker/chain/mgasps (milli-gas per ns = Mgas/s). With one pass and
-	// no idle it continues the pre-continuous-building mgasps series.
+	// no idle it is comparable to the pre-continuous-building mgasps series,
+	// minus the seal-barrier wait and environment-copy overhead that
+	// productionElapsed also counts.
 	workerMgaspsActiveTimer = metrics.NewRegisteredResettingTimer("worker/chain/mgasps_active", nil)
 	// workerExecutionActiveTimer is busy + finalize minus trie reads, Bor
 	// consensus and IntermediateRoot: worker/chain/execution on busy time.
 	workerExecutionActiveTimer = metrics.NewRegisteredTimer("worker/chain/execution_active", nil)
 
-	fillActiveTimer          = metrics.NewRegisteredTimer("worker/chain/fill/active", nil)
+	fillActiveTimer          = metrics.NewRegisteredTimer("worker/chain/fill/active", nil) // pool passes only
+	fillSeedTimer            = metrics.NewRegisteredTimer("worker/chain/fill/seed", nil)   // adopted-window seeding
 	fillIdleTimer            = metrics.NewRegisteredTimer("worker/chain/fill/idle", nil)
 	fillWindowTimer          = metrics.NewRegisteredTimer("worker/chain/fill/window", nil)
 	fillPendingTimer         = metrics.NewRegisteredTimer("worker/chain/fill/pending", nil)
 	fillUtilizationHistogram = metrics.NewRegisteredHistogram("worker/chain/fill/utilization", nil, metrics.NewExpDecaySample(1028, 0.015))
 	fillPassesHistogram      = metrics.NewRegisteredHistogram("worker/chain/fill/passes", nil, metrics.NewExpDecaySample(1028, 0.015))
 	fillProductiveHistogram  = metrics.NewRegisteredHistogram("worker/chain/fill/passes_productive", nil, metrics.NewExpDecaySample(1028, 0.015))
-	fillInterruptedCounter   = metrics.NewRegisteredCounter("worker/chain/fill/interrupted_passes", nil)
 	fillPassActiveTimer      = metrics.NewRegisteredTimer("worker/chain/fill/pass/active", nil)
 	fillPassGasHistogram     = metrics.NewRegisteredHistogram("worker/chain/fill/pass/gas", nil, metrics.NewExpDecaySample(1028, 0.015))
 	fillPassTxsHistogram     = metrics.NewRegisteredHistogram("worker/chain/fill/pass/txs", nil, metrics.NewExpDecaySample(1028, 0.015))
-	sealBarrierTimer         = metrics.NewRegisteredTimer("worker/sealBarrier", nil)
+	// sealBarrierTimer is the store wait in sealBarrier (AwaitSequenced);
+	// bypasses that never wait are not sampled.
+	sealBarrierTimer = metrics.NewRegisteredTimer("worker/sealBarrier", nil)
 )
 
 // fillPass is one fillTransactions call: its busy time and what it added.
@@ -51,22 +55,17 @@ type fillPass struct {
 // fillStats accumulates one block's fill work. It lives on the environment
 // and is written only by the builder goroutine.
 type fillStats struct {
-	active      time.Duration // sum of pass busy time
-	seed        time.Duration // adopted-window seeding
-	idle        time.Duration // sleeps between passes
-	pending     time.Duration // sum of pool snapshot time (inside active)
-	window      time.Duration // fillBlock start to return; zero if fillBlock never ran
-	interrupted int           // passes that ended with the block-time interrupt raised
-	passes      []fillPass
+	active  time.Duration // sum of pass busy time
+	seed    time.Duration // adopted-window seeding
+	idle    time.Duration // sleeps between passes
+	pending time.Duration // sum of pool snapshot time (inside active)
+	window  time.Duration // fillBlock start to return; zero if fillBlock never ran
+	passes  []fillPass
 }
 
-func (s *fillStats) recordPass(p fillPass, interrupted bool) {
+func (s *fillStats) recordPass(p fillPass) {
 	s.active += p.active
 	s.passes = append(s.passes, p)
-
-	if interrupted {
-		s.interrupted++
-	}
 }
 
 // productive counts the passes that added at least one transaction.
@@ -130,17 +129,14 @@ func emitFillMetrics(task *task, block *types.Block, writeElapsed time.Duration)
 		workerExecutionActiveTimer.Update(v)
 	}
 
-	fillActiveTimer.Update(f.busy())
+	fillActiveTimer.Update(f.active)
+	fillSeedTimer.Update(f.seed)
 	fillIdleTimer.Update(f.idle)
 	fillWindowTimer.Update(f.window)
 	fillPendingTimer.Update(f.pending)
 	fillUtilizationHistogram.Update(utilizationPct(f.busy(), f.window))
 	fillPassesHistogram.Update(int64(len(f.passes)))
 	fillProductiveHistogram.Update(int64(f.productive()))
-
-	if f.interrupted > 0 {
-		fillInterruptedCounter.Inc(int64(f.interrupted))
-	}
 
 	for _, p := range f.passes {
 		fillPassActiveTimer.Update(p.active)

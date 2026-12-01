@@ -1,7 +1,6 @@
 package miner
 
 import (
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,8 +16,8 @@ func TestFillStatsRecordPass(t *testing.T) {
 
 	var s fillStats
 
-	s.recordPass(fillPass{active: 10 * time.Millisecond, gas: 21000, txs: 1}, false)
-	s.recordPass(fillPass{active: 5 * time.Millisecond}, true)
+	s.recordPass(fillPass{active: 10 * time.Millisecond, gas: 21000, txs: 1})
+	s.recordPass(fillPass{active: 5 * time.Millisecond})
 
 	if s.active != 15*time.Millisecond {
 		t.Fatalf("active = %v, want 15ms", s.active)
@@ -30,10 +29,6 @@ func TestFillStatsRecordPass(t *testing.T) {
 
 	if got := s.productive(); got != 1 {
 		t.Fatalf("productive = %d, want 1", got)
-	}
-
-	if s.interrupted != 1 {
-		t.Fatalf("interrupted = %d, want 1", s.interrupted)
 	}
 }
 
@@ -49,17 +44,17 @@ func TestFillStatsBusyExcludesIdle(t *testing.T) {
 	}
 }
 
-// A clone must not share the per-pass slice: commit copies the environment
-// while the builder may still append passes to the original.
+// A clone must not share the per-pass slice with the original, so later
+// appends to either side do not alias.
 func TestFillStatsCloneIsDeep(t *testing.T) {
 	t.Parallel()
 
 	var s fillStats
 
-	s.recordPass(fillPass{active: time.Millisecond, gas: 1, txs: 1}, false)
+	s.recordPass(fillPass{active: time.Millisecond, gas: 1, txs: 1})
 
 	c := s.clone()
-	s.recordPass(fillPass{active: time.Millisecond}, false)
+	s.recordPass(fillPass{active: time.Millisecond})
 	s.passes[0].gas = 99
 
 	if len(c.passes) != 1 || c.passes[0].gas != 1 {
@@ -115,7 +110,7 @@ func TestEnvironmentCopyKeepsFillStats(t *testing.T) {
 		t.Fatalf("prepareWork: %v", err)
 	}
 
-	work.fill.recordPass(fillPass{active: 7 * time.Millisecond, gas: 21000, txs: 1}, false)
+	work.fill.recordPass(fillPass{active: 7 * time.Millisecond, gas: 21000, txs: 1})
 	work.fill.seed = 2 * time.Millisecond
 	work.fill.idle = 90 * time.Millisecond
 	work.fill.pending = time.Millisecond
@@ -251,31 +246,6 @@ func TestFillBlockCompleteWindowRecordsSeed(t *testing.T) {
 	}
 }
 
-// A pass that ends with the block-time interrupt raised is counted.
-func TestFillTransactionsCountsInterruptedPass(t *testing.T) {
-	t.Parallel()
-
-	w, _, _ := newSequencerTestWorker(t)
-
-	work, err := w.prepareWork(&generateParams{coinbase: testBankAddress}, false)
-	if err != nil {
-		t.Fatalf("prepareWork: %v", err)
-	}
-
-	flag, _ := w.interruptStateForEnv(work)
-	flag.Store(true)
-
-	defer flag.Store(false)
-
-	if err := w.fillTransactions(new(atomic.Int32), work, nil); err != nil {
-		t.Fatalf("fillTransactions: %v", err)
-	}
-
-	if work.fill.interrupted != 1 || len(work.fill.passes) != 1 {
-		t.Fatalf("fill stats = %+v, want 1 interrupted pass", work.fill)
-	}
-}
-
 // emitFillMetrics rates only blocks that went through fillBlock and carry
 // gas; the fill family is emitted for every filled block.
 func TestEmitFillMetrics(t *testing.T) {
@@ -293,7 +263,7 @@ func TestEmitFillMetrics(t *testing.T) {
 	block := types.NewBlockWithHeader(header)
 
 	filled := &task{state: work.state, fill: fillStats{window: 100 * time.Millisecond}, finalizeElapsed: time.Millisecond}
-	filled.fill.recordPass(fillPass{active: 10 * time.Millisecond, gas: 21000, txs: 1}, false)
+	filled.fill.recordPass(fillPass{active: 10 * time.Millisecond, gas: 21000, txs: 1})
 
 	passesBefore := fillPassesHistogram.Snapshot().Count()
 	workerMgaspsActiveTimer.Snapshot() // a ResettingTimer snapshot drains it
@@ -306,6 +276,21 @@ func TestEmitFillMetrics(t *testing.T) {
 
 	if workerMgaspsActiveTimer.Snapshot().Count() != 1 {
 		t.Fatal("mgasps_active not emitted for a filled block with gas")
+	}
+
+	// Seed time has its own timer; fill/active is pool passes only.
+	seeded := &task{state: work.state, fill: fillStats{window: 100 * time.Millisecond, seed: 3 * time.Millisecond}}
+	seedBefore := fillSeedTimer.Snapshot().Count()
+	activeSumBefore := fillActiveTimer.Snapshot().Sum()
+
+	emitFillMetrics(seeded, block, time.Millisecond)
+
+	if fillSeedTimer.Snapshot().Count() != seedBefore+1 {
+		t.Fatal("fill/seed not emitted")
+	}
+
+	if got := fillActiveTimer.Snapshot().Sum() - activeSumBefore; got != 0 {
+		t.Fatalf("fill/active included seed time: +%d", got)
 	}
 
 	// A copy that never went through fillBlock (pre-Rio empty pre-seal)
@@ -407,7 +392,7 @@ func TestExecutionActive(t *testing.T) {
 		intermediateRootTime: 3 * time.Millisecond,
 		fill:                 fillStats{window: time.Second, idle: 900 * time.Millisecond},
 	}
-	tk.fill.recordPass(fillPass{active: 20 * time.Millisecond}, false)
+	tk.fill.recordPass(fillPass{active: 20 * time.Millisecond})
 	tk.state.AccountReads = 2 * time.Millisecond
 
 	got, ok := executionActive(tk)
@@ -434,7 +419,7 @@ func TestExecutionActiveEmittedOnlyAfterWrite(t *testing.T) {
 	}
 
 	tk := &task{state: work.state, fill: fillStats{window: time.Second}}
-	tk.fill.recordPass(fillPass{active: 20 * time.Millisecond}, false)
+	tk.fill.recordPass(fillPass{active: 20 * time.Millisecond})
 
 	before := workerExecutionActiveTimer.Snapshot().Count()
 

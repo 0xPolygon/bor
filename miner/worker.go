@@ -2401,12 +2401,11 @@ func scanOverflow(
 func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, genParams *generateParams) error {
 	passStart, gasBefore, txsBefore := time.Now(), env.header.GasUsed, env.tcount
 	defer func() {
-		timedOut, _ := w.interruptStateForEnv(env)
 		env.fill.recordPass(fillPass{
 			active: time.Since(passStart),
 			gas:    env.header.GasUsed - gasBefore,
 			txs:    env.tcount - txsBefore,
-		}, timedOut.Load())
+		})
 	}()
 
 	if w.interruptBlockBuilding.Load() {
