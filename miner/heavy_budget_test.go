@@ -298,3 +298,66 @@ func TestCommitTransactionsBudgetInterruptsColdTxAndContinues(t *testing.T) {
 	got = commit()
 	require.True(t, got[loop.Hash()], "warm tx runs free")
 }
+
+func TestHeavyWarmShouldDeferHonorsFirstBudgetInterrupt(t *testing.T) {
+	t.Parallel()
+
+	cfg := testWarmConfig()
+	cfg.deferMax = 100 * time.Millisecond
+	cfg.txBudget = 10 * time.Millisecond
+	w := newHeavyWarmer(cfg, params.TestChainConfig, nil, nil, nil, nil)
+
+	heavy := warmTestTx(t, newKey(t), 0, testHeavyGas, 200, 20)
+
+	// Warm just started, but the first budget interrupt was long ago: the
+	// cold fallback wins, the tx is not deferred again.
+	w.mu.Lock()
+	w.running[heavy.Hash()] = time.Now()
+	w.budgetHit[heavy.Hash()] = time.Now().Add(-time.Second)
+	w.mu.Unlock()
+	require.False(t, w.shouldDefer(heavy), "defermax counts from the first budget interrupt")
+
+	// Recent first interrupt: the normal defer rule still applies.
+	w.mu.Lock()
+	w.budgetHit[heavy.Hash()] = time.Now()
+	w.mu.Unlock()
+	require.True(t, w.shouldDefer(heavy))
+}
+
+func TestHeavyWarmFinishedWarmExpires(t *testing.T) {
+	t.Parallel()
+
+	w := budgetTestWarmer(t)
+	h := common.HexToHash("0x01")
+
+	w.mu.Lock()
+	w.done[h] = time.Now().Add(-2 * heavyWarmMemoryTTL)
+	w.mu.Unlock()
+
+	require.False(t, w.isWarm(h), "an old finished warm no longer counts")
+	b, skip := w.budgetFor(h, false)
+	require.Equal(t, w.cfg.txBudget, b, "expired warm: budgeted again")
+	require.False(t, skip)
+
+	w.mu.Lock()
+	_, still := w.done[h]
+	w.mu.Unlock()
+	require.False(t, still, "expired entry removed on lookup")
+}
+
+func TestPruneMemoryDropsOldestWithHeadroom(t *testing.T) {
+	t.Parallel()
+
+	m := make(map[common.Hash]time.Time)
+	now := time.Now()
+	for i := 0; i <= heavyWarmMemoryMax; i++ { // one over the cap, all recent
+		m[common.BigToHash(big.NewInt(int64(i)))] = now.Add(time.Duration(i) * time.Microsecond)
+	}
+	pruneMemory(m)
+
+	require.LessOrEqual(t, len(m), heavyWarmMemoryMax*3/4, "prune leaves headroom")
+	_, oldest := m[common.BigToHash(big.NewInt(0))]
+	require.False(t, oldest, "oldest entries go first")
+	_, newest := m[common.BigToHash(big.NewInt(int64(heavyWarmMemoryMax)))]
+	require.True(t, newest, "newest entries stay")
+}
