@@ -180,14 +180,14 @@ func Example_stateGasRefill() {
 	// d0 TxGasForwarded         <385000,0> -> <0,0>
 	// d0 enter CALL gas=<385000,0>
 	// d1 CallInitialBalance     <0,0> -> <385000,0>
-	// d1 CallOpCode x5          <385000,0> -> <274968,0>
-	// d1 CallOpCode             <274968,0> -> <372788,0>
-	// d1 CallOpCode x1          <372788,0> -> <372788,0>
-	// d1 CallLeftOverReturned   <372788,0> -> <0,0>
-	// d0 exit gasLeft=<372788,0>
-	// d0 CallLeftOverRefunded   <0,0> -> <372788,0>
-	// d0 TxRefunds              <372788,0> -> <378230,0>
-	// d0 TxLeftOverReturned     <378230,0> -> <0,0>
+	// d1 CallOpCode x5          <385000,0> -> <274028,0>
+	// d1 CallOpCode             <274028,0> -> <371848,0>
+	// d1 CallOpCode x1          <371848,0> -> <371848,0>
+	// d1 CallLeftOverReturned   <371848,0> -> <0,0>
+	// d0 exit gasLeft=<371848,0>
+	// d0 CallLeftOverRefunded   <0,0> -> <371848,0>
+	// d0 TxRefunds              <371848,0> -> <377478,0>
+	// d0 TxLeftOverReturned     <377478,0> -> <0,0>
 }
 
 // A reverting child is refilled the state gas of the creations it rolled back.
@@ -205,17 +205,17 @@ func Example_childRevert() {
 	// d1 CallOpCode x8          <385000,0> -> <5968,0>
 	// d1 enter CALL gas=<376012,0>
 	// d2 CallInitialBalance     <0,0> -> <376012,0>
-	// d2 CallOpCode x6          <376012,0> -> <265980,0>
-	// d2 RefundRevertedState    <265980,0> -> <363900,0>
-	// d2 CallLeftOverReturned   <363900,0> -> <0,0>
-	// d1 exit gasLeft=<363900,0>
-	// d1 CallLeftOverRefunded   <5968,0> -> <369868,0>
-	// d1 CallOpCode x2          <369868,0> -> <369866,0>
-	// d1 CallLeftOverReturned   <369866,0> -> <0,0>
-	// d0 exit gasLeft=<369866,0>
-	// d0 CallLeftOverRefunded   <0,0> -> <369866,0>
-	// d0 TxRefunds              <369866,0> -> <369866,0>
-	// d0 TxLeftOverReturned     <369866,0> -> <0,0>
+	// d2 CallOpCode x6          <376012,0> -> <265040,0>
+	// d2 RefundRevertedState    <265040,0> -> <362960,0>
+	// d2 CallLeftOverReturned   <362960,0> -> <0,0>
+	// d1 exit gasLeft=<362960,0>
+	// d1 CallLeftOverRefunded   <5968,0> -> <368928,0>
+	// d1 CallOpCode x2          <368928,0> -> <368926,0>
+	// d1 CallLeftOverReturned   <368926,0> -> <0,0>
+	// d0 exit gasLeft=<368926,0>
+	// d0 CallLeftOverRefunded   <0,0> -> <368926,0>
+	// d0 TxRefunds              <368926,0> -> <368926,0>
+	// d0 TxLeftOverReturned     <368926,0> -> <0,0>
 }
 
 // A halting child burns its gas_left; with nothing left there is no leftover
@@ -234,8 +234,8 @@ func Example_childHalt() {
 	// d1 CallOpCode x8          <385000,0> -> <5968,0>
 	// d1 enter CALL gas=<376012,0>
 	// d2 CallInitialBalance     <0,0> -> <376012,0>
-	// d2 CallOpCode x4          <376012,0> -> <265986,0>
-	// d2 CallFailedExecution    <265986,0> -> <0,0>
+	// d2 CallOpCode x4          <376012,0> -> <265046,0>
+	// d2 CallFailedExecution    <265046,0> -> <0,0>
 	// d1 exit gasLeft=<0,0>
 	// d1 CallOpCode x2          <5968,0> -> <5966,0>
 	// d1 CallLeftOverReturned   <5966,0> -> <0,0>
@@ -292,22 +292,22 @@ func Example_crossFrameRefill() {
 	// d0 TxGasForwarded         <385000,0> -> <0,0>
 	// d0 enter CALL gas=<385000,0>
 	// d1 CallInitialBalance     <0,0> -> <385000,0>
-	// d1 CallOpCode x10         <385000,0> -> <4249,0>
-	// d1 enter DELEGATECALL gas=<267708,0>
-	// d2 CallInitialBalance     <0,0> -> <267708,0>
-	// d2 CallOpCode x2          <267708,0> -> <267702,0>
-	// d2 CallOpCode             <267702,0> -> <267602,97920>
-	// d2 CallOpCode x1          <267602,97920> -> <267602,97920>
-	// d2 CallLeftOverReturned   <267602,97920> -> <0,0>
-	// d1 exit gasLeft=<267602,97920>
-	// d1 CallLeftOverRefunded   <4249,0> -> <271851,97920>
-	// d1 StateGasRepaid         <271851,97920> -> <369771,0>
-	// d1 CallOpCode x2          <369771,0> -> <369769,0>
-	// d1 CallLeftOverReturned   <369769,0> -> <0,0>
-	// d0 exit gasLeft=<369769,0>
-	// d0 CallLeftOverRefunded   <0,0> -> <369769,0>
-	// d0 TxRefunds              <369769,0> -> <375815,0>
-	// d0 TxLeftOverReturned     <375815,0> -> <0,0>
+	// d1 CallOpCode x10         <385000,0> -> <4234,0>
+	// d1 enter DELEGATECALL gas=<266783,0>
+	// d2 CallInitialBalance     <0,0> -> <266783,0>
+	// d2 CallOpCode x2          <266783,0> -> <266777,0>
+	// d2 CallOpCode             <266777,0> -> <266677,97920>
+	// d2 CallOpCode x1          <266677,97920> -> <266677,97920>
+	// d2 CallLeftOverReturned   <266677,97920> -> <0,0>
+	// d1 exit gasLeft=<266677,97920>
+	// d1 CallLeftOverRefunded   <4234,0> -> <270911,97920>
+	// d1 StateGasRepaid         <270911,97920> -> <368831,0>
+	// d1 CallOpCode x2          <368831,0> -> <368829,0>
+	// d1 CallLeftOverReturned   <368829,0> -> <0,0>
+	// d0 exit gasLeft=<368829,0>
+	// d0 CallLeftOverRefunded   <0,0> -> <368829,0>
+	// d0 TxRefunds              <368829,0> -> <375063,0>
+	// d0 TxLeftOverReturned     <375063,0> -> <0,0>
 }
 
 // A contract creation: the transaction pays the account creation as a runtime

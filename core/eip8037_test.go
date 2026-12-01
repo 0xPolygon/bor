@@ -41,9 +41,6 @@ import (
 // Amsterdam active from genesis. Bor schedules Amsterdam by block number.
 func amsterdamTestChainConfig() *params.ChainConfig {
 	cfg := *params.MergedTestChainConfig
-	// Without bor forks, so Amsterdam's instruction set is selected rather than
-	// shadowed by Chicago's (POS-3738).
-	cfg.Bor = nil
 	cfg.AmsterdamBlock = new(big.Int)
 	return &cfg
 }

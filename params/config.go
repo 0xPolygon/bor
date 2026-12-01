@@ -1617,6 +1617,11 @@ func (c *ChainConfig) CheckConfigForkOrder() error {
 			lastFork = cur
 		}
 	}
+	// Bogota's instruction set builds on Amsterdam's, while Amsterdam's state-gas
+	// accounting is gated on Amsterdam alone, so Bogota can't run without it.
+	if c.BogotaBlock != nil && c.AmsterdamBlock == nil {
+		return fmt.Errorf("unsupported fork ordering: amsterdamBlock not enabled, but bogotaBlock enabled at block %v", c.BogotaBlock)
+	}
 
 	// Check that all forks with blobs explicitly define the blob schedule configuration.
 	bsc := c.BlobScheduleConfig
