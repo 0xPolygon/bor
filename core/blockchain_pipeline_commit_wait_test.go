@@ -135,3 +135,51 @@ func TestPipelinedFlushKeepsEntryUntilCollected(t *testing.T) {
 	defer chain.pendingImportSRCMu.Unlock()
 	require.Nil(t, chain.pendingImportSRC)
 }
+
+func TestPipelinedCommitWaitEndsBeforeWitnessPublish(t *testing.T) {
+	chain, _, blocks := newPipelineHelperChain(t)
+	block := blocks[0]
+
+	// A subscriber that never reads holds witness publishing, which runs
+	// after verification.
+	held := make(chan WitnessReadyEvent)
+	sub := chain.SubscribeWitnessReadyEvent(held)
+	defer sub.Unsubscribe()
+
+	pending := &pendingImportSRCState{
+		block:       block,
+		src:         &pendingSRCState{root: block.Root(), witness: []byte{0x01}},
+		collectedCh: make(chan struct{}),
+		verifiedCh:  make(chan struct{}),
+	}
+	chain.pendingImportSRCMu.Lock()
+	chain.pendingImportSRC = pending
+	chain.pendingImportSRCMu.Unlock()
+	chain.wg.Add(1)
+	go chain.runImportAutoCollection(pending)
+
+	require.NoError(t, chain.WaitForPipelinedStateCommit(context.Background(), block.Root()))
+	select {
+	case <-pending.collectedCh:
+		t.Fatal("collection finished while witness publishing was held")
+	default:
+	}
+	<-held
+	<-pending.collectedCh
+}
+
+func TestPipelinedCommitWaitPublishWindowEnds(t *testing.T) {
+	chain, _, blocks := newPipelineHelperChain(t)
+	root := blocks[0].Root()
+	chain.markPendingImportHeadState(blocks[0])
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.ErrorIs(t, chain.WaitForPipelinedStateCommit(ctx, root), context.Canceled)
+
+	deadline := make(chan time.Time)
+	close(deadline)
+	p, err := chain.pendingImportSRCForRoot(context.Background(), root, deadline)
+	require.Nil(t, p)
+	require.ErrorIs(t, err, errPipelinedStateCommitTimeout)
+}
