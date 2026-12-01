@@ -9,6 +9,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
@@ -128,4 +129,73 @@ func TestPipelinedRecoveryIgnoresNonCanonicalBlock(t *testing.T) {
 	for _, b := range canonical {
 		require.Equal(t, b.Hash(), rawdb.ReadCanonicalHash(chain.db, b.NumberU64()))
 	}
+}
+
+func TestPipelinedRecoveryKeepsSharedRootReference(t *testing.T) {
+	key, _ := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	genesis := &Genesis{
+		Config:  params.AllEthashProtocolChanges,
+		Alloc:   types.GenesisAlloc{sender: {Balance: big.NewInt(params.Ether)}},
+		BaseFee: big.NewInt(params.InitialBaseFee),
+	}
+	engine := ethash.NewFaker()
+	_, canonical, _ := GenerateChainWithGenesis(genesis, engine, 2, func(_ int, gen *BlockGen) {
+		tx, _ := types.SignTx(types.NewTransaction(gen.TxNonce(sender), common.Address{0xaa}, big.NewInt(1), params.TxGas, gen.header.BaseFee, nil),
+			types.LatestSigner(genesis.Config), key)
+		gen.AddTx(tx)
+	})
+	_, side, _ := GenerateChainWithGenesis(genesis, engine, 2, func(_ int, b *BlockGen) {
+		b.SetCoinbase(common.Address{0x02})
+	})
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), genesis, engine, pipelinedConfig(rawdb.HashScheme))
+	require.NoError(t, err)
+	defer chain.Stop()
+
+	_, err = chain.InsertChain(canonical, false)
+	require.NoError(t, err)
+	require.NoError(t, chain.flushPendingImportSRC(true))
+	_, err = chain.InsertChain(side, false)
+	require.NoError(t, err)
+	shared := canonical[1].Root()
+	_, err = state.New(shared, chain.statedb)
+	require.NoError(t, err)
+
+	// The rejected block's SRC computed a root that a canonical block holds.
+	chain.recoverFailedPipelinedImport(&pendingImportSRCState{block: side[1], divergentRoot: shared})
+
+	_, err = state.New(shared, chain.statedb)
+	require.NoError(t, err)
+}
+
+func TestPipelinedRecoveryFreesUnreferencedDivergentRoot(t *testing.T) {
+	key, _ := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	genesis := &Genesis{
+		Config:  params.AllEthashProtocolChanges,
+		Alloc:   types.GenesisAlloc{sender: {Balance: big.NewInt(params.Ether)}},
+		BaseFee: big.NewInt(params.InitialBaseFee),
+	}
+	engine := ethash.NewFaker()
+	_, blocks, _ := GenerateChainWithGenesis(genesis, engine, 1, func(_ int, gen *BlockGen) {
+		tx, _ := types.SignTx(types.NewTransaction(gen.TxNonce(sender), common.Address{0xaa}, big.NewInt(1), params.TxGas, gen.header.BaseFee, nil),
+			types.LatestSigner(genesis.Config), key)
+		gen.AddTx(tx)
+	})
+	_, sibling, _ := GenerateChainWithGenesis(genesis, engine, 1, func(_ int, b *BlockGen) {
+		b.SetCoinbase(common.Address{0x02})
+	})
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), genesis, engine, pipelinedConfig(rawdb.HashScheme))
+	require.NoError(t, err)
+	defer chain.Stop()
+
+	// SRC commits the body's real root, which nothing else holds.
+	computed := blocks[0].Root()
+	_, err = chain.InsertChain(types.Blocks{withRoot(blocks[0], common.HexToHash("0x01"))}, false)
+	require.NoError(t, err)
+	_, err = chain.InsertChain(sibling, false)
+	require.NoError(t, err)
+
+	_, err = state.New(computed, chain.statedb)
+	require.Error(t, err)
 }

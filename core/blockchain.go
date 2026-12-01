@@ -6396,10 +6396,13 @@ func (bc *BlockChain) recoverFailedPipelinedImport(p *pendingImportSRCState) {
 	bc.SetLastFlatDiff(nil, 0, common.Hash{}, common.Hash{})
 
 	// SRC committed its own (divergent) root before the mismatch was noticed.
-	// Nothing references it, but in hash mode it holds trie nodes alive until
-	// dereferenced. Path mode has no per-root release here; the layer is not
-	// reachable from any canonical head and is dropped on restart.
+	// SRC holds no reference to it, but in hash mode it keeps trie nodes alive
+	// until dereferenced. Another block can hold the same root, so take a
+	// reference first: the pair frees the root only if nothing else holds it.
+	// Path mode has no per-root release here; the layer is not reachable from
+	// any canonical head and is dropped on restart.
 	if p.divergentRoot != (common.Hash{}) && bc.triedb.Scheme() == rawdb.HashScheme {
+		bc.triedb.Reference(p.divergentRoot, common.Hash{})
 		bc.triedb.Dereference(p.divergentRoot)
 	}
 
