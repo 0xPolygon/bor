@@ -243,29 +243,22 @@ func TestPrivateTxStoreSweepIncluded(t *testing.T) {
 	}
 }
 
-func TestPrivateTxStoreReAddAfterInclusion(t *testing.T) {
+func TestPrivateTxStoreFailedResubmitKeepsInclusion(t *testing.T) {
 	t.Parallel()
 
 	store := NewPrivateTxStore()
 	defer store.Close()
 
+	// An included tx is resubmitted and the submission fails: Add then Purge.
 	hash := common.HexToHash("0x1")
 	store.mu.Lock()
 	store.included[hash] = time.Now()
 	store.mu.Unlock()
 
 	store.Add(hash)
-	store.mu.RLock()
-	_, included := store.included[hash]
-	store.mu.RUnlock()
-	require.False(t, included)
-	require.True(t, store.IsTxPrivate(hash))
-
-	store.mu.Lock()
-	store.included[hash] = time.Now()
-	store.mu.Unlock()
 	store.Purge(hash)
-	require.False(t, store.IsTxPrivate(hash))
+
+	require.True(t, store.IsTxPrivate(hash))
 }
 
 // TestPrivateTxStoreSweepTxPoolCheck tests that the sweep removes entries

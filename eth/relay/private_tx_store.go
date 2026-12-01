@@ -41,6 +41,8 @@ type PrivateTxStore struct {
 	// then reinjects its transactions. So an included tx stays private until
 	// privateTxTTL after it was added, however long the rollback takes and
 	// however often the tx is re-included.
+	// Add and Purge leave it alone, so a failed resubmission of an included tx
+	// doesn't clear the marker.
 	included map[common.Hash]time.Time
 	mu       sync.RWMutex
 
@@ -71,7 +73,6 @@ func (s *PrivateTxStore) Add(hash common.Hash) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	delete(s.included, hash)
 	s.txs[hash] = time.Now()
 	s.txsAdded.Add(1)
 }
@@ -81,7 +82,6 @@ func (s *PrivateTxStore) Purge(hash common.Hash) {
 	defer s.mu.Unlock()
 
 	delete(s.txs, hash)
-	delete(s.included, hash)
 	s.txsPurged.Add(1)
 }
 
