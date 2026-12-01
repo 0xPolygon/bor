@@ -209,6 +209,7 @@ func TestPrivateTxStoreCleanup(t *testing.T) {
 
 	// Ensure metrics are correctly reported
 	require.Equal(t, uint64(1), store.txsDeleted.Load(), "expected txsDeleted metric to be 1")
+	require.Equal(t, 3, store.size(), "expected two live and one included tx")
 }
 
 func TestPrivateTxStoreSweepIncluded(t *testing.T) {

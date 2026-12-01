@@ -242,6 +242,13 @@ func (s *PrivateTxStore) sweepIncluded() {
 	s.txsExpired.Add(expired)
 }
 
+// size returns the number of private txs tracked, live and included.
+func (s *PrivateTxStore) size() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.txs) + len(s.included)
+}
+
 func (s *PrivateTxStore) report() {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
@@ -249,9 +256,7 @@ func (s *PrivateTxStore) report() {
 	for {
 		select {
 		case <-ticker.C:
-			s.mu.RLock()
-			storeSize := len(s.txs) + len(s.included)
-			s.mu.RUnlock()
+			storeSize := s.size()
 			privateTxStoreSizeGauge.Update(int64(storeSize))
 			log.Info("[private-tx-store] stats", "len", storeSize, "added", s.txsAdded.Load(), "purged", s.txsPurged.Load(), "deleted", s.txsDeleted.Load(), "expired", s.txsExpired.Load())
 			s.txsAdded.Store(0)
