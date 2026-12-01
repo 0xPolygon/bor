@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math/big"
+	"sync"
 	"testing"
 	"time"
 
@@ -63,7 +64,10 @@ func TestPipelinedCommitWaitTimesOut(t *testing.T) {
 	require.NoError(t, err)
 	defer chain.Stop()
 
+	// Release the held SRC on every exit, before chain.Stop waits for it.
 	gate := make(chan struct{})
+	var release sync.Once
+	defer release.Do(func() { close(gate) })
 	chain.srcHoldForTesting = func(uint64) { <-gate }
 	_, err = chain.InsertChain(blocks, false)
 	require.NoError(t, err)
@@ -73,7 +77,7 @@ func TestPipelinedCommitWaitTimesOut(t *testing.T) {
 	require.ErrorIs(t, err, errPipelinedStateCommitTimeout)
 	require.GreaterOrEqual(t, time.Since(start), pipelinedStateCommitWaitCap)
 
-	close(gate)
+	release.Do(func() { close(gate) })
 	require.NoError(t, chain.WaitForPipelinedStateCommit(context.Background(), blocks[0].Root()))
 }
 
