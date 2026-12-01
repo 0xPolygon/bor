@@ -62,6 +62,14 @@ func TestPrivateTxStoreKeepsTxOfRolledBackBlock(t *testing.T) {
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return store.txsDeleted.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
 
+	// The rollback only happens on the next import, which can come well after
+	// the grace period; a sweep in between must keep the tx private.
+	store.mu.Lock()
+	store.included[txHash] = time.Now().Add(-(privateTxGracePeriod + time.Minute))
+	store.mu.Unlock()
+	store.SetTxPoolChecker(func(common.Hash) bool { return false })
+	store.sweepOnce()
+
 	// The next import collects the failed check and rolls the block back.
 	_, err = chain.InsertChain(sibling, false)
 	require.NoError(t, err)
