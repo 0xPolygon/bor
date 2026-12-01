@@ -3,6 +3,7 @@ package miner
 import (
 	"container/heap"
 	"math/big"
+	"sort"
 	"sync"
 	"time"
 
@@ -526,12 +527,27 @@ func (w *heavyWarmer) isWarm(hash common.Hash) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	_, ok := w.done[hash]
-	return ok
+	return w.isWarmLocked(hash)
 }
 
-// pruneMemory drops entries older than heavyWarmMemoryTTL once m is over
-// heavyWarmMemoryMax, and the oldest half if that is not enough.
+// isWarmLocked is isWarm with mu held. A finished warm older than
+// heavyWarmMemoryTTL no longer counts (its state may be cold again) and is
+// dropped.
+func (w *heavyWarmer) isWarmLocked(hash common.Hash) bool {
+	at, ok := w.done[hash]
+	if !ok {
+		return false
+	}
+	if time.Since(at) > heavyWarmMemoryTTL {
+		delete(w.done, hash)
+		return false
+	}
+	return true
+}
+
+// pruneMemory bounds m: once it is over heavyWarmMemoryMax it drops expired
+// entries, then the oldest ones, down to 3/4 of the cap so the next inserts
+// do not rescan the map.
 func pruneMemory(m map[common.Hash]time.Time) {
 	if len(m) <= heavyWarmMemoryMax {
 		return
@@ -542,14 +558,21 @@ func pruneMemory(m map[common.Hash]time.Time) {
 			delete(m, h)
 		}
 	}
-	if len(m) <= heavyWarmMemoryMax {
+	target := heavyWarmMemoryMax * 3 / 4
+	if len(m) <= target {
 		return
 	}
-	cut := now.Add(-heavyWarmMemoryTTL / 2)
+	type entry struct {
+		hash common.Hash
+		at   time.Time
+	}
+	entries := make([]entry, 0, len(m))
 	for h, t := range m {
-		if t.Before(cut) || len(m) > heavyWarmMemoryMax {
-			delete(m, h)
-		}
+		entries = append(entries, entry{h, t})
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].at.Before(entries[j].at) })
+	for _, e := range entries[:len(entries)-target] {
+		delete(m, e.hash)
 	}
 }
 
@@ -581,7 +604,7 @@ func (w *heavyWarmer) budgetFor(hash common.Hash, prefetched bool) (time.Duratio
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if _, ok := w.done[hash]; ok {
+	if w.isWarmLocked(hash) {
 		return 0, false
 	}
 	first, hit := w.budgetHit[hash]
@@ -633,7 +656,9 @@ func (w *heavyWarmer) runningFor(hash common.Hash) (time.Duration, bool) {
 
 // shouldDefer is the builder's late-tx rule: skip a heavy tx for this pass
 // while its warm is running and has run for less than deferMax. A queued,
-// dropped, finished or over-long warm never delays the tx.
+// dropped, finished or over-long warm never delays the tx. For a tx that hit
+// its per-tx budget before, deferMax counts from that first interrupt, so the
+// two rules together never delay it for longer than deferMax.
 func (w *heavyWarmer) shouldDefer(tx *types.Transaction) bool {
 	if w == nil || w.cfg.deferMax == 0 || tx.Gas() < w.cfg.gas {
 		return false
@@ -642,6 +667,11 @@ func (w *heavyWarmer) shouldDefer(tx *types.Transaction) bool {
 	if !ok {
 		return false
 	}
+	w.mu.Lock()
+	if first, hit := w.budgetHit[tx.Hash()]; hit {
+		ran = max(ran, time.Since(first))
+	}
+	w.mu.Unlock()
 	if ran < w.cfg.deferMax {
 		heavyWarmDeferredMeter.Mark(1)
 		return true
