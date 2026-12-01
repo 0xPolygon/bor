@@ -81,6 +81,23 @@ func GetSystemMessage(toAddress common.Address, data []byte) Callmsg {
 	}
 }
 
+// systemMessageStateSlots is the state-gas reservoir, in new storage slots, a
+// Bor system message runs with from Amsterdam, like upstream's system calls get.
+// EIP-8037 prices a new slot far above PIP-88, and a bridge deposit to a new
+// holder no longer fits the receiver's gas without it. The reservoir is shared
+// by every call frame and isn't bounded by the receiver's gas, so it stays small.
+const systemMessageStateSlots = 4
+
+// systemMessageBudget returns the gas a Bor system message runs with: the
+// message gas alone before Amsterdam, plus the state reservoir from Amsterdam.
+func systemMessageBudget(evm *vm.EVM, gas uint64) vm.GasBudget {
+	if !evm.ChainConfig().IsAmsterdam(evm.Context.BlockNumber) {
+		return vm.NewGasBudget(gas, 0)
+	}
+
+	return vm.NewGasBudget(gas, systemMessageStateSlots*evm.Context.CostPerStateByte*params.StorageCreationSize)
+}
+
 func ApplyMessage(
 	_ context.Context,
 	msg Callmsg,
@@ -90,8 +107,6 @@ func ApplyMessage(
 	chainContext core.ChainContext,
 	vmConfig vm.Config,
 ) (uint64, error) {
-	initialGas := msg.Gas()
-
 	// Create a new context to be used in the EVM environment
 	blockContext := core.NewEVMBlockContext(header, chainContext, &header.Coinbase)
 
@@ -100,13 +115,15 @@ func ApplyMessage(
 	vmenv := vm.NewEVM(blockContext, state, chainConfig, vmConfig)
 	vmenv.SetTxContext(core.NewEVMTxContextForStateSync())
 
+	budget := systemMessageBudget(vmenv, msg.Gas())
+
 	// nolint : contextcheck
 	// Apply the transaction to the current state (included in the env)
 	ret, gasLeft, err := vmenv.Call(
 		msg.From(),
 		*msg.To(),
 		msg.Data(),
-		vm.NewGasBudget(msg.Gas(), 0),
+		budget,
 		uint256.NewInt(msg.Value().Uint64()),
 	)
 
@@ -130,20 +147,20 @@ func ApplyMessage(
 		state.Finalise(vmenv.GetRules())
 	}
 
-	gasUsed := gasLeft.Used(vm.NewGasBudget(initialGas, 0))
+	gasUsed := gasLeft.Used(budget)
 
 	return gasUsed, nil
 }
 
 func ApplyBorMessage(vmenv *vm.EVM, msg Callmsg) (*core.ExecutionResult, error) {
-	initialGas := msg.Gas()
+	budget := systemMessageBudget(vmenv, msg.Gas())
 
 	// Apply the transaction to the current state (included in the env)
 	ret, gasLeft, err := vmenv.Call(
 		msg.From(),
 		*msg.To(),
 		msg.Data(),
-		vm.NewGasBudget(msg.Gas(), 0),
+		budget,
 		uint256.NewInt(msg.Value().Uint64()),
 	)
 	// Update the state with pending changes
@@ -151,7 +168,7 @@ func ApplyBorMessage(vmenv *vm.EVM, msg Callmsg) (*core.ExecutionResult, error) 
 		vmenv.StateDB.Finalise(vmenv.GetRules())
 	}
 
-	gasUsed := gasLeft.Used(vm.NewGasBudget(initialGas, 0))
+	gasUsed := gasLeft.Used(budget)
 
 	return &core.ExecutionResult{
 		UsedGas:    gasUsed,
