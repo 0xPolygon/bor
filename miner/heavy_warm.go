@@ -629,6 +629,11 @@ func (w *heavyWarmer) onBudgetInterrupt(tx *types.Transaction, baseFee *big.Int,
 	}
 	w.mu.Unlock()
 
+	// Same gate as pool arrivals: no warms while the worker is not mining.
+	// The hit stays recorded, so with no warm pending the tx runs cold next.
+	if w.active != nil && !w.active() {
+		return
+	}
 	w.offer(tx, baseFee, signer, minTip)
 }
 
