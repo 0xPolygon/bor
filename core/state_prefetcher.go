@@ -285,6 +285,13 @@ func (p *StatePrefetcher) prefetchOneTx(
 		fails.Add(1)
 		return 0, false
 	}
+	// An interrupted run ends without an ApplyMessage error but has warmed
+	// only part of the tx's state. Reporting it as prefetched would keep the
+	// tx out of later prefetch rounds while it is still cold.
+	if errors.Is(result.Err, vm.ErrInterrupt) {
+		fails.Add(1)
+		return 0, false
+	}
 	if intermediateRootPrefetch {
 		stateCpy.IntermediateRoot(true)
 	}
