@@ -45,6 +45,40 @@ func TestTxBudgetTimerForwardsBlockDeadline(t *testing.T) {
 	require.Eventually(t, tb.Flag().Load, time.Second, time.Millisecond, "block deadline must interrupt a budgeted tx")
 }
 
+func TestTxBudgetTimerRecordsWhyItFired(t *testing.T) {
+	t.Parallel()
+
+	var idle atomic.Bool
+	byBudget := startTxBudget(time.Millisecond, &idle)
+	require.Eventually(t, byBudget.Flag().Load, time.Second, time.Millisecond)
+	byBudget.Stop()
+	require.True(t, byBudget.FiredByBudget(), "the budget limit fired it")
+
+	var deadline atomic.Bool
+	byDeadline := startTxBudget(time.Hour, &deadline)
+	deadline.Store(true)
+	require.Eventually(t, byDeadline.Flag().Load, time.Second, time.Millisecond)
+	deadline.Store(false) // e.g. the next block's timer resets the global flag
+	byDeadline.Stop()
+	require.False(t, byDeadline.FiredByBudget(), "the block deadline fired it, even if the flag was reset since")
+}
+
+func TestHeavyWarmOnBudgetInterruptIdleDoesNotQueue(t *testing.T) {
+	t.Parallel()
+
+	cfg := testWarmConfig()
+	cfg.txBudget = 100 * time.Millisecond
+	w := newHeavyWarmer(cfg, params.TestChainConfig, nil, nil, nil, func() bool { return false })
+
+	tx := warmTestTx(t, newKey(t), 0, 200_000, 200, 20)
+	w.onBudgetInterrupt(tx, big.NewInt(100), types.LatestSigner(params.TestChainConfig), uint256.NewInt(10))
+
+	require.False(t, queuedHashes(w)[tx.Hash()], "no warms while the worker is not mining")
+	b, skip := w.budgetFor(tx.Hash(), false)
+	require.Zero(t, b)
+	require.False(t, skip, "hit recorded, no warm pending: the tx runs cold next time")
+}
+
 func TestTxBudgetTickBoundsDeadlineLag(t *testing.T) {
 	t.Parallel()
 

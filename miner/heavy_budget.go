@@ -35,10 +35,11 @@ func txBudgetTick(limit time.Duration) time.Duration {
 
 // txBudgetTimer owns the interrupt flag of one budgeted transaction.
 type txBudgetTimer struct {
-	flag atomic.Bool
-	quit chan struct{}
-	done chan struct{}
-	once sync.Once
+	flag     atomic.Bool
+	byBudget atomic.Bool // the budget limit (not the block deadline) fired the flag
+	quit     chan struct{}
+	done     chan struct{}
+	once     sync.Once
 }
 
 // startTxBudget returns a timer whose flag fires once limit has passed or the
@@ -60,7 +61,12 @@ func startTxBudget(limit time.Duration, block *atomic.Bool) *txBudgetTimer {
 			case <-t.quit:
 				return
 			case now := <-ticker.C:
-				if (block != nil && block.Load()) || !now.Before(deadline) {
+				if block != nil && block.Load() {
+					t.flag.Store(true)
+					return
+				}
+				if !now.Before(deadline) {
+					t.byBudget.Store(true)
 					t.flag.Store(true)
 					return
 				}
@@ -73,6 +79,10 @@ func startTxBudget(limit time.Duration, block *atomic.Bool) *txBudgetTimer {
 
 // Flag is the interrupt flag to hand to the EVM for this transaction.
 func (t *txBudgetTimer) Flag() *atomic.Bool { return &t.flag }
+
+// FiredByBudget reports whether the flag was fired by the budget limit, as
+// opposed to the block deadline. Read it after Stop.
+func (t *txBudgetTimer) FiredByBudget() bool { return t.byBudget.Load() }
 
 // Stop ends the timer and waits for its goroutine. Safe to call twice.
 func (t *txBudgetTimer) Stop() {

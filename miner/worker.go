@@ -905,14 +905,13 @@ func (w *worker) commitWithBudget(env *environment, tx *types.Transaction, budge
 		w.budgetStartHook(env)
 	}
 	logs, err := w.commitTransaction(env, tx)
-	deadline := (prev != nil && prev.Load()) || w.blockTimedOut(env)
 
-	return logs, errors.Is(err, vm.ErrInterrupt) && !deadline, err
-}
+	// The timer records which signal fired the flag: re-reading the block
+	// flag here could miss a deadline that the next block's timer already
+	// reset.
+	timer.Stop()
 
-// blockTimedOut reports whether the build's deadline interrupt has fired.
-func (w *worker) blockTimedOut(env *environment) bool {
-	return w.interruptBlockBuilding.Load() || (env.buildInterrupt != nil && env.buildInterrupt.timedOut.Load())
+	return logs, errors.Is(err, vm.ErrInterrupt) && timer.FiredByBudget(), err
 }
 
 // minerTip returns the current minimum miner tip.
