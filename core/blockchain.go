@@ -564,7 +564,12 @@ type pendingImportSRCState struct {
 
 	// collectedCh is closed when auto-collection completes (verify root,
 	// write witness, trie GC). Callers block on <-collectedCh.
-	collectedCh   chan struct{}
+	collectedCh chan struct{}
+	// verifiedCh is closed once the root is verified or the SRC has failed,
+	// before witness publishing and trie GC. collectedRoot and collectedErr
+	// are final by then. Readers that only need the committed state wait on
+	// it, so a slow trie flush doesn't hold them up.
+	verifiedCh    chan struct{}
 	collectedRoot common.Hash // verified root (set before closing collectedCh)
 	collectedErr  error       // non-nil if SRC failed or root mismatch
 	// divergentRoot is the root SRC computed and committed when it disagreed
@@ -6109,6 +6114,7 @@ func (bc *BlockChain) persistPipelinedImport(block *types.Block, parent *types.H
 		makeWitness:   makeWitness,
 		src:           src,
 		collectedCh:   make(chan struct{}),
+		verifiedCh:    make(chan struct{}),
 	}
 	bc.pendingImportSRCMu.Lock()
 	bc.pendingImportSRC = newPending
@@ -6295,8 +6301,16 @@ func (bc *BlockChain) runImportAutoCollection(p *pendingImportSRCState) {
 	// original behaviour where close(p.collectedCh) happens before wg.Done.
 	// The total timer wraps the full goroutine wall time so the main path's
 	// collect-wait can be reconciled against (src + verify + publish + gc).
+	verified := false
+	markVerified := func() {
+		if !verified {
+			verified = true
+			close(p.verifiedCh)
+		}
+	}
 	defer func() {
 		pipelineImportAutoCollectTotalTimer.UpdateSince(autoCollectStart)
+		markVerified()
 		close(p.collectedCh)
 	}()
 	srcStart := time.Now()
@@ -6314,6 +6328,7 @@ func (bc *BlockChain) runImportAutoCollection(p *pendingImportSRCState) {
 		return
 	}
 	p.collectedRoot = root
+	markVerified()
 	if bc.cfg.PipelinedImportSRCLogs {
 		log.Info("Pipelined import: SRC verified", "block", p.block.NumberU64(), "root", root)
 	}
@@ -6525,7 +6540,7 @@ func (bc *BlockChain) WaitForPipelinedStateCommit(ctx context.Context, root comm
 	timer := time.NewTimer(pipelinedStateCommitWaitCap)
 	defer timer.Stop()
 	select {
-	case <-p.collectedCh:
+	case <-p.verifiedCh:
 		return p.collectedErr
 	case <-timer.C:
 		return fmt.Errorf("%w: block %d root %x", errPipelinedStateCommitTimeout, p.block.NumberU64(), root)
