@@ -1605,10 +1605,6 @@ func emitExecutionMetrics(task *task) {
 		execTime = 0
 	}
 	workerBlockExecutionTimer.Update(execTime)
-
-	if active, ok := executionActive(task); ok {
-		workerExecutionActiveTimer.Update(active)
-	}
 }
 
 // writeTaskBlock commits the sealed block + state to disk. Pipelined tasks go

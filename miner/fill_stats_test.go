@@ -292,7 +292,7 @@ func TestEmitFillMetrics(t *testing.T) {
 	header.GasUsed = 21000
 	block := types.NewBlockWithHeader(header)
 
-	filled := &task{fill: fillStats{window: 100 * time.Millisecond}, finalizeElapsed: time.Millisecond}
+	filled := &task{state: work.state, fill: fillStats{window: 100 * time.Millisecond}, finalizeElapsed: time.Millisecond}
 	filled.fill.recordPass(fillPass{active: 10 * time.Millisecond, gas: 21000, txs: 1}, false)
 
 	passesBefore := fillPassesHistogram.Snapshot().Count()
@@ -312,7 +312,7 @@ func TestEmitFillMetrics(t *testing.T) {
 	// must not touch the fill family.
 	passesBefore = fillPassesHistogram.Snapshot().Count()
 
-	emitFillMetrics(&task{}, block, time.Millisecond)
+	emitFillMetrics(&task{state: work.state}, block, time.Millisecond)
 
 	if fillPassesHistogram.Snapshot().Count() != passesBefore {
 		t.Fatal("fill metrics emitted for a block that was never filled")
@@ -354,8 +354,11 @@ func TestSealedBlockEmitsFillMetrics(t *testing.T) {
 }
 
 // The store barrier wait was hidden inside productionElapsed; it gets its
-// own timer.
-func TestSealBarrierIsTimed(t *testing.T) {
+// own timer. Only a real store wait is a sample: the inactive-sequencing
+// bypass returns at once and must not dilute the wait distribution.
+func TestSealBarrierTimesOnlyTheStoreWait(t *testing.T) {
+	metrics.Enable()
+
 	w, _, _ := newSequencerTestWorker(t)
 
 	work, err := w.prepareWork(&generateParams{coinbase: testBankAddress}, false)
@@ -363,12 +366,26 @@ func TestSealBarrierIsTimed(t *testing.T) {
 		t.Fatalf("prepareWork: %v", err)
 	}
 
+	// Not running: sequencing is inactive, the barrier is bypassed.
 	before := sealBarrierTimer.Snapshot().Count()
+
+	if !w.sealBarrier(work) {
+		t.Fatal("inactive sequencing must not block sealing")
+	}
+
+	if got := sealBarrierTimer.Snapshot().Count(); got != before {
+		t.Fatalf("bypassed barrier recorded a wait sample (%d -> %d)", before, got)
+	}
+
+	w.start()
+	defer w.stop()
+
+	before = sealBarrierTimer.Snapshot().Count()
 
 	w.sealBarrier(work)
 
 	if sealBarrierTimer.Snapshot().Count() < before+1 {
-		t.Fatal("sealBarrier wait not timed")
+		t.Fatal("store wait not timed")
 	}
 }
 
@@ -400,5 +417,36 @@ func TestExecutionActive(t *testing.T) {
 
 	if _, ok := executionActive(&task{state: work.state}); ok {
 		t.Fatal("a block that was never filled must not be rated")
+	}
+}
+
+// execution_active follows the written-block rule of the other busy-time
+// metrics: emitExecutionMetrics runs before the chain write and must not
+// emit it; emitCommitMetrics runs after a successful write and does.
+func TestExecutionActiveEmittedOnlyAfterWrite(t *testing.T) {
+	metrics.Enable()
+
+	w, _, _ := newSequencerTestWorker(t)
+
+	work, err := w.prepareWork(&generateParams{coinbase: testBankAddress}, false)
+	if err != nil {
+		t.Fatalf("prepareWork: %v", err)
+	}
+
+	tk := &task{state: work.state, fill: fillStats{window: time.Second}}
+	tk.fill.recordPass(fillPass{active: 20 * time.Millisecond}, false)
+
+	before := workerExecutionActiveTimer.Snapshot().Count()
+
+	emitExecutionMetrics(tk)
+
+	if got := workerExecutionActiveTimer.Snapshot().Count(); got != before {
+		t.Fatalf("execution_active emitted before the write (%d -> %d)", before, got)
+	}
+
+	emitCommitMetrics(tk, types.NewBlockWithHeader(types.CopyHeader(work.header)), time.Millisecond)
+
+	if workerExecutionActiveTimer.Snapshot().Count() != before+1 {
+		t.Fatal("execution_active not emitted after the write")
 	}
 }

@@ -114,8 +114,6 @@ func sequencerActive(bor *params.BorConfig, number *big.Int) bool {
 // confirmed there. Two blocks at one height is precisely what leaves
 // consumers holding revoked preconfirmations.
 func (w *worker) sealBarrier(work *environment) bool {
-	defer sealBarrierTimer.UpdateSince(time.Now())
-
 	if !w.sequencingActive(work.header.Number) {
 		return true
 	}
@@ -136,7 +134,11 @@ func (w *worker) sealBarrier(work *environment) bool {
 		return false
 	}
 
-	if w.sequencer.AwaitSequenced(sequenceBarrierTimeout, work.header.Number.Uint64(), work.txs) {
+	waitStart := time.Now()
+	sequenced := w.sequencer.AwaitSequenced(sequenceBarrierTimeout, work.header.Number.Uint64(), work.txs)
+	sealBarrierTimer.UpdateSince(waitStart)
+
+	if sequenced {
 		return true
 	}
 

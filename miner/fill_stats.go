@@ -126,6 +126,10 @@ func emitFillMetrics(task *task, block *types.Block, writeElapsed time.Duration)
 		workerMgaspsActiveTimer.Update(v)
 	}
 
+	if v, ok := executionActive(task); ok {
+		workerExecutionActiveTimer.Update(v)
+	}
+
 	fillActiveTimer.Update(f.busy())
 	fillIdleTimer.Update(f.idle)
 	fillWindowTimer.Update(f.window)
