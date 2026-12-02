@@ -19,7 +19,8 @@ import (
 )
 
 func TestPrivateTxStoreKeepsTxOfRolledBackBlock(t *testing.T) {
-	key, _ := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	require.NoError(t, err)
 	sender := crypto.PubkeyToAddress(key.PublicKey)
 	genesis := &core.Genesis{
 		Config:  params.AllEthashProtocolChanges,
@@ -28,8 +29,9 @@ func TestPrivateTxStoreKeepsTxOfRolledBackBlock(t *testing.T) {
 	}
 	engine := ethash.NewFaker()
 	_, withTx, _ := core.GenerateChainWithGenesis(genesis, engine, 1, func(_ int, gen *core.BlockGen) {
-		tx, _ := types.SignTx(types.NewTransaction(gen.TxNonce(sender), common.Address{0xaa}, big.NewInt(1), params.TxGas, gen.BaseFee(), nil),
+		tx, err := types.SignTx(types.NewTransaction(gen.TxNonce(sender), common.Address{0xaa}, big.NewInt(1), params.TxGas, gen.BaseFee(), nil),
 			types.LatestSigner(genesis.Config), key)
+		require.NoError(t, err)
 		gen.AddTx(tx)
 	})
 	_, sibling, _ := core.GenerateChainWithGenesis(genesis, engine, 1, func(_ int, gen *core.BlockGen) {
