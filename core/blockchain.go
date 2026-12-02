@@ -5837,6 +5837,19 @@ func (bc *BlockChain) clearPendingImportHeadState(block *types.Block) {
 	bc.pendingImportHeadStart = time.Time{}
 }
 
+// holdImportRoot references a verified root in hash mode and returns the
+// release. Readers are woken at verification, before witness publishing and
+// trie GC; a reader that references and releases the root in that gap would
+// otherwise drop it to zero and free it before GC takes the chain's own
+// reference. Released once GC has run.
+func (bc *BlockChain) holdImportRoot(root common.Hash) func() {
+	if bc.triedb.Scheme() != rawdb.HashScheme {
+		return func() {}
+	}
+	bc.triedb.Reference(root, common.Hash{})
+	return func() { bc.triedb.Dereference(root) }
+}
+
 // handleImportTrieGC performs trie garbage collection after a pipelined import
 // SRC has committed the state. Replicates writeBlockWithState's GC logic.
 func (bc *BlockChain) handleImportTrieGC(root common.Hash, blockNum uint64, procTime time.Duration) {
@@ -6336,6 +6349,7 @@ func (bc *BlockChain) runImportAutoCollection(p *pendingImportSRCState) {
 		return
 	}
 	p.collectedRoot = root
+	defer bc.holdImportRoot(root)()
 	markVerified()
 	if bc.cfg.PipelinedImportSRCLogs {
 		log.Info("Pipelined import: SRC verified", "block", p.block.NumberU64(), "root", root)

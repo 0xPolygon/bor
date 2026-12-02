@@ -13,6 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
@@ -182,4 +183,30 @@ func TestPipelinedCommitWaitPublishWindowEnds(t *testing.T) {
 	p, err := chain.pendingImportSRCForRoot(context.Background(), root, deadline)
 	require.Nil(t, p)
 	require.ErrorIs(t, err, errPipelinedStateCommitTimeout)
+}
+
+func TestPipelinedReaderReleaseKeepsVerifiedRoot(t *testing.T) {
+	genesis, blocks := transferChain(t, 1)
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), genesis, ethash.NewFaker(), pipelinedConfig(rawdb.HashScheme))
+	require.NoError(t, err)
+	defer chain.Stop()
+
+	// Hold witness publishing, which runs after readers are woken and before
+	// trie GC takes the chain's reference.
+	held := make(chan WitnessReadyEvent)
+	sub := chain.SubscribeWitnessReadyEvent(held)
+	defer sub.Unsubscribe()
+	_, err = chain.InsertChain(blocks, true)
+	require.NoError(t, err)
+	root := blocks[0].Root()
+	require.NoError(t, chain.WaitForPipelinedStateCommit(context.Background(), root))
+
+	// A read-only reader takes and releases its reference in that gap.
+	chain.TrieDB().Reference(root, common.Hash{})
+	chain.TrieDB().Dereference(root)
+
+	<-held
+	require.NoError(t, chain.flushPendingImportSRC(true))
+	_, err = state.New(root, chain.statedb)
+	require.NoError(t, err)
 }
