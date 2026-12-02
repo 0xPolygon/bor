@@ -13,7 +13,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
 )
 
 // prefetchRecorder stands in for the state prefetcher: it drains the queue
@@ -184,7 +186,7 @@ func TestStreamPrefetchDisabledWithoutPrefetcher(t *testing.T) {
 	require.Nil(t, s.consumer.worker.Load().prefetch)
 }
 
-func TestConsumeFeedsAndStopsStreamPrefetch(t *testing.T) {
+func TestConsumeKeepsStreamPrefetchForWarmResume(t *testing.T) {
 	h := startExecHarness(t)
 	recorder := newPrefetchRecorder()
 	consumer := &Consumer{chain: h.chain, index: NewIndex(), streamPrefetcher: recorder.run}
@@ -201,12 +203,29 @@ func TestConsumeFeedsAndStopsStreamPrefetch(t *testing.T) {
 	}}
 	ctx, cancel := context.WithCancel(context.Background())
 
-	_, err := consumer.consume(ctx, cancel, stream, sess)
+	resumed, err := consumer.consume(ctx, cancel, stream, sess)
 
 	require.ErrorContains(t, err, "stream recv")
-	recorder.finished(t)
-	require.Equal(t, []common.Hash{tx.Hash()}, recorder.seen())
+	require.Same(t, sess, resumed)
 	require.Len(t, sess.env.txs, 1)
+
+	// The block is still open after the stream dropped, so a warm resume has
+	// to keep feeding the same prefetch.
+	later := h.transfer(t, 1)
+	consumer.prefetchPrepared(sess.env.header.Number.Uint64(), []preparedTransaction{{tx: later}})
+	consumer.Close()
+	recorder.finished(t)
+	require.Equal(t, []common.Hash{tx.Hash(), later.Hash()}, recorder.seen())
+}
+
+func TestPreparationSnapshotCarriesBlockInput(t *testing.T) {
+	h := startExecHarness(t)
+	sess := h.session()
+	handleOK(t, sess, openOn(h.chain.CurrentBlock(), h.config, commitment.Head{0x69}))
+	raw := marshalTransaction(t, h.transfer(t, 0))
+	handleOK(t, sess, recordEntry(raw, sess.head))
+
+	require.Equal(t, uint64(len(raw)), sess.preparationSnapshot().inputBytes)
 }
 
 func TestRunStreamPrefetch(t *testing.T) {
@@ -222,17 +241,21 @@ func TestRunStreamPrefetch(t *testing.T) {
 	prepared, _ := transfers(t, h, 3)
 
 	for _, test := range []struct {
-		name   string
-		header *types.Header
-		kill   *atomic.Bool
-		warmed int64
-		left   int
+		name    string
+		header  *types.Header
+		kill    *atomic.Bool
+		prepare func()
+		warmed  int64
 	}{
 		{name: "canonical parent", header: header, kill: new(atomic.Bool), warmed: 3},
-		{name: "speculative parent", header: orphan, kill: new(atomic.Bool), left: 3},
+		{name: "speculative parent", header: orphan, kill: new(atomic.Bool), warmed: 3},
 		{name: "killed", header: header, kill: killed},
+		{name: "pipelined head", header: header, kill: new(atomic.Bool), prepare: func() { servePipelinedHead(t, h) }, warmed: 3},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			if test.prepare != nil {
+				test.prepare()
+			}
 			txs := make(chan *types.Transaction, len(prepared))
 			for _, transaction := range prepared {
 				txs <- transaction.tx
@@ -243,7 +266,6 @@ func TestRunStreamPrefetch(t *testing.T) {
 			consumer.runStreamPrefetch(test.header, txs, test.kill)
 
 			require.Equal(t, test.warmed, preconfStreamPrefetched.Snapshot().Count()-before)
-			require.Len(t, txs, test.left)
 		})
 	}
 }
@@ -384,4 +406,21 @@ func TestPrepareStreamEntrySkipsRecordOutsideBlock(t *testing.T) {
 	require.True(t, ok)
 	require.Nil(t, frame.transactions)
 	require.Zero(t, recorder.starts)
+}
+
+// servePipelinedHead leaves the chain as pipelined import does after writing
+// the head: StateAt(head.Root) serves the head's FlatDiff over its parent's
+// committed root instead of the committed head trie.
+func servePipelinedHead(t *testing.T, h *execHarness) {
+	t.Helper()
+	head := h.chain.CurrentBlock()
+	parent := h.chain.GetHeaderByHash(head.ParentHash)
+	statedb, err := state.New(parent.Root, h.chain.StateCache())
+	require.NoError(t, err)
+	block := h.chain.GetBlockByHash(head.Hash())
+	_, err = h.chain.Processor().Process(block, statedb, vm.Config{}, nil, context.Background())
+	require.NoError(t, err)
+	diff := statedb.CommitSnapshot(h.config.IsEIP158(head.Number))
+	h.chain.SetLastFlatDiff(diff, head.Number.Uint64(), parent.Root, head.Root)
+	require.Same(t, diff, h.chain.GetLastFlatDiff())
 }

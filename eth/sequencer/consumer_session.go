@@ -66,6 +66,7 @@ func (s *session) preparationSnapshot() streamPreparationState {
 	}
 	state.blockNumber = worker.header.Number.Uint64()
 	state.hasBlock = true
+	state.inputBytes = worker.env.inputBytes
 	state.signer = types.MakeSigner(s.consumer.chain.Config(), new(big.Int).Set(worker.header.Number), worker.header.Time)
 	return state
 }

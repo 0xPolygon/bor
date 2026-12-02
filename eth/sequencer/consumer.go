@@ -248,6 +248,9 @@ func (c *Consumer) Close() {
 		c.cancel()
 		c.wg.Wait()
 	}
+	if worker := c.worker.Load(); worker != nil {
+		worker.prefetch.stop()
+	}
 	c.logsMu.Lock()
 	c.logsClosed = true
 	for index := range c.logsQueue {
@@ -594,9 +597,6 @@ func (c *Consumer) consume(ctx context.Context, cancel context.CancelFunc, strea
 	defer func() {
 		cancel()
 		<-done
-		if worker := c.worker.Load(); worker != nil {
-			worker.prefetch.stop()
-		}
 	}()
 
 	for {

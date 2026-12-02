@@ -85,15 +85,12 @@ func (c *Consumer) prefetchPrepared(blockNumber uint64, transactions []preparedT
 	}
 }
 
-// runStreamPrefetch warms state for txs on throwaway copies of the parent
-// state of header. A speculative parent has no state in the database, so its
-// block is not prefetched.
+// runStreamPrefetch warms state for txs on throwaway copies of the canonical
+// head state. The block's own parent is usually a speculative seal that has
+// not been imported yet, so its state is not in the database. The head is then
+// a block behind, which is close enough to load the same storage.
 func (c *Consumer) runStreamPrefetch(header *types.Header, txs <-chan *types.Transaction, kill *atomic.Bool) {
-	parent := c.chain.GetHeaderByHash(header.ParentHash)
-	if parent == nil {
-		return
-	}
-	throwaway, err := c.chain.StateAt(parent.Root)
+	throwaway, err := c.chain.StateAt(c.chain.CurrentBlock().Root)
 	if err != nil {
 		log.Debug("Skipping preconfirmation stream prefetch", "number", header.Number, "err", err)
 		return
