@@ -44,11 +44,14 @@ type preconfWorker struct {
 	env        *blockEnv
 	header     *types.Header
 	generation uint64
+	prefetch   *streamPrefetch
 }
 
 func newSession(consumer *Consumer) *session {
 	s := &session{ctx: context.Background(), consumer: consumer}
-	consumer.worker.Store(nil)
+	if worker := consumer.worker.Swap(nil); worker != nil {
+		worker.prefetch.stop()
+	}
 	return s
 }
 
@@ -73,11 +76,13 @@ func (s *session) setEnv(env *blockEnv) {
 }
 
 func (s *session) activateEnv() {
+	header := types.CopyHeader(s.env.header)
 	worker := &preconfWorker{
 		session:    s,
 		env:        s.env,
-		header:     types.CopyHeader(s.env.header),
+		header:     header,
 		generation: s.env.generation,
+		prefetch:   s.consumer.newStreamPrefetch(header),
 	}
 	s.worker = worker
 	s.consumer.worker.Store(worker)
@@ -88,6 +93,7 @@ func (s *session) clearEnv() {
 	s.env = nil
 	s.worker = nil
 	if worker != nil {
+		worker.prefetch.stop()
 		s.consumer.worker.CompareAndSwap(worker, nil)
 	}
 }
@@ -98,6 +104,7 @@ func (c *Consumer) interruptPreconfWorker(worker *preconfWorker, generation uint
 	}
 	s, env := worker.session, worker.env
 	env.interrupt.Store(true)
+	worker.prefetch.stop()
 	if s.applyMu.TryLock() {
 		if s.worker == worker && s.env == env {
 			s.clearEnv()
