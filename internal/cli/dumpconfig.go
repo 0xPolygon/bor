@@ -81,6 +81,7 @@ func (c *DumpconfigCommand) Run(args []string) int {
 	userConfig.P2P.PeerIdleGracePeriodRaw = userConfig.P2P.PeerIdleGracePeriod.String()
 	userConfig.P2P.PeerIdleReconnectCooldownRaw = userConfig.P2P.PeerIdleReconnectCooldown.String()
 	userConfig.Sequencer.PollRaw = userConfig.Sequencer.Poll.String()
+	userConfig.Health.MaxHeadAgeRaw = userConfig.Health.MaxHeadAge.String()
 
 	if err := toml.NewEncoder(os.Stdout).Encode(userConfig); err != nil {
 		c.UI.Error(err.Error())

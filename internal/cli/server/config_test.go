@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ethereum/go-ethereum/eth/ethconfig"
 	"github.com/ethereum/go-ethereum/internal/cli/server/chains"
@@ -941,4 +942,55 @@ func TestBaseFeeFloorConfig(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Nil(t, preset.Genesis.Config.Bor.BaseFeeFloor)
 	})
+}
+
+func TestHealthMaxHeadAgeConfig(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "config.toml")
+	require.NoError(t, os.WriteFile(path, []byte("[health]\nmax_head_age = \"12s\"\ncritical_returns_503 = true\n"), 0o600))
+
+	cfg, err := readConfigFile(path)
+	require.NoError(t, err)
+	require.Equal(t, 12*time.Second, cfg.Health.MaxHeadAge)
+	require.Empty(t, cfg.Health.MaxHeadAgeRaw)
+	require.True(t, cfg.Health.CriticalReturns503)
+}
+
+// TestHealthMaxHeadAgeConfig_NoHealthBlock covers HCL configs, which leave Health nil
+// when the [health] block is absent.
+func TestHealthMaxHeadAgeConfig_NoHealthBlock(t *testing.T) {
+	t.Parallel()
+
+	cfg := &Config{
+		JsonRPC: &JsonRPCConfig{HttpTimeout: &HttpTimeouts{}, Ws: &APIConfig{}, Http: &APIConfig{}},
+		Sealer:  &SealerConfig{},
+		TxPool:  &TxPoolConfig{},
+		Cache:   &CacheConfig{},
+		P2P:     &P2PConfig{},
+	}
+	require.NoError(t, cfg.fillTimeDurations())
+	require.Nil(t, cfg.Health)
+}
+
+func TestHealthMaxHeadAgeConfig_Invalid(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "config.toml")
+	require.NoError(t, os.WriteFile(path, []byte("[health]\nmax_head_age = \"soon\"\n"), 0o600))
+
+	_, err := readConfigFile(path)
+	require.ErrorContains(t, err, "health.max_head_age")
+}
+
+func TestHealthHeadAgeFlags(t *testing.T) {
+	t.Parallel()
+
+	require.Zero(t, DefaultConfig().Health.MaxHeadAge, "health.max-head-age must default to disabled")
+	require.False(t, DefaultConfig().Health.CriticalReturns503, "health.critical-returns-503 must default to off")
+
+	var c Command
+	require.NoError(t, c.extractFlags([]string{"--health.max-head-age", "7s", "--health.critical-returns-503"}))
+	require.Equal(t, 7*time.Second, c.config.Health.MaxHeadAge)
+	require.True(t, c.config.Health.CriticalReturns503)
 }

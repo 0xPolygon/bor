@@ -202,7 +202,11 @@ The ```bor server``` command runs the Bor client.
 
 ### Health Options
 
+- ```health.critical-returns-503```: Answer /health with HTTP 503 instead of 200 when the health status is critical (default: false)
+
 - ```health.max-goroutine-threshold```: Maximum number of goroutines before health check fails (0 = disabled) (default: 0)
+
+- ```health.max-head-age```: Maximum age of the latest block before health check fails (0 = disabled) (default: 0s)
 
 - ```health.min-peer-threshold```: Minimum number of peers before health check fails (0 = disabled) (default: 0)
 
