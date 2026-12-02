@@ -5847,6 +5847,12 @@ func (bc *BlockChain) holdImportRoot(root common.Hash) func() {
 		return func() {}
 	}
 	bc.triedb.Reference(root, common.Hash{})
+	if bc.cfg.ArchiveMode {
+		// Archive GC commits the root, which drops it from the dirty cache
+		// along with this reference. If the commit fails, the reference keeps
+		// the unwritten nodes in memory instead of releasing them.
+		return func() {}
+	}
 	return func() { bc.triedb.Dereference(root) }
 }
 

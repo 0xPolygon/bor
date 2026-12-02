@@ -210,3 +210,32 @@ func TestPipelinedReaderReleaseKeepsVerifiedRoot(t *testing.T) {
 	_, err = state.New(root, chain.statedb)
 	require.NoError(t, err)
 }
+
+func TestPipelinedArchiveHoldOutlivesRelease(t *testing.T) {
+	genesis, blocks := transferChain(t, 1)
+	cfg := pipelinedConfig(rawdb.HashScheme)
+	cfg.ArchiveMode = true
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), genesis, ethash.NewFaker(), cfg)
+	require.NoError(t, err)
+	defer chain.Stop()
+
+	// Hold collection between verification and the archive commit.
+	held := make(chan WitnessReadyEvent)
+	sub := chain.SubscribeWitnessReadyEvent(held)
+	defer sub.Unsubscribe()
+	_, err = chain.InsertChain(blocks, true)
+	require.NoError(t, err)
+	root := blocks[0].Root()
+	require.NoError(t, chain.WaitForPipelinedStateCommit(context.Background(), root))
+
+	// In archive mode the release keeps the reference: the commit, not the
+	// release, is what lets the root go. Dropping the collector's own hold
+	// must leave the root in memory.
+	chain.holdImportRoot(root)()
+	chain.TrieDB().Dereference(root)
+	_, err = state.New(root, chain.statedb)
+	require.NoError(t, err)
+
+	<-held
+	require.NoError(t, chain.flushPendingImportSRC(true))
+}
