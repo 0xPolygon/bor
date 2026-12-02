@@ -602,15 +602,19 @@ type BlockChain struct {
 	chainConfig *params.ChainConfig // Chain & network configuration
 	cfg         *BlockChainConfig   // Blockchain configuration
 
-	db            ethdb.Database                   // Low level persistent database to store final content in
-	snaps         *snapshot.Tree                   // Snapshot tree for fast trie leaf access
-	triegc        *prque.Prque[int64, common.Hash] // Priority queue mapping block numbers to tries to gc
-	gcproc        time.Duration                    // Accumulates canonical block processing for trie dumping
-	lastWrite     uint64                           // Last block when the state was flushed
-	flushInterval atomic.Int64                     // Time interval (processing time) after which to flush a state
-	triedb        *triedb.Database                 // The database handler for maintaining trie nodes.
-	statedb       *state.CachingDB                 // State database to reuse between imports (contains state cache)
-	txIndexer     *txIndexer                       // Transaction indexer, might be nil if not enabled
+	db        ethdb.Database                   // Low level persistent database to store final content in
+	snaps     *snapshot.Tree                   // Snapshot tree for fast trie leaf access
+	triegc    *prque.Prque[int64, common.Hash] // Priority queue mapping block numbers to tries to gc
+	gcproc    time.Duration                    // Accumulates canonical block processing for trie dumping
+	lastWrite uint64                           // Last block when the state was flushed
+	// trieGCMu guards triegc, gcproc and lastWrite. Pipelined import runs its
+	// trie GC on the collection goroutine, outside chainmu, and a sealed block
+	// can be written while that GC is still running.
+	trieGCMu      sync.Mutex
+	flushInterval atomic.Int64     // Time interval (processing time) after which to flush a state
+	triedb        *triedb.Database // The database handler for maintaining trie nodes.
+	statedb       *state.CachingDB // State database to reuse between imports (contains state cache)
+	txIndexer     *txIndexer       // Transaction indexer, might be nil if not enabled
 
 	hc               *HeaderChain
 	rmLogsFeed       event.Feed
@@ -3166,6 +3170,8 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 		return []*types.Log{}, bc.triedb.Commit(root, false)
 	}
 	// Full but not archive node, do proper garbage collection
+	bc.trieGCMu.Lock()
+	defer bc.trieGCMu.Unlock()
 	bc.triedb.Reference(root, common.Hash{}) // metadata reference to keep trie alive
 	bc.triegc.Push(root, -int64(block.NumberU64()))
 
@@ -4220,7 +4226,9 @@ func (bc *BlockChain) insertChainWithWitnesses(chain types.Blocks, setHead bool,
 		if !setHead {
 			// After merge we expect few side chains. Simply count
 			// all blocks the CL gives us for GC processing time
+			bc.trieGCMu.Lock()
 			bc.gcproc += proctime
+			bc.trieGCMu.Unlock()
 			return witness, it.index, nil // Direct block insertion of a single block
 		}
 
@@ -4242,7 +4250,9 @@ func (bc *BlockChain) insertChainWithWitnesses(chain types.Blocks, setHead bool,
 			lastCanon = block
 
 			// Only count canonical blocks for GC processing time
+			bc.trieGCMu.Lock()
 			bc.gcproc += proctime
+			bc.trieGCMu.Unlock()
 
 		case SideStatTy:
 			log.Debug("Inserted forked block", "number", block.Number(), "hash", block.Hash(),
@@ -5859,6 +5869,8 @@ func (bc *BlockChain) holdImportRoot(root common.Hash) func() {
 // handleImportTrieGC performs trie garbage collection after a pipelined import
 // SRC has committed the state. Replicates writeBlockWithState's GC logic.
 func (bc *BlockChain) handleImportTrieGC(root common.Hash, blockNum uint64, procTime time.Duration) {
+	bc.trieGCMu.Lock()
+	defer bc.trieGCMu.Unlock()
 	bc.gcproc += procTime
 	if bc.triedb.Scheme() == rawdb.PathScheme {
 		return
