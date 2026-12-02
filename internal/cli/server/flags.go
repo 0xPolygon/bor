@@ -792,7 +792,7 @@ func (c *Command) Flags(config *Config) *flagset.Flagset {
 	})
 	f.Uint64Flag(&flagset.Uint64Flag{
 		Name:    "rpc.rangelimit",
-		Usage:   "Maximum block range allowed for eth_getLogs and bor_getLogs (0 = no limit)",
+		Usage:   "Maximum block range allowed for eth_getLogs and bor_getLogs (0 = no limit; bor log ranges are then capped at 100000 blocks)",
 		Value:   &c.cliConfig.JsonRPC.RangeLimit,
 		Default: c.cliConfig.JsonRPC.RangeLimit,
 		Group:   "JsonRPC",

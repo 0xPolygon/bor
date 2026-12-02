@@ -527,7 +527,8 @@ type JsonRPCConfig struct {
 	// LogQueryLimit is the max number of addresses or topics allowed in filter criteria for eth_getLogs.
 	LogQueryLimit int `hcl:"logquerylimit,optional" toml:"logquerylimit,optional"`
 
-	// RangeLimit is the maximum block range allowed for eth_getLogs and bor_getLogs (0 = no limit).
+	// RangeLimit is the maximum block range allowed for eth_getLogs and bor_getLogs
+	// (0 = no limit; bor log ranges are then capped at 100000 blocks).
 	RangeLimit uint64 `hcl:"rangelimit,optional" toml:"rangelimit,optional"`
 
 	// Http has the json-rpc http related settings
