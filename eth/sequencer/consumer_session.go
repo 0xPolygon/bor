@@ -211,7 +211,10 @@ func (s *session) applyOpen(open *pb.BlockOpen) {
 	var statedb *state.StateDB
 	if cacheable {
 		var err error
-		statedb, err = s.consumer.chain.StateAt(parentHeader.Root)
+		// Not StateAt: on a pipelined node it can serve the parent as a
+		// FlatDiff overlay whose IntermediateRoot omits the parent's writes,
+		// so the seal check could never reproduce the sealed state root.
+		statedb, err = s.consumer.chain.SealingStateAtContext(s.ctx, parentHeader.Root)
 		if err != nil {
 			s.skip(number, "parent state unavailable", "parent", parent, "err", err)
 			return
