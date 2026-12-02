@@ -18,28 +18,59 @@ import (
 // adopted-window seeding: pool snapshot, heap build and transaction
 // execution. It is not pure EVM time, and it excludes prefetcher work, which
 // runs on other goroutines.
-var (
-	// workerMgaspsActiveTimer is gas / (busy + finalize + write), encoded
-	// like worker/chain/mgasps (milli-gas per ns = Mgas/s). With one pass and
-	// no idle it is comparable to the pre-continuous-building mgasps series,
+
+// fillMetrics is the busy-time metric set. emitFillMetrics reports into the
+// instance registered on the default registry; tests build their own on a
+// fresh registry so samples from other tests never share a reservoir.
+type fillMetrics struct {
+	// mgaspsActive is gas / (busy + finalize + write), encoded like
+	// worker/chain/mgasps (milli-gas per ns = Mgas/s). With one pass and no
+	// idle it is comparable to the pre-continuous-building mgasps series,
 	// minus the seal-barrier wait and environment-copy overhead that
 	// productionElapsed also counts.
-	workerMgaspsActiveTimer = metrics.NewRegisteredResettingTimer("worker/chain/mgasps_active", nil)
-	// workerExecutionActiveTimer is busy + finalize minus trie reads, Bor
-	// consensus and IntermediateRoot: worker/chain/execution on busy time.
-	workerExecutionActiveTimer = metrics.NewRegisteredTimer("worker/chain/execution_active", nil)
+	mgaspsActive *metrics.ResettingTimer
+	// executionActive is busy + finalize minus trie reads, Bor consensus and
+	// IntermediateRoot: worker/chain/execution on busy time.
+	executionActive *metrics.Timer
 
-	fillActiveTimer          = metrics.NewRegisteredTimer("worker/chain/fill/active", nil) // pool passes only
-	fillSeedTimer            = metrics.NewRegisteredTimer("worker/chain/fill/seed", nil)   // adopted-window seeding
-	fillIdleTimer            = metrics.NewRegisteredTimer("worker/chain/fill/idle", nil)
-	fillWindowTimer          = metrics.NewRegisteredTimer("worker/chain/fill/window", nil)
-	fillPendingTimer         = metrics.NewRegisteredTimer("worker/chain/fill/pending", nil)
-	fillUtilizationHistogram = metrics.NewRegisteredHistogram("worker/chain/fill/utilization", nil, metrics.NewExpDecaySample(1028, 0.015))
-	fillPassesHistogram      = metrics.NewRegisteredHistogram("worker/chain/fill/passes", nil, metrics.NewExpDecaySample(1028, 0.015))
-	fillProductiveHistogram  = metrics.NewRegisteredHistogram("worker/chain/fill/passes_productive", nil, metrics.NewExpDecaySample(1028, 0.015))
-	fillPassActiveTimer      = metrics.NewRegisteredTimer("worker/chain/fill/pass/active", nil)
-	fillPassGasHistogram     = metrics.NewRegisteredHistogram("worker/chain/fill/pass/gas", nil, metrics.NewExpDecaySample(1028, 0.015))
-	fillPassTxsHistogram     = metrics.NewRegisteredHistogram("worker/chain/fill/pass/txs", nil, metrics.NewExpDecaySample(1028, 0.015))
+	active      *metrics.Timer // pool passes only
+	seed        *metrics.Timer // adopted-window seeding
+	idle        *metrics.Timer
+	window      *metrics.Timer
+	pending     *metrics.Timer
+	utilization metrics.Histogram
+	passes      metrics.Histogram
+	productive  metrics.Histogram
+	passActive  *metrics.Timer
+	passGas     metrics.Histogram
+	passTxs     metrics.Histogram
+}
+
+func newFillMetrics(r metrics.Registry) *fillMetrics {
+	hist := func(name string) metrics.Histogram {
+		return metrics.NewRegisteredHistogram(name, r, metrics.NewExpDecaySample(1028, 0.015))
+	}
+
+	return &fillMetrics{
+		mgaspsActive:    metrics.NewRegisteredResettingTimer("worker/chain/mgasps_active", r),
+		executionActive: metrics.NewRegisteredTimer("worker/chain/execution_active", r),
+		active:          metrics.NewRegisteredTimer("worker/chain/fill/active", r),
+		seed:            metrics.NewRegisteredTimer("worker/chain/fill/seed", r),
+		idle:            metrics.NewRegisteredTimer("worker/chain/fill/idle", r),
+		window:          metrics.NewRegisteredTimer("worker/chain/fill/window", r),
+		pending:         metrics.NewRegisteredTimer("worker/chain/fill/pending", r),
+		utilization:     hist("worker/chain/fill/utilization"),
+		passes:          hist("worker/chain/fill/passes"),
+		productive:      hist("worker/chain/fill/passes_productive"),
+		passActive:      metrics.NewRegisteredTimer("worker/chain/fill/pass/active", r),
+		passGas:         hist("worker/chain/fill/pass/gas"),
+		passTxs:         hist("worker/chain/fill/pass/txs"),
+	}
+}
+
+var (
+	workerFillMetrics = newFillMetrics(nil)
+
 	// sealBarrierTimer is the store wait in sealBarrier (AwaitSequenced);
 	// bypasses that never wait are not sampled.
 	sealBarrierTimer = metrics.NewRegisteredTimer("worker/sealBarrier", nil)
@@ -116,32 +147,36 @@ func utilizationPct(busy, window time.Duration) int64 {
 // through fillBlock (the pre-Rio empty pre-seal copy) carry a zero window and
 // are skipped.
 func emitFillMetrics(task *task, block *types.Block, writeElapsed time.Duration) {
+	workerFillMetrics.emit(task, block, writeElapsed)
+}
+
+func (m *fillMetrics) emit(task *task, block *types.Block, writeElapsed time.Duration) {
 	f := &task.fill
 	if f.window <= 0 {
 		return
 	}
 
 	if v, ok := mgaspsActive(block.GasUsed(), f.busy()+task.finalizeElapsed+writeElapsed); ok {
-		workerMgaspsActiveTimer.Update(v)
+		m.mgaspsActive.Update(v)
 	}
 
 	if v, ok := executionActive(task); ok {
-		workerExecutionActiveTimer.Update(v)
+		m.executionActive.Update(v)
 	}
 
-	fillActiveTimer.Update(f.active)
-	fillSeedTimer.Update(f.seed)
-	fillIdleTimer.Update(f.idle)
-	fillWindowTimer.Update(f.window)
-	fillPendingTimer.Update(f.pending)
-	fillUtilizationHistogram.Update(utilizationPct(f.busy(), f.window))
-	fillPassesHistogram.Update(int64(len(f.passes)))
-	fillProductiveHistogram.Update(int64(f.productive()))
+	m.active.Update(f.active)
+	m.seed.Update(f.seed)
+	m.idle.Update(f.idle)
+	m.window.Update(f.window)
+	m.pending.Update(f.pending)
+	m.utilization.Update(utilizationPct(f.busy(), f.window))
+	m.passes.Update(int64(len(f.passes)))
+	m.productive.Update(int64(f.productive()))
 
 	for _, p := range f.passes {
-		fillPassActiveTimer.Update(p.active)
-		fillPassGasHistogram.Update(int64(p.gas))
-		fillPassTxsHistogram.Update(int64(p.txs))
+		m.passActive.Update(p.active)
+		m.passGas.Update(int64(p.gas))
+		m.passTxs.Update(int64(p.txs))
 	}
 }
 

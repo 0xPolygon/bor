@@ -271,51 +271,51 @@ func TestEmitFillMetrics(t *testing.T) {
 	filled := &task{state: work.state, fill: fillStats{window: 100 * time.Millisecond}, finalizeElapsed: time.Millisecond}
 	filled.fill.recordPass(fillPass{active: 10 * time.Millisecond, gas: 21000, txs: 1})
 
-	passesBefore := fillPassesHistogram.Snapshot().Count()
-	workerMgaspsActiveTimer.Snapshot() // a ResettingTimer snapshot drains it
+	passesBefore := workerFillMetrics.passes.Snapshot().Count()
+	workerFillMetrics.mgaspsActive.Snapshot() // a ResettingTimer snapshot drains it
 
 	emitFillMetrics(filled, block, time.Millisecond)
 
-	if fillPassesHistogram.Snapshot().Count() != passesBefore+1 {
+	if workerFillMetrics.passes.Snapshot().Count() != passesBefore+1 {
 		t.Fatal("fill/passes not emitted for a filled block")
 	}
 
-	if workerMgaspsActiveTimer.Snapshot().Count() != 1 {
+	if workerFillMetrics.mgaspsActive.Snapshot().Count() != 1 {
 		t.Fatal("mgasps_active not emitted for a filled block with gas")
 	}
 
 	// Seed time has its own timer; fill/active is pool passes only.
 	seeded := &task{state: work.state, fill: fillStats{window: 100 * time.Millisecond, seed: 3 * time.Millisecond}}
-	seedBefore := fillSeedTimer.Snapshot().Count()
-	activeSumBefore := fillActiveTimer.Snapshot().Sum()
+	seedBefore := workerFillMetrics.seed.Snapshot().Count()
+	activeSumBefore := workerFillMetrics.active.Snapshot().Sum()
 
 	emitFillMetrics(seeded, block, time.Millisecond)
 
-	if fillSeedTimer.Snapshot().Count() != seedBefore+1 {
+	if workerFillMetrics.seed.Snapshot().Count() != seedBefore+1 {
 		t.Fatal("fill/seed not emitted")
 	}
 
-	if got := fillActiveTimer.Snapshot().Sum() - activeSumBefore; got != 0 {
+	if got := workerFillMetrics.active.Snapshot().Sum() - activeSumBefore; got != 0 {
 		t.Fatalf("fill/active included seed time: +%d", got)
 	}
 
 	// A copy that never went through fillBlock (pre-Rio empty pre-seal)
 	// must not touch the fill family.
-	passesBefore = fillPassesHistogram.Snapshot().Count()
+	passesBefore = workerFillMetrics.passes.Snapshot().Count()
 
 	emitFillMetrics(&task{state: work.state}, block, time.Millisecond)
 
-	if fillPassesHistogram.Snapshot().Count() != passesBefore {
+	if workerFillMetrics.passes.Snapshot().Count() != passesBefore {
 		t.Fatal("fill metrics emitted for a block that was never filled")
 	}
 
 	// An empty block is not rated, like the import path.
 	empty := types.NewBlockWithHeader(types.CopyHeader(work.header))
-	workerMgaspsActiveTimer.Snapshot()
+	workerFillMetrics.mgaspsActive.Snapshot()
 
 	emitFillMetrics(filled, empty, time.Millisecond)
 
-	if workerMgaspsActiveTimer.Snapshot().Count() != 0 {
+	if workerFillMetrics.mgaspsActive.Snapshot().Count() != 0 {
 		t.Fatal("mgasps_active emitted for an empty block")
 	}
 }
@@ -332,7 +332,7 @@ func TestSealedBlockEmitsFillMetrics(t *testing.T) {
 	b.setMilestone(head.Number.Uint64(), head.Hash())
 	w.noempty.Store(true)
 
-	before := fillPassesHistogram.Snapshot().Count()
+	before := workerFillMetrics.passes.Snapshot().Count()
 
 	w.start()
 	defer w.stop()
@@ -340,7 +340,7 @@ func TestSealedBlockEmitsFillMetrics(t *testing.T) {
 	b.txPool.Add([]*types.Transaction{b.newRandomTxWithNonce(false, 0)}, true)
 
 	waitFor(t, 15*time.Second, func() bool {
-		return fillPassesHistogram.Snapshot().Count() > before
+		return workerFillMetrics.passes.Snapshot().Count() > before
 	})
 }
 
@@ -427,24 +427,24 @@ func TestExecutionActiveEmittedOnlyAfterWrite(t *testing.T) {
 	tk := &task{state: work.state, fill: fillStats{window: time.Second}}
 	tk.fill.recordPass(fillPass{active: 20 * time.Millisecond})
 
-	before := workerExecutionActiveTimer.Snapshot().Count()
+	before := workerFillMetrics.executionActive.Snapshot().Count()
 
 	emitExecutionMetrics(tk)
 
-	if got := workerExecutionActiveTimer.Snapshot().Count(); got != before {
+	if got := workerFillMetrics.executionActive.Snapshot().Count(); got != before {
 		t.Fatalf("execution_active emitted before the write (%d -> %d)", before, got)
 	}
 
 	emitCommitMetrics(tk, types.NewBlockWithHeader(types.CopyHeader(work.header)), time.Millisecond)
 
-	if workerExecutionActiveTimer.Snapshot().Count() != before+1 {
+	if workerFillMetrics.executionActive.Snapshot().Count() != before+1 {
 		t.Fatal("execution_active not emitted after the write")
 	}
 }
 
 // Every fill metric carries the value of its own field: a dropped or
-// swapped Update must show up as a wrong delta. Timers and histograms are
-// cumulative, so the sum delta is exact even with other emitters around.
+// swapped Update must show up as a wrong value. The metrics live on a fresh
+// registry, so no other test's samples share their reservoirs.
 func TestEmitFillMetricsValues(t *testing.T) {
 	metrics.Enable()
 
@@ -472,47 +472,39 @@ func TestEmitFillMetricsValues(t *testing.T) {
 	tk.fill.recordPass(fillPass{active: 11 * time.Millisecond, gas: 160_000_000, txs: 7})
 	tk.fill.recordPass(fillPass{active: 0})
 
-	type sumOf func() int64
+	m := newFillMetrics(metrics.NewRegistry())
+	m.emit(tk, block, time.Millisecond)
 
-	timerSum := func(tm *metrics.Timer) sumOf { return func() int64 { return tm.Snapshot().Sum() } }
-	histSum := func(h metrics.Histogram) sumOf { return func() int64 { return h.Snapshot().Sum() } }
+	timerSum := func(tm *metrics.Timer) int64 { return tm.Snapshot().Sum() }
+	histSum := func(h metrics.Histogram) int64 { return h.Snapshot().Sum() }
 
 	want := []struct {
-		name  string
-		sum   sumOf
-		delta int64
+		name string
+		got  int64
+		want int64
 	}{
-		{"fill/active", timerSum(fillActiveTimer), int64(11 * time.Millisecond)},
-		{"fill/seed", timerSum(fillSeedTimer), int64(3 * time.Millisecond)},
-		{"fill/idle", timerSum(fillIdleTimer), int64(97 * time.Millisecond)},
-		{"fill/window", timerSum(fillWindowTimer), int64(120 * time.Millisecond)},
-		{"fill/pending", timerSum(fillPendingTimer), int64(2 * time.Millisecond)},
-		{"fill/utilization", histSum(fillUtilizationHistogram), 11}, // 14ms busy of 120ms
-		{"fill/passes", histSum(fillPassesHistogram), 2},
-		{"fill/passes_productive", histSum(fillProductiveHistogram), 1},
-		{"fill/pass/active", timerSum(fillPassActiveTimer), int64(11 * time.Millisecond)},
-		{"fill/pass/gas", histSum(fillPassGasHistogram), 160_000_000},
-		{"fill/pass/txs", histSum(fillPassTxsHistogram), 7},
-		{"execution_active", timerSum(workerExecutionActiveTimer), int64(15 * time.Millisecond)}, // busy 14 + finalize 1
+		{"fill/active", timerSum(m.active), int64(11 * time.Millisecond)},
+		{"fill/seed", timerSum(m.seed), int64(3 * time.Millisecond)},
+		{"fill/idle", timerSum(m.idle), int64(97 * time.Millisecond)},
+		{"fill/window", timerSum(m.window), int64(120 * time.Millisecond)},
+		{"fill/pending", timerSum(m.pending), int64(2 * time.Millisecond)},
+		{"fill/utilization", histSum(m.utilization), 11}, // 14ms busy of 120ms
+		{"fill/passes", histSum(m.passes), 2},
+		{"fill/passes_productive", histSum(m.productive), 1},
+		{"fill/pass/active", timerSum(m.passActive), int64(11 * time.Millisecond)},
+		{"fill/pass/gas", histSum(m.passGas), 160_000_000},
+		{"fill/pass/txs", histSum(m.passTxs), 7},
+		{"execution_active", timerSum(m.executionActive), int64(15 * time.Millisecond)}, // busy 14 + finalize 1
 	}
 
-	before := make([]int64, len(want))
-	for i, m := range want {
-		before[i] = m.sum()
-	}
-
-	workerMgaspsActiveTimer.Snapshot() // drain the ResettingTimer
-
-	emitFillMetrics(tk, block, time.Millisecond)
-
-	for i, m := range want {
-		if got := m.sum() - before[i]; got != m.delta {
-			t.Errorf("%s delta = %d, want %d", m.name, got, m.delta)
+	for _, c := range want {
+		if c.got != c.want {
+			t.Errorf("%s = %d, want %d", c.name, c.got, c.want)
 		}
 	}
 
 	// 160M gas over busy 14ms + finalize 1ms + write 1ms = 16ms → 10000 Mgas/s.
-	if got := workerMgaspsActiveTimer.Snapshot().Max(); got != 10000 {
+	if got := m.mgaspsActive.Snapshot().Max(); got != 10000 {
 		t.Errorf("mgasps_active = %d, want 10000", got)
 	}
 }

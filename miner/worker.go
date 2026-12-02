@@ -399,7 +399,7 @@ type task struct {
 	announceStart        time.Time     // when the producer was first allowed to build this block (see buildToAnnounceStart); worker/build_to_announce runs from here to mux.Post
 	productionElapsed    time.Duration // elapsed from after prepareWork to task submission (excludes sealing wait); used for workerMgaspsTimer and workerBlockExecutionTimer
 	intermediateRootTime time.Duration // time spent in IntermediateRoot inside FinalizeAndAssemble; subtracted when computing workerBlockExecutionTimer
-	finalizeElapsed      time.Duration // FinalizeAndAssemble wall time; part of the busy time for workerMgaspsActiveTimer
+	finalizeElapsed      time.Duration // FinalizeAndAssemble wall time; part of the busy time for worker/chain/mgasps_active
 	fill                 fillStats     // builder busy time across fill passes, from the environment copy
 	pipelined            bool          // If true, state was already committed by SRC goroutine — skip CommitWithUpdate in writeBlockWithState
 	witnessBytes         []byte        // RLP-encoded witness from SRC goroutine (for pipelined blocks)
