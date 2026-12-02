@@ -206,7 +206,7 @@ The ```bor server``` command runs the Bor client.
 
 - ```health.max-goroutine-threshold```: Maximum number of goroutines before health check fails (0 = disabled) (default: 0)
 
-- ```health.max-head-age```: Maximum age of the latest block before health check fails (0 = disabled) (default: 0s)
+- ```health.max-head-age```: Maximum age of the latest block, while peers are ahead, before health check fails (0 = disabled) (default: 0s)
 
 - ```health.min-peer-threshold```: Minimum number of peers before health check fails (0 = disabled) (default: 0)
 

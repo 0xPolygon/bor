@@ -1493,7 +1493,7 @@ func (c *Command) Flags(config *Config) *flagset.Flagset {
 	})
 	f.DurationFlag(&flagset.DurationFlag{
 		Name:    "health.max-head-age",
-		Usage:   "Maximum age of the latest block before health check fails (0 = disabled)",
+		Usage:   "Maximum age of the latest block, while peers are ahead, before health check fails (0 = disabled)",
 		Value:   &c.cliConfig.Health.MaxHeadAge,
 		Default: c.cliConfig.Health.MaxHeadAge,
 		Group:   "Health",

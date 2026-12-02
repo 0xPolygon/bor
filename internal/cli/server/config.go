@@ -218,7 +218,8 @@ type HealthConfig struct {
 	// WarnPeerThreshold is the minimum number of peers before bor health check warns.
 	WarnPeerThreshold int `hcl:"warn_peer_threshold,optional" toml:"warn_peer_threshold,optional"`
 
-	// MaxHeadAge is the maximum age of the latest block before bor health check fails.
+	// MaxHeadAge is the maximum age of the latest block, while peers hold a newer one,
+	// before bor health check fails.
 	MaxHeadAge    time.Duration `hcl:"-,optional" toml:"-"`
 	MaxHeadAgeRaw string        `hcl:"max_head_age,optional" toml:"max_head_age,optional"`
 
