@@ -1574,15 +1574,13 @@ func (bc *BlockChain) runSerialProcessorWithConfig(ctx context.Context, block *t
 	}
 }
 
-func (bc *BlockChain) claimPreconf(block *types.Block, requireWitness bool, compatible, allowPrefix bool) (*PreconfExecution, time.Duration, bool) {
+func (bc *BlockChain) claimPreconf(block *types.Block, parent *types.Header, requireWitness bool, compatible, allowPrefix bool) (*PreconfExecution, time.Duration, bool) {
 	if bc.preconfProvider == nil || bc.logger != nil || !compatible || !bc.canClaimPreconf(requireWitness) {
 		return nil, 0, false
 	}
 	cached, ok := bc.preconfProvider.ClaimPreconf(block)
 	if !ok && allowPrefix {
-		if provider, supported := bc.preconfProvider.(PreconfPrefixProvider); supported {
-			cached, ok = provider.ClaimPreconfPrefix(block)
-		}
+		cached, ok = bc.claimPreconfPrefix(block, parent)
 	}
 	if !ok || cached == nil || cached.StateDB == nil || cached.Result == nil {
 		if ok {
@@ -1598,6 +1596,39 @@ func (bc *BlockChain) claimPreconf(block *types.Block, requireWitness bool, comp
 		return nil, elapsed, true
 	}
 	return cached, elapsed, true
+}
+
+func (bc *BlockChain) claimPreconfPrefix(block *types.Block, parent *types.Header) (*PreconfExecution, bool) {
+	provider, supported := bc.preconfProvider.(PreconfPrefixProvider)
+	if !supported {
+		return nil, false
+	}
+	stop := bc.startPrefixPrefetch(block, parent)
+	defer stop()
+	return provider.ClaimPreconfPrefix(block)
+}
+
+// startPrefixPrefetch warms the state and trie nodes block touches while the
+// provider completes a preconfirmation prefix. The completion runs the
+// remaining transactions and the state root on one thread, with none of the
+// prefetching ProcessBlock does. The prefetch ends when the block is done or
+// stop is called.
+func (bc *BlockChain) startPrefixPrefetch(block *types.Block, parent *types.Header) (stop func()) {
+	interrupt := new(atomic.Bool)
+	if parent != nil {
+		go bc.prefetchPrefixBlock(block, parent, interrupt)
+	}
+	return func() { interrupt.Store(true) }
+}
+
+func (bc *BlockChain) prefetchPrefixBlock(block *types.Block, parent *types.Header, interrupt *atomic.Bool) {
+	throwaway, err := state.New(parent.Root, bc.statedb)
+	if err != nil {
+		log.Debug("Skipping preconfirmation prefix prefetch", "number", block.NumberU64(), "err", err)
+		return
+	}
+	// The completed prefix has no trie prefetcher, so load trie nodes here too.
+	bc.prefetcher.Prefetch(block, throwaway, bc.cfg.VmConfig, true, interrupt)
 }
 
 func (bc *BlockChain) canClaimPreconf(requireWitness bool) bool {
@@ -1642,7 +1673,7 @@ func (bc *BlockChain) resolveWrittenPreconf(outstanding map[common.Hash]*types.B
 }
 
 func (bc *BlockChain) processBlockForImport(block *types.Block, parent *types.Header, witness *stateless.Witness, interrupt *atomic.Bool, pipeOpts *PipelineImportOpts, requireWitness, preconfCompatible bool, outstanding map[common.Hash]*types.Block) (types.Receipts, []*types.Log, uint64, *state.StateDB, time.Duration, error) {
-	cached, validationTime, claimed := bc.claimPreconf(block, requireWitness, pipeOpts == nil && preconfCompatible, witness == nil)
+	cached, validationTime, claimed := bc.claimPreconf(block, parent, requireWitness, pipeOpts == nil && preconfCompatible, witness == nil)
 	if claimed {
 		outstanding[block.Hash()] = block
 	}

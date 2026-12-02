@@ -53,6 +53,7 @@ var (
 	preconfSenderCacheHit     = metrics.NewRegisteredCounter("sequencer/preconf/sendercachehit", nil)
 	preconfSenderCacheMiss    = metrics.NewRegisteredCounter("sequencer/preconf/sendercachemiss", nil)
 	preconfServedMeter        = metrics.NewRegisteredMeter("sequencer/preconf/served", nil)
+	preconfStreamPrefetched   = metrics.NewRegisteredMeter("sequencer/preconf/streamprefetched", nil)
 	preconfPendingLogsDropped = metrics.NewRegisteredCounter("sequencer/preconf/pendinglogsdropped", nil)
 	preconfPendingEntries     = metrics.NewRegisteredGauge("sequencer/preconf/pendingentries", nil)
 

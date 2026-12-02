@@ -21,7 +21,9 @@ type preparedStreamFrame struct {
 	transactions []preparedTransaction
 	fold         preparedFold
 	recvErr      error
-	openApplied  chan struct{}
+	// applied is set on a frame the preparer must not read past until the
+	// session has applied it; the session closes it.
+	applied chan struct{}
 	// live marks the store's caught-up-to-tip frame. Entries after it are
 	// live appends, which is what makes a canonical head at or below the tip
 	// something this node actually observed.
@@ -48,6 +50,21 @@ type streamPreparationState struct {
 	blockNumber uint64
 	hasBlock    bool
 	signer      types.Signer
+	// inputBytes is the raw transaction input read so far in the open block.
+	inputBytes uint64
+}
+
+// readAhead reports whether the preparer may go on to the next frame before
+// the session has applied this record. It may inside an open block, until the
+// block's input passes the limit at which the session abandons the block.
+func (s *streamPreparationState) readAhead(record *pb.Record) bool {
+	if !s.hasBlock {
+		return false
+	}
+	for _, raw := range record.GetTransactions() {
+		s.inputBytes += uint64(len(raw))
+	}
+	return s.inputBytes <= pendingInputLimit
 }
 
 func (c *Consumer) prepareStream(ctx context.Context, stream streamReceiver, state streamPreparationState, out chan<- preparedStreamFrame) {
@@ -91,15 +108,12 @@ func (c *Consumer) prepareStreamEntry(ctx context.Context, entry *pb.Entry, stat
 	if open := entry.GetBlockOpen(); open != nil {
 		state.blockNumber = open.GetBlockNumber()
 		state.hasBlock = true
+		state.inputBytes = 0
 		state.signer = types.MakeSigner(c.chain.Config(), new(big.Int).SetUint64(state.blockNumber), open.GetBlockTimestamp())
-		prepared.openApplied = make(chan struct{})
+		prepared.applied = make(chan struct{})
 	}
-	if record := entry.GetRecord(); record != nil && state.hasBlock {
-		var ok bool
-		prepared.transactions, ok = c.prepareTransactions(ctx, record.GetTransactions(), state.signer, state.blockNumber)
-		if !ok {
-			return preparedStreamFrame{}, false
-		}
+	if record := entry.GetRecord(); record != nil && !c.prepareRecord(ctx, record, state, &prepared) {
+		return preparedStreamFrame{}, false
 	}
 	if entry.GetBlockSeal() != nil {
 		state.hasBlock = false
@@ -108,17 +122,32 @@ func (c *Consumer) prepareStreamEntry(ctx context.Context, entry *pb.Entry, stat
 	return prepared, true
 }
 
+func (c *Consumer) prepareRecord(ctx context.Context, record *pb.Record, state *streamPreparationState, prepared *preparedStreamFrame) bool {
+	if !state.readAhead(record) {
+		prepared.applied = make(chan struct{})
+	}
+	if !state.hasBlock {
+		return true
+	}
+	var ok bool
+	prepared.transactions, ok = c.prepareTransactions(ctx, record.GetTransactions(), state.signer, state.blockNumber)
+	if ok {
+		c.prefetchPrepared(state.blockNumber, prepared.transactions)
+	}
+	return ok
+}
+
 func (c *Consumer) handoffPreparedFrame(ctx context.Context, out chan<- preparedStreamFrame, prepared preparedStreamFrame) bool {
 	select {
 	case out <- prepared:
 	case <-ctx.Done():
 		return false
 	}
-	if prepared.openApplied == nil {
+	if prepared.applied == nil {
 		return true
 	}
 	select {
-	case <-prepared.openApplied:
+	case <-prepared.applied:
 		return true
 	case <-ctx.Done():
 		return false
@@ -164,9 +193,16 @@ func (c *Consumer) prepareTransactions(ctx context.Context, rawTransactions [][]
 }
 
 func (c *Consumer) activeWorkerAt(blockNumber uint64) bool {
+	return c.activeWorker(blockNumber) != nil
+}
+
+func (c *Consumer) activeWorker(blockNumber uint64) *preconfWorker {
 	worker := c.worker.Load()
-	return worker != nil && worker.env != nil && worker.header != nil && worker.header.Number != nil &&
-		!worker.env.interrupt.Load() && worker.header.Number.Uint64() == blockNumber
+	if worker != nil && worker.env != nil && worker.header != nil && worker.header.Number != nil &&
+		!worker.env.interrupt.Load() && worker.header.Number.Uint64() == blockNumber {
+		return worker
+	}
+	return nil
 }
 
 func (c *Consumer) prepareTransaction(raw []byte, signer types.Signer) preparedTransaction {
