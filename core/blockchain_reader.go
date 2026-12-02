@@ -752,7 +752,12 @@ func (bc *BlockChain) StateAt(root common.Hash) (*state.StateDB, error) {
 // back), the open fails and the caller skips the round; the corrective
 // head event retriggers work on the rolled-back parent.
 func (bc *BlockChain) SealingStateAt(root common.Hash) (*state.StateDB, error) {
-	if err := bc.WaitForPipelinedStateCommit(context.Background(), root); err != nil {
+	return bc.SealingStateAtContext(context.Background(), root)
+}
+
+// SealingStateAtContext is SealingStateAt with a cancellable commit wait.
+func (bc *BlockChain) SealingStateAtContext(ctx context.Context, root common.Hash) (*state.StateDB, error) {
+	if err := bc.WaitForPipelinedStateCommit(ctx, root); err != nil {
 		return nil, err
 	}
 	return state.New(root, bc.statedb)
