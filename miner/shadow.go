@@ -1,0 +1,387 @@
+package miner
+
+// LAB-ONLY: live-shadow load test (agent-zero investigations/polymarket-shadowfork).
+//
+// A non-validator node that follows mainnet already runs the full block build
+// on every head and stops at Seal (unauthorized signer). With a ShadowSource
+// attached, the build also includes synthetic transactions from the load
+// generator, the build state gets a deterministic overlay (operator balance and
+// roles), the header gas limit can be overridden, and the finished
+// (unsigned) block is handed to a sender instead of being dropped.
+//
+// Synthetic transactions never enter the txpool, so they are never gossiped.
+// Each operator key has nonce 0 on the real chain (shadow blocks are never
+// kept), so each operator contributes at most one nonce-0 transaction per
+// shadow block and every pre-signed transaction stays valid in any block.
+
+import (
+	"bytes"
+	"errors"
+	"sync"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/txpool"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/log"
+	"github.com/ethereum/go-ethereum/metrics"
+	"github.com/holiman/uint256"
+)
+
+var (
+	shadowSubmittedMeter   = metrics.NewRegisteredMeter("shadow/txs/submitted", nil)
+	shadowRejectedMeter    = metrics.NewRegisteredMeter("shadow/txs/rejected", nil)
+	shadowIncludedMeter    = metrics.NewRegisteredMeter("shadow/txs/included", nil)
+	shadowExpiredMeter     = metrics.NewRegisteredMeter("shadow/txs/expired", nil)
+	shadowQueuedGauge      = metrics.NewRegisteredGauge("shadow/txs/queued", nil)
+	shadowBlocksMeter      = metrics.NewRegisteredMeter("shadow/blocks/built", nil)
+	shadowNewHeadCutMeter  = metrics.NewRegisteredMeter("shadow/blocks/newhead_cut", nil)
+	shadowHandoffDropMeter = metrics.NewRegisteredMeter("shadow/blocks/handoff_dropped", nil)
+	shadowBlockGasHist     = metrics.NewRegisteredHistogram("shadow/block/gas", nil, metrics.NewExpDecaySample(1028, 0.015))
+	shadowBlockBytesHist   = metrics.NewRegisteredHistogram("shadow/block/rlp_bytes", nil, metrics.NewExpDecaySample(1028, 0.015))
+	shadowWitnessBytesHist = metrics.NewRegisteredHistogram("shadow/block/witness_bytes", nil, metrics.NewExpDecaySample(1028, 0.015))
+	shadowCommitBytesHist  = metrics.NewRegisteredHistogram("shadow/block/commit_bytes", nil, metrics.NewExpDecaySample(1028, 0.015))
+	shadowDryCommitTimer   = metrics.NewRegisteredTimer("shadow/block/dry_commit", nil)
+	shadowWitnessEncTimer  = metrics.NewRegisteredTimer("shadow/block/witness_encode", nil)
+)
+
+var errShadowNotOperator = errors.New("shadow: sender is not a configured operator")
+
+// ShadowBuild carries one shadow block and its build measurements to the sender.
+type ShadowBuild struct {
+	Block    *types.Block
+	Receipts []*types.Receipt
+
+	BuildStart           time.Time
+	HandoffAt            time.Time
+	ProductionElapsed    time.Duration
+	IntermediateRootTime time.Duration
+	FinalizeElapsed      time.Duration
+	FillActive           time.Duration
+	FillPending          time.Duration
+	FillPasses           int
+	NewHeadCut           bool
+
+	SyntheticIncluded int
+	BlockRLPBytes     int
+	WitnessBytes      int
+	WitnessEncode     time.Duration
+	Commit            state.DryCommitStats
+	DryCommitTime     time.Duration
+}
+
+// ShadowSource holds the live-shadow configuration and the synthetic tx queue.
+type ShadowSource struct {
+	overlay  *state.ShadowOverlay
+	table    *vm.ShadowEcrecoverTable
+	gasLimit uint64 // 0 = keep the normal header gas limit
+	maxAge   time.Duration
+	signer   types.Signer
+
+	operators map[common.Address]struct{}
+
+	mu     sync.Mutex
+	queues map[common.Address][]shadowQueued
+
+	handoff chan shadowJob
+	send    func(*ShadowBuild)
+}
+
+type shadowQueued struct {
+	tx    *types.Transaction
+	added time.Time
+}
+
+// ShadowConfig configures a ShadowSource.
+type ShadowConfig struct {
+	Overlay   *state.ShadowOverlay
+	Table     *vm.ShadowEcrecoverTable
+	GasLimit  uint64
+	MaxAge    time.Duration // synthetic txs older than this are dropped (0 = 2 minutes)
+	Signer    types.Signer
+	Operators []common.Address
+	Send      func(*ShadowBuild) // called from one background goroutine, in build order
+}
+
+// NewShadowSource builds a source and starts its hand-off goroutine.
+func NewShadowSource(cfg ShadowConfig) *ShadowSource {
+	s := &ShadowSource{
+		overlay:   cfg.Overlay,
+		table:     cfg.Table,
+		gasLimit:  cfg.GasLimit,
+		maxAge:    cfg.MaxAge,
+		signer:    cfg.Signer,
+		operators: make(map[common.Address]struct{}, len(cfg.Operators)),
+		queues:    make(map[common.Address][]shadowQueued),
+		handoff:   make(chan shadowJob, 16),
+		send:      cfg.Send,
+	}
+	if s.maxAge == 0 {
+		s.maxAge = 2 * time.Minute
+	}
+
+	for _, op := range cfg.Operators {
+		s.operators[op] = struct{}{}
+	}
+
+	go s.handoffLoop()
+
+	return s
+}
+
+// Table returns the ecrecover remap table (shared with the RPC that registers digests).
+func (s *ShadowSource) Table() *vm.ShadowEcrecoverTable { return s.table }
+
+// Submit queues pre-signed synthetic transactions. Each must be a nonce-0
+// transaction from a configured operator. Sender recovery happens here, like
+// txpool admission, so the build path finds the sender already cached.
+func (s *ShadowSource) Submit(txs []*types.Transaction) (accepted int, errs []error) {
+	now := time.Now()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for _, tx := range txs {
+		from, err := types.Sender(s.signer, tx)
+		if err == nil {
+			if _, ok := s.operators[from]; !ok {
+				err = errShadowNotOperator
+			} else if tx.Nonce() != 0 {
+				err = errors.New("shadow: synthetic txs must use nonce 0")
+			}
+		}
+
+		if err != nil {
+			shadowRejectedMeter.Mark(1)
+
+			errs = append(errs, err)
+
+			continue
+		}
+
+		s.queues[from] = append(s.queues[from], shadowQueued{tx: tx, added: now})
+		accepted++
+	}
+
+	shadowSubmittedMeter.Mark(int64(accepted))
+	shadowQueuedGauge.Update(int64(s.queuedLocked()))
+
+	return accepted, errs
+}
+
+func (s *ShadowSource) queuedLocked() int {
+	n := 0
+	for _, q := range s.queues {
+		n += len(q)
+	}
+
+	return n
+}
+
+// mergePending adds the head synthetic tx of every operator queue to a pending
+// map built from the txpool. Operators never appear in the real pool.
+func (s *ShadowSource) mergePending(pending map[common.Address][]*txpool.LazyTransaction, baseFee *uint256.Int) {
+	if s == nil || pending == nil {
+		return
+	}
+
+	cutoff := time.Now().Add(-s.maxAge)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for op, q := range s.queues {
+		expired := 0
+		for len(q) > 0 && q[0].added.Before(cutoff) {
+			q = q[1:]
+			expired++
+		}
+
+		if expired > 0 {
+			shadowExpiredMeter.Mark(int64(expired))
+		}
+
+		if len(q) == 0 {
+			delete(s.queues, op)
+			continue
+		}
+
+		s.queues[op] = q
+
+		tx := q[0].tx
+		if baseFee != nil && tx.GasFeeCap().Cmp(baseFee.ToBig()) < 0 {
+			continue
+		}
+
+		pending[op] = []*txpool.LazyTransaction{{
+			Hash:      tx.Hash(),
+			Tx:        tx,
+			Time:      q[0].added,
+			GasFeeCap: uint256.MustFromBig(tx.GasFeeCap()),
+			GasTipCap: uint256.MustFromBig(tx.GasTipCap()),
+			Gas:       tx.Gas(),
+		}}
+	}
+}
+
+// consume removes the synthetic txs included in a handed-off shadow block.
+func (s *ShadowSource) consume(block *types.Block) int {
+	included := 0
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for _, tx := range block.Transactions() {
+		from, err := types.Sender(s.signer, tx)
+		if err != nil {
+			continue
+		}
+
+		q, ok := s.queues[from]
+		if !ok || len(q) == 0 || q[0].tx.Hash() != tx.Hash() {
+			continue
+		}
+
+		if len(q) == 1 {
+			delete(s.queues, from)
+		} else {
+			s.queues[from] = q[1:]
+		}
+
+		included++
+	}
+
+	shadowIncludedMeter.Mark(int64(included))
+	shadowQueuedGauge.Update(int64(s.queuedLocked()))
+
+	return included
+}
+
+// applyOverlay writes the overlay into a build state.
+func (s *ShadowSource) applyOverlay(st *state.StateDB) {
+	if s != nil {
+		s.overlay.Apply(st)
+	}
+}
+
+// headerGasLimit returns the gas limit for a shadow header.
+func (s *ShadowSource) headerGasLimit(normal uint64) uint64 {
+	if s == nil || s.gasLimit == 0 {
+		return normal
+	}
+
+	return s.gasLimit
+}
+
+// shadowJob is one handed-off shadow task. state is the task's private state
+// copy (worker.commit copies env before FinalizeAndAssemble), so the hand-off
+// goroutine may read its witness and then dry-commit it.
+type shadowJob struct {
+	b     *ShadowBuild
+	state *state.StateDB
+}
+
+// onTask is the worker's skipSealHook in shadow mode. It only queues the task:
+// all measurements run on the hand-off goroutine, so the task loop is not slowed.
+func (s *ShadowSource) onTask(t *task, newHeadCut bool) bool {
+	// The empty pre-seal block (committed before filling) is not a sample.
+	if len(t.block.Transactions()) == 0 {
+		return true
+	}
+
+	b := &ShadowBuild{
+		Block:                t.block,
+		Receipts:             t.receipts,
+		BuildStart:           t.createdAt.Add(-t.productionElapsed),
+		HandoffAt:            time.Now(),
+		ProductionElapsed:    t.productionElapsed,
+		IntermediateRootTime: t.intermediateRootTime,
+		FinalizeElapsed:      t.finalizeElapsed,
+		FillActive:           t.fill.active,
+		FillPending:          t.fill.pending,
+		FillPasses:           len(t.fill.passes),
+		NewHeadCut:           newHeadCut,
+	}
+
+	select {
+	case s.handoff <- shadowJob{b: b, state: t.state}:
+	default:
+		shadowHandoffDropMeter.Mark(1)
+		log.Warn("Shadow hand-off queue full, dropping shadow block", "number", t.block.NumberU64())
+	}
+
+	return true // never seal or keep a shadow task
+}
+
+func (s *ShadowSource) handoffLoop() {
+	for job := range s.handoff {
+		b := job.b
+
+		b.SyntheticIncluded = s.consume(b.Block)
+		b.BlockRLPBytes = int(b.Block.Size())
+
+		shadowBlocksMeter.Mark(1)
+		shadowBlockBytesHist.Update(int64(b.BlockRLPBytes))
+		shadowBlockGasHist.Update(int64(b.Block.GasUsed()))
+
+		if b.NewHeadCut {
+			shadowNewHeadCutMeter.Mark(1)
+		}
+
+		// Witness first: the dry commit resets the state's mutation tracking.
+		encodeWitness(b, job.state)
+		dryCommit(b, job.state, true)
+
+		if s.send != nil {
+			s.send(b)
+		}
+	}
+}
+
+// dryCommit measures write Level 0 on the task's private state, then it is discarded.
+func dryCommit(b *ShadowBuild, st *state.StateDB, deleteEmpty bool) {
+	start := time.Now()
+
+	stats, err := st.DryCommitStats(b.Block.NumberU64(), deleteEmpty, false)
+	if err != nil {
+		log.Warn("Shadow dry commit failed", "number", b.Block.NumberU64(), "err", err)
+		return
+	}
+
+	b.Commit = stats
+	b.DryCommitTime = time.Since(start)
+
+	shadowDryCommitTimer.Update(b.DryCommitTime)
+	shadowCommitBytesHist.Update(int64(stats.TotalWriteBytes))
+}
+
+// encodeWitness measures the witness size and encode time, if the build made one.
+func encodeWitness(b *ShadowBuild, st *state.StateDB) {
+	w := st.Witness()
+	if w == nil {
+		return
+	}
+
+	start := time.Now()
+
+	var buf bytes.Buffer
+	if err := w.EncodeRLP(&buf); err != nil {
+		log.Warn("Shadow witness encode failed", "number", b.Block.NumberU64(), "err", err)
+		return
+	}
+
+	b.WitnessEncode = time.Since(start)
+	b.WitnessBytes = buf.Len()
+
+	shadowWitnessEncTimer.Update(b.WitnessEncode)
+	shadowWitnessBytesHist.Update(int64(b.WitnessBytes))
+}
+
+// SetShadow attaches a live-shadow source (lab-only). Call it before mining
+// starts. Every task then goes to the source instead of sealing.
+func (m *Miner) SetShadow(s *ShadowSource) {
+	m.worker.shadow = s
+	m.worker.skipSealHook = func(t *task) bool { return s.onTask(t, t.shadowNewHeadCut) }
+}

@@ -40,10 +40,10 @@ type shadowOverlaySlot struct {
 
 type shadowOverlayJSON struct {
 	Accounts map[common.Address]struct {
-		Balance *hexutil.Big                `json:"balance,omitempty"`
-		Nonce   *hexutil.Uint64             `json:"nonce,omitempty"`
-		Code    hexutil.Bytes               `json:"code,omitempty"`
-		Storage map[string]string           `json:"storage,omitempty"` // short hex allowed
+		Balance *hexutil.Big      `json:"balance,omitempty"`
+		Nonce   *hexutil.Uint64   `json:"nonce,omitempty"`
+		Code    hexutil.Bytes     `json:"code,omitempty"`
+		Storage map[string]string `json:"storage,omitempty"` // short hex allowed
 	} `json:"accounts"`
 }
 

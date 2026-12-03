@@ -306,6 +306,10 @@ type environment struct {
 	// split the apply-duration histogram by prefetch status. May be nil.
 	prefetchedTxHashes *sync.Map
 
+	// shadowNewHeadCut marks a live-shadow build that a new head cut short and
+	// that was committed anyway (lab-only).
+	shadowNewHeadCut bool
+
 	// Observability for pre block building phase
 	makeEnvDuration    time.Duration
 	makeHeaderDuration time.Duration // primarily includes call to bor.Prepare
@@ -364,6 +368,7 @@ func (env *environment) copy() *environment {
 		makeHeaderDuration: env.makeHeaderDuration,
 		pendingDuration:    env.pendingDuration,
 		fill:               env.fill.clone(),
+		shadowNewHeadCut:   env.shadowNewHeadCut,
 	}
 
 	if env.gasPool != nil {
@@ -403,6 +408,7 @@ type task struct {
 	fill                 fillStats     // builder busy time across fill passes, from the environment copy
 	pipelined            bool          // If true, state was already committed by SRC goroutine — skip CommitWithUpdate in writeBlockWithState
 	witnessBytes         []byte        // RLP-encoded witness from SRC goroutine (for pipelined blocks)
+	shadowNewHeadCut     bool          // lab-only live shadow: build was cut by a new head and committed anyway
 }
 
 // stateSyncReserveFor returns the block-size budget to hold back for the state-sync
@@ -579,6 +585,9 @@ type worker struct {
 	// Test hooks
 	newTaskHook  func(*task)                        // Method to call upon receiving a new sealing task.
 	skipSealHook func(*task) bool                   // Method to decide whether skipping the sealing.
+
+	// shadow is LAB-ONLY (live-shadow load test); nil on every real node.
+	shadow *ShadowSource
 	fullTaskHook func()                             // Method to call before pushing the full sealing task.
 	resubmitHook func(time.Duration, time.Duration) // Method to call upon updating resubmitting interval.
 
@@ -2116,7 +2125,7 @@ func (w *worker) makeHeader(genParams *generateParams, waitOnPrepare bool) (*typ
 	header := &types.Header{
 		ParentHash: parent.Hash(),
 		Number:     newBlockNumber,
-		GasLimit:   core.CalcGasLimit(parent.GasLimit, desiredGasLimit),
+		GasLimit:   w.shadow.headerGasLimit(core.CalcGasLimit(parent.GasLimit, desiredGasLimit)), // shadow: lab-only override, nil-safe
 		Time:       timestamp,
 		Coinbase:   coinbase,
 	}
@@ -2426,6 +2435,7 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, gen
 
 	filter.BlobTxs = false
 	pendingPlainTxs := w.eth.TxPool().Pending(filter, timeoutInterrupt)
+	w.shadow.mergePending(pendingPlainTxs, filter.BaseFee) // lab-only live shadow, nil-safe
 
 	filter.BlobTxs = true
 	if w.chainConfig.IsOsaka(env.header.Number) {
@@ -2654,6 +2664,11 @@ func (w *worker) buildAttempt(interrupt *atomic.Int32, noempty bool, timestamp i
 			"was", parent.Number, "now", cur.Number)
 		return
 	}
+	// Lab-only live shadow: the same deterministic overlay on the seal state and
+	// the prefetch state (no-op when shadow is off). The shadow importer applies
+	// the identical overlay, so state roots match.
+	w.shadow.applyOverlay(state)
+	w.shadow.applyOverlay(throwaway)
 
 	genParams := generateParams{
 		timestamp:          uint64(timestamp),
@@ -2860,6 +2875,13 @@ func (w *worker) buildAndCommitBlock(interrupt *atomic.Int32, noempty bool, genP
 		})
 
 	case errors.Is(err, errBlockInterruptedByNewHead):
+		// Lab-only live shadow: the real producer's next block often arrives
+		// while the shadow build still runs. Commit the partial shadow block
+		// (as a timeout would) and count it, instead of losing the sample.
+		if w.shadow != nil {
+			work.shadowNewHeadCut = true
+			break
+		}
 		// If the block building is interrupted by newhead event, discard it
 		// totally. Committing the interrupted block introduces unnecessary
 		// delay, and possibly causes miner to mine on the previous head,
@@ -3178,6 +3200,7 @@ func (w *worker) runIdleTxProvider(txsCh chan<- *types.Transaction, header *type
 		loopStart := time.Now()
 
 		pendingTxs := w.eth.TxPool().Pending(filter, interrupt)
+		w.shadow.mergePending(pendingTxs, filter.BaseFee) // lab-only live shadow, nil-safe
 		txs := newTransactionsByPriceAndNonce(signer, pendingTxs, filter.BaseFee, interrupt)
 		w.streamIdleBatch(txsCh, txs, totalGasPool, localPrefetched, header.GasLimit)
 
@@ -3369,6 +3392,7 @@ func (w *worker) buildOverflowHeap(header *types.Header, interrupt *atomic.Bool)
 	filter.BlobTxs = false
 	signer := types.MakeSigner(w.chainConfig, header.Number, header.Time)
 	pending := w.eth.TxPool().Pending(filter, interrupt)
+	w.shadow.mergePending(pending, filter.BaseFee) // lab-only live shadow, nil-safe
 	return newTransactionsByPriceAndNonce(signer, pending, filter.BaseFee, interrupt), nil
 }
 
@@ -3557,7 +3581,7 @@ func (w *worker) commit(env *environment, interval func(), update bool, start ti
 		announceStart := w.buildToAnnounceStart(block.Header(), firstNonZeroTime(buildStartFrom(genParams), productionStart))
 
 		select {
-		case w.taskCh <- &task{receipts: env.receipts, state: env.state, block: block, createdAt: time.Now(), announceStart: announceStart, productionElapsed: time.Since(productionStart), intermediateRootTime: commitTime, finalizeElapsed: finalizeDuration, fill: env.fill}:
+		case w.taskCh <- &task{receipts: env.receipts, state: env.state, block: block, createdAt: time.Now(), announceStart: announceStart, productionElapsed: time.Since(productionStart), intermediateRootTime: commitTime, finalizeElapsed: finalizeDuration, fill: env.fill, shadowNewHeadCut: env.shadowNewHeadCut}:
 			fees := totalFees(block, env.receipts)
 			feesInEther := new(big.Float).Quo(new(big.Float).SetInt(fees), big.NewFloat(params.Ether))
 			log.Info("Commit new sealing work",
@@ -3673,6 +3697,12 @@ func (w *worker) vmConfig() vm.Config {
 	// the tracer here to prevent the miner from tracing block production and
 	// conflicting with live tracing.
 	cfg.Tracer = nil
+
+	// Lab-only live shadow: shadow builds (and their prefetch) remap ecrecover.
+	// Set on this local copy only, never on the chain's config.
+	if w.shadow != nil {
+		cfg.ShadowEcrecover = w.shadow.table
+	}
 
 	return cfg
 }

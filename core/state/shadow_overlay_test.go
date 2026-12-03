@@ -47,7 +47,7 @@ func TestShadowOverlay_DeterministicRoot(t *testing.T) {
 	o1.Apply(s)
 
 	b2 := common.HexToAddress("0xb2")
-	if s.GetBalance(b2).Hex() != "0x3635c9adc5dea00000" ||s.GetState(b2, common.HexToHash("0x02")) != common.HexToHash("0x01") {
+	if s.GetBalance(b2).Hex() != "0x3635c9adc5dea00000" || s.GetState(b2, common.HexToHash("0x02")) != common.HexToHash("0x01") {
 		t.Fatalf("overlay values not applied")
 	}
 
