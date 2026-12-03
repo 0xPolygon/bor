@@ -13,12 +13,15 @@
 # jobs that passed. The live merge commit is used only if it merges the head
 # the event was for (PR_HEAD): a run approved for one head never builds a head
 # pushed later. Otherwise, or if it can't be read, it's the event's own merge
-# commit (GITHUB_SHA). Empty outside pull requests.
+# commit (GITHUB_SHA) on a first attempt. On a re-run that commit may predate a
+# retarget, so it prints none and fails instead: the jobs then fail on checkout
+# rather than pass on the old base. Empty outside pull requests.
 # Env: PR (the pull request number, empty outside pull requests), PR_HEAD,
-# GH_TOKEN.
+# GH_TOKEN, GITHUB_RUN_ATTEMPT.
 set -euo pipefail
 scope=full
 merge=
+rc=0
 if [ -n "${PR:-}" ]; then
 	if ! base=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .base.ref); then
 		echo "ci-scope: can't read the base of #$PR, running the full suite" >&2
@@ -37,6 +40,12 @@ if [ -n "${PR:-}" ]; then
 	else
 		merge=$live
 	fi
+	if [ "$merge" != "${live:-}" ] && [ "${GITHUB_RUN_ATTEMPT:-1}" != 1 ]; then
+		echo "::error::no verified merge commit for #$PR on this re-run, so it would test the event's old merge; push a commit or re-run once refs/pull/$PR/merge is up to date"
+		merge=
+		rc=1
+	fi
 fi
 echo "CI_SCOPE=$scope"
 echo "MERGE_SHA=$merge"
+exit $rc

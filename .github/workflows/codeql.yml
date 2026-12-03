@@ -52,7 +52,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.scope.outputs.merge || github.sha }}
+          ref: ${{ needs.scope.outputs.merge || ((github.event_name != 'pull_request' || github.run_attempt == '1') && github.sha) || 'refs/heads/no-verified-merge-commit-on-rerun' }}
 
       - name: Install Go
         uses: actions/setup-go@v7
