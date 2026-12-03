@@ -1516,6 +1516,55 @@ func TestPendingLimiting(t *testing.T) {
 	}
 }
 
+func TestTruncatePendingDoesNotAllocateBelowLimit(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := crypto.PubkeyToAddress(key.PublicKey)
+	pending := newList(true)
+	pending.Add(transaction(0, 100000, key), 0)
+	pool := &LegacyPool{
+		config:  Config{GlobalSlots: 1, AccountSlots: 1},
+		pending: map[common.Address]*list{addr: pending},
+	}
+	if allocs := testing.AllocsPerRun(100, pool.truncatePending); allocs != 0 {
+		t.Fatalf("truncatePending allocated below the limit: got %.0f allocations, want 0", allocs)
+	}
+}
+
+func TestTruncatePendingDoesNotQueueAccountAtSlotLimit(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := crypto.PubkeyToAddress(key.PublicKey)
+	pending := newList(true)
+	pending.Add(transaction(0, 100000, key), 0)
+
+	pool := func(accountSlots uint64) *LegacyPool {
+		return &LegacyPool{
+			config:  Config{AccountSlots: accountSlots},
+			pending: map[common.Address]*list{addr: pending},
+		}
+	}
+	want := testing.AllocsPerRun(100, pool(2).truncatePending)
+	if got := testing.AllocsPerRun(100, pool(1).truncatePending); got != want {
+		t.Fatalf("account at slot limit entered eviction heap: got %.0f allocations, want %.0f", got, want)
+	}
+}
+
+func BenchmarkTruncatePendingBelowLimit(b *testing.B) {
+	pool := &LegacyPool{
+		config:  Config{GlobalSlots: 1},
+		pending: make(map[common.Address]*list),
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		pool.truncatePending()
+	}
+}
+
 // Tests that if the transaction count belonging to multiple accounts go above
 // some hard threshold, the higher transactions are dropped to prevent DOS
 // attacks.
