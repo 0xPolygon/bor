@@ -189,6 +189,10 @@ func newChainAndBorForTestWithConfig(t *testing.T, sp Spanner, cfg *params.Chain
 		ttlcache.WithCapacity[common.Hash, *Snapshot](inmemorySnapshots),
 		ttlcache.WithDisableTouchOnHit[common.Hash, *Snapshot](),
 	)
+	b.authorizationResults = ttlcache.New(
+		ttlcache.WithTTL[common.Hash, *authorizationRefreshResult](veblopBlockTimeout),
+		ttlcache.WithCapacity[common.Hash, *authorizationRefreshResult](authorizationResultLimit),
+	)
 	sig, _ := lru.NewARC(inmemorySignatures)
 	b.signatures = sig
 	b.recentVerifiedHeaders = ttlcache.New[common.Hash, *types.Header](

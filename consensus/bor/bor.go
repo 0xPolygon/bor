@@ -53,11 +53,12 @@ import (
 )
 
 const (
-	zerothSpanEnd      = 255             // End block of 0th span
-	checkpointInterval = 1024            // Number of blocks after which to save the vote snapshot to the database
-	inmemorySnapshots  = 128             // Number of recent vote snapshots to keep in memory
-	inmemorySignatures = 4096            // Number of recent block signatures to keep in memory
-	veblopBlockTimeout = time.Second * 8 // Timeout for new span check. DO NOT CHANGE THIS VALUE.
+	zerothSpanEnd            = 255             // End block of 0th span
+	checkpointInterval       = 1024            // Number of blocks after which to save the vote snapshot to the database
+	inmemorySnapshots        = 128             // Number of recent vote snapshots to keep in memory
+	inmemorySignatures       = 4096            // Number of recent block signatures to keep in memory
+	authorizationResultLimit = 256             // Exact-header results retained across a stalled-tail verification window
+	veblopBlockTimeout       = time.Second * 8 // Timeout for new span check. DO NOT CHANGE THIS VALUE.
 	// minBlockBuildTime is the minimum remaining time before Prepare() extends
 	// the block deadline to avoid producing empty blocks. If time.Until(target)
 	// is less than this value, the target timestamp is pushed forward by one
@@ -289,7 +290,7 @@ type Bor struct {
 	spanStore            *SpanStore // Store to save previous span data from heimdall
 	latestMilestoneBlock atomic.Uint64
 	authorizationRefresh atomic.Bool
-	authorizationResult  atomic.Pointer[authorizationRefreshResult]
+	authorizationResults *ttlcache.Cache[common.Hash, *authorizationRefreshResult]
 
 	// The fields below are for testing only
 	fakeDiff      bool // Skip difficulty verifications
@@ -319,9 +320,8 @@ type signer struct {
 }
 
 type authorizationRefreshResult struct {
-	headerHash common.Hash
-	spanID     uint64
-	snapshot   *Snapshot
+	spanID   uint64
+	snapshot *Snapshot
 }
 
 // New creates a Matic Bor consensus engine.
@@ -358,6 +358,10 @@ func New(
 		ttlcache.WithCapacity[common.Hash, *types.Header](inmemorySignatures),
 		ttlcache.WithDisableTouchOnHit[common.Hash, *types.Header](),
 	)
+	authorizationResults := ttlcache.New[common.Hash, *authorizationRefreshResult](
+		ttlcache.WithTTL[common.Hash, *authorizationRefreshResult](veblopBlockTimeout),
+		ttlcache.WithCapacity[common.Hash, *authorizationRefreshResult](authorizationResultLimit),
+	)
 
 	var rioBlock *big.Int
 	if borConfig != nil {
@@ -376,6 +380,7 @@ func New(
 		ethAPI:                 ethAPI,
 		recents:                recents,
 		recentVerifiedHeaders:  recentVerifiedHeaders,
+		authorizationResults:   authorizationResults,
 		signatures:             signatures,
 		spanner:                spanner,
 		GenesisContractsClient: genesisContracts,
@@ -1067,7 +1072,8 @@ func (c *Bor) refreshUnauthorizedSnapshot(header *types.Header, snap *Snapshot, 
 	if snap.spanUnsettled || !c.config.IsRio(header.Number) {
 		return snap
 	}
-	if result := c.authorizationResult.Load(); result != nil && result.headerHash == header.Hash() {
+	if item := c.authorizationResults.Get(header.Hash()); item != nil {
+		result := item.Value()
 		if latest := c.spanStore.latestSpanCache.Load(); latest != nil && result.spanID == latest.Id {
 			if result.snapshot != nil {
 				return result.snapshot
@@ -1112,13 +1118,12 @@ func (c *Bor) refreshAuthorization(target *types.Header, signer common.Address) 
 		return
 	}
 	result := &authorizationRefreshResult{
-		headerHash: target.Hash(),
-		spanID:     latest.Id,
+		spanID: latest.Id,
 	}
 	if refreshed.ValidatorSet.HasAddress(signer) || refreshed.isAllowedByValidatorSetOverride(signer, target.Number.Uint64()) {
 		result.snapshot = refreshed
 	}
-	c.authorizationResult.Store(result)
+	c.authorizationResults.Set(target.Hash(), result, ttlcache.DefaultTTL)
 }
 
 // IsBlockEarly returns true if the header time is earlier than expected (according to consensus rules). This

@@ -254,7 +254,7 @@ func TestRefreshUnauthorizedSnapshotAfterRotation(t *testing.T) {
 	require.Error(t, err)
 	require.NotErrorIs(t, err, consensus.ErrUnauthorizedSigner)
 	require.Eventually(t, func() bool { return !b.authorizationRefresh.Load() }, time.Second, 10*time.Millisecond)
-	require.NotNil(t, b.authorizationResult.Load())
+	require.NotNil(t, b.authorizationResults.Get(header.Hash()))
 	refreshed, err := b.authorizedSnapshot(header, stale, newSigner)
 	require.NoError(t, err)
 	_, err = refreshed.GetSignerSuccessionNumber(newSigner)
@@ -288,6 +288,29 @@ func TestUnauthorizedSnapshotAsyncRefreshConfirmsSigner(t *testing.T) {
 	require.ErrorIs(t, err, consensus.ErrUnauthorizedSigner)
 }
 
+func TestAuthorizationRefreshKeepsResultsForMultipleHeaders(t *testing.T) {
+	oldSigner := common.HexToAddress("0x0000000000000000000000000000000000000001")
+	newSigner := common.HexToAddress("0x0000000000000000000000000000000000000002")
+	spans := rotatedSpans()
+	client := newDynamicHeimdallClient()
+	client.setSpans(map[uint64]*borTypes.Span{0: spans[0], 1: spans[1]}, spans[1])
+	borCfg := &params.BorConfig{Sprint: map[string]uint64{"0": 64}, Period: map[string]uint64{"0": 2}, RioBlock: big.NewInt(0)}
+	_, b := newChainAndBorForTest(t, &fakeSpanner{}, borCfg, false, common.Address{}, uint64(time.Now().Unix()))
+	b.spanStore = newSettledTestStore(t, client, time.Millisecond)
+	validator := valset.NewValidator(oldSigner, 100)
+	header1 := &types.Header{Number: big.NewInt(400), Extra: []byte{1}}
+	header2 := &types.Header{Number: big.NewInt(401), Extra: []byte{2}}
+	snap := newSnapshot(b.chainConfig, b.signatures, 400, header1.Hash(), []*valset.Validator{validator})
+
+	b.authorizationRefresh.Store(true)
+	b.refreshAuthorization(header1, newSigner)
+	b.authorizationRefresh.Store(true)
+	b.refreshAuthorization(header2, newSigner)
+
+	_, err := b.authorizedSnapshot(header1, snap, newSigner)
+	require.ErrorIs(t, err, consensus.ErrUnauthorizedSigner)
+}
+
 type generationBumpClient struct {
 	*dynamicHeimdallClient
 	store  *SpanStore
@@ -318,8 +341,9 @@ func TestAuthorizationRefreshDoesNotConfirmAcrossGenerationChange(t *testing.T) 
 	_, b := newChainAndBorForTest(t, &fakeSpanner{}, borCfg, false, common.Address{}, uint64(time.Now().Unix()))
 	b.spanStore = store
 	b.authorizationRefresh.Store(true)
-	b.refreshAuthorization(&types.Header{Number: big.NewInt(400)}, common.HexToAddress("0x0000000000000000000000000000000000000009"))
-	require.Nil(t, b.authorizationResult.Load())
+	header := &types.Header{Number: big.NewInt(400)}
+	b.refreshAuthorization(header, common.HexToAddress("0x0000000000000000000000000000000000000009"))
+	require.Nil(t, b.authorizationResults.Get(header.Hash()))
 	require.False(t, b.authorizationRefresh.Load())
 }
 
@@ -338,7 +362,7 @@ func TestAuthorizationRefreshRequiresLatestSpan(t *testing.T) {
 
 	b.refreshAuthorization(header, newSigner)
 
-	require.Nil(t, b.authorizationResult.Load())
+	require.Nil(t, b.authorizationResults.Get(header.Hash()))
 	require.False(t, b.authorizationRefresh.Load())
 }
 
