@@ -98,6 +98,7 @@ var pdbExemptMethods = map[string]pdbExemptCategory{
 	// the underlying StateDB; PDB is per-tx and recycled, not committed.
 	"Commit":                catLifecycle,
 	"CommitWithUpdate":      catLifecycle,
+	"DryCommitStats":        catLifecycle, // lab-only live shadow: dry commit on a throw-away StateDB
 	"IntermediateRoot":      catLifecycle,
 	"StartPrefetcher":       catLifecycle,
 	"StopPrefetcher":        catLifecycle,
