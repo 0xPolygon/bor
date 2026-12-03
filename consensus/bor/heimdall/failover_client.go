@@ -115,8 +115,9 @@ var errStateSyncUnconfirmed = errors.New("heimdall endpoint has no block past th
 // stateSyncCutoffMargin is how far past the cutoff an endpoint's latest block
 // has to be. CometBFT reports a block before the application has committed it,
 // and queries read committed state, so a block only just past the cutoff may
-// not be visible to them yet. A current Heimdall is about the state-sync delay
-// past the cutoff, so the margin only affects endpoints that are behind.
+// not be visible to them yet. On mainnet and Amoy a current Heimdall is about
+// the state-sync delay past the cutoff, well clear of the margin. A network
+// with a shorter delay relies on the freshest-endpoint path in StateSyncEvents.
 const stateSyncCutoffMargin = 10 * time.Second
 
 // StateSyncEvents only takes an answer from an endpoint whose latest block is
@@ -131,30 +132,58 @@ func (f *MultiHeimdallClient) StateSyncEvents(ctx context.Context, fromID uint64
 
 	threshold := to + int64(stateSyncCutoffMargin/time.Second)
 
-	behind := false
+	var (
+		confirmed, behind bool
+		freshest          Endpoint // newest endpoint past the cutoff but inside the margin
+		freshestTime      int64
+	)
+
 	events, err := callWithFailover(f, ctx, func(ctx context.Context, c Endpoint) ([]*clerk.EventRecordWithTime, error) {
 		latest, err := latestBlockTime(ctx, c)
 		if err != nil {
 			return nil, fmt.Errorf("%w: status: %w", errStateSyncUnconfirmed, err)
 		}
 
-		f.noteLatestSeen(latest.Unix())
+		t := latest.Unix()
+		f.noteLatestSeen(t)
 
-		if latest.Unix() <= threshold {
+		if t <= threshold {
 			behind = true
-			return nil, fmt.Errorf("%w: latest block time %d, cutoff %d", errStateSyncUnconfirmed, latest.Unix(), to)
+			if t > to && t > freshestTime {
+				freshest, freshestTime = c, t
+			}
+
+			return nil, fmt.Errorf("%w: latest block time %d, cutoff %d", errStateSyncUnconfirmed, t, to)
 		}
+
+		confirmed = true
 
 		return query(ctx, c)
 	})
 
+	if err == nil || confirmed || ctx.Err() != nil {
+		return events, err
+	}
+
+	// Every endpoint past the cutoff is still inside the margin, which is the
+	// normal case when the state-sync delay is shorter than the margin. Ask the
+	// freshest of them rather than fail every block.
+	if freshest != nil {
+		log.Warn("Heimdall failover: no endpoint clear of the state-sync cutoff margin, querying the freshest", "fromID", fromID, "to", to, "latest", freshestTime)
+
+		subCtx, cancel := context.WithTimeout(ctx, f.attemptTimeout)
+		defer cancel()
+
+		return freshest.StateSyncEvents(subCtx, fromID, to)
+	}
+
 	// No endpoint has ever reported a block past the cutoff itself, so none can
 	// give more than an empty list. Query without the check instead of failing
-	// the block. Once one has, even inside the margin or for an earlier page of
-	// the same block, it may already serve records, and a lagging endpoint's
-	// empty list would cut the block's state syncs short. The error stands then,
-	// as it does when no endpoint answered at all, and the block is retried.
-	if err != nil && behind && f.latestSeen.Load() <= to && ctx.Err() == nil {
+	// the block. Once one has, for an earlier page of the same block, a lagging
+	// endpoint's empty list would cut the block's state syncs short. The error
+	// stands then, as it does when no endpoint answered at all, and the block is
+	// retried.
+	if behind && f.latestSeen.Load() <= to {
 		log.Warn("Heimdall failover: no endpoint past the state-sync cutoff, querying unchecked", "fromID", fromID, "to", to, "err", err)
 		return callWithFailover(f, ctx, query)
 	}

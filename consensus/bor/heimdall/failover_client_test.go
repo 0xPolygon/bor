@@ -489,6 +489,10 @@ func TestFailover_StateSyncEventsRequireBlockPastCutoff(t *testing.T) {
 	withinMargin := func(_ context.Context) (*ctypes.SyncInfo, error) {
 		return &ctypes.SyncInfo{LatestBlockTime: time.Unix(cutoff+margin, 0)}, nil
 	}
+	// A current Heimdall on a network whose state-sync delay is shorter than the margin.
+	shortDelay := func(_ context.Context) (*ctypes.SyncInfo, error) {
+		return &ctypes.SyncInfo{LatestBlockTime: time.Unix(cutoff+3, 0)}, nil
+	}
 	current := func(_ context.Context) (*ctypes.SyncInfo, error) {
 		return &ctypes.SyncInfo{LatestBlockTime: time.Unix(cutoff+margin+1, 0)}, nil
 	}
@@ -515,8 +519,15 @@ func TestFailover_StateSyncEventsRequireBlockPastCutoff(t *testing.T) {
 		{name: "primary status down, current secondary", primaryStatus: statusDown, primaryID: 1, secondaryStatus: current, wantIDs: []uint64{2}, wantActive: 1, wantQueries: 1},
 		// Nobody can do better than the active endpoint's answer.
 		{name: "every endpoint behind", primaryStatus: behind, secondaryStatus: behind, wantIDs: []uint64{}, wantQueries: 1},
-		// The secondary may already serve records, so the primary's empty list can't stand in.
-		{name: "behind primary, secondary within the margin", primaryStatus: behind, secondaryStatus: withinMargin, wantErr: true},
+		// The secondary may already serve records, so it's asked instead of the primary.
+		{name: "behind primary, secondary within the margin", primaryStatus: behind, secondaryStatus: withinMargin, wantIDs: []uint64{2}, wantQueries: 1},
+		// With a short state-sync delay no endpoint clears the margin; the freshest is asked.
+		{name: "short delay, fresher secondary", primaryStatus: shortDelay, primaryID: 1, secondaryStatus: withinMargin, wantIDs: []uint64{2}, wantQueries: 1},
+		{name: "short delay, fresher primary", primaryStatus: withinMargin, primaryID: 1, secondaryStatus: shortDelay, wantIDs: []uint64{1}, wantQueries: 1},
+		{name: "short delay, freshest query fails", primaryStatus: shortDelay, primaryID: 1, secondaryStatus: withinMargin, secondaryErr: testConnErr, wantErr: true, wantQueries: 1},
+		{name: "short delay, equally fresh", primaryStatus: shortDelay, primaryID: 1, secondaryStatus: shortDelay, wantIDs: []uint64{1}, wantQueries: 1},
+		// A current endpoint answered the check, so its failure stands over a less fresh one.
+		{name: "primary within the margin, current secondary query fails", primaryStatus: withinMargin, primaryID: 1, secondaryStatus: current, secondaryErr: testConnErr, wantErr: true, wantQueries: 1},
 		{name: "behind primary, current secondary down", primaryStatus: behind, secondaryStatus: statusDown, wantIDs: []uint64{}, wantQueries: 1},
 		// A current endpoint exists, so the lagging one's empty list must not be used.
 		{name: "behind primary, current secondary query fails", primaryStatus: behind, secondaryStatus: current, secondaryErr: testConnErr, wantErr: true, wantQueries: 1},
