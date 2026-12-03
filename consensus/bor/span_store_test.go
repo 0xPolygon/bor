@@ -636,13 +636,28 @@ func TestSpanStorePollsLatestSpanLessOftenThanStatus(t *testing.T) {
 	span := makeTestSpan(1, 100, 200, "97538585a02A3f1B1297EB9979cE1b34ff953f1E")
 	client.setSpans(map[uint64]*types.Span{1: span}, span)
 
+	start := time.Now()
 	store := NewSpanStore(client, nil, "1337", nil)
 	require.Eventually(t, func() bool {
 		return client.statusCalls.Load() >= 3
 	}, 2*time.Second, 10*time.Millisecond)
 	store.Close()
 
-	require.Equal(t, int64(1), client.latestCalls.Load())
+	elapsed := time.Since(start)
+	require.LessOrEqual(t, client.latestCalls.Load(), int64(1)+int64(elapsed/latestSpanPollInterval))
+	require.Less(t, client.latestCalls.Load(), client.statusCalls.Load())
+}
+
+func TestSpanStoreRepeatsLatestSpanPollWithinFreshnessWindow(t *testing.T) {
+	client := &pollingCountClient{dynamicHeimdallClient: newDynamicHeimdallClient()}
+	span := makeTestSpan(1, 100, 200, "97538585a02A3f1B1297EB9979cE1b34ff953f1E")
+	client.setSpans(map[uint64]*types.Span{1: span}, span)
+
+	store := NewSpanStore(client, nil, "1337", nil)
+	defer store.Close()
+	require.Eventually(t, func() bool {
+		return client.latestCalls.Load() >= 2
+	}, latestSpanFreshness, 10*time.Millisecond)
 }
 
 func TestSpanStoreLogsLatestSpanPollError(t *testing.T) {
