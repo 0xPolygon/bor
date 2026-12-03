@@ -20,6 +20,7 @@ import (
 	"math/big"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -487,6 +488,36 @@ func setupBorWorkerWithPrefetch(t *testing.T, gasPercent uint64, recommit time.D
 
 // waitGoroutineDelta polls until the count has stayed at most maxDelta above before
 // for one second, so late-starting leaks are still seen, or until timeout.
+// countGoroutinesCreatedIn counts live goroutines whose creating function is in
+// the package with the given import-path prefix.
+func countGoroutinesCreatedIn(pkgPrefix string) int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	return strings.Count(string(buf), "created by "+pkgPrefix)
+}
+
+// steadyGoroutinesCreatedIn returns countGoroutinesCreatedIn once it has held
+// for 500ms, or the last count at the timeout.
+func steadyGoroutinesCreatedIn(pkgPrefix string, timeout time.Duration) int {
+	deadline := time.Now().Add(timeout)
+	n := countGoroutinesCreatedIn(pkgPrefix)
+	since := time.Now()
+	for time.Now().Before(deadline) && time.Since(since) < 500*time.Millisecond {
+		time.Sleep(50 * time.Millisecond)
+		if m := countGoroutinesCreatedIn(pkgPrefix); m != n {
+			n, since = m, time.Now()
+		}
+	}
+	return n
+}
+
 func waitGoroutineDelta(before, maxDelta int, timeout time.Duration) int {
 	deadline := time.Now().Add(timeout)
 
@@ -2759,27 +2790,25 @@ func TestRapidBlockProduction_WithoutWait(t *testing.T) {
 // This integration test covers metrics tracking, cache effectiveness, and ensures no goroutine leaks
 // occur during normal block production with prefetch enabled.
 func TestPrefetchE2E(t *testing.T) {
-	// Note: t.Parallel() removed - this test measures global goroutine count
-	// and must run serially to avoid interference from other parallel tests
+	// Not parallel: the leak check counts goroutines process-wide.
 
-	// Setup worker with prefetch enabled
+	// Count only goroutines the miner package started: running the worker also
+	// starts process-wide pools lazily (the tx sender cacher starts one goroutine
+	// per CPU), which a raw NumGoroutine delta reports as a leak. Taken before
+	// the worker exists, so after close() the count must be back at it. Earlier
+	// tests' workers may still be winding down, so wait for a steady count first:
+	// one of them exiting later would otherwise hide a leak here.
+	minerBefore := steadyGoroutinesCreatedIn("github.com/ethereum/go-ethereum/miner.", 5*time.Second)
+
 	w, b, engine, ctrl := setupBorWorkerWithPrefetch(t, 100, 1*time.Second)
 	defer engine.Close()
 	defer ctrl.Finish()
 
-	// Add substantial number of transactions to exercise prefetch
 	addTransactionBatch(b, 300, false)
 	time.Sleep(200 * time.Millisecond)
 
 	w.start()
-	defer w.stop()
 
-	// Track initial goroutine count
-	goroutinesBefore := runtime.NumGoroutine()
-	t.Logf("Goroutines before E2E test: %d", goroutinesBefore)
-
-	// Produce multiple blocks to validate consistent behavior
-	blocksProduced := 0
 	for i := 0; i < 5; i++ {
 		w.newWorkCh <- &newWorkReq{
 			interrupt: new(atomic.Int32),
@@ -2787,38 +2816,26 @@ func TestPrefetchE2E(t *testing.T) {
 			timestamp: time.Now().Unix() + int64(i*2),
 		}
 		time.Sleep(300 * time.Millisecond)
-		blocksProduced++
 	}
 
-	t.Logf("Triggered %d block production cycles", blocksProduced)
+	// close() waits for in-flight prefetches, so a panic in the last one is counted.
+	w.close()
 
-	// Allow prefetch goroutines to complete naturally
-	time.Sleep(1 * time.Second)
-
-	// Check for panics
-	panicCount := prefetchPanicMeter.Snapshot().Count()
-	if panicCount > 0 {
+	if panicCount := prefetchPanicMeter.Snapshot().Count(); panicCount > 0 {
 		t.Errorf("Prefetch panicked %d times during E2E test", panicCount)
 	}
 
-	// Verify no goroutine leaks
-	goroutinesAfter := waitGoroutineDelta(goroutinesBefore, 10, 2*time.Second)
-	goroutineDelta := goroutinesAfter - goroutinesBefore
-
-	t.Logf("Goroutines after E2E test: %d (delta: %d)", goroutinesAfter, goroutineDelta)
-
-	// Allow for some goroutine variance - prefetch goroutines may still be completing naturally
-	// This is expected behavior and not a leak since they will exit on their own
-	if goroutineDelta > 15 {
-		t.Errorf("Excessive goroutine growth: delta=%d", goroutineDelta)
-	} else if goroutineDelta > 10 {
-		t.Logf("⚠️ Goroutine delta is %d (acceptable - prefetch goroutines completing naturally)", goroutineDelta)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		minerAfter := countGoroutinesCreatedIn("github.com/ethereum/go-ethereum/miner.")
+		if minerAfter <= minerBefore {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("miner goroutines leaked after closing the worker: before=%d after=%d", minerBefore, minerAfter)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
-
-	// Note: Metrics validation is covered by other tests
-	// The coverage metric is a Histogram which requires different access patterns
-
-	t.Log("✅ E2E prefetch test completed successfully")
 }
 
 // TestReorgDuringPrefetch validates that prefetch handles chain reorganizations gracefully.

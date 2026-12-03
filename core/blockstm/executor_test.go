@@ -268,8 +268,28 @@ func taskFactory(numTask int, sender Sender, readsPerT int, writesPerT int, nonI
 	return exec, serialDuration
 }
 
+// shortGrid keeps the smallest and largest value of each grid dimension and
+// one non-IO size under -short. The full grid is CPU-bound busy work that runs
+// in parallel across tests and dominated this package's PR CI time.
+func shortGrid(totalTxs, numReads, numWrites, numNonIO []int) ([]int, []int, []int, []int) {
+	if !testing.Short() {
+		return totalTxs, numReads, numWrites, numNonIO
+	}
+
+	ends := func(xs []int) []int {
+		if len(xs) <= 2 {
+			return xs
+		}
+
+		return []int{xs[0], xs[len(xs)-1]}
+	}
+
+	return ends(totalTxs), ends(numReads), ends(numWrites), numNonIO[:min(1, len(numNonIO))]
+}
+
 func testExecutorComb(t *testing.T, totalTxs []int, numReads []int, numWrites []int, numNonIO []int, taskRunner TaskRunner) {
 	t.Helper()
+	totalTxs, numReads, numWrites, numNonIO = shortGrid(totalTxs, numReads, numWrites, numNonIO)
 	log.SetDefault(log.NewLogger(log.NewTerminalHandlerWithLevel(os.Stderr, log.LevelDebug, false)))
 
 	improved := 0
@@ -313,6 +333,7 @@ func testExecutorComb(t *testing.T, totalTxs []int, numReads []int, numWrites []
 // nolint:gocognit
 func testExecutorCombWithMetadata(t *testing.T, totalTxs []int, numReads []int, numWrites []int, numNonIOs []int, taskRunner TaskRunnerWithMetadata) {
 	t.Helper()
+	totalTxs, numReads, numWrites, numNonIOs = shortGrid(totalTxs, numReads, numWrites, numNonIOs)
 	log.SetDefault(log.NewLogger(log.NewTerminalHandlerWithLevel(os.Stderr, log.LevelDebug, false)))
 
 	improved := 0
