@@ -78,35 +78,70 @@ func output(name string, args ...string) ([]byte, error) {
 }
 
 func listPackages(root string) ([]*Package, error) {
-	out, err := output("go", "list", "-e", "-deps", "-json", "./...")
+	// -test brings in the dependencies only tests import, so an edge that leaves
+	// the module through a test-only import and comes back still counts.
+	out, err := output("go", "list", "-e", "-deps", "-test", "-json", "./...")
 	if err != nil {
 		return nil, err
 	}
 	return decodePackages(root, out)
 }
 
+// decodePackages reads go list -test output. Test variants ("p [q.test]") fold
+// into p, with their imports added, so an edge only a test build has still
+// counts; the generated test mains (q.test) and external test packages
+// (q_test) are dropped, since q's TestImports and XTestImports cover them.
 func decodePackages(root string, out []byte) ([]*Package, error) {
 	var pkgs []*Package
+	byPath := map[string]*Package{}
 	dec := json.NewDecoder(bytes.NewReader(out))
 	for dec.More() {
 		p := new(Package)
 		if err := dec.Decode(p); err != nil {
 			return nil, err
 		}
-		pkgs = append(pkgs, p)
-		if p.Dir == "" && !p.DepOnly {
-			return nil, fmt.Errorf("go list could not locate %s", p.ImportPath)
-		}
-		if p.Dir == "" { // a dependency go list could not find
+		if !normalize(p) {
 			continue
 		}
-		rel, err := filepath.Rel(root, p.Dir)
-		if err != nil {
+		if seen := byPath[p.ImportPath]; seen != nil {
+			seen.Imports = union(seen.Imports, p.Imports)
+			continue
+		}
+		if err := relDir(root, p); err != nil {
 			return nil, err
 		}
-		p.Dir = filepath.ToSlash(rel)
+		byPath[p.ImportPath] = p
+		pkgs = append(pkgs, p)
 	}
 	return pkgs, nil
+}
+
+// normalize strips test-variant suffixes from p's paths, and reports whether
+// p is a real package rather than a generated test main or external test.
+func normalize(p *Package) bool {
+	p.ImportPath = basePath(p.ImportPath)
+	p.Imports = basePaths(p.Imports)
+	if strings.HasSuffix(p.ImportPath, ".test") {
+		return false
+	}
+	return p.ForTest == "" || !strings.HasSuffix(p.ImportPath, "_test")
+}
+
+// relDir makes p.Dir relative to root. A dependency go list could not find
+// keeps an empty Dir; a module package must have one.
+func relDir(root string, p *Package) error {
+	if p.Dir == "" {
+		if p.DepOnly {
+			return nil
+		}
+		return fmt.Errorf("go list could not locate %s", p.ImportPath)
+	}
+	rel, err := filepath.Rel(root, p.Dir)
+	if err != nil {
+		return err
+	}
+	p.Dir = filepath.ToSlash(rel)
+	return nil
 }
 
 // changedFiles lists the files that differ between the merge base of base and
@@ -224,6 +259,37 @@ func resolve(dir, rel string) (string, bool) {
 		return "", true
 	}
 	return p, true
+}
+
+// basePath strips a test variant's " [q.test]" suffix.
+func basePath(importPath string) string {
+	if i := strings.Index(importPath, " ["); i >= 0 {
+		return importPath[:i]
+	}
+	return importPath
+}
+
+func basePaths(paths []string) []string {
+	out := make([]string, len(paths))
+	for i, p := range paths {
+		out[i] = basePath(p)
+	}
+	return out
+}
+
+// union returns a followed by the elements of b that a lacks.
+func union(a, b []string) []string {
+	have := make(map[string]bool, len(a))
+	for _, s := range a {
+		have[s] = true
+	}
+	for _, s := range b {
+		if !have[s] {
+			have[s] = true
+			a = append(a, s)
+		}
+	}
+	return a
 }
 
 func concat(lists ...[]string) []string {

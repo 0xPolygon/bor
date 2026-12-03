@@ -167,6 +167,35 @@ func TestRootReaderMatchesEverything(t *testing.T) {
 	}
 }
 
+// A dependency only m/b's tests import, which imports m/a back, is listed only
+// as a test variant; changing m/a must still select m/b.
+func TestDecodeTestVariants(t *testing.T) {
+	out := []byte(`{"ImportPath":"m/a","Dir":"/repo/a"}
+{"ImportPath":"m/b","Dir":"/repo/b","TestImports":["ext/helper"]}
+{"ImportPath":"ext/helper [m/b.test]","Dir":"/mod/ext/helper","DepOnly":true,"ForTest":"m/b","Imports":["m/a"]}
+{"ImportPath":"m/b [m/b.test]","Dir":"/repo/b","ForTest":"m/b","Imports":["fmt"]}
+{"ImportPath":"m/b_test [m/b.test]","Dir":"/repo/b","ForTest":"m/b","Imports":["m/b [m/b.test]"]}
+{"ImportPath":"m/b.test","Dir":"/cache/b"}`)
+	pkgs, err := decodePackages("/repo", out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	for _, p := range pkgs {
+		paths = append(paths, p.ImportPath)
+	}
+	if want := []string{"m/a", "m/b", "ext/helper"}; !reflect.DeepEqual(paths, want) {
+		t.Fatalf("packages = %v, want %v", paths, want)
+	}
+	if got := pkgs[1].Imports; !reflect.DeepEqual(got, []string{"fmt"}) {
+		t.Errorf("m/b imports = %v, want the variant's imports folded in", got)
+	}
+	got := Select(pkgs, nil, []Change{{Path: "a/a.go"}})
+	if want := []string{"m/a", "m/b"}; got.All || !reflect.DeepEqual(got.Packages, want) {
+		t.Errorf("Select = %+v, want %v", got, want)
+	}
+}
+
 func TestDecodePackages(t *testing.T) {
 	out := []byte(`{"ImportPath":"m","Dir":"/repo"}
 {"ImportPath":"missing/pkg","DepOnly":true}
@@ -178,7 +207,7 @@ func TestDecodePackages(t *testing.T) {
 	if len(pkgs) != 3 || pkgs[0].Dir != "." || pkgs[1].Dir != "" || !pkgs[1].DepOnly || pkgs[2].Dir != "a/b" || pkgs[2].Imports[0] != "fmt" {
 		t.Fatalf("unexpected packages: %+v %+v %+v", pkgs[0], pkgs[1], pkgs[2])
 	}
-	for _, bad := range []string{`{"Dir":"/repo","Imports":1}`, `{"Dir":"relative"}`, `{"ImportPath":"./..."}`} {
+	for _, bad := range []string{`{"Dir":"/repo","Imports":1}`, `{"Dir":"relative"}`, `{"ImportPath":"./..."}`, `{"ImportPath":"m/x [m/b.test]","ForTest":"m/b"}`} {
 		if _, err := decodePackages("/repo", []byte(bad)); err == nil {
 			t.Errorf("decodePackages(%s): want an error", bad)
 		}

@@ -16,6 +16,7 @@ type Package struct {
 	ImportPath      string
 	Dir             string
 	DepOnly         bool
+	ForTest         string
 	GoFiles         []string
 	TestGoFiles     []string
 	XTestGoFiles    []string
