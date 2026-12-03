@@ -7,16 +7,33 @@ on:
     branches: ['master', 'develop']
   schedule:
     - cron: '0 0 * * *'
-  workflow_call:
 
 jobs:
+  # Fast gate or full suite, from the pull request's live base (see
+  # .github/scripts/ci-scope.sh).
+  scope:
+    name: scope
+    runs-on: ubuntu-latest
+    outputs:
+      scope: ${{ steps.scope.outputs.CI_SCOPE }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/scripts
+      - id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: bash .github/scripts/ci-scope.sh >> "$GITHUB_OUTPUT"
+
   analyze:
     # Fixed name rather than a matrix: a skipped matrix job reports under its
     # unexpanded name, and this check must report the same name either way.
     name: Analyze (go)
     # Full suite only. Pull requests to develop report this check as skipped;
     # pushes to develop and the daily run cover develop.
-    if: github.event_name != 'pull_request' || github.base_ref != 'develop'
+    needs: scope
+    if: needs.scope.outputs.scope == 'full'
     runs-on: ubuntu24.04-16core-64GB-600SSD-bor
     timeout-minutes: 360
     permissions:

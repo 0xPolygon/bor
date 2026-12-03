@@ -12,8 +12,6 @@ on:
   schedule:
     - cron: '0 2 * * *' # nightly full suite on develop
   workflow_dispatch:
-  # retarget.yml runs the full suite when a pull request moves onto master.
-  workflow_call:
 
 concurrency:
   group: build-${{ github.event.pull_request.number || format('{0}-{1}', github.ref, github.event_name) }}
@@ -30,6 +28,23 @@ concurrency:
 # Go's test-result cache included) and the golangci-lint cache. Saving from every PR filled the 10 GB
 # repository cache limit and evicted the develop caches.
 jobs:
+  # Fast gate or full suite, from the pull request's live base (see
+  # .github/scripts/ci-scope.sh).
+  scope:
+    name: scope
+    runs-on: ubuntu-latest
+    outputs:
+      scope: ${{ steps.scope.outputs.CI_SCOPE }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/scripts
+      - id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: bash .github/scripts/ci-scope.sh >> "$GITHUB_OUTPUT"
+
   build:
     # Same check name as before the fast gate, so required checks don't change.
     name: Build (ubuntu-22.04)
@@ -53,9 +68,15 @@ jobs:
           go build -tags urfave_cli_no_docs,ckzg ./...
           go vet -tags urfave_cli_no_docs,ckzg -copylocks=false -stdmethods=false ./...
 
+      - name: Scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: bash .github/scripts/ci-scope.sh >> "$GITHUB_ENV"
+
       # Full suite only: every cmd binary, as make all builds them for release.
       - name: Build release binaries
-        if: github.event_name != 'pull_request' || github.base_ref != 'develop'
+        if: env.CI_SCOPE == 'full'
         run: |
           git fetch --no-tags --prune --depth=1 origin +refs/heads/master:refs/remotes/origin/master
           make all
@@ -131,10 +152,16 @@ jobs:
         with:
           build-cache: unit-${{ matrix.shard }}
 
+      - name: Scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: bash .github/scripts/ci-scope.sh >> "$GITHUB_ENV"
+
       # The full suite on develop pushes and nightly catches anything this
       # selection misses within a day.
       - name: Select affected packages
-        if: github.event_name == 'pull_request' && github.base_ref == 'develop'
+        if: env.CI_SCOPE == 'fast'
         run: |
           go run ./build/ci/affectedpkgs -base HEAD^1 > "$RUNNER_TEMP/affected-pkgs.txt"
           echo "TEST_PKGS=$RUNNER_TEMP/affected-pkgs.txt" >> "$GITHUB_ENV"
@@ -174,7 +201,8 @@ jobs:
 
   integration-tests:
     name: integration-tests (ubuntu-22.04)
-    if: github.event_name != 'pull_request' || github.base_ref != 'develop'
+    needs: scope
+    if: needs.scope.outputs.scope == 'full'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
@@ -209,16 +237,19 @@ jobs:
     # integration-tests skips on develop pull requests.
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     runs-on: ubuntu-22.04
-    needs: [unit-tests, integration-tests]
+    needs: [scope, unit-tests, integration-tests]
     steps:
       - name: Checkout
         uses: actions/checkout@v7
       - name: Download artifacts
         uses: actions/download-artifact@v8.0.2
+      # A develop pull request whose selected packages all fall outside the
+      # coverage run (bor's cmd/ packages, say) produces no profile at all.
       - name: Upload coverage to Codecov
+        if: hashFiles('**/cover.out') != ''
         uses: codecov/codecov-action@v3
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
-          flags: ${{ github.event_name == 'pull_request' && github.base_ref == 'develop' && 'affected' || 'full' }}
+          flags: ${{ needs.scope.outputs.scope == 'fast' && 'affected' || 'full' }}
           fail_ci_if_error: true
           verbose: true

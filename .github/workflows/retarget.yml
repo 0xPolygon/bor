@@ -1,37 +1,44 @@
 name: Full suite on retarget
 
-# ci.yml, codeql.yml and kurtosis-e2e.yml give pull requests to develop the
-# fast gate and every other base the full suite, but changing a pull request's
-# base fires `edited`, which they don't listen to. This runs them again when a
-# pull request moves off develop (onto master, a release candidate or a hotfix
-# branch). It's a workflow of its own so that other edits, which skip it, can't
-# replace those workflows' results with skipped jobs. Its checks carry a
-# caller prefix ("ci / test"), which GitHub adds to every reusable workflow.
+# Pull requests to develop get the fast gate and every other base the full
+# suite. Changing a pull request's base doesn't re-run anything, so when one
+# moves off develop (onto master, a release candidate or a hotfix branch) this
+# re-runs its latest CI, CodeQL and Kurtosis runs. Their scope job reads the
+# live base (.github/scripts/ci-scope.sh), so the re-runs run the full suite
+# under the same check names. A re-run tests the pull request's original merge
+# commit.
+#
+# pull_request_target, for a token that may re-run workflows on fork pull
+# requests too. It checks out nothing from the pull request.
 on:
-  pull_request:
+  pull_request_target:
     types: [edited]
 
+permissions:
+  actions: write
+
 jobs:
-  ci:
+  rerun:
     if: github.event.changes.base.ref.from == 'develop'
-    uses: ./.github/workflows/ci.yml
-    secrets: inherit
-
-  codeql:
-    if: github.event.changes.base.ref.from == 'develop'
-    permissions:
-      actions: read
-      contents: read
-      security-events: write
-    uses: ./.github/workflows/codeql.yml
-
-  # A called workflow can only keep or lower its caller's permissions, so this
-  # grants everything the kurtosis jobs ask for.
-  kurtosis:
-    if: github.event.changes.base.ref.from == 'develop'
-    permissions:
-      contents: read
-      id-token: write
-      packages: read
-    uses: ./.github/workflows/kurtosis-e2e.yml
-    secrets: inherit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Re-run the full suite
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          for wf in ci.yml codeql.yml kurtosis-e2e.yml; do
+            id=$(gh run list --workflow "$wf" --commit "$HEAD_SHA" --event pull_request --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+            if [ -z "$id" ]; then
+              echo "$wf: no pull_request run for $HEAD_SHA"
+              continue
+            fi
+            # A run still in progress may have read the old base: stop it first.
+            if [ "$(gh run view "$id" --json status --jq .status)" != completed ]; then
+              gh run cancel "$id" || true
+              gh run watch "$id" --exit-status >/dev/null 2>&1 || true
+            fi
+            gh run rerun "$id"
+            echo "$wf: re-ran run $id"
+          done
