@@ -1053,13 +1053,13 @@ func (c *Bor) authorizedSnapshot(chain consensus.ChainHeaderReader, header *type
 }
 
 func (c *Bor) refreshUnauthorizedSnapshot(chain consensus.ChainHeaderReader, header *types.Header, parents []*types.Header, snap *Snapshot) (*Snapshot, error) {
-	if snap.spanUnsettled || c.spanStore.latestSpanIsRecent(heimdallPollInterval) {
+	if snap.spanUnsettled || !c.config.IsRio(header.Number) {
 		return snap, nil
 	}
-	if err := c.spanStore.updateLatestSpanIfOlder(c.ctx, heimdallPollInterval); err != nil {
+	ctx, cancel := context.WithTimeout(c.ctx, heimdallPollInterval)
+	defer cancel()
+	if err := c.spanStore.updateLatestSpanShared(ctx); err != nil {
 		log.Debug("Failed to refresh latest span after unauthorized signer", "err", err)
-	}
-	if !c.spanStore.latestSpanIsRecent(heimdallPollInterval) {
 		unsettled := *snap
 		unsettled.spanUnsettled = true
 		return &unsettled, nil
