@@ -61,13 +61,23 @@ data_candidates() {
 # Runs the tests of the given package directories that exist in the tree, and
 # prints "ok <pkg> <cached|ran>" or "FAIL <pkg>" per package.
 run_real() {
-	local dirs=() d
+	local dirs=() d pkgs out=$work/real.out
 	for d in "$@"; do
 		compgen -G "$tree/$d/*.go" >/dev/null && dirs+=("$d")
 	done
 	[ ${#dirs[@]} -gt 0 ] || return 0
-	(cd "$tree" && go test -short -timeout 20m "${dirs[@]}") 2>/dev/null |
-		awk '$1 == "ok" { print "ok", $2, ($3 == "(cached)" ? "cached" : "ran") } $1 == "FAIL" && NF >= 2 { print "FAIL", $2 }' || true
+	# go test runs nothing if one named package fails to load, such as ./build,
+	# whose files are all behind build tags: pass only the ones that load.
+	pkgs=$(cd "$tree" && go list -e -f '{{if not .Error}}{{.ImportPath}}{{end}}' "${dirs[@]}")
+	[ -n "$pkgs" ] || return 0
+	# shellcheck disable=SC2086
+	(cd "$tree" && go test -short -timeout 20m $pkgs) >"$out" 2>&1 || true
+	if grep '^go: ' "$out" | grep -qv '^go: downloading ' || ! grep -qE '^(ok|FAIL|\?) ' "$out"; then
+		echo "go test could not load the data-file candidates:" >&2
+		grep -vE '^(ok|\?) ' "$out" | head -20 >&2
+		return 1
+	fi
+	awk '$1 == "ok" { print "ok", $2, ($3 == "(cached)" ? "cached" : "ran") } $1 == "FAIL" && NF >= 2 { print "FAIL", $2 }' "$out"
 }
 
 checkout() {
