@@ -2795,11 +2795,12 @@ func TestPrefetchE2E(t *testing.T) {
 		time.Sleep(300 * time.Millisecond)
 	}
 
+	// close() waits for in-flight prefetches, so a panic in the last one is counted.
+	w.close()
+
 	if panicCount := prefetchPanicMeter.Snapshot().Count(); panicCount > 0 {
 		t.Errorf("Prefetch panicked %d times during E2E test", panicCount)
 	}
-
-	w.close()
 
 	deadline := time.Now().Add(5 * time.Second)
 	for {
