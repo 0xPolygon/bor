@@ -81,9 +81,15 @@ func NewSpanStore(heimdallClient IHeimdallClient, spanner Spanner, chainId strin
 	return store
 }
 
-// latestSpanFreshness is how old the latest span may be for a lookup to rule out a
-// newer span. The poll loop refreshes it every 200ms; older means Heimdall stopped answering.
-const latestSpanFreshness = 2 * time.Second
+const (
+	// latestSpanFreshness is how old the latest span may be for a lookup to rule out a
+	// newer span. Older means Heimdall stopped answering.
+	latestSpanFreshness = 2 * time.Second
+	// latestSpanPollInterval keeps one refresh inside the freshness window while avoiding a
+	// request on every status poll. Rotation waits refresh explicitly at the faster cadence.
+	latestSpanPollInterval = time.Second
+	heimdallPollInterval   = 200 * time.Millisecond
+)
 
 // startPollLoop spawns the background goroutine that periodically refreshes
 // latestSpanCache and heimdallStatus. No-op when heimdallClient is nil.
@@ -101,10 +107,14 @@ func (s *SpanStore) runPollLoop(ctx context.Context) {
 	defer s.pollWg.Done()
 	const errorLogInterval = 10 * time.Second
 	var lastSpanErr, lastHeimdallErr time.Time
+	var nextSpanPoll time.Time
 
 	for {
-		if err := s.updateLatestSpan(ctx); err != nil {
-			logErrRateLimited(&lastSpanErr, errorLogInterval, "Failed to update latest span", err)
+		if now := time.Now(); !now.Before(nextSpanPoll) {
+			if err := s.updateLatestSpan(ctx); err != nil {
+				logErrRateLimited(&lastSpanErr, errorLogInterval, "Failed to update latest span", err)
+			}
+			nextSpanPoll = now.Add(latestSpanPollInterval)
 		}
 		if err := s.updateHeimdallStatus(ctx); err != nil {
 			logErrRateLimited(&lastHeimdallErr, errorLogInterval, "Failed to update heimdall status", err)
@@ -112,7 +122,7 @@ func (s *SpanStore) runPollLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(200 * time.Millisecond):
+		case <-time.After(heimdallPollInterval):
 		}
 	}
 }
@@ -431,11 +441,11 @@ func (s *SpanStore) Close() {
 
 // Wait for a new span whose selected producers are different from the current header author
 func (s *SpanStore) waitForNewSpan(targetBlockNumber uint64, currentHeaderAuthor common.Address, timeout time.Duration) (bool, error) {
-	delay := 200 * time.Millisecond
+	delay := heimdallPollInterval
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	currentSpan, err := s.spanByBlockNumber(ctx, targetBlockNumber)
+	currentSpan, err := s.refreshSpanByBlockNumber(ctx, targetBlockNumber)
 	if err != nil {
 		return false, err
 	}
@@ -451,11 +461,17 @@ func (s *SpanStore) waitForNewSpan(targetBlockNumber uint64, currentHeaderAuthor
 		case <-ctx.Done():
 			return false, nil
 		case <-time.After(delay):
-			// Only update span after delay if we need to keep waiting
-			currentSpan, err = s.spanByBlockNumber(ctx, targetBlockNumber)
+			currentSpan, err = s.refreshSpanByBlockNumber(ctx, targetBlockNumber)
 			if err != nil {
 				return false, err
 			}
 		}
 	}
+}
+
+func (s *SpanStore) refreshSpanByBlockNumber(ctx context.Context, blockNumber uint64) (*borTypes.Span, error) {
+	if err := s.updateLatestSpan(ctx); err != nil {
+		return nil, err
+	}
+	return s.spanByBlockNumber(ctx, blockNumber)
 }
