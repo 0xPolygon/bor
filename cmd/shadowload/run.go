@@ -228,6 +228,7 @@ func batchItem(data []byte, makers int) ([]byte, uint64, error) {
 type runStats struct {
 	ticks, srcBlocks, matches, txs, orders, skipped, submitErr int
 	reasons                                                    map[string]int
+	origGas                                                    uint64 // gasUsed of the replayed real txs
 }
 
 func run(argv []string) {
@@ -241,6 +242,8 @@ func run(argv []string) {
 	maxTxs := fs.Int("max", 0, "stop after this many txs (0 = no limit; 1 = gate test)")
 	only := fs.String("only", "", "only this exchange: V3, CTFV2 or NegRiskV2")
 	tipMul := fs.Float64("tipmul", 1, "multiply the real tip")
+	spread := fs.Duration("spread", 1200*time.Millisecond, "send each batch spread over this time (real txs arrive during the block)")
+	nChunks := fs.Int("chunks", 8, "number of chunks per batch")
 	skip := fs.Int("skip", 0, "start at this source-block index (so ramp steps replay fresh users, not the same warm ones)")
 	must(fs.Parse(argv))
 
@@ -319,6 +322,7 @@ func run(argv []string) {
 
 		var signers []Signer
 		var raws []hexutil.Bytes
+		var nsig []int // signer entries per tx
 		for _, l := range batch {
 			if *maxTxs > 0 && st.txs+len(raws) >= *maxTxs {
 				break
@@ -399,7 +403,9 @@ func run(argv []string) {
 			raw, _ := tx.MarshalBinary()
 			raws = append(raws, raw)
 			signers = append(signers, entries...)
+			nsig = append(nsig, len(entries))
 			st.matches++
+			st.origGas += l.GasUsed
 			st.orders += len(entries)
 		}
 
@@ -407,24 +413,48 @@ func run(argv []string) {
 			continue
 		}
 
-		// Register first (P forwards to I ahead of any block), then submit.
-		var nreg int
-		if err := c.CallContext(ctx, &nreg, "shadow_registerSigners", signers); err != nil {
-			st.reasons["register:"+err.Error()]++
-			continue
+		// Real txs reach the pool during the block, not all at the head. Send
+		// the batch in chunks spread over -spread so prefetch readiness at apply
+		// is like real traffic. Each chunk registers its signers (P forwards
+		// them to I) before its txs.
+		chunks := *nChunks
+		if chunks < 1 || *spread <= 0 {
+			chunks = 1
 		}
-		var res struct {
-			Accepted int      `json:"accepted"`
-			Errors   []string `json:"errors"`
-		}
-		if err := c.CallContext(ctx, &res, "shadow_submitTransactions", raws); err != nil {
-			st.reasons["submit:"+err.Error()]++
-			st.submitErr += len(raws)
-			continue
-		}
-		st.txs += res.Accepted
-		for _, e := range res.Errors {
-			st.reasons["rejected:"+e]++
+		gap := *spread / time.Duration(chunks)
+		ti, si := 0, 0
+		for k := 0; k < chunks && ti < len(raws); k++ {
+			if k > 0 {
+				time.Sleep(gap)
+			}
+			end := len(raws) * (k + 1) / chunks
+			if end <= ti {
+				continue
+			}
+			sn := 0
+			for _, n := range nsig[ti:end] {
+				sn += n
+			}
+			var nreg int
+			if err := c.CallContext(ctx, &nreg, "shadow_registerSigners", signers[si:si+sn]); err != nil {
+				st.reasons["register:"+err.Error()]++
+				ti, si = end, si+sn
+				continue
+			}
+			var res struct {
+				Accepted int      `json:"accepted"`
+				Errors   []string `json:"errors"`
+			}
+			if err := c.CallContext(ctx, &res, "shadow_submitTransactions", raws[ti:end]); err != nil {
+				st.reasons["submit:"+err.Error()]++
+				st.submitErr += end - ti
+			} else {
+				st.txs += res.Accepted
+				for _, e := range res.Errors {
+					st.reasons["rejected:"+e]++
+				}
+			}
+			ti, si = end, si+sn
 		}
 
 		if st.ticks%20 == 0 {
@@ -435,7 +465,7 @@ func run(argv []string) {
 	if pos >= len(blocks) {
 		fmt.Printf("WARNING: corpus wrapped (pos %d, %d blocks): later blocks replayed warm users\n", pos, len(blocks))
 	}
-	fmt.Printf("next skip %d\n", pos%len(blocks))
+	fmt.Printf("next skip %d, original gasUsed/tx %d\n", pos%len(blocks), st.origGas/uint64(max(st.matches, 1)))
 	fmt.Printf("done: ticks %d srcBlocks %d matches %d txs %d orders %d skipped %d submitErr %d\nreasons %v\n",
 		st.ticks, st.srcBlocks, st.matches, st.txs, st.orders, st.skipped, st.submitErr, st.reasons)
 }
