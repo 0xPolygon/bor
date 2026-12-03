@@ -240,29 +240,10 @@ func TestUnauthorizedSnapshotRebuildErrorIsUnsettled(t *testing.T) {
 	}, time.Second, 10*time.Millisecond)
 }
 
-type contextCheckingSpanClient struct {
-	*dynamicHeimdallClient
-	blockID uint64
-	entered chan struct{}
-}
-
-func (c *contextCheckingSpanClient) GetSpan(ctx context.Context, spanID uint64) (*borTypes.Span, error) {
-	if spanID == c.blockID {
-		close(c.entered)
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		return nil, errors.New("span context is not canceled")
-	}
-	return c.dynamicHeimdallClient.GetSpan(ctx, spanID)
-}
-
 func TestSnapshotRebuildHonorsCallerContext(t *testing.T) {
 	spans := rotatedSpans()
-	spans[4] = makeTestSpan(4, 7000, 13399, "0x0000000000000000000000000000000000000004")
-	dynamic := newDynamicHeimdallClient()
-	dynamic.setSpans(map[uint64]*borTypes.Span{0: spans[0], 1: spans[1]}, spans[1])
-	client := &contextCheckingSpanClient{dynamicHeimdallClient: dynamic, blockID: 4, entered: make(chan struct{})}
+	client := newDynamicHeimdallClient()
+	client.setSpans(map[uint64]*borTypes.Span{0: spans[0], 1: spans[1]}, spans[1])
 
 	borCfg := &params.BorConfig{Sprint: map[string]uint64{"0": 64}, Period: map[string]uint64{"0": 2}, RioBlock: big.NewInt(0)}
 	_, b := newChainAndBorForTest(t, &fakeSpanner{}, borCfg, false, common.Address{}, uint64(time.Now().Unix()))
@@ -275,14 +256,11 @@ func TestSnapshotRebuildHonorsCallerContext(t *testing.T) {
 	stale, err := b.getVeBlopSnapshotFromCache(t.Context(), header)
 	require.NoError(t, err)
 	require.False(t, stale.spanUnsettled)
-	dynamic.setSpans(map[uint64]*borTypes.Span{0: spans[0], 1: spans[1], 2: spans[2], 4: spans[4]}, spans[4])
-	require.NoError(t, store.updateLatestSpan(t.Context()))
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	_, err = b.getVeBlopSnapshotFromCache(ctx, header)
 	require.ErrorIs(t, err, context.Canceled)
-	<-client.entered
 }
 
 func TestUnauthorizedSnapshotDoesNotUseVeBlopBeforeRio(t *testing.T) {

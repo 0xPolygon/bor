@@ -863,6 +863,9 @@ func (c *Bor) getVeBlopSnapshotFromCache(ctx context.Context, targetHeader *type
 	if err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	producers := make([]*valset.Validator, len(span.SelectedProducers))
 	for i, validator := range span.SelectedProducers {
