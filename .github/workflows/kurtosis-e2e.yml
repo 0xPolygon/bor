@@ -48,6 +48,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: bash .github/scripts/ci-scope.sh >> "$GITHUB_OUTPUT"
 
   build-bor:
@@ -63,7 +64,7 @@ jobs:
       - name: Checkout bor
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.scope.outputs.merge || (github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.pull_request.number)) || '' }}
+          ref: ${{ needs.scope.outputs.merge || github.sha }}
           persist-credentials: false
 
       - name: Build bor docker image

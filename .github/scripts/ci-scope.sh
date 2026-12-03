@@ -6,12 +6,16 @@
 # can't be read, it runs the full suite rather than fail the scope job, which
 # would skip every full-suite job as passed.
 #
-# It also prints MERGE_SHA, the commit refs/pull/<PR>/merge points to now, for
-# every job of the run to check out. A re-run of failed jobs keeps this job's
-# outputs, so it tests the same commit (and the same shard split) as the jobs
-# that passed; a full re-run reads it again. Empty when it can't be read: the
-# jobs then check out the live ref.
-# Env: PR (the pull request number, empty outside pull requests), GH_TOKEN.
+# It also prints MERGE_SHA, the commit every job of the run checks out: the
+# commit refs/pull/<PR>/merge points to now, so a re-run after a retarget tests
+# the pull request merged into its new base. A re-run of failed jobs keeps this
+# job's outputs, so it tests the same commit (and the same shard split) as the
+# jobs that passed. The live merge commit is used only if it merges the head
+# the event was for (PR_HEAD): a run approved for one head never builds a head
+# pushed later. Otherwise, or if it can't be read, it's the event's own merge
+# commit (GITHUB_SHA). Empty outside pull requests.
+# Env: PR (the pull request number, empty outside pull requests), PR_HEAD,
+# GH_TOKEN.
 set -euo pipefail
 scope=full
 merge=
@@ -23,9 +27,15 @@ if [ -n "${PR:-}" ]; then
 	if [ "$base" = develop ]; then
 		scope=fast
 	fi
-	if ! merge=$(git ls-remote origin "refs/pull/$PR/merge" | cut -f1); then
-		echo "ci-scope: can't read refs/pull/$PR/merge, jobs check out the live ref" >&2
-		merge=
+	merge=$GITHUB_SHA
+	if ! live=$(git ls-remote origin "refs/pull/$PR/merge" | cut -f1) || [ -z "$live" ]; then
+		echo "ci-scope: can't read refs/pull/$PR/merge, checking out the event's merge commit" >&2
+	elif ! head=$(gh api "repos/$GITHUB_REPOSITORY/commits/$live" --jq '.parents[1].sha'); then
+		echo "ci-scope: can't read the parents of $live, checking out the event's merge commit" >&2
+	elif [ "$head" != "$PR_HEAD" ]; then
+		echo "ci-scope: refs/pull/$PR/merge now merges $head, not $PR_HEAD; checking out the event's merge commit" >&2
+	else
+		merge=$live
 	fi
 fi
 echo "CI_SCOPE=$scope"
