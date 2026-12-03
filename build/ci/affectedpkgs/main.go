@@ -279,34 +279,40 @@ func importPathRefs(src string, p *Package, mod module) []relRef {
 }
 
 // forwardPaths returns the string literals in src that look like paths below
-// the package directory, cut before any glob or format verb.
+// the package directory, cut to the directory before any glob or format verb.
 func forwardPaths(src string) []string {
 	var out []string
 	for _, m := range forwardRe.FindAllStringSubmatch(src, -1) {
-		s := m[1]
-		if i := strings.IndexAny(s, "*?[%"); i >= 0 {
-			s = s[:i]
-		}
-		if s = strings.TrimSuffix(s, "/"); s != "" {
+		if s := patternDir(m[1]); s != "" {
 			out = append(out, s)
 		}
 	}
 	return out
 }
 
+// patternDir cuts a path at its first glob or format verb, back to the
+// directory holding it: "../fixtures/case_*.json" reads "../fixtures".
+func patternDir(s string) string {
+	if i := strings.IndexAny(s, "*?[%"); i >= 0 {
+		s = s[:strings.LastIndex(s[:i], "/")+1]
+	}
+	return strings.TrimSuffix(s, "/")
+}
+
 // relPaths returns the paths relative to the package directory that src
 // mentions: ../ string literals, filepath.Join("..", ...), and the constant
-// tail of filepath.Join(<expression>, ...).
+// tail of filepath.Join(<expression>, ...), each cut to the directory before
+// any glob or format verb.
 func relPaths(src string) []string {
 	var out []string
 	for _, m := range relLiteralRe.FindAllStringSubmatch(src, -1) {
-		out = append(out, m[1])
+		out = append(out, patternDir(m[1]))
 	}
 	for _, m := range relJoinRe.FindAllStringSubmatch(src, -1) {
-		out = append(out, joinQuoted("..", m[1]))
+		out = append(out, patternDir(joinQuoted("..", m[1])))
 	}
 	for _, m := range dirJoinRe.FindAllStringSubmatch(src, -1) {
-		if p := joinQuoted("", m[1]); p != "" {
+		if p := patternDir(joinQuoted("", m[1])); p != "" {
 			out = append(out, p)
 		}
 	}

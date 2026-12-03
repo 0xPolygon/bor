@@ -156,6 +156,10 @@ var (
 	imports = "github.com/foo/bar"
 	source  = "m/x/sub/y"
 	self    = "m/x"
+	globbed = filepath.Glob("../fixtures/*.json")
+	joined  = filepath.Join("..", "golden", "case_*.json")
+	format  = fmt.Sprintf("../cases/case_%d.json", i)
+	partial = filepath.Glob("sub/y/case-*")
 )
 `)
 	x := &Package{ImportPath: "m/x", Dir: "x", TestGoFiles: []string{"x_test.go"}}
@@ -167,12 +171,33 @@ var (
 	}
 	want := []relRef{
 		{prefix: "shared/f.json", pkg: x},
+		{prefix: "fixtures", pkg: x},
+		{prefix: "cases", pkg: x},
 		{prefix: "", pkg: x, broad: true},
+		{prefix: "golden", pkg: x},
 		{prefix: "x/sub", pkg: x},
+		{prefix: "x/sub/y", pkg: x},
 		{prefix: "x/sub/y", pkg: x, broad: true, flat: true},
 	}
 	if got := scanRelRefs(root, pkgs); !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestPatternDir(t *testing.T) {
+	cases := map[string]string{
+		"../fixtures/f.json":      "../fixtures/f.json",
+		"../fixtures/*.json":      "../fixtures",
+		"../fixtures/case_*.json": "../fixtures",
+		"../cases/case_%d.json":   "../cases",
+		"sub/":                    "sub",
+		"*.json":                  "",
+		"a/[ab]/c":                "a",
+	}
+	for in, want := range cases {
+		if got := patternDir(in); got != want {
+			t.Errorf("patternDir(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 
