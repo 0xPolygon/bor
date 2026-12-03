@@ -44,15 +44,19 @@ jobs:
           # reads null until it has. Skip if the head moved (that push started
           # fresh runs, and re-running this SHA's could cancel them) or the base
           # changed again (that edit gets its own run).
-          for i in $(seq 1 30); do
+          moved() {
             pr=$(gh api "repos/$GH_REPO/pulls/$PR") || exit 1
             head=$(jq -r .head.sha <<<"$pr")
             base=$(jq -r .base.ref <<<"$pr")
             mergeable=$(jq -r .mergeable <<<"$pr")
             if [ "$head" != "$HEAD_SHA" ] || [ "$base" != "$BASE_REF" ]; then
-              echo "#$PR moved on (head $head, base $base): nothing to re-run"
-              exit 0
+              echo "#$PR moved on (head $head, base $base): nothing more to re-run"
+              return 0
             fi
+            return 1
+          }
+          for i in $(seq 1 30); do
+            moved && exit 0
             [ "$mergeable" != null ] && break
             sleep 10
           done
@@ -77,7 +81,7 @@ jobs:
             # One workflow failing must not stop the others from being re-run.
             # bash ignores set -e inside a tested subshell, so every command
             # that must succeed exits explicitly.
-            if ! (
+            if (
               runs=$(gh api "repos/$GH_REPO/actions/workflows/$wf/runs?event=pull_request&head_sha=$HEAD_SHA&per_page=100") || exit 1
               ids=$(jq -r "$own" <<<"$runs") || exit 1
               [ -n "$ids" ] || ids=$(jq -r "$fork" <<<"$runs") || exit 1
@@ -92,10 +96,16 @@ jobs:
                   gh run cancel "$id" || true
                   gh run watch "$id" >/dev/null 2>&1 || true
                 fi
+                # A push or base edit since the first check started its own
+                # runs, which re-running this SHA's would cancel: stop here.
+                moved && exit 3
                 gh run rerun "$id" || exit 1
                 echo "$wf: re-ran run $id"
               done
             ); then
+              :
+            else
+              [ $? = 3 ] && exit 0
               echo "::error::$wf: re-run failed; push a commit to #$PR to start a full-suite run"
               rc=1
             fi
