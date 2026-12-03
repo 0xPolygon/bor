@@ -336,13 +336,13 @@ func TestPendingAuthorizationRetryBounds(t *testing.T) {
 			"supplier": {count: maxPendingAuthorizations - 1, last: time.Now()},
 		},
 	}
-	if f.retryPendingAuthorization("supplier", 0) || !dropped {
+	if f.retryPendingAuthorization("supplier", 2, common.Hash{1}, 0) || !dropped {
 		t.Fatalf("capped retry returned true or did not drop peer: dropped=%v", dropped)
 	}
-	if !f.retryPendingAuthorization("supplier", maxAuthorizationRetries-1) {
+	if !f.retryPendingAuthorization("supplier", 2, common.Hash{1}, maxAuthorizationRetries-1) {
 		t.Fatal("last bounded retry was rejected")
 	}
-	if f.retryPendingAuthorization("supplier", maxAuthorizationRetries) {
+	if f.retryPendingAuthorization("supplier", 2, common.Hash{1}, maxAuthorizationRetries) {
 		t.Fatal("retry beyond bound was accepted")
 	}
 }

@@ -56,7 +56,7 @@ const (
 	maxPendingAuthorizations     = 8 // Covers one five-second refresh at the minimum block cadence, including header and block delivery
 	maxPendingAuthorizationPeers = 256
 	pendingAuthorizationWindow   = 10 * time.Second
-	authorizationRetryInterval   = 200 * time.Millisecond
+	authorizationRetryInterval   = time.Duration(200_000_000)
 	maxAuthorizationRetries      = 25
 )
 
@@ -1277,11 +1277,7 @@ func (f *BlockFetcher) runBlockImport(op *blockOrHeaderInject) (retryWitness boo
 	case propagatedRejected:
 		return false
 	case propagatedPending:
-		if op.authorizationRetries == 0 && !f.deferPendingAuthorization(peer) {
-			f.dropPeer(peer)
-			return false
-		}
-		op.authorizationPending = true
+		op.authorizationPending = f.retryPendingAuthorization(peer, block.NumberU64(), hash, op.authorizationRetries)
 		return false
 	}
 	// Run the actual import and log any issues

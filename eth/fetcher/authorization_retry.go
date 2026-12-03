@@ -34,7 +34,7 @@ func (f *BlockFetcher) importHeader(peer string, header *types.Header, retries u
 	case propagatedRejected:
 		return false
 	case propagatedPending:
-		return f.retryPendingAuthorization(peer, retries)
+		return f.retryPendingAuthorization(peer, header.Number.Uint64(), hash, retries)
 	}
 	if _, err := f.insertHeaders([]*types.Header{header}); err != nil {
 		log.Debug("Propagated header import failed", "peer", peer, "number", header.Number, "hash", hash, "err", err)
@@ -54,6 +54,7 @@ func (f *BlockFetcher) verifyPropagatedHeader(peer string, header *types.Header)
 	if errors.Is(err, consensus.ErrAuthorizationPending) {
 		return propagatedPending
 	}
+	log.Debug("Propagated header verification failed", "peer", peer, "number", header.Number, "hash", header.Hash(), "err", err)
 	f.observeInvalidHeader(peer, err)
 	f.dropPeer(peer)
 	return propagatedRejected
@@ -100,17 +101,21 @@ func (f *BlockFetcher) verifyPropagatedBlock(peer string, block *types.Block, wi
 	if errors.Is(err, consensus.ErrAuthorizationPending) {
 		return propagatedPending
 	}
+	log.Debug("Propagated block verification failed", "peer", peer, "number", block.Number(), "hash", block.Hash(), "err", err)
 	f.observeInvalidHeader(peer, err)
 	f.dropPeer(peer)
 	return propagatedRejected
 }
 
-func (f *BlockFetcher) retryPendingAuthorization(peer string, retries uint8) bool {
+func (f *BlockFetcher) retryPendingAuthorization(peer string, number uint64, hash common.Hash, retries uint8) bool {
 	if retries == 0 && !f.deferPendingAuthorization(peer) {
+		log.Debug("Propagated authorization pending limit exceeded", "peer", peer, "number", number, "hash", hash, "err", consensus.ErrAuthorizationPending)
 		f.dropPeer(peer)
 		return false
 	}
-	return retries < maxAuthorizationRetries
+	retry := retries < maxAuthorizationRetries
+	log.Debug("Propagated authorization pending", "peer", peer, "number", number, "hash", hash, "err", consensus.ErrAuthorizationPending, "retry", retry)
+	return retry
 }
 
 func (f *BlockFetcher) waitAuthorizationRetry() bool {
