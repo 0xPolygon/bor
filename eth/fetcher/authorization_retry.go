@@ -143,7 +143,7 @@ func (f *BlockFetcher) deferPendingAuthorization(peer string) bool {
 		f.pendingAuthorization = make(map[string]pendingAuthorizationState)
 	}
 	now := time.Now()
-	f.prunePendingAuthorizations(now)
+	f.prunePendingAuthorizations(now, peer)
 	state := f.pendingAuthorization[peer]
 	state.count++
 	state.last = now
@@ -155,7 +155,7 @@ func (f *BlockFetcher) deferPendingAuthorization(peer string) bool {
 	return false
 }
 
-func (f *BlockFetcher) prunePendingAuthorizations(now time.Time) {
+func (f *BlockFetcher) prunePendingAuthorizations(now time.Time, incomingPeer string) {
 	var oldestPeer string
 	var oldest time.Time
 	for peer, state := range f.pendingAuthorization {
@@ -167,7 +167,8 @@ func (f *BlockFetcher) prunePendingAuthorizations(now time.Time) {
 			oldestPeer, oldest = peer, state.last
 		}
 	}
-	if len(f.pendingAuthorization) >= maxPendingAuthorizationPeers {
+	_, exists := f.pendingAuthorization[incomingPeer]
+	if !exists && len(f.pendingAuthorization) >= maxPendingAuthorizationPeers {
 		delete(f.pendingAuthorization, oldestPeer)
 	}
 }

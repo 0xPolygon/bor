@@ -466,6 +466,26 @@ func TestPendingAuthorizationPeersAreBounded(t *testing.T) {
 	}
 }
 
+func TestPendingAuthorizationExistingPeerKeepsCounterAtCapacity(t *testing.T) {
+	now := time.Now()
+	f := &BlockFetcher{pendingAuthorization: make(map[string]pendingAuthorizationState)}
+	for i := range maxPendingAuthorizationPeers {
+		peer := fmt.Sprintf("peer-%03d", i)
+		f.pendingAuthorization[peer] = pendingAuthorizationState{count: 1, last: now.Add(time.Duration(i) * time.Millisecond)}
+	}
+	f.pendingAuthorization["peer-000"] = pendingAuthorizationState{count: maxPendingAuthorizations - 2, last: now}
+
+	if !f.deferPendingAuthorization("peer-000") {
+		t.Fatal("existing peer was dropped before its pending limit")
+	}
+	if got := f.pendingAuthorization["peer-000"].count; got != maxPendingAuthorizations-1 {
+		t.Fatalf("existing peer count=%d, want %d", got, maxPendingAuthorizations-1)
+	}
+	if f.deferPendingAuthorization("peer-000") {
+		t.Fatal("existing peer evaded its pending limit at map capacity")
+	}
+}
+
 func TestVerifyPropagatedHeaderOutcomes(t *testing.T) {
 	cases := []struct {
 		name      string
