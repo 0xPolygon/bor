@@ -62,7 +62,7 @@ type ShadowBuild struct {
 	Deadline             time.Time     // header actual time: when a real producer seals
 	Slack                time.Duration // Deadline - BuildDoneAt (negative = the build missed the deadline)
 	Replaced             int           // earlier builds of this height that this one replaced
-	ReleasedEarly        bool          // released before the deadline because a higher height arrived
+	ReleasedEarly        bool          // released before the deadline: the real block of this height (or a higher build) arrived
 	HandoffAt            time.Time     // release time (deadline, or earlier/later as above)
 	ProductionElapsed    time.Duration
 	IntermediateRootTime time.Duration
@@ -98,9 +98,10 @@ type ShadowSource struct {
 
 	// Deadline gate: one shadow block per height, released at the time a
 	// real producer would seal it (header actual time).
-	gateMu    sync.Mutex
-	gated     *shadowJob
-	gateTimer *time.Timer
+	gateMu       sync.Mutex
+	gated        *shadowJob
+	gateTimer    *time.Timer
+	lastReleased uint64 // highest height already handed off; later builds of it are dropped
 }
 
 type shadowQueued struct {
@@ -338,6 +339,12 @@ func (s *ShadowSource) gate(job shadowJob) {
 
 	n := job.b.Block.NumberU64()
 
+	// This height already went out (a recommit build that finished late).
+	if n <= s.lastReleased {
+		shadowStaleMeter.Mark(1)
+		return
+	}
+
 	if g := s.gated; g != nil {
 		switch gn := g.b.Block.NumberU64(); {
 		case n < gn:
@@ -376,6 +383,23 @@ func (s *ShadowSource) gate(job shadowJob) {
 	})
 }
 
+// onNewHead releases a waiting shadow block once the real block of the same
+// (or a higher) height is in: that is when the real producer broadcast it,
+// often before the header time (early announce). Nil-safe.
+func (s *ShadowSource) onNewHead(number uint64) {
+	if s == nil {
+		return
+	}
+
+	s.gateMu.Lock()
+	defer s.gateMu.Unlock()
+
+	if g := s.gated; g != nil && g.b.Block.NumberU64() <= number {
+		g.b.ReleasedEarly = time.Now().Before(g.b.Deadline)
+		s.releaseLocked()
+	}
+}
+
 // releaseLocked sends the gated job to the hand-off goroutine. gateMu held.
 func (s *ShadowSource) releaseLocked() {
 	if s.gateTimer != nil {
@@ -388,6 +412,10 @@ func (s *ShadowSource) releaseLocked() {
 
 	if job == nil {
 		return
+	}
+
+	if n := job.b.Block.NumberU64(); n > s.lastReleased {
+		s.lastReleased = n
 	}
 
 	job.b.HandoffAt = time.Now()

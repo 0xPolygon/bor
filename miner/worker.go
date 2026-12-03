@@ -1036,6 +1036,7 @@ func (w *worker) newWorkLoop(recommit time.Duration) {
 
 		case head := <-w.chainHeadCh:
 			w.clearPending(head.Header.Number.Uint64())
+			w.shadow.onNewHead(head.Header.Number.Uint64()) // lab-only live shadow, nil-safe
 			// Before the skip below: a build already in flight for the next
 			// block still needs its stall clock.
 			w.watchNextBlock(head.Header)

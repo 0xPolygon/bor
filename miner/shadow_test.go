@@ -178,6 +178,40 @@ func TestShadowGate_HigherReleasesStaleDropped(t *testing.T) {
 	}
 }
 
+// The real block of the same height releases the waiting shadow block, and a
+// recommit build of that height that finishes later is dropped.
+func TestShadowGate_NewHeadReleasesLateDuplicateDropped(t *testing.T) {
+	s := &ShadowSource{handoff: make(chan shadowJob, 4)}
+	far := time.Now().Add(time.Hour)
+
+	s.gate(gateJob(20, far, 1))
+	s.onNewHead(19) // parent head: nothing to release
+	if j := recvJob(t, s.handoff, 50*time.Millisecond); j != nil {
+		t.Fatal("released on the parent head")
+	}
+
+	s.onNewHead(20)
+	j := recvJob(t, s.handoff, time.Second)
+	if j == nil || j.b.Block.NumberU64() != 20 || !j.b.ReleasedEarly {
+		t.Fatalf("want 20 released on its real head, got %+v", j)
+	}
+
+	s.gate(gateJob(20, far, 2)) // late recommit of the same height
+	if j := recvJob(t, s.handoff, 50*time.Millisecond); j != nil {
+		t.Fatal("late duplicate released")
+	}
+
+	// A build whose real block already arrived goes out at once (not a dup).
+	s.onNewHead(21)
+	s.gate(gateJob(21, time.Now().Add(-time.Millisecond), 3))
+	if j := recvJob(t, s.handoff, 100*time.Millisecond); j == nil || j.b.Block.NumberU64() != 21 {
+		t.Fatal("slow build of a height whose real block is in was not released")
+	}
+
+	var nilSource *ShadowSource
+	nilSource.onNewHead(1) // nil-safe
+}
+
 // A build that finishes after its deadline goes out at once.
 func TestShadowGate_LateBuildImmediate(t *testing.T) {
 	s := &ShadowSource{handoff: make(chan shadowJob, 4)}
