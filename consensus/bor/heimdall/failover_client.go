@@ -107,6 +107,13 @@ func (f *MultiHeimdallClient) ensureHealthRegistry() {
 // past a state-sync cutoff.
 var errStateSyncUnconfirmed = errors.New("heimdall endpoint has no block past the state-sync cutoff")
 
+// stateSyncCutoffMargin is how far past the cutoff an endpoint's latest block
+// has to be. CometBFT reports a block before the application has committed it,
+// and queries read committed state, so a block only just past the cutoff may
+// not be visible to them yet. A current Heimdall is about the state-sync delay
+// past the cutoff, so the margin only affects endpoints that are behind.
+const stateSyncCutoffMargin = 10 * time.Second
+
 // StateSyncEvents only takes an answer from an endpoint whose latest block is
 // past the cutoff. Heimdall settles which records a cutoff covers once it has
 // such a block and returns an empty list until then, so a lagging endpoint's
@@ -117,6 +124,8 @@ func (f *MultiHeimdallClient) StateSyncEvents(ctx context.Context, fromID uint64
 		return c.StateSyncEvents(ctx, fromID, to)
 	}
 
+	threshold := to + int64(stateSyncCutoffMargin/time.Second)
+
 	var confirmed, behind bool
 	events, err := callWithFailover(f, ctx, func(ctx context.Context, c Endpoint) ([]*clerk.EventRecordWithTime, error) {
 		latest, err := latestBlockTime(ctx, c)
@@ -124,7 +133,7 @@ func (f *MultiHeimdallClient) StateSyncEvents(ctx context.Context, fromID uint64
 			return nil, fmt.Errorf("%w: status: %w", errStateSyncUnconfirmed, err)
 		}
 
-		if latest.Unix() <= to {
+		if latest.Unix() <= threshold {
 			behind = true
 			return nil, fmt.Errorf("%w: latest block time %d, cutoff %d", errStateSyncUnconfirmed, latest.Unix(), to)
 		}

@@ -479,11 +479,17 @@ func (m *blockTimeMock) LatestBlockTime(_ context.Context) (time.Time, error) {
 func TestFailover_StateSyncEventsRequireBlockPastCutoff(t *testing.T) {
 	const cutoff = int64(1_700_000_000)
 
+	margin := int64(stateSyncCutoffMargin / time.Second)
+
 	behind := func(_ context.Context) (*ctypes.SyncInfo, error) {
 		return &ctypes.SyncInfo{LatestBlockTime: time.Unix(cutoff, 0)}, nil
 	}
+	// Past the cutoff, but its block may not be committed yet.
+	withinMargin := func(_ context.Context) (*ctypes.SyncInfo, error) {
+		return &ctypes.SyncInfo{LatestBlockTime: time.Unix(cutoff+margin, 0)}, nil
+	}
 	current := func(_ context.Context) (*ctypes.SyncInfo, error) {
-		return &ctypes.SyncInfo{LatestBlockTime: time.Unix(cutoff+1, 0)}, nil
+		return &ctypes.SyncInfo{LatestBlockTime: time.Unix(cutoff+margin+1, 0)}, nil
 	}
 	statusDown := func(_ context.Context) (*ctypes.SyncInfo, error) {
 		return nil, testConnErr
@@ -504,6 +510,7 @@ func TestFailover_StateSyncEventsRequireBlockPastCutoff(t *testing.T) {
 		// The primary's empty answer is what a lagging Heimdall returns.
 		{name: "behind primary, current secondary", primaryStatus: behind, secondaryStatus: current, wantIDs: []uint64{2}, wantActive: 1, wantQueries: 1},
 		{name: "current primary", primaryStatus: current, primaryID: 1, secondaryStatus: current, wantIDs: []uint64{1}, wantQueries: 1},
+		{name: "primary within the margin, current secondary", primaryStatus: withinMargin, secondaryStatus: current, wantIDs: []uint64{2}, wantActive: 1, wantQueries: 1},
 		{name: "primary status down, current secondary", primaryStatus: statusDown, primaryID: 1, secondaryStatus: current, wantIDs: []uint64{2}, wantActive: 1, wantQueries: 1},
 		// Nobody can do better than the active endpoint's answer.
 		{name: "every endpoint behind", primaryStatus: behind, secondaryStatus: behind, wantIDs: []uint64{}, wantQueries: 1},
