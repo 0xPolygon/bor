@@ -30,6 +30,10 @@ import (
 // Selection is read-only; publication records attempts independently of queue acceptance.
 // Must be called with pool.mu.RLock held.
 func (pool *LegacyPool) identifyStuckTransactions() []*types.Transaction {
+	return pool.identifyStuckTransactionsExcluding(nil)
+}
+
+func (pool *LegacyPool) identifyStuckTransactionsExcluding(excluded map[common.Hash]struct{}) []*types.Transaction {
 	head := pool.currentHead.Load()
 	if head == nil || pool.config.RebroadcastBatchSize <= 0 {
 		return nil
@@ -43,13 +47,20 @@ func (pool *LegacyPool) identifyStuckTransactions() []*types.Transaction {
 	for _, list := range pool.pending {
 		for _, tx := range list.txs.items {
 			last := pool.rebroadcastLastActivity(tx.Hash())
-			if !pool.rebroadcastEligible(tx, last, now, baseFee, minTip) {
+			if !pool.rebroadcastCandidateEligible(tx, excluded, last, now, baseFee, minTip) {
 				continue
 			}
 			candidates.consider(rebroadcastCandidate{tx: tx, last: last}, pool.config.RebroadcastBatchSize)
 		}
 	}
 	return candidates.popTransactions()
+}
+
+func (pool *LegacyPool) rebroadcastCandidateEligible(tx *types.Transaction, excluded map[common.Hash]struct{}, last, now time.Time, baseFee, minTip *big.Int) bool {
+	if _, ok := excluded[tx.Hash()]; ok {
+		return false
+	}
+	return pool.rebroadcastEligible(tx, last, now, baseFee, minTip)
 }
 
 func (pool *LegacyPool) rebroadcastEligible(tx *types.Transaction, last, now time.Time, baseFee, minTip *big.Int) bool {

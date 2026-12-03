@@ -17,6 +17,8 @@
 package legacypool
 
 import (
+	"time"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -49,6 +51,31 @@ func (pool *LegacyPool) publishRebroadcastTransactions(txs []*types.Transaction)
 			hashes[i] = tx.Hash()
 		}
 		pool.rebroadcastAcknowledgement(txs, false)(hashes)
+	}
+}
+
+func (pool *LegacyPool) publishBufferedRebroadcastTransactions(ticks <-chan time.Time, published []*types.Transaction) {
+	excluded := make(map[common.Hash]struct{}, len(published))
+	for _, tx := range published {
+		excluded[tx.Hash()] = struct{}{}
+	}
+	for {
+		select {
+		case tick := <-ticks:
+			pool.setRebroadcastTick(tick)
+		default:
+			return
+		}
+		pool.mu.RLock()
+		stuckTxs := pool.identifyStuckTransactionsExcluding(excluded)
+		pool.mu.RUnlock()
+		if len(stuckTxs) == 0 {
+			continue
+		}
+		pool.publishRebroadcastTransactions(stuckTxs)
+		for _, tx := range stuckTxs {
+			excluded[tx.Hash()] = struct{}{}
+		}
 	}
 }
 

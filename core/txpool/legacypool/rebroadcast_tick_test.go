@@ -40,6 +40,40 @@ func TestRebroadcastRetriesOnNextTick(t *testing.T) {
 	}
 }
 
+func TestRebroadcastMissedTickPublishesOverflow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		interval := 30 * time.Second
+		pool, key, from, first := setupRebroadcastTest(t, interval, 10*time.Minute, 1)
+		defer pool.Close()
+		second := pricedTransaction(1, 100000, first.GasPrice(), key)
+		require.NoError(t, pool.addRemoteSync(second))
+
+		ch := make(chan core.StuckTxsEvent)
+		sub := pool.SubscribeRebroadcastTransactionsWithAcknowledgement(ch)
+		defer sub.Unsubscribe()
+		pool.mu.Lock()
+		setTxAge(pool, from, time.Minute)
+		pool.mu.Unlock()
+
+		time.Sleep(2*interval + 5*time.Millisecond)
+		firstBatch := <-ch
+		require.Equal(t, []*types.Transaction{first}, firstBatch.Txs)
+		pool.mu.RLock()
+		firstTick := pool.rebroadcastTick
+		pool.mu.RUnlock()
+		synctest.Wait()
+		pool.mu.RLock()
+		require.Equal(t, firstTick.Add(interval), pool.rebroadcastTick)
+		pool.mu.RUnlock()
+		select {
+		case secondBatch := <-ch:
+			require.Equal(t, []*types.Transaction{second}, secondBatch.Txs)
+		default:
+			t.Fatal("missed tick did not publish the next due batch")
+		}
+	})
+}
+
 func testRebroadcastTick(t *testing.T, mode string, delay time.Duration) {
 	t.Helper()
 	interval := 30 * time.Second
