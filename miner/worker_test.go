@@ -1106,6 +1106,12 @@ func TestCommitInterruptExperimentBor_NewTxFlow(t *testing.T) {
 		block := w.pendingBlock()
 		return block != nil && block.NumberU64() == 3 && block.Transactions().Len() == 2
 	}, 8*time.Second, 10*time.Millisecond, "expected pending block 3 with 2 transactions")
+
+	// If the pool split the three txs across events, the pending block shows two
+	// before the third lands. New txs stop applying at block 3's header time, and
+	// the interrupt ends any commit in flight, so the count must still be 2 after it.
+	time.Sleep(time.Until(time.Unix(int64(w.pendingBlock().Time()), 0)) + time.Second)
+	require.Equal(t, 2, w.pendingBlock().Transactions().Len(), "pending block 3 gained a transaction after its header time")
 }
 
 // nolint:paralleltest
