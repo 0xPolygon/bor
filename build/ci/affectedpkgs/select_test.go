@@ -228,7 +228,8 @@ func TestSelectDeletedSharedEmbed(t *testing.T) {
 		{"embedding ancestor of a directory without a package", Change{Path: "f/static/old.css", Deleted: true}, []string{"m/f", "m/g"}},
 		{"test-embedding ancestor of a directory without a package", Change{Path: "h/static/old.json", Deleted: true}, []string{"m/h"}},
 		{"ancestor without embeds", Change{Path: "b/data/old.txt", Deleted: true}, nil},
-		{"embedded Go file without a package", Change{Path: "f/static/tmpl.go", Deleted: true}, []string{"m/f", "m/g"}},
+		{"Go file without a package may be a deleted package", Change{Path: "f/static/tmpl.go", Deleted: true}, nil},
+		{"deleted package below an embedding package", Change{Path: "f/sub/sub.go", Deleted: true}, nil},
 		{"embedded Go file in testdata", Change{Path: "f/testdata/tmpl.go", Deleted: true}, []string{"m/f", "m/g"}},
 	}
 	for _, c := range cases {
