@@ -3,8 +3,9 @@ name: 'CodeQL'
 on:
   push:
     branches: ['master', 'develop']
+  # Every base: the scope job skips the analysis on develop pull requests
+  # and runs it on any other (release candidates and hotfix branches included).
   pull_request:
-    branches: ['master', 'develop']
   schedule:
     - cron: '0 0 * * *'
 
