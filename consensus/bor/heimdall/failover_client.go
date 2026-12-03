@@ -117,19 +117,27 @@ func (f *MultiHeimdallClient) StateSyncEvents(ctx context.Context, fromID uint64
 		return c.StateSyncEvents(ctx, fromID, to)
 	}
 
-	unconfirmed := false
+	var confirmed, behind bool
 	events, err := callWithFailover(f, ctx, func(ctx context.Context, c Endpoint) ([]*clerk.EventRecordWithTime, error) {
-		if err := requireBlockPast(ctx, c, to); err != nil {
-			unconfirmed = true
-			return nil, err
+		latest, err := latestBlockTime(ctx, c)
+		if err != nil {
+			return nil, fmt.Errorf("%w: status: %w", errStateSyncUnconfirmed, err)
 		}
+
+		if latest.Unix() <= to {
+			behind = true
+			return nil, fmt.Errorf("%w: latest block time %d, cutoff %d", errStateSyncUnconfirmed, latest.Unix(), to)
+		}
+
+		confirmed = true
 
 		return query(ctx, c)
 	})
 
-	// No endpoint could confirm, so none would give a fuller answer. Query
-	// without the check instead of failing the block.
-	if err != nil && unconfirmed && ctx.Err() == nil {
+	// Every endpoint that answered was behind the cutoff, so none can give more
+	// than an empty list. Query without the check instead of failing the block.
+	// When an endpoint did confirm, or none answered at all, its error stands.
+	if err != nil && behind && !confirmed && ctx.Err() == nil {
 		log.Warn("Heimdall failover: no endpoint past the state-sync cutoff, querying unchecked", "fromID", fromID, "to", to, "err", err)
 		return callWithFailover(f, ctx, query)
 	}
@@ -137,19 +145,14 @@ func (f *MultiHeimdallClient) StateSyncEvents(ctx context.Context, fromID uint64
 	return events, err
 }
 
-// requireBlockPast returns errStateSyncUnconfirmed unless c's latest block time
-// is after cutoff (unix seconds).
-func requireBlockPast(ctx context.Context, c Endpoint, cutoff int64) error {
+// latestBlockTime returns c's latest block time.
+func latestBlockTime(ctx context.Context, c Endpoint) (time.Time, error) {
 	status, err := c.FetchStatus(ctx)
 	if err != nil {
-		return fmt.Errorf("%w: status: %w", errStateSyncUnconfirmed, err)
+		return time.Time{}, err
 	}
 
-	if latest := status.LatestBlockTime.Unix(); latest <= cutoff {
-		return fmt.Errorf("%w: latest block time %d, cutoff %d", errStateSyncUnconfirmed, latest, cutoff)
-	}
-
-	return nil
+	return status.LatestBlockTime, nil
 }
 
 func (f *MultiHeimdallClient) GetSpan(ctx context.Context, spanID uint64) (*types.Span, error) {

@@ -477,35 +477,50 @@ func TestFailover_StateSyncEventsRequireBlockPastCutoff(t *testing.T) {
 	statusDown := func(_ context.Context) (*ctypes.SyncInfo, error) {
 		return nil, testConnErr
 	}
-	answer := func(id uint64) func(context.Context, uint64, int64) ([]*clerk.EventRecordWithTime, error) {
-		return func(_ context.Context, _ uint64, _ int64) ([]*clerk.EventRecordWithTime, error) {
-			if id == 0 {
-				return []*clerk.EventRecordWithTime{}, nil
-			}
-			return []*clerk.EventRecordWithTime{{EventRecord: clerk.EventRecord{ID: id}}}, nil
-		}
-	}
 
 	tests := []struct {
 		name            string
 		primaryStatus   func(context.Context) (*ctypes.SyncInfo, error)
 		primaryID       uint64 // 0 answers with an empty list
 		secondaryStatus func(context.Context) (*ctypes.SyncInfo, error)
+		secondaryErr    error
 		wantIDs         []uint64
+		wantErr         bool
 		wantActive      int
+		wantQueries     int32
 	}{
 		// The primary's empty answer is what a lagging Heimdall returns.
-		{"behind primary, current secondary", behind, 0, current, []uint64{2}, 1},
-		{"current primary", current, 1, current, []uint64{1}, 0},
-		{"primary status down, current secondary", statusDown, 1, current, []uint64{2}, 1},
+		{name: "behind primary, current secondary", primaryStatus: behind, secondaryStatus: current, wantIDs: []uint64{2}, wantActive: 1, wantQueries: 1},
+		{name: "current primary", primaryStatus: current, primaryID: 1, secondaryStatus: current, wantIDs: []uint64{1}, wantQueries: 1},
+		{name: "primary status down, current secondary", primaryStatus: statusDown, primaryID: 1, secondaryStatus: current, wantIDs: []uint64{2}, wantActive: 1, wantQueries: 1},
 		// Nobody can do better than the active endpoint's answer.
-		{"every endpoint behind", behind, 0, behind, []uint64{}, 0},
+		{name: "every endpoint behind", primaryStatus: behind, secondaryStatus: behind, wantIDs: []uint64{}, wantQueries: 1},
+		{name: "behind primary, current secondary down", primaryStatus: behind, secondaryStatus: statusDown, wantIDs: []uint64{}, wantQueries: 1},
+		// A current endpoint exists, so the lagging one's empty list must not be used.
+		{name: "behind primary, current secondary query fails", primaryStatus: behind, secondaryStatus: current, secondaryErr: testConnErr, wantErr: true, wantQueries: 1},
+		// Nothing answered, so there is nothing to fall back to.
+		{name: "every status down", primaryStatus: statusDown, secondaryStatus: statusDown, wantErr: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			primary := &mockHeimdallClient{fetchStatusFn: tt.primaryStatus, stateSyncEventsFn: answer(tt.primaryID)}
-			secondary := &mockHeimdallClient{fetchStatusFn: tt.secondaryStatus, stateSyncEventsFn: answer(2)}
+			var queries atomic.Int32
+
+			answer := func(id uint64, err error) func(context.Context, uint64, int64) ([]*clerk.EventRecordWithTime, error) {
+				return func(_ context.Context, _ uint64, _ int64) ([]*clerk.EventRecordWithTime, error) {
+					queries.Add(1)
+					if err != nil {
+						return nil, err
+					}
+					if id == 0 {
+						return []*clerk.EventRecordWithTime{}, nil
+					}
+					return []*clerk.EventRecordWithTime{{EventRecord: clerk.EventRecord{ID: id}}}, nil
+				}
+			}
+
+			primary := &mockHeimdallClient{fetchStatusFn: tt.primaryStatus, stateSyncEventsFn: answer(tt.primaryID, nil)}
+			secondary := &mockHeimdallClient{fetchStatusFn: tt.secondaryStatus, stateSyncEventsFn: answer(2, tt.secondaryErr)}
 
 			fc, err := NewMultiHeimdallClient(primary, secondary)
 			require.NoError(t, err)
@@ -516,6 +531,13 @@ func TestFailover_StateSyncEventsRequireBlockPastCutoff(t *testing.T) {
 			fc.registry.SetHealth(1, EndpointHealth{Healthy: true})
 
 			events, err := fc.StateSyncEvents(context.Background(), 1, cutoff)
+			assert.Equal(t, tt.wantQueries, queries.Load())
+			assert.Equal(t, tt.wantActive, fc.registry.Active())
+
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
 			require.NoError(t, err)
 
 			ids := make([]uint64, 0, len(events))
@@ -524,7 +546,6 @@ func TestFailover_StateSyncEventsRequireBlockPastCutoff(t *testing.T) {
 			}
 
 			assert.Equal(t, tt.wantIDs, ids)
-			assert.Equal(t, tt.wantActive, fc.registry.Active())
 		})
 	}
 }
