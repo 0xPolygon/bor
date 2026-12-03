@@ -2,14 +2,20 @@ package heimdallgrpc
 
 import (
 	"context"
+	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/cosmos/cosmos-sdk/client/grpc/cmtservice"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/ethereum/go-ethereum/consensus/bor/heimdall"
 
 	borTypes "github.com/0xPolygon/heimdall-v2/x/bor/types"
 	clerkTypes "github.com/0xPolygon/heimdall-v2/x/clerk/types"
@@ -119,4 +125,60 @@ func TestUnsetTimeoutFallsBackToDefault(t *testing.T) {
 	defer client.Close()
 
 	require.Equal(t, defaultTimeout, client.timeout)
+}
+
+type fakeCmtServiceClient struct {
+	cmtservice.ServiceClient
+	res *cmtservice.GetLatestBlockResponse
+	err error
+}
+
+func (f *fakeCmtServiceClient) GetLatestBlock(_ context.Context, _ *cmtservice.GetLatestBlockRequest, _ ...grpc.CallOption) (*cmtservice.GetLatestBlockResponse, error) {
+	return f.res, f.err
+}
+
+func TestLatestBlockTime(t *testing.T) {
+	t.Parallel()
+
+	grpcTime := time.Unix(2_000, 0).UTC()
+	httpTime := time.Unix(1_000, 0).UTC()
+
+	statusServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"latest_block_time":%q}`, httpTime.Format(time.RFC3339Nano))
+	}))
+	t.Cleanup(statusServer.Close)
+
+	tests := []struct {
+		name    string
+		fake    *fakeCmtServiceClient
+		want    time.Time
+		wantErr bool
+	}{
+		{"gRPC node's block time", &fakeCmtServiceClient{res: &cmtservice.GetLatestBlockResponse{SdkBlock: &cmtservice.Block{Header: cmtservice.Header{Time: grpcTime}}}}, grpcTime, false},
+		{"node without the CometBFT service uses HTTP status", &fakeCmtServiceClient{err: status.Error(codes.Unimplemented, "unknown service")}, httpTime, false},
+		{"other errors are returned", &fakeCmtServiceClient{err: status.Error(codes.Unavailable, "down")}, time.Time{}, true},
+		{"response without a block", &fakeCmtServiceClient{res: &cmtservice.GetLatestBlockResponse{}}, time.Time{}, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			client := &HeimdallGRPCClient{
+				cmtServiceClient: tt.fake,
+				client:           heimdall.NewHeimdallClient(statusServer.URL, time.Second),
+				timeout:          time.Second,
+			}
+
+			got, err := client.LatestBlockTime(t.Context())
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+
+			require.NoError(t, err)
+			require.True(t, tt.want.Equal(got), "got %v want %v", got, tt.want)
+		})
+	}
 }

@@ -465,6 +465,17 @@ func TestFailover_StateSyncEvents(t *testing.T) {
 	assert.Equal(t, uint64(42), events[0].ID)
 }
 
+// blockTimeMock reports a latest block time that differs from what its
+// FetchStatus says, like a gRPC endpoint whose HTTP status is another node.
+type blockTimeMock struct {
+	*mockHeimdallClient
+	latest time.Time
+}
+
+func (m *blockTimeMock) LatestBlockTime(_ context.Context) (time.Time, error) {
+	return m.latest, nil
+}
+
 func TestFailover_StateSyncEventsRequireBlockPastCutoff(t *testing.T) {
 	const cutoff = int64(1_700_000_000)
 
@@ -484,6 +495,7 @@ func TestFailover_StateSyncEventsRequireBlockPastCutoff(t *testing.T) {
 		primaryID       uint64 // 0 answers with an empty list
 		secondaryStatus func(context.Context) (*ctypes.SyncInfo, error)
 		secondaryErr    error
+		secondaryBehind bool // same-node block time says behind, whatever FetchStatus says
 		wantIDs         []uint64
 		wantErr         bool
 		wantActive      int
@@ -500,6 +512,7 @@ func TestFailover_StateSyncEventsRequireBlockPastCutoff(t *testing.T) {
 		{name: "behind primary, current secondary query fails", primaryStatus: behind, secondaryStatus: current, secondaryErr: testConnErr, wantErr: true, wantQueries: 1},
 		// Nothing answered, so there is nothing to fall back to.
 		{name: "every status down", primaryStatus: statusDown, secondaryStatus: statusDown, wantErr: true},
+		{name: "same-node block time overrides status", primaryStatus: behind, secondaryStatus: current, secondaryBehind: true, wantIDs: []uint64{}, wantQueries: 1},
 	}
 
 	for _, tt := range tests {
@@ -520,7 +533,12 @@ func TestFailover_StateSyncEventsRequireBlockPastCutoff(t *testing.T) {
 			}
 
 			primary := &mockHeimdallClient{fetchStatusFn: tt.primaryStatus, stateSyncEventsFn: answer(tt.primaryID, nil)}
-			secondary := &mockHeimdallClient{fetchStatusFn: tt.secondaryStatus, stateSyncEventsFn: answer(2, tt.secondaryErr)}
+			secondaryMock := &mockHeimdallClient{fetchStatusFn: tt.secondaryStatus, stateSyncEventsFn: answer(2, tt.secondaryErr)}
+
+			var secondary Endpoint = secondaryMock
+			if tt.secondaryBehind {
+				secondary = &blockTimeMock{mockHeimdallClient: secondaryMock, latest: time.Unix(cutoff, 0)}
+			}
 
 			fc, err := NewMultiHeimdallClient(primary, secondary)
 			require.NoError(t, err)

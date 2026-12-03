@@ -145,8 +145,19 @@ func (f *MultiHeimdallClient) StateSyncEvents(ctx context.Context, fromID uint64
 	return events, err
 }
 
-// latestBlockTime returns c's latest block time.
+// LatestBlockTimer is implemented by endpoints whose FetchStatus can come from
+// a different node than the one serving their queries.
+type LatestBlockTimer interface {
+	LatestBlockTime(ctx context.Context) (time.Time, error)
+}
+
+// latestBlockTime returns the latest block time of the node that serves c's
+// queries.
 func latestBlockTime(ctx context.Context, c Endpoint) (time.Time, error) {
+	if t, ok := c.(LatestBlockTimer); ok {
+		return t.LatestBlockTime(ctx)
+	}
+
 	status, err := c.FetchStatus(ctx)
 	if err != nil {
 		return time.Time{}, err

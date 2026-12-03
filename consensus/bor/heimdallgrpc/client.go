@@ -13,6 +13,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	grpcRetry "github.com/grpc-ecosystem/go-grpc-middleware/retry"
 
@@ -24,12 +25,15 @@ import (
 	clerkTypes "github.com/0xPolygon/heimdall-v2/x/clerk/types"
 	milestoneTypes "github.com/0xPolygon/heimdall-v2/x/milestone/types"
 	ctypes "github.com/cometbft/cometbft/rpc/core/types"
+	"github.com/cosmos/cosmos-sdk/client/grpc/cmtservice"
 )
 
 const (
 	stateFetchLimit = 50
 	defaultTimeout  = 30 * time.Second
 )
+
+var _ heimdall.LatestBlockTimer = (*HeimdallGRPCClient)(nil)
 
 type HeimdallGRPCClient struct {
 	conn                  *grpc.ClientConn
@@ -39,6 +43,7 @@ type HeimdallGRPCClient struct {
 	checkpointQueryClient checkpointTypes.QueryClient
 	clerkQueryClient      clerkTypes.QueryClient
 	milestoneQueryClient  milestoneTypes.QueryClient
+	cmtServiceClient      cmtservice.ServiceClient
 }
 
 // NewHeimdallGRPCClient creates a new Heimdall gRPC client with appropriate credentials
@@ -158,6 +163,7 @@ func NewHeimdallGRPCClient(grpcAddress string, heimdallURL string, timeout time.
 		checkpointQueryClient: checkpointTypes.NewQueryClient(conn),
 		clerkQueryClient:      clerkTypes.NewQueryClient(conn),
 		milestoneQueryClient:  milestoneTypes.NewQueryClient(conn),
+		cmtServiceClient:      cmtservice.NewServiceClient(conn),
 	}, nil
 }
 
@@ -174,6 +180,38 @@ func (h *HeimdallGRPCClient) Close() {
 
 func (h *HeimdallGRPCClient) FetchStatus(ctx context.Context) (*ctypes.SyncInfo, error) {
 	return h.client.FetchStatus(ctx)
+}
+
+// LatestBlockTime returns the latest block time of the node behind the gRPC
+// address. FetchStatus goes to the HTTP URL, which can be a different node.
+// A node that doesn't serve the CometBFT gRPC service falls back to it.
+func (h *HeimdallGRPCClient) LatestBlockTime(ctx context.Context) (time.Time, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, h.timeout)
+	res, err := h.cmtServiceClient.GetLatestBlock(reqCtx, &cmtservice.GetLatestBlockRequest{})
+	cancel()
+
+	if status.Code(err) == codes.Unimplemented {
+		syncInfo, err := h.client.FetchStatus(ctx)
+		if err != nil {
+			return time.Time{}, err
+		}
+
+		return syncInfo.LatestBlockTime, nil
+	}
+
+	if err != nil {
+		return time.Time{}, err
+	}
+
+	if b := res.GetSdkBlock(); b != nil {
+		return b.Header.Time, nil
+	}
+
+	if b := res.GetBlock(); b != nil {
+		return b.Header.Time, nil
+	}
+
+	return time.Time{}, fmt.Errorf("latest block response has no block")
 }
 
 // isLocalhost returns true if host/port refers to localhost/loopback.
