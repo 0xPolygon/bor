@@ -476,3 +476,50 @@ func TestListCostBetweenTracksMutations(t *testing.T) {
 	require.Len(t, invalids, 2)
 	require.Zero(t, list.costBetween(0, 3).Cmp(new(uint256.Int)))
 }
+
+func TestListCostBetweenTracksRemovalPaths(t *testing.T) {
+	key, _ := crypto.GenerateKey()
+	newListWithTransactions := func() (*list, types.Transactions) {
+		txs := types.Transactions{
+			pricedTransaction(0, 100000, big.NewInt(1), key),
+			pricedTransaction(1, 200000, big.NewInt(1), key),
+			pricedTransaction(2, 100000, big.NewInt(1), key),
+		}
+		list := newList(true)
+		for _, tx := range txs {
+			list.Add(tx, 0)
+		}
+		return list, txs
+	}
+	assertCosts := func(t *testing.T, list *list, txs ...*types.Transaction) {
+		t.Helper()
+		want := new(uint256.Int)
+		for _, tx := range txs {
+			want.Add(want, uint256.MustFromBig(tx.Cost()))
+		}
+		require.Equal(t, want, list.costBetween(0, 3))
+	}
+
+	t.Run("forward", func(t *testing.T) {
+		list, txs := newListWithTransactions()
+		require.Len(t, list.Forward(1), 1)
+		assertCosts(t, list, txs[1], txs[2])
+	})
+	t.Run("filter", func(t *testing.T) {
+		list, txs := newListWithTransactions()
+		removed, invalids := list.Filter(uint256.MustFromBig(txs[1].Cost()), 150000)
+		require.Len(t, removed, 1)
+		require.Len(t, invalids, 1)
+		assertCosts(t, list, txs[0])
+	})
+	t.Run("cap", func(t *testing.T) {
+		list, txs := newListWithTransactions()
+		require.Len(t, list.Cap(2), 1)
+		assertCosts(t, list, txs[0], txs[1])
+	})
+	t.Run("ready", func(t *testing.T) {
+		list, _ := newListWithTransactions()
+		require.Len(t, list.Ready(0), 3)
+		assertCosts(t, list)
+	})
+}

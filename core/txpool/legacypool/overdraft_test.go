@@ -422,6 +422,7 @@ func TestUnminedPendingCostDoesNotAllocatePerTransaction(t *testing.T) {
 	pool, key := setupPool()
 	defer pool.Close()
 	addr := crypto.PubkeyToAddress(key.PublicKey)
+	testAddBalance(pool, addr, big.NewInt(1))
 	list := newList(true)
 	for nonce := uint64(0); nonce < 128; nonce++ {
 		if inserted, _ := list.Add(pricedTransaction(nonce, 100000, big.NewInt(1), key), 0); !inserted {
