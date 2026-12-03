@@ -119,6 +119,24 @@ func TestRunDeletedFile(t *testing.T) {
 	}
 }
 
+func TestRunDeletedAsset(t *testing.T) {
+	dir, _ := newRepo(t)
+	writeFile(t, dir, "a/tracer.js", "{}\n")
+	commitAll(t, dir, "add asset")
+	base := gitIn(t, dir, "rev-parse", "HEAD")
+	gitIn(t, dir, "rm", "-q", "a/tracer.js")
+	commitAll(t, dir, "remove it")
+
+	// HEAD no longer says whether the asset was embedded, so importers count.
+	got, _, err := runIn(t, dir, "-base", base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "m/a\nm/b\n"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
 func TestRunErrors(t *testing.T) {
 	dir, _ := newRepo(t)
 	if _, _, err := runIn(t, dir); err == nil || err.Error() != "-base is required" {

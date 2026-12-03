@@ -27,11 +27,12 @@ type Package struct {
 	XTestEmbedFiles []string
 }
 
-// Change is one changed file. Content is the file's text at HEAD, or at the
-// merge base when the change deletes it; empty for non-Go files.
+// Change is one changed file. Content is the file's text at HEAD; empty for
+// non-Go files and deleted files. Deleted marks a file HEAD no longer has.
 type Change struct {
 	Path    string
 	Content string
+	Deleted bool
 }
 
 // Selection is either All (with the reason) or the packages to test.
@@ -127,11 +128,16 @@ func (ix *index) owner(file string) *Package {
 
 // propagates reports whether a change to file reaches the importers of its
 // package p: true for embedded files and non-test Go files.
-func (ix *index) propagates(file string, p *Package) bool {
-	if ix.embeds[file] == p {
+func (ix *index) propagates(c Change, p *Package) bool {
+	if ix.embeds[c.Path] == p {
 		return true
 	}
-	return path.Dir(file) == p.Dir && path.Ext(file) == ".go" && !strings.HasSuffix(file, "_test.go")
+	if path.Dir(c.Path) != p.Dir || strings.HasSuffix(c.Path, "_test.go") {
+		return false
+	}
+	// HEAD's EmbedFiles no longer lists a deleted file, so a deleted asset may
+	// have been embedded: treat it like a source change.
+	return path.Ext(c.Path) == ".go" || c.Deleted
 }
 
 // readers returns the packages whose sources reference file through a ../ path.
@@ -156,7 +162,7 @@ func Select(pkgs []*Package, refs []relRef, changes []Change) Selection {
 		if reason := fallbackReason(c); reason != "" {
 			return Selection{All: true, Reason: reason}
 		}
-		if !ix.classify(c.Path, seeds, direct) {
+		if !ix.classify(c, seeds, direct) {
 			return Selection{All: true, Reason: c.Path + " is not in a Go package or read by one"}
 		}
 	}
@@ -177,16 +183,16 @@ func Select(pkgs []*Package, refs []relRef, changes []Change) Selection {
 
 // classify records the packages a changed file affects. seeds propagate to
 // importers; direct do not. It reports false when no package claims the file.
-func (ix *index) classify(file string, seeds, direct map[string]bool) bool {
-	readers := ix.readers(file)
+func (ix *index) classify(c Change, seeds, direct map[string]bool) bool {
+	readers := ix.readers(c.Path)
 	for _, p := range readers {
 		direct[p.ImportPath] = true
 	}
-	p := ix.owner(file)
+	p := ix.owner(c.Path)
 	if p == nil {
 		return len(readers) > 0
 	}
-	if ix.propagates(file, p) {
+	if ix.propagates(c, p) {
 		seeds[p.ImportPath] = true
 	} else {
 		direct[p.ImportPath] = true

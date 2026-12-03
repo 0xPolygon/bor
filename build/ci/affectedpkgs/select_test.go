@@ -44,6 +44,9 @@ func TestSelect(t *testing.T) {
 		{"non-Go file in package dir stays local", []Change{{Path: "b/README.md"}}, []string{"m/b"}},
 		{"testdata stays local", []Change{{Path: "b/testdata/deep/case.json"}}, []string{"m/b"}},
 		{"embedded file propagates", []Change{{Path: "f/assets/x.json"}}, []string{"m/f", "m/g"}},
+		{"deleted asset in package dir propagates", []Change{{Path: "f/old.js", Deleted: true}}, []string{"m/f", "m/g"}},
+		{"deleted test file stays local", []Change{{Path: "f/f_test.go", Deleted: true}}, []string{"m/f"}},
+		{"deleted testdata file stays local", []Change{{Path: "b/testdata/case.json", Deleted: true}}, []string{"m/b"}},
 		{"test-embedded file stays local", []Change{{Path: "f/golden/y.json"}}, []string{"m/f"}},
 		{"external-test-embedded file stays local", []Change{{Path: "h/cases/z.json"}}, []string{"m/h"}},
 		{"../ fixture reaches its reader only", []Change{{Path: "shared/fixtures/genesis.json"}}, []string{"m/g"}},
@@ -123,8 +126,14 @@ var b = filepath.Join("..", "..", "tests", "testdata", "KeyStoreTests")
 var c = filepath.Join("..")
 var d = "./local"
 var e = filepath.Join(dir, "..", "x")
+var f = filepath.Join(filepath.Dir(thisFile), "blockstm", "testdata")
+var g = filepath.Join(dir, "")
+var h = filepath.Join(dir, name)
 `
-	want := []string{"../tests/bor/testdata/genesis.json", "../../tests/testdata/KeyStoreTests", ".."}
+	want := []string{
+		"../tests/bor/testdata/genesis.json", "../../tests/testdata/KeyStoreTests", "..",
+		"../x", "blockstm/testdata",
+	}
 	if got := relPaths(src); !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}

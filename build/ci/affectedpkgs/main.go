@@ -15,6 +15,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path"
@@ -124,7 +125,13 @@ func changedFiles(base string) ([]Change, error) {
 			continue
 		}
 		c := Change{Path: name}
-		if b, err := os.ReadFile(name); err == nil && path.Ext(name) == ".go" {
+		b, err := os.ReadFile(name)
+		// Other read errors (a submodule path is a directory) leave the change
+		// without content; such paths aren't in a package and select all.
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			c.Deleted = true
+		case err == nil && path.Ext(name) == ".go":
 			c.Content = string(b)
 		}
 		changes = append(changes, c)
@@ -135,7 +142,12 @@ func changedFiles(base string) ([]Change, error) {
 var (
 	relLiteralRe = regexp.MustCompile(`"(\.\./[^"]*)"`)
 	relJoinRe    = regexp.MustCompile(`Join\(\s*"\.\."((?:\s*,\s*"[^"]*")*)`)
-	quotedRe     = regexp.MustCompile(`"([^"]*)"`)
+	// filepath.Join(<expression>, "a", "b"): the expression is usually the
+	// package's own directory (runtime.Caller, os.Getwd), as in core's
+	// Join(filepath.Dir(thisFile), "blockstm", "testdata"). Reading it as a
+	// path below the package over-selects at worst.
+	dirJoinRe = regexp.MustCompile(`Join\((?:[^"(),]|\([^()]*\))+((?:\s*,\s*"[^"]*")+)\s*\)`)
+	quotedRe  = regexp.MustCompile(`"([^"]*)"`)
 )
 
 // scanRelRefs finds the ../ paths each package's sources mention.
@@ -167,21 +179,38 @@ func fileRefs(root string, p *Package, f string) []relRef {
 	return refs
 }
 
-// relPaths returns the ../ paths in src: string literals and the leading
-// constant arguments of filepath.Join("..", ...).
+// relPaths returns the paths relative to the package directory that src
+// mentions: ../ string literals, filepath.Join("..", ...), and the constant
+// tail of filepath.Join(<expression>, ...).
 func relPaths(src string) []string {
 	var out []string
 	for _, m := range relLiteralRe.FindAllStringSubmatch(src, -1) {
 		out = append(out, m[1])
 	}
 	for _, m := range relJoinRe.FindAllStringSubmatch(src, -1) {
-		parts := []string{".."}
-		for _, q := range quotedRe.FindAllStringSubmatch(m[1], -1) {
-			parts = append(parts, q[1])
+		out = append(out, joinQuoted("..", m[1]))
+	}
+	for _, m := range dirJoinRe.FindAllStringSubmatch(src, -1) {
+		if p := joinQuoted("", m[1]); p != "" {
+			out = append(out, p)
 		}
-		out = append(out, strings.Join(parts, "/"))
 	}
 	return out
+}
+
+// joinQuoted joins first and the quoted strings in args with slashes, skipping
+// empty elements.
+func joinQuoted(first, args string) string {
+	var parts []string
+	if first != "" {
+		parts = append(parts, first)
+	}
+	for _, q := range quotedRe.FindAllStringSubmatch(args, -1) {
+		if q[1] != "" {
+			parts = append(parts, q[1])
+		}
+	}
+	return strings.Join(parts, "/")
 }
 
 // resolve joins rel onto dir, and rejects paths that leave the repository. The
