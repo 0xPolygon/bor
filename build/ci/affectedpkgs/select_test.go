@@ -215,6 +215,7 @@ func TestSelectDeletedSharedEmbed(t *testing.T) {
 		&Package{ImportPath: "m/l", Dir: "f/assets", EmbedFiles: []string{"y.json"}},
 		&Package{ImportPath: "m/n", Dir: "n", Imports: []string{"m/l"}},
 		&Package{ImportPath: "m/p", Dir: "h/data", Imports: []string{"m/a"}},
+		&Package{ImportPath: "m/q", Dir: "f/sub"},
 	)
 	// HEAD: m/f's pattern no longer matches the deleted x.json.
 	pkgs[5].EmbedFiles = []string{"assets/y.json"}
@@ -229,8 +230,10 @@ func TestSelectDeletedSharedEmbed(t *testing.T) {
 		{"test-embedding ancestor of a directory without a package", Change{Path: "h/static/old.json", Deleted: true}, []string{"m/h"}},
 		{"ancestor without embeds", Change{Path: "b/data/old.txt", Deleted: true}, nil},
 		{"Go file without a package may be a deleted package", Change{Path: "f/static/tmpl.go", Deleted: true}, nil},
-		{"deleted package below an embedding package", Change{Path: "f/sub/sub.go", Deleted: true}, nil},
+		{"deleted package below an embedding package", Change{Path: "f/gone/gone.go", Deleted: true}, nil},
 		{"embedded Go file in testdata", Change{Path: "f/testdata/tmpl.go", Deleted: true}, []string{"m/f", "m/g"}},
+		{"Go source of a package below an embedding package", Change{Path: "f/sub/x.go", Deleted: true}, []string{"m/f", "m/g", "m/q"}},
+		{"own test file of an embedding package", Change{Path: "f/f_test.go", Deleted: true}, []string{"m/f"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

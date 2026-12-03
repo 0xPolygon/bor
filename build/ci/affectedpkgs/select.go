@@ -226,11 +226,12 @@ func (ix *index) classify(c Change, seeds, direct map[string]bool) bool {
 	mark(direct, testEmbedders)
 	claimed = claimed || len(embedders) > 0 || len(testEmbedders) > 0
 	p := ix.owner(c.Path)
-	// A Go file outside its package's own directory (testdata, a directory
-	// without a package) is an asset like any other, so it may have been embedded.
+	// Any deleted file but a package's own test file may have been embedded by
+	// a package at or above it, Go sources included (`//go:embed sub` covers
+	// sub's Go files).
 	isGo := path.Ext(c.Path) == goExt
-	ownSource := isGo && p != nil && path.Dir(c.Path) == p.Dir
-	if c.Deleted && !ownSource && ix.markEmbeddingAncestors(c.Path, seeds, direct) {
+	ownTest := p != nil && path.Dir(c.Path) == p.Dir && strings.HasSuffix(c.Path, "_test.go")
+	if c.Deleted && !ownTest && ix.markEmbeddingAncestors(c.Path, seeds, direct) {
 		// A Go file no package holds may belong to a deleted package, which has
 		// to select everything: the embedding ancestors count but don't claim it.
 		claimed = claimed || !isGo || p != nil
