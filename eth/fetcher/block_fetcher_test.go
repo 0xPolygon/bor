@@ -1180,3 +1180,22 @@ func testSequentialAnnouncementsWithTimeout(t *testing.T, light bool) {
 		}
 	}
 }
+
+// The completion timer fires gatherSlack after the earliest fetched announce,
+// not gatherSlack from now.
+func TestRescheduleCompleteSubtractsElapsed(t *testing.T) {
+	t.Parallel()
+
+	tester := newTesterWithGatherSlack(false, time.Second)
+	tester.fetcher.fetched[common.Hash{1}] = []*blockAnnounce{{time: time.Now().Add(-900 * time.Millisecond)}}
+
+	complete := time.NewTimer(time.Hour)
+	defer complete.Stop()
+	tester.fetcher.rescheduleComplete(complete)
+
+	select {
+	case <-complete.C:
+	case <-time.After(600 * time.Millisecond):
+		t.Fatal("completion timer not rescheduled to the remaining gather slack")
+	}
+}

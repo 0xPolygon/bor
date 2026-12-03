@@ -1827,8 +1827,11 @@ func (c *Bor) Close() error {
 	return nil
 }
 
+// milestoneFetchTimeout bounds each milestone fetch from Heimdall.
+const milestoneFetchTimeout = 30 * time.Second
+
 func (c *Bor) runMilestoneFetcher() {
-	c.runMilestoneFetcherWithTimeout(30 * time.Second)
+	c.runMilestoneFetcherWithTimeout(milestoneFetchTimeout)
 }
 
 func (c *Bor) runMilestoneFetcherWithTimeout(timeout time.Duration) {
