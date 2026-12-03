@@ -4991,8 +4991,7 @@ func testHeaderVerificationLoop(t *testing.T, scheme string) {
 		currentHead := chain.CurrentBlock()
 		initialHead := currentHead.Number.Uint64()
 
-		// Wait a bit for the verification loop to run
-		time.Sleep(3 * time.Second)
+		chain.verifyPendingHeaders()
 
 		// Head should not have changed since all headers are valid
 		newHead := chain.CurrentBlock()
@@ -5049,13 +5048,14 @@ func testHeaderVerificationLoop(t *testing.T, scheme string) {
 		// Mark insertion as complete so verification will start failing
 		engine.markInsertionComplete()
 
-		// Wait for the verification loop to detect the invalid header and rewind
-		time.Sleep(3 * time.Second)
-
-		// Head should have been rewound to block 5 (last valid block before the failing block 6)
-		newHead := chain.CurrentBlock()
-		if newHead.Number.Uint64() != 5 {
-			t.Errorf("Head should have been rewound to %d, got %d", 5, newHead.Number.Uint64())
+		// The running verification loop must detect the invalid header and rewind
+		// to block 5, the last valid block before the failing block 6.
+		deadline := time.Now().Add(10 * time.Second)
+		for chain.CurrentBlock().Number.Uint64() != 5 {
+			if time.Now().After(deadline) {
+				t.Fatalf("Head should have been rewound to %d, got %d", 5, chain.CurrentBlock().Number.Uint64())
+			}
+			time.Sleep(50 * time.Millisecond)
 		}
 	})
 
@@ -5092,8 +5092,7 @@ func testHeaderVerificationLoop(t *testing.T, scheme string) {
 
 		initialHead := chain.CurrentBlock().Number.Uint64()
 
-		// Wait a bit
-		time.Sleep(3 * time.Second)
+		chain.verifyPendingHeaders()
 
 		// Head should not have changed since there's no finalized block to verify against
 		newHead := chain.CurrentBlock()
@@ -5135,8 +5134,7 @@ func testHeaderVerificationLoop(t *testing.T, scheme string) {
 
 		initialHead := chain.CurrentBlock().Number.Uint64()
 
-		// Wait a bit
-		time.Sleep(3 * time.Second)
+		chain.verifyPendingHeaders()
 
 		// Head should not have changed since current head equals finalized block
 		newHead := chain.CurrentBlock()
@@ -5174,8 +5172,6 @@ func testHeaderVerificationLoop(t *testing.T, scheme string) {
 		if _, err := chain.InsertChain(blocks, false); err != nil {
 			t.Fatalf("failed to insert chain: %v", err)
 		}
-
-		time.Sleep(1 * time.Second)
 
 		chain.Stop()
 	})
