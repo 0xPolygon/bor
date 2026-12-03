@@ -472,7 +472,9 @@ func (c *Bor) verifyHeader(chain consensus.ChainHeaderReader, header *types.Head
 		} else {
 			parent = chain.GetHeader(header.ParentHash, number-1)
 		}
-		if parent == nil || now < parent.Time {
+		// A missing parent is left to verifyCascadingFields, which reports ErrUnknownAncestor:
+		// reporting it as a future block hides a reorged-away parent behind a timing error.
+		if parent != nil && now < parent.Time {
 			log.Error("Block announced too early post giugliano", "number", number, "headerTime", header.Time, "now", now)
 			return consensus.ErrFutureBlock
 		}
