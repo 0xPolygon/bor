@@ -14,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
 )
 
@@ -150,10 +151,9 @@ func TestSettledSpanByBlockNumber(t *testing.T) {
 // A rotation Heimdall commits right after the poll loop's refresh leaves the
 // cache fresh but outdated: the newer span's producer reads as settled-
 // unauthorized. A refresh before acting on that verdict reverses it.
-func TestRefreshAuthorizationAfterRotation(t *testing.T) {
-	t.Parallel()
-
+func TestRefreshUnauthorizedSnapshotAfterRotation(t *testing.T) {
 	newSigner := common.HexToAddress("0x0000000000000000000000000000000000000002")
+	oldSigner := common.HexToAddress("0x0000000000000000000000000000000000000001")
 
 	spans := rotatedSpans()
 	client := newDynamicHeimdallClient()
@@ -176,8 +176,46 @@ func TestRefreshAuthorizationAfterRotation(t *testing.T) {
 
 	require.ErrorIs(t, verdict(), consensus.ErrUnauthorizedSigner)
 
-	require.NoError(t, b.RefreshAuthorization())
-	require.NoError(t, verdict())
+	header := &types.Header{Number: big.NewInt(400)}
+	b.spanStore.latestSpanAt.Store(time.Now().UnixNano())
+	stale, err := b.getVeBlopSnapshot(chain.HeaderChain(), header, nil, false)
+	require.NoError(t, err)
+	same, err := b.refreshUnauthorizedSnapshot(chain.HeaderChain(), header, nil, stale)
+	require.NoError(t, err)
+	require.Same(t, stale, same)
+	_, err = b.authorizedSnapshot(chain.HeaderChain(), header, nil, stale, newSigner)
+	require.ErrorIs(t, err, consensus.ErrUnauthorizedSigner)
+
+	client.setError(errors.New("heimdall unavailable"))
+	b.spanStore.latestSpanAt.Store(time.Now().Add(-2 * heimdallPollInterval).UnixNano())
+	same, err = b.authorizedSnapshot(chain.HeaderChain(), header, nil, stale, oldSigner)
+	require.NoError(t, err)
+	require.Same(t, stale, same)
+
+	capture := &spanPollLogCapture{message: "Failed to refresh latest span after unauthorized signer", messages: make(chan string, 1)}
+	previous := log.Root()
+	log.SetDefault(log.NewLogger(capture))
+	t.Cleanup(func() { log.SetDefault(previous) })
+	client.setError(errors.New("heimdall unavailable"))
+	b.spanStore.latestSpanAt.Store(time.Now().Add(-2 * heimdallPollInterval).UnixNano())
+	_, err = b.authorizedSnapshot(chain.HeaderChain(), header, nil, stale, newSigner)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, consensus.ErrUnauthorizedSigner)
+	require.Eventually(t, func() bool {
+		select {
+		case message := <-capture.messages:
+			return message == capture.message
+		default:
+			return false
+		}
+	}, time.Second, 10*time.Millisecond)
+	client.setError(nil)
+
+	b.spanStore.latestSpanAt.Store(time.Now().Add(-2 * heimdallPollInterval).UnixNano())
+	refreshed, err := b.authorizedSnapshot(chain.HeaderChain(), header, nil, stale, newSigner)
+	require.NoError(t, err)
+	_, err = refreshed.GetSignerSuccessionNumber(newSigner)
+	require.NoError(t, err)
 }
 
 // stallingLatestClient holds one latest-span answer, read before the call

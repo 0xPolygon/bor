@@ -978,9 +978,9 @@ func (c *Bor) verifySeal(chain consensus.ChainHeaderReader, header *types.Header
 		return err
 	}
 
-	if !snap.ValidatorSet.HasAddress(signer) && !snap.isAllowedByValidatorSetOverride(signer, header.Number.Uint64()) {
-		// Check the UnauthorizedSignerError.Error() msg to see why we pass number-1
-		return &UnauthorizedSignerError{Number: number, Signer: signer.Bytes(), AllowedSigners: snap.ValidatorSet.Validators, spanUnsettled: snap.spanUnsettled}
+	snap, err = c.authorizedSnapshot(chain, header, parents, snap, signer)
+	if err != nil {
+		return err
 	}
 
 	succession, err := snap.GetSignerSuccessionNumber(signer)
@@ -1035,6 +1035,36 @@ func (c *Bor) verifySeal(chain consensus.ChainHeaderReader, header *types.Header
 	}
 
 	return nil
+}
+
+func (c *Bor) authorizedSnapshot(chain consensus.ChainHeaderReader, header *types.Header, parents []*types.Header, snap *Snapshot, signer common.Address) (*Snapshot, error) {
+	if snap.ValidatorSet.HasAddress(signer) || snap.isAllowedByValidatorSetOverride(signer, header.Number.Uint64()) {
+		return snap, nil
+	}
+	refreshed, err := c.refreshUnauthorizedSnapshot(chain, header, parents, snap)
+	if err != nil {
+		return nil, err
+	}
+	if refreshed.ValidatorSet.HasAddress(signer) || refreshed.isAllowedByValidatorSetOverride(signer, header.Number.Uint64()) {
+		return refreshed, nil
+	}
+	// Check the UnauthorizedSignerError.Error() msg to see why we pass number-1.
+	return nil, &UnauthorizedSignerError{Number: header.Number.Uint64(), Signer: signer.Bytes(), AllowedSigners: refreshed.ValidatorSet.Validators, spanUnsettled: refreshed.spanUnsettled}
+}
+
+func (c *Bor) refreshUnauthorizedSnapshot(chain consensus.ChainHeaderReader, header *types.Header, parents []*types.Header, snap *Snapshot) (*Snapshot, error) {
+	if snap.spanUnsettled || c.spanStore.latestSpanIsRecent(heimdallPollInterval) {
+		return snap, nil
+	}
+	if err := c.spanStore.updateLatestSpanIfOlder(c.ctx, heimdallPollInterval); err != nil {
+		log.Debug("Failed to refresh latest span after unauthorized signer", "err", err)
+	}
+	if !c.spanStore.latestSpanIsRecent(heimdallPollInterval) {
+		unsettled := *snap
+		unsettled.spanUnsettled = true
+		return &unsettled, nil
+	}
+	return c.getVeBlopSnapshot(chain, header, parents, false)
 }
 
 // IsBlockEarly returns true if the header time is earlier than expected (according to consensus rules). This
