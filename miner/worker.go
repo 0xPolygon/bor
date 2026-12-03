@@ -1980,6 +1980,7 @@ mainloop:
 		txDuration := time.Since(lastCommitStart)
 		if env.shadowApply != nil {
 			env.shadowApply.record(env, probe, err)
+			env.shadowApply.noteRevert(env, probe, tx, err)
 		}
 
 		// Set mock delay (if any) between transactions for tests

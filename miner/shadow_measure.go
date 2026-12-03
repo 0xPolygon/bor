@@ -1,7 +1,11 @@
 package miner
 
 import (
+	"fmt"
 	"time"
+
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/log"
 
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -29,6 +33,10 @@ type shadowApplyStats struct {
 	Synth  shadowClassStats `json:"synth"`
 	RealPM shadowClassStats `json:"realPM"`
 	Other  shadowClassStats `json:"other"`
+	// Reverted synthetic txs by the first 4 bytes of their revert data.
+	SynthRevertSel map[string]int `json:"synthRevertSel,omitempty"`
+
+	revertLogs int
 
 	readyDur    time.Duration
 	notReadyDur time.Duration
@@ -178,4 +186,43 @@ func shadowMeasureBuild(env *environment, genParams *generateParams) *ShadowBuil
 	}
 
 	return m
+}
+
+// noteRevert records why a synthetic tx reverted (lab-only). It always clears
+// the sealing EVM's last revert so a later tx never reads a stale one.
+func (a *shadowApplyStats) noteRevert(env *environment, p shadowTxProbe, tx *types.Transaction, err error) {
+	if env.evm == nil {
+		return
+	}
+
+	ret, verr := env.evm.Config.ShadowCounters.TakeLastRevert()
+	if err != nil || p.class != shadowClassSynth || len(env.receipts) == 0 {
+		return
+	}
+
+	if r := env.receipts[len(env.receipts)-1]; r.TxHash != tx.Hash() || r.Status != types.ReceiptStatusFailed {
+		return
+	}
+
+	sel := "none"
+	if len(ret) >= 4 {
+		sel = hexutil.Encode(ret[:4])
+	} else if verr != nil {
+		sel = verr.Error()
+	}
+
+	if a.SynthRevertSel == nil {
+		a.SynthRevertSel = map[string]int{}
+	}
+	a.SynthRevertSel[sel]++
+
+	if a.revertLogs < 5 {
+		a.revertLogs++
+		data := ret
+		if len(data) > 100 {
+			data = data[:100]
+		}
+		log.Info("Shadow synthetic revert", "number", env.header.Number, "tx", tx.Hash(), "to", tx.To(),
+			"gasUsed", env.receipts[len(env.receipts)-1].GasUsed, "gas", tx.Gas(), "err", fmt.Sprint(verr), "data", hexutil.Encode(data))
+	}
 }

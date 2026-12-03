@@ -592,6 +592,10 @@ func (st *stateTransition) execute() (*ExecutionResult, error) {
 		ret, st.gasRemaining, vmerr = st.evm.Call(msg.From, st.to(), msg.Data, st.gasRemaining, value)
 	}
 
+	if vmerr != nil && st.evm.Config.ShadowCounters != nil { // lab-only live shadow
+		st.evm.Config.ShadowCounters.SetLastRevert(ret, vmerr)
+	}
+
 	// Record the gas used excluding gas refunds. This value represents the actual
 	// gas allowance required to complete execution.
 	peakGasUsed := st.gasUsed()

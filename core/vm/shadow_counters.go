@@ -28,6 +28,8 @@ type ShadowCounters struct {
 	PrefetchInterrupted atomic.Int64 // ...of which the EVM was interrupted (still counted as done)
 	PrefetchReverted    atomic.Int64 // ...of which the tx reverted or failed in the EVM (not interrupt)
 	PrefetchFailed      atomic.Int64 // prefetch executions that returned a consensus error or were skipped
+
+	lastRevert atomic.Pointer[shadowRevert]
 }
 
 // NewShadowCounters returns a fresh counter set.
@@ -71,4 +73,34 @@ func (c *ShadowCounters) Snapshot() ShadowCountersSnapshot {
 		PrefetchReverted:    c.PrefetchReverted.Load(),
 		PrefetchFailed:      c.PrefetchFailed.Load(),
 	}
+}
+
+// shadowRevert is the last top-level call failure seen by this counter set.
+type shadowRevert struct {
+	ret []byte
+	err error
+}
+
+// SetLastRevert records a top-level call failure (lab-only, nil-safe). Only
+// the sealing EVM's counters are read back, and that EVM runs one tx at a time.
+func (c *ShadowCounters) SetLastRevert(ret []byte, err error) {
+	if c == nil {
+		return
+	}
+
+	c.lastRevert.Store(&shadowRevert{ret: append([]byte(nil), ret...), err: err})
+}
+
+// TakeLastRevert returns and clears the last recorded failure.
+func (c *ShadowCounters) TakeLastRevert() ([]byte, error) {
+	if c == nil {
+		return nil, nil
+	}
+
+	r := c.lastRevert.Swap(nil)
+	if r == nil {
+		return nil, nil
+	}
+
+	return r.ret, r.err
 }
