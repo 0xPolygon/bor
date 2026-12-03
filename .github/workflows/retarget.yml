@@ -47,19 +47,21 @@ jobs:
           rc=0
           for wf in ci.yml codeql.yml kurtosis-e2e.yml; do
             # One workflow failing must not stop the others from being re-run.
+            # bash ignores set -e inside a tested subshell, so every command
+            # that must succeed exits explicitly.
             if ! (
-              set -e
-              id=$(gh api "repos/$GH_REPO/actions/workflows/$wf/runs?event=pull_request&head_sha=$HEAD_SHA&per_page=100" --jq "$pick")
+              id=$(gh api "repos/$GH_REPO/actions/workflows/$wf/runs?event=pull_request&head_sha=$HEAD_SHA&per_page=100" --jq "$pick") || exit 1
               if [ -z "$id" ]; then
                 echo "$wf: no pull_request run for #$PR at $HEAD_SHA"
-                exit 0
+                exit 1
               fi
               # A run still in progress may have read the old base: stop it first.
-              if [ "$(gh run view "$id" --json status --jq .status)" != completed ]; then
+              status=$(gh run view "$id" --json status --jq .status) || exit 1
+              if [ "$status" != completed ]; then
                 gh run cancel "$id" || true
                 gh run watch "$id" >/dev/null 2>&1 || true
               fi
-              gh run rerun "$id"
+              gh run rerun "$id" || exit 1
               echo "$wf: re-ran run $id"
             ); then
               echo "::error::$wf: re-run failed; push a commit to #$PR to start a full-suite run"

@@ -221,6 +221,9 @@ func (ix *index) classify(c Change, seeds, direct map[string]bool) bool {
 	mark(seeds, embedders)
 	mark(direct, testEmbedders)
 	claimed = claimed || len(embedders) > 0 || len(testEmbedders) > 0
+	if c.Deleted && path.Ext(c.Path) != goExt && ix.markEmbeddingAncestors(c.Path, seeds, direct) {
+		claimed = true
+	}
 	p := ix.owner(c.Path)
 	if p == nil {
 		return claimed
@@ -231,6 +234,29 @@ func (ix *index) classify(c Change, seeds, direct map[string]bool) bool {
 		direct[p.ImportPath] = true
 	}
 	return true
+}
+
+// markEmbeddingAncestors marks the packages in file's directory or above it
+// that embed anything: HEAD's embed lists no longer name a deleted file, and a
+// go:embed pattern in any of them may have matched it. It reports whether it
+// marked one.
+func (ix *index) markEmbeddingAncestors(file string, seeds, direct map[string]bool) bool {
+	found := false
+	for d := path.Dir(file); ; d = path.Dir(d) {
+		if p := ix.byDir[d]; p != nil {
+			switch {
+			case len(p.EmbedPatterns) > 0:
+				seeds[p.ImportPath] = true
+				found = true
+			case len(p.TestEmbedFiles)+len(p.XTestEmbedFiles) > 0:
+				direct[p.ImportPath] = true
+				found = true
+			}
+		}
+		if d == "." {
+			return found
+		}
+	}
 }
 
 func mark(set map[string]bool, pkgs []*Package) {

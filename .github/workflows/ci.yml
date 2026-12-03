@@ -49,6 +49,10 @@ jobs:
     # Same check name as before the fast gate, so required checks don't change.
     name: Build (ubuntu-22.04)
     if: (github.event.action != 'closed' || github.event.pull_request.merged == true)
+    # The scope job's decision, so the tests run and the coverage flag agree.
+    needs: scope
+    env:
+      CI_SCOPE: ${{ needs.scope.outputs.scope }}
     runs-on: ubuntu-22.04
 
     steps:
@@ -71,12 +75,6 @@ jobs:
         run: |
           go build -tags urfave_cli_no_docs,ckzg ./...
           go vet -tags urfave_cli_no_docs,ckzg,integration -copylocks=false -stdmethods=false ./...
-
-      - name: Scope
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
-        run: bash .github/scripts/ci-scope.sh >> "$GITHUB_ENV"
 
       # Full suite only: every cmd binary, as make all builds them for release.
       - name: Build release binaries
@@ -144,6 +142,10 @@ jobs:
   unit-tests-shard:
     name: unit-tests (shard ${{ matrix.shard }})
     if: (github.event.action != 'closed' || github.event.pull_request.merged == true)
+    # The scope job's decision, so the tests run and the coverage flag agree.
+    needs: scope
+    env:
+      CI_SCOPE: ${{ needs.scope.outputs.scope }}
     strategy:
       fail-fast: false
       matrix:
@@ -164,12 +166,6 @@ jobs:
         uses: ./.github/actions/setup-go
         with:
           build-cache: unit-${{ matrix.shard }}
-
-      - name: Scope
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
-        run: bash .github/scripts/ci-scope.sh >> "$GITHUB_ENV"
 
       # The full suite on develop pushes and nightly catches anything this
       # selection misses within a day.

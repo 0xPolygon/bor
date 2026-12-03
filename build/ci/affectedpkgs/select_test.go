@@ -204,6 +204,44 @@ func TestSelectSharedEmbed(t *testing.T) {
 	}
 }
 
+// HEAD no longer lists a deleted asset, so every package above it that embeds
+// anything counts: m/f's assets/* may have matched it. m/h embeds test files
+// only, so it is selected but doesn't propagate.
+func TestSelectDeletedSharedEmbed(t *testing.T) {
+	pkgs := append(testPackages(),
+		&Package{ImportPath: "m/l", Dir: "f/assets", EmbedFiles: []string{"y.json"}},
+		&Package{ImportPath: "m/n", Dir: "n", Imports: []string{"m/l"}},
+		&Package{ImportPath: "m/p", Dir: "h/data", Imports: []string{"m/a"}},
+	)
+	// HEAD: m/f's pattern no longer matches the deleted x.json.
+	pkgs[5].EmbedFiles = []string{"assets/y.json"}
+	cases := []struct {
+		name   string
+		change Change
+		want   []string
+	}{
+		{"embedding ancestor", Change{Path: "f/assets/x.json", Deleted: true}, []string{"m/f", "m/g", "m/l"}},
+		{"test-embedding ancestor", Change{Path: "h/data/old.json", Deleted: true}, []string{"m/h", "m/p"}},
+		{"embedding ancestor of a directory without a package", Change{Path: "f/static/old.css", Deleted: true}, []string{"m/f", "m/g"}},
+		{"test-embedding ancestor of a directory without a package", Change{Path: "h/static/old.json", Deleted: true}, []string{"m/h"}},
+		{"ancestor without embeds", Change{Path: "b/data/old.txt", Deleted: true}, nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := Select(pkgs, nil, []Change{c.change})
+			if c.want == nil {
+				if !got.All {
+					t.Fatalf("got %+v, want all", got)
+				}
+				return
+			}
+			if got.All || !reflect.DeepEqual(got.Packages, c.want) {
+				t.Fatalf("got %+v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
 // A dependency only m/b's tests import, which imports m/a back, is listed only
 // as a test variant; changing m/a must still select m/b.
 func TestDecodeTestVariants(t *testing.T) {
