@@ -64,6 +64,10 @@ func fallbackReason(c Change) string {
 		return c.Path + " is build configuration"
 	case strings.HasPrefix(c.Path, ".github/"):
 		return c.Path + " is CI configuration"
+	// The pull request's own selector and sharding decide what it tests, so a
+	// change to them can't be trusted to select its own tests.
+	case strings.HasPrefix(c.Path, "build/ci/affectedpkgs/") || c.Path == "build/test-shard.sh":
+		return c.Path + " selects or shards the tests"
 	case nativeExts[path.Ext(base)]:
 		return c.Path + " is a cgo or assembly source"
 	case path.Ext(base) == goExt && constraintRe.MatchString(c.Content):
