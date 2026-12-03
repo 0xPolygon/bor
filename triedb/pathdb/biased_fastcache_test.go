@@ -481,6 +481,66 @@ func TestAddressBiasedCacheCapsActivePreloads(t *testing.T) {
 	}
 }
 
+func TestAddressBiasedCacheCancelsPreloadWaitingForSlot(t *testing.T) {
+	ctx, cancel := stdcontext.WithCancel(stdcontext.Background())
+	cache := &AddressBiasedCache{
+		ctx:          ctx,
+		cancel:       cancel,
+		preloadSlots: make(chan struct{}, maxActivePreloads),
+	}
+	for i := 0; i < maxActivePreloads; i++ {
+		cache.preloadSlots <- struct{}{}
+	}
+
+	started := make(chan struct{})
+	done := make(chan struct{})
+	cache.wg.Add(1)
+	go func() {
+		close(started)
+		cache.preloadAddressAsync(rawdb.NewMemoryDatabase(), common.Address{1}, 1024)
+		close(done)
+	}()
+	<-started
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("preload waiting for worker slot did not exit after cancellation")
+	}
+}
+
+func TestAddressBiasedCacheSharesRateLimitAcrossPreloads(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	addrs := []common.Address{{1}, {2}}
+	sizes := make(map[common.Address]int, len(addrs))
+	for _, addr := range addrs {
+		accountHash := crypto.Keccak256Hash(addr.Bytes())
+		node := encodeShortNode(t, nibblesToCompact([]byte{1}, true), bytes.Repeat([]byte{0xab}, 48*1024))
+		rawdb.WriteStorageTrieNode(db, accountHash, nil, node)
+		sizes[addr] = 256 * 1024
+	}
+
+	start := time.Now()
+	cache, err := NewAddressBiasedCache(db, sizes, 1024, 64*1024, "")
+	if err != nil {
+		t.Fatalf("failed to create cache: %v", err)
+	}
+	cache.wg.Wait()
+	defer cache.Close(false)
+
+	if elapsed := time.Since(start); elapsed < 300*time.Millisecond {
+		t.Fatalf("two preloads completed in %v; expected one shared 64 KiB burst budget", elapsed)
+	}
+	for _, addr := range addrs {
+		accountHash := crypto.Keccak256Hash(addr.Bytes())
+		value, ok := cache.addressCaches.Load(accountHash)
+		if !ok || !value.(*fastcache.Cache).Has(accountHash.Bytes()) {
+			t.Fatalf("root for %s was not preloaded", addr)
+		}
+	}
+}
+
 func TestAddressBiasedCache_PreloadWithData(t *testing.T) {
 	addr := common.HexToAddress("0x1234567890123456789012345678901234567890")
 	accountHash := crypto.Keccak256Hash(addr.Bytes())
