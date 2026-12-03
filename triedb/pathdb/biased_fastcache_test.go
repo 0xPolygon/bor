@@ -19,6 +19,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/rlp"
+	"golang.org/x/time/rate"
 )
 
 // capturingHandler is a minimal slog.Handler that records log messages so
@@ -158,6 +159,36 @@ type countingDatabase struct {
 	ethdb.Database
 	mu       sync.Mutex
 	getCount int
+}
+
+type blockingGetDatabase struct {
+	ethdb.Database
+	entered chan struct{}
+	release chan struct{}
+	mu      sync.Mutex
+	active  int
+	max     int
+}
+
+func (db *blockingGetDatabase) Get(key []byte) ([]byte, error) {
+	db.mu.Lock()
+	db.active++
+	if db.active > db.max {
+		db.max = db.active
+	}
+	db.mu.Unlock()
+	db.entered <- struct{}{}
+	<-db.release
+	db.mu.Lock()
+	db.active--
+	db.mu.Unlock()
+	return db.Database.Get(key)
+}
+
+func (db *blockingGetDatabase) maxActive() int {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	return db.max
 }
 
 func (db *countingDatabase) Get(key []byte) ([]byte, error) {
@@ -414,6 +445,39 @@ func TestAddressBiasedCache_MultipleAddresses(t *testing.T) {
 	}
 	if !bytes.Equal(val3, []byte("value3")) {
 		t.Error("Value3 mismatch (should be in common cache)")
+	}
+}
+
+func TestAddressBiasedCacheCapsActivePreloads(t *testing.T) {
+	db := &blockingGetDatabase{
+		Database: rawdb.NewMemoryDatabase(),
+		entered:  make(chan struct{}, 4),
+		release:  make(chan struct{}),
+	}
+	sizes := make(map[common.Address]int)
+	for i := byte(1); i <= 4; i++ {
+		sizes[common.BytesToAddress([]byte{i})] = 1024
+	}
+	cache, err := NewAddressBiasedCache(db, sizes, 1024, 0, "")
+	if err != nil {
+		t.Fatalf("failed to create cache: %v", err)
+	}
+	defer func() {
+		close(db.release)
+		cache.Close(false)
+	}()
+
+	for i := 0; i < 2; i++ {
+		select {
+		case <-db.entered:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for preload worker")
+		}
+	}
+	select {
+	case <-db.entered:
+		t.Fatalf("more than 2 preloads became active; max active = %d", db.maxActive())
+	case <-time.After(100 * time.Millisecond):
 	}
 }
 
@@ -958,6 +1022,9 @@ func TestAddressBiasedCache_RateLimitCreation(t *testing.T) {
 		if cache.rateLimitBPS != 0 {
 			t.Errorf("Expected rateLimitBPS to be 0, got %d", cache.rateLimitBPS)
 		}
+		if cache.preloadLimiter != nil {
+			t.Fatal("expected no shared limiter for unlimited preloading")
+		}
 	})
 
 	t.Run("Rate limit positive value is stored", func(t *testing.T) {
@@ -977,6 +1044,12 @@ func TestAddressBiasedCache_RateLimitCreation(t *testing.T) {
 
 		if cache.rateLimitBPS != rateLimit {
 			t.Errorf("Expected rateLimitBPS to be %d, got %d", rateLimit, cache.rateLimitBPS)
+		}
+		if cache.preloadLimiter == nil {
+			t.Fatal("expected shared preload limiter")
+		}
+		if got := cache.preloadLimiter.Limit(); got != rate.Limit(rateLimit) {
+			t.Errorf("shared limiter rate = %v, want %v", got, rate.Limit(rateLimit))
 		}
 	})
 }

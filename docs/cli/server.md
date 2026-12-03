@@ -178,7 +178,7 @@ The ```bor server``` command runs the Bor client.
 
 - ```cache.preimages```: Enable recording the SHA3/keccak preimages of trie keys (default: false)
 
-- ```cache.preloadratelimit```: Rate limit per address for cache preloading (e.g. 500KB, 1MB, 0 for unlimited). Limits I/O during sync. Default: 1MB
+- ```cache.preloadratelimit```: Aggregate rate limit for address-cache preloading (e.g. 500KB, 1MB, 0 for unlimited). Limits I/O during sync. Default: 1MB
 
 - ```cache.snapshot```: Percentage of cache memory allowance to use for snapshot caching (default: 10)
 

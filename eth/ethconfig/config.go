@@ -201,7 +201,7 @@ type Config struct {
 	// Maps account address to cache size in bytes
 	AddressCacheSizes map[common.Address]int
 
-	// PreloadRateLimit limits cache preload I/O in bytes per second per address.
+	// PreloadRateLimit limits aggregate cache preload I/O in bytes per second.
 	// This prevents preloading from overwhelming the disk during sync.
 	// 0 = unlimited (legacy behavior), default = 1MB/s
 	PreloadRateLimit int64
