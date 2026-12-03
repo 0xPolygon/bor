@@ -1,30 +1,37 @@
 name: Full suite on retarget
 
-# ci.yml, codeql.yml and kurtosis-e2e.yml pick the fast gate or the full suite
-# from a pull request's base branch, but changing the base fires `edited`, which
-# they don't listen to. This runs them again when a pull request moves onto
-# master. It's a workflow of its own so that other edits, which skip it, can't
-# replace those workflows' results with skipped jobs.
+# ci.yml, codeql.yml and kurtosis-e2e.yml give pull requests to develop the
+# fast gate and every other base the full suite, but changing a pull request's
+# base fires `edited`, which they don't listen to. This runs them again when a
+# pull request moves off develop (onto master, a release candidate or a hotfix
+# branch). It's a workflow of its own so that other edits, which skip it, can't
+# replace those workflows' results with skipped jobs. Its checks carry a
+# caller prefix ("ci / test"), which GitHub adds to every reusable workflow.
 on:
   pull_request:
     types: [edited]
-    branches: ['master']
 
 jobs:
   ci:
-    if: github.event.changes.base != null
+    if: github.event.changes.base.ref.from == 'develop'
     uses: ./.github/workflows/ci.yml
     secrets: inherit
 
   codeql:
-    if: github.event.changes.base != null
+    if: github.event.changes.base.ref.from == 'develop'
     permissions:
       actions: read
       contents: read
       security-events: write
     uses: ./.github/workflows/codeql.yml
 
+  # A called workflow can only keep or lower its caller's permissions, so this
+  # grants everything the kurtosis jobs ask for.
   kurtosis:
-    if: github.event.changes.base != null
+    if: github.event.changes.base.ref.from == 'develop'
+    permissions:
+      contents: read
+      id-token: write
+      packages: read
     uses: ./.github/workflows/kurtosis-e2e.yml
     secrets: inherit
