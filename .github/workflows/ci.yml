@@ -53,6 +53,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
       - run: git submodule update --init --recursive --force
 
       - id: go
@@ -61,12 +63,14 @@ jobs:
           build-cache: build
 
       # Every run: compile all non-test code with make all's tags, and
-      # type-check every test file without linking. copylocks and stdmethods
+      # type-check every test file without linking, the integration-tagged ones
+      # under tests/ included (integration-tests only runs on the full suite).
+      # copylocks and stdmethods
       # are off because develop already has findings for them.
       - name: Compile
         run: |
           go build -tags urfave_cli_no_docs,ckzg ./...
-          go vet -tags urfave_cli_no_docs,ckzg -copylocks=false -stdmethods=false ./...
+          go vet -tags urfave_cli_no_docs,ckzg,integration -copylocks=false -stdmethods=false ./...
 
       - name: Scope
         env:
@@ -95,6 +99,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
       - run: |
           git submodule update --init --recursive --force
           git fetch --no-tags --prune --depth=1 origin +refs/heads/master:refs/remotes/origin/master
@@ -141,6 +147,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
           # A pull request checks out its merge commit; the first parent is the base.
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
       - run: |
@@ -206,6 +213,8 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
       - run: |
           git submodule update --init --recursive --force
           git fetch --no-tags --prune --depth=1 origin +refs/heads/master:refs/remotes/origin/master
@@ -241,6 +250,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
       - name: Download artifacts
         uses: actions/download-artifact@v8.0.2
       # A develop pull request whose selected packages all fall outside the
