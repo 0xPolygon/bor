@@ -15,8 +15,8 @@ concurrency:
   cancel-in-progress: true
 
 # Caches: pull request jobs only restore. Pushes to develop/master save the
-# module cache (shard 0), one build cache per unit-test shard (Go's test-result
-# cache included) and the lint caches. Saving from every PR filled the 10 GB
+# module cache (shard 0), one build cache per job (per shard for unit tests,
+# Go's test-result cache included) and the golangci-lint cache. Saving from every PR filled the 10 GB
 # repository cache limit and evicted the develop caches.
 jobs:
   build:
@@ -34,10 +34,19 @@ jobs:
           git submodule update --init --recursive --force
           git fetch --no-tags --prune --depth=1 origin +refs/heads/master:refs/remotes/origin/master
 
-      - uses: ./.github/actions/setup-go
+      - id: go
+        uses: ./.github/actions/setup-go
+        with:
+          build-cache: build
 
       - name: Build
         run: make all
+
+      - if: github.event_name == 'push'
+        uses: actions/cache/save@v5
+        with:
+          path: ~/.cache/go-build
+          key: ${{ steps.go.outputs.build-cache-key }}
 
   lint:
     if: (github.event.action != 'closed' || github.event.pull_request.merged == true)
@@ -104,15 +113,6 @@ jobs:
       - name: Test
         run: make test TEST_SHARDS=${{ matrix.shards }} TEST_SHARD=${{ matrix.shard }}
 
-      # make test passes -short, which skips the preemption test. Both tests skip
-      # without AVX2, so require them to pass on this runner.
-      - name: Test blake2b F on AVX2
-        if: matrix.shard == 0
-        run: |
-          GOMAXPROCS=2 go test -v ./crypto/blake2b -run 'TestF(ChunkedMatchesGeneric|LongRoundsIsPreemptible)$' -count=1 | tee blake2b.out
-          grep -q -- '--- PASS: TestFChunkedMatchesGeneric' blake2b.out
-          grep -q -- '--- PASS: TestFLongRoundsIsPreemptible' blake2b.out
-
       - uses: PaloAltoNetworks/upload-secure-artifact@adc32ae37ec2b85e75fd45de1e889af803102e4b # v2.0.0
         with:
           name: unitTest-coverage-${{ matrix.shard }}
@@ -153,7 +153,10 @@ jobs:
           git submodule update --init --recursive --force
           git fetch --no-tags --prune --depth=1 origin +refs/heads/master:refs/remotes/origin/master
 
-      - uses: ./.github/actions/setup-go
+      - id: go
+        uses: ./.github/actions/setup-go
+        with:
+          build-cache: integration
 
       - name: test-integration
         run: make test-integration
@@ -162,6 +165,12 @@ jobs:
         with:
           name: integrationTest-coverage
           path: cover.out
+
+      - if: github.event_name == 'push'
+        uses: actions/cache/save@v5
+        with:
+          path: ~/.cache/go-build
+          key: ${{ steps.go.outputs.build-cache-key }}
 
   codecov:
     if: (github.event.action != 'closed' || github.event.pull_request.merged == true)

@@ -33,39 +33,16 @@ runs:
         key: ${{ runner.os }}-gomod-${{ hashFiles('**/go.sum') }}
         restore-keys: ${{ runner.os }}-gomod-
 
-    - id: gobuild
-      if: inputs.build-cache != ''
+    - if: inputs.build-cache != ''
       uses: actions/cache/restore@v5
       with:
         path: ~/.cache/go-build
         key: ${{ runner.os }}-gobuild-${{ inputs.build-cache }}-${{ github.sha }}
         restore-keys: ${{ runner.os }}-gobuild-${{ inputs.build-cache }}-
 
-    # go test keys cached results for files a test opens on their mtime, and a
-    # fresh checkout stamps every file with the current time, so testdata-reading
-    # packages would never hit the cache. Pin every file to a fixed time, then
-    # restamp the files that differ from the commit the restored cache came from.
+    # A fresh checkout stamps every file with the current time, and go test keys
+    # cached results on the mtimes of the files a test opens. Content-derived
+    # mtimes let restored results match only for identical file contents.
     - if: inputs.build-cache != ''
       shell: bash
-      env:
-        CACHE_KEY: ${{ steps.gobuild.outputs.cache-matched-key }}
-        CACHE_PREFIX: ${{ runner.os }}-gobuild-${{ inputs.build-cache }}-
-      run: |
-        find . -path ./.git -prune -o -print0 | xargs -0 touch -h -d @946684800
-        cache_sha=${CACHE_KEY#"$CACHE_PREFIX"}
-        if [ -z "$CACHE_KEY" ] || [ "$cache_sha" = "$GITHUB_SHA" ]; then
-          exit 0
-        fi
-        if ! git fetch --no-tags --depth=1 origin "$cache_sha"; then
-          echo "cache commit $cache_sha not fetchable; restamping every file"
-          find . -path ./.git -prune -o -type f -print0 | xargs -0 touch
-          exit 0
-        fi
-        # A changed submodule shows up as its directory; restamp everything in it.
-        git diff --name-only -z "$cache_sha" HEAD | while IFS= read -r -d '' path; do
-          if [ -d "$path" ]; then
-            find "$path" -type f -exec touch {} +
-          elif [ -e "$path" ]; then
-            touch "$path"
-          fi
-        done
+      run: python3 "$GITHUB_ACTION_PATH/pin-mtimes.py" .

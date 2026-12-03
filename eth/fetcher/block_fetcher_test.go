@@ -1187,6 +1187,7 @@ func TestRescheduleCompleteSubtractsElapsed(t *testing.T) {
 	t.Parallel()
 
 	tester := newTesterWithGatherSlack(false, time.Second)
+	defer tester.fetcher.Stop()
 	tester.fetcher.fetched[common.Hash{1}] = []*blockAnnounce{{time: time.Now().Add(-900 * time.Millisecond)}}
 
 	complete := time.NewTimer(time.Hour)

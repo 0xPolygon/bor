@@ -22,7 +22,9 @@ GO_LDFLAGS += -ldflags "-X ${PACKAGE}/params.GitCommit=${GIT_COMMIT}"
 
 TEST_SHARDS ?= 1
 TEST_SHARD ?= 0
-TESTALL = $$(go list ./... | grep -v go-ethereum/cmd/ | ./build/test-shard.sh $(TEST_SHARDS) $(TEST_SHARD))
+# Puts the shard's packages in $$pkgs. Chained with &&, so a failed or empty
+# selection (which would make go test test only the root package) stops make.
+SELECT_PKGS = pkgs=$$(./build/test-shard.sh $(TEST_SHARDS) $(TEST_SHARD))
 TESTE2E = ./tests/...
 # No GO_LDFLAGS: a per-commit GitCommit makes every test binary unique, so test
 # results could never be reused from the build cache.
@@ -65,22 +67,18 @@ ios:
 	@echo "Done building."
 	@echo "Import \"$(GOBIN)/Geth.framework\" to use the library."
 
-test: test-shard-check test-build
-	$(GOTEST) -p 1 --timeout 30m -cover -short -coverprofile=cover.out -covermode=atomic $(TESTALL)
-
-# An invalid shard selects no packages, and go test would then test only the root package.
-test-shard-check:
-	@test "$(TEST_SHARD)" -ge 0 && test "$(TEST_SHARD)" -lt "$(TEST_SHARDS)" || { echo "invalid TEST_SHARD=$(TEST_SHARD) TEST_SHARDS=$(TEST_SHARDS)"; exit 1; }
+test: test-build
+	$(SELECT_PKGS) && $(GOTEST) -p 1 --timeout 30m -cover -short -coverprofile=cover.out -covermode=atomic $$pkgs
 
 # Compile test binaries in parallel so the serial (-p 1) test run hits the build cache.
-test-build: test-shard-check
-	$(GOTEST) -cover -short -covermode=atomic -run '^$$' $(TESTALL)
+test-build:
+	$(SELECT_PKGS) && $(GOTEST) -cover -short -covermode=atomic -run '^$$' $$pkgs
 
 test-txpool-race:
 	$(GOTEST) -run=TestPoolMiningDataRaces --timeout 600m -race -v ./core/
 
-test-race: test-shard-check
-	$(GOTEST) -p 1 --timeout 45m -race -shuffle=on $(TESTALL)
+test-race:
+	$(SELECT_PKGS) && $(GOTEST) -p 1 --timeout 45m -race -shuffle=on $$pkgs
 
 gocovmerge-deps:
 	$(GOBUILD) -o $(GOBIN)/gocovmerge github.com/wadey/gocovmerge
