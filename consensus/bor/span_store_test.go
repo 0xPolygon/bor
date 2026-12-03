@@ -598,6 +598,7 @@ type pollingCountClient struct {
 	latestCalls atomic.Int64
 	statusCalls atomic.Int64
 	latestBlock <-chan struct{}
+	latestEnter chan struct{}
 }
 
 type spanPollLogCapture struct {
@@ -621,6 +622,10 @@ func (c *spanPollLogCapture) Handle(_ context.Context, record slog.Record) error
 
 func (c *pollingCountClient) GetLatestSpan(ctx context.Context) (*types.Span, error) {
 	c.latestCalls.Add(1)
+	select {
+	case c.latestEnter <- struct{}{}:
+	default:
+	}
 	if c.latestBlock != nil {
 		select {
 		case <-c.latestBlock:
@@ -745,6 +750,7 @@ func TestConcurrentRotationRefreshesShareLatestSpanFetch(t *testing.T) {
 	store.latestSpanAt.Store(0)
 	block := make(chan struct{})
 	client.latestBlock = block
+	client.latestEnter = make(chan struct{}, 1)
 
 	const waiters = 8
 	start := make(chan struct{})
@@ -766,6 +772,7 @@ func TestConcurrentRotationRefreshesShareLatestSpanFetch(t *testing.T) {
 		require.NoError(t, <-done)
 	}
 
+	<-client.latestEnter
 	require.Equal(t, int64(1), client.latestCalls.Load())
 	close(block)
 	require.NoError(t, <-done)
@@ -790,6 +797,44 @@ func TestLatestSpanIsRecent(t *testing.T) {
 	require.True(t, store.latestSpanIsRecent(heimdallPollInterval))
 	store.latestSpanAt.Store(time.Now().Add(-2 * heimdallPollInterval).UnixNano())
 	require.False(t, store.latestSpanIsRecent(heimdallPollInterval))
+}
+
+func TestLatestSpanSharedHandlesNilClientAndCanceledWait(t *testing.T) {
+	store := NewSpanStore(nil, nil, "1337", nil)
+	defer store.Close()
+	require.NoError(t, store.updateLatestSpanShared(t.Context()))
+
+	store.heimdallClient = newDynamicHeimdallClient()
+	store.latestSpanFetch <- struct{}{}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, store.updateLatestSpanShared(ctx), context.Canceled)
+	<-store.latestSpanFetch
+}
+
+func TestLatestSpanSharedReusesInFlightFetch(t *testing.T) {
+	client := &pollingCountClient{dynamicHeimdallClient: newDynamicHeimdallClient()}
+	span := makeTestSpan(1, 100, 200, "97538585a02A3f1B1297EB9979cE1b34ff953f1E")
+	client.setSpans(map[uint64]*types.Span{1: span}, span)
+	store := NewSpanStore(nil, nil, "1337", nil)
+	defer store.Close()
+	store.heimdallClient = client
+	require.NoError(t, store.updateLatestSpan(t.Context()))
+	client.latestCalls.Store(0)
+	client.latestEnter = make(chan struct{}, 1)
+	block := make(chan struct{})
+	client.latestBlock = block
+
+	backgroundDone := make(chan error, 1)
+	go func() { backgroundDone <- store.updateLatestSpan(t.Context()) }()
+	<-client.latestEnter
+	sharedDone := make(chan error, 1)
+	go func() { sharedDone <- store.updateLatestSpanShared(t.Context()) }()
+	time.Sleep(10 * time.Millisecond)
+	close(block)
+	require.NoError(t, <-backgroundDone)
+	require.NoError(t, <-sharedDone)
+	require.Equal(t, int64(1), client.latestCalls.Load())
 }
 
 func newDynamicHeimdallClient() *dynamicHeimdallClient {
