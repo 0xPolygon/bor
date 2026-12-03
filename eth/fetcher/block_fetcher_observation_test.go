@@ -230,3 +230,25 @@ func TestBlockFetcherInvalidHeaderObserverOptional(t *testing.T) {
 		t.Fatalf("existing drop changed: %q", dropped)
 	}
 }
+
+func TestBlockFetcherPendingAuthorizationDoesNotDropPeer(t *testing.T) {
+	for _, mode := range []string{"header", "block"} {
+		t.Run(mode, func(t *testing.T) {
+			f, observed := invalidHeaderFetcher(func(*types.Header) error { return consensus.ErrAuthorizationPending }, nil)
+			dropped := false
+			f.dropPeer = func(string) { dropped = true }
+			header := &types.Header{Number: big.NewInt(2), ParentHash: common.Hash{1}}
+
+			if mode == "header" {
+				f.importHeaders("supplier", header)
+				<-f.done
+			} else {
+				f.runBlockImport(&blockOrHeaderInject{origin: "supplier", block: types.NewBlockWithHeader(header)})
+			}
+
+			if dropped || len(*observed) != 0 {
+				t.Fatalf("pending authorization dropped=%v observed=%v", dropped, *observed)
+			}
+		})
+	}
+}

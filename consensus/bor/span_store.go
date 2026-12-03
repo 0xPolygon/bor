@@ -2,6 +2,7 @@ package bor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/big"
 	"sync"
@@ -462,12 +463,12 @@ func (s *SpanStore) waitForNewSpan(targetBlockNumber uint64, currentHeaderAuthor
 	defer cancel()
 
 	currentSpan, err := s.refreshSpanByBlockNumber(ctx, targetBlockNumber)
-	if err != nil {
-		return false, err
-	}
 
 	for {
-		if currentSpan.StartBlock <= targetBlockNumber && currentSpan.EndBlock >= targetBlockNumber {
+		if err != nil && !errors.Is(err, errSpanNotFound) {
+			return false, err
+		}
+		if err == nil && currentSpan.StartBlock <= targetBlockNumber && currentSpan.EndBlock >= targetBlockNumber {
 			if len(currentSpan.SelectedProducers) > 0 && common.HexToAddress(currentSpan.SelectedProducers[0].Signer) != currentHeaderAuthor {
 				return true, nil
 			}
@@ -478,9 +479,6 @@ func (s *SpanStore) waitForNewSpan(targetBlockNumber uint64, currentHeaderAuthor
 			return false, nil
 		case <-time.After(delay):
 			currentSpan, err = s.refreshSpanByBlockNumber(ctx, targetBlockNumber)
-			if err != nil {
-				return false, err
-			}
 		}
 	}
 }

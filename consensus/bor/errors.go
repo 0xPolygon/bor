@@ -69,10 +69,16 @@ func (e *UnauthorizedProposerError) Error() string {
 	)
 }
 
-// Is makes the error match consensus.ErrUnauthorizedSigner for callers that
-// cannot import this package, unless it rests on an unsettled span.
+// Is distinguishes a settled rejection from an authorization still awaiting a fresh span.
 func (e *UnauthorizedProposerError) Is(target error) bool {
-	return target == consensus.ErrUnauthorizedSigner && !e.spanUnsettled
+	switch target {
+	case consensus.ErrAuthorizationPending:
+		return e.spanUnsettled
+	case consensus.ErrUnauthorizedSigner:
+		return !e.spanUnsettled
+	default:
+		return false
+	}
 }
 
 // UnauthorizedSignerError is returned if a header is [being] signed by an unauthorized entity.
@@ -93,11 +99,16 @@ func (e *UnauthorizedSignerError) Error() string {
 	)
 }
 
-// Is makes the error match consensus.ErrUnauthorizedSigner for callers that
-// cannot import this package, unless it rests on an unsettled span: the signer
-// may belong to a newer span Heimdall failed to return.
+// Is distinguishes a settled rejection from an authorization still awaiting a fresh span.
 func (e *UnauthorizedSignerError) Is(target error) bool {
-	return target == consensus.ErrUnauthorizedSigner && !e.spanUnsettled
+	switch target {
+	case consensus.ErrAuthorizationPending:
+		return e.spanUnsettled
+	case consensus.ErrUnauthorizedSigner:
+		return !e.spanUnsettled
+	default:
+		return false
+	}
 }
 
 // WrongDifficultyError is returned if the difficulty of a block doesn't match the

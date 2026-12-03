@@ -1230,7 +1230,7 @@ func (f *BlockFetcher) importHeaders(peer string, header *types.Header) {
 			return
 		}
 		// Validate the header and if something went wrong, drop the peer
-		if err := f.verifyHeader(header); err != nil && err != consensus.ErrFutureBlock {
+		if err := f.verifyHeader(header); err != nil && !isDeferredHeaderError(err) {
 			log.Debug("Propagated header verification failed", "peer", peer, "number", header.Number, "hash", hash, "err", err)
 			f.observeInvalidHeader(peer, err)
 			f.dropPeer(peer)
@@ -1304,15 +1304,15 @@ func (f *BlockFetcher) runBlockImport(op *blockOrHeaderInject) (retryWitness boo
 		return false
 	}
 	// Quickly validate the header and propagate the block if it passes
-	switch err := f.verifyHeader(block.Header()); err {
-	case nil:
+	switch err := f.verifyHeader(block.Header()); {
+	case err == nil:
 		// All ok, quickly propagate to our peers
 		blockBroadcastOutTimer.UpdateSince(block.ReceivedAt)
 
 		go f.broadcastBlock(block, witness, true)
 
-	case consensus.ErrFutureBlock:
-		// Weird future block, don't fail, but neither propagate
+	case isDeferredHeaderError(err):
+		// The header may become verifiable without changing its contents.
 
 	default:
 		// Something went very wrong, drop the peer
@@ -1346,6 +1346,10 @@ func (f *BlockFetcher) runBlockImport(op *blockOrHeaderInject) (retryWitness boo
 		f.importedHook(nil, block)
 	}
 	return false
+}
+
+func isDeferredHeaderError(err error) bool {
+	return errors.Is(err, consensus.ErrFutureBlock) || errors.Is(err, consensus.ErrAuthorizationPending)
 }
 
 // logTrackedImport emits the block-tracker insertion line with the

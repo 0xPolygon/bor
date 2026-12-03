@@ -321,6 +321,7 @@ type signer struct {
 type authorizationRefreshResult struct {
 	headerHash common.Hash
 	spanID     uint64
+	snapshot   *Snapshot
 }
 
 // New creates a Matic Bor consensus engine.
@@ -1055,6 +1056,9 @@ func (c *Bor) authorizedSnapshot(header *types.Header, snap *Snapshot, signer co
 		return snap, nil
 	}
 	refreshed := c.refreshUnauthorizedSnapshot(header, snap, signer)
+	if refreshed.ValidatorSet.HasAddress(signer) || refreshed.isAllowedByValidatorSetOverride(signer, header.Number.Uint64()) {
+		return refreshed, nil
+	}
 	// Check the UnauthorizedSignerError.Error() msg to see why we pass number-1.
 	return nil, &UnauthorizedSignerError{Number: header.Number.Uint64(), Signer: signer.Bytes(), AllowedSigners: refreshed.ValidatorSet.Validators, spanUnsettled: refreshed.spanUnsettled}
 }
@@ -1065,6 +1069,9 @@ func (c *Bor) refreshUnauthorizedSnapshot(header *types.Header, snap *Snapshot, 
 	}
 	if result := c.authorizationResult.Load(); result != nil && result.headerHash == header.Hash() {
 		if latest := c.spanStore.latestSpanCache.Load(); latest != nil && result.spanID == latest.Id {
+			if result.snapshot != nil {
+				return result.snapshot
+			}
 			return snap
 		}
 	}
@@ -1104,13 +1111,14 @@ func (c *Bor) refreshAuthorization(target *types.Header, signer common.Address) 
 	if c.spanStore.latestSpanSuccessGen.Load() != generation || current == nil || current.Id != latest.Id {
 		return
 	}
-	if refreshed.ValidatorSet.HasAddress(signer) || refreshed.isAllowedByValidatorSetOverride(signer, target.Number.Uint64()) {
-		return
-	}
-	c.authorizationResult.Store(&authorizationRefreshResult{
+	result := &authorizationRefreshResult{
 		headerHash: target.Hash(),
 		spanID:     latest.Id,
-	})
+	}
+	if refreshed.ValidatorSet.HasAddress(signer) || refreshed.isAllowedByValidatorSetOverride(signer, target.Number.Uint64()) {
+		result.snapshot = refreshed
+	}
+	c.authorizationResult.Store(result)
 }
 
 // IsBlockEarly returns true if the header time is earlier than expected (according to consensus rules). This

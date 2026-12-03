@@ -1317,7 +1317,7 @@ func TestSpanStore_WaitForNewSpan(t *testing.T) {
 		store := NewSpanStore(client, nil, "1337", nil)
 		defer store.Close()
 
-		found, err := store.waitForNewSpan(150, author1Address, 1*time.Second)
+		found, err := store.waitForNewSpan(200, author1Address, 1*time.Second)
 		require.NoError(t, err)
 		require.True(t, found)
 	})
@@ -1399,6 +1399,24 @@ func TestSpanStore_WaitForNewSpan(t *testing.T) {
 		}()
 
 		found, err := store.waitForNewSpan(150, author1Address, 1*time.Second)
+		require.NoError(t, err)
+		require.True(t, found)
+	})
+
+	t.Run("target block past a recent cached span", func(t *testing.T) {
+		client := newDynamicHeimdallClient()
+		span1 := makeTestSpan(1, 100, 200, author1)
+		client.setSpans(map[uint64]*types.Span{0: span0, 1: span1}, span1)
+		store := NewSpanStore(nil, nil, "1337", nil)
+		defer store.Close()
+		store.heimdallClient = client
+		require.NoError(t, store.updateHeimdallStatus(t.Context()))
+		require.NoError(t, store.updateLatestSpan(t.Context()))
+
+		span2 := makeTestSpan(2, 201, 300, author2)
+		client.setSpans(map[uint64]*types.Span{0: span0, 1: span1, 2: span2}, span2)
+		found, err := store.waitForNewSpan(250, author1Address, time.Second)
+
 		require.NoError(t, err)
 		require.True(t, found)
 	})
