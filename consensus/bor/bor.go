@@ -398,7 +398,7 @@ func New(
 		}
 	}
 
-	go c.runMilestoneFetcher()
+	go c.runMilestoneFetcher(milestoneFetchTimeout)
 
 	return c
 }
@@ -1830,11 +1830,7 @@ func (c *Bor) Close() error {
 // milestoneFetchTimeout bounds each milestone fetch from Heimdall.
 const milestoneFetchTimeout = 30 * time.Second
 
-func (c *Bor) runMilestoneFetcher() {
-	c.runMilestoneFetcherWithTimeout(milestoneFetchTimeout)
-}
-
-func (c *Bor) runMilestoneFetcherWithTimeout(timeout time.Duration) {
+func (c *Bor) runMilestoneFetcher(timeout time.Duration) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 
