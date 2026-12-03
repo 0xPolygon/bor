@@ -53,6 +53,9 @@ const (
 
 	// blockLimit is increased for bor to allow storing more unique blocks near chain tip
 	blockLimit = 64 * 3 // Maximum number of unique blocks a peer may have delivered
+
+	maxPendingAuthorizations   = 8 // Covers one five-second refresh at the minimum block cadence, including header and block delivery
+	pendingAuthorizationWindow = 10 * time.Second
 )
 
 var (
@@ -217,6 +220,11 @@ type enqueueRequest struct {
 	op *blockOrHeaderInject
 }
 
+type pendingAuthorizationState struct {
+	count uint8
+	last  time.Time
+}
+
 // BlockFetcher is responsible for accumulating block announcements from various peers
 // and scheduling them for retrieval.
 type BlockFetcher struct {
@@ -235,7 +243,9 @@ type BlockFetcher struct {
 	quit         chan struct{}
 
 	// Protect concurrent map access from goroutines
-	mu sync.RWMutex
+	mu                   sync.RWMutex
+	authorizationMu      sync.Mutex
+	pendingAuthorization map[string]pendingAuthorizationState
 
 	// Announce states
 	announces  map[string]int                   // Per peer blockAnnounce counts to prevent memory exhaustion
@@ -1229,12 +1239,7 @@ func (f *BlockFetcher) importHeaders(peer string, header *types.Header) {
 			log.Debug("Unknown parent of propagated header", "peer", peer, "number", header.Number, "hash", hash, "parent", header.ParentHash)
 			return
 		}
-		// Validate the header and if something went wrong, drop the peer
-		if err := f.verifyHeader(header); err != nil && !isDeferredHeaderError(err) {
-			log.Debug("Propagated header verification failed", "peer", peer, "number", header.Number, "hash", hash, "err", err)
-			f.observeInvalidHeader(peer, err)
-			f.dropPeer(peer)
-
+		if !f.verifyPropagatedHeader(peer, header) {
 			return
 		}
 		// Run the actual import and log any issues
@@ -1247,6 +1252,22 @@ func (f *BlockFetcher) importHeaders(peer string, header *types.Header) {
 			f.importedHook(header, nil)
 		}
 	}()
+}
+
+func (f *BlockFetcher) verifyPropagatedHeader(peer string, header *types.Header) bool {
+	err := f.verifyHeader(header)
+	if err == nil || errors.Is(err, consensus.ErrFutureBlock) {
+		return true
+	}
+	if errors.Is(err, consensus.ErrAuthorizationPending) {
+		if !f.deferPendingAuthorization(peer) {
+			f.dropPeer(peer)
+		}
+		return false
+	}
+	f.observeInvalidHeader(peer, err)
+	f.dropPeer(peer)
+	return false
 }
 
 // importBlocks spawns a new goroutine to run a block insertion into the chain. If the
@@ -1303,23 +1324,7 @@ func (f *BlockFetcher) runBlockImport(op *blockOrHeaderInject) (retryWitness boo
 		log.Debug("Unknown parent of propagated block", "peer", peer, "number", block.Number(), "hash", hash, "parent", block.ParentHash())
 		return false
 	}
-	// Quickly validate the header and propagate the block if it passes
-	switch err := f.verifyHeader(block.Header()); {
-	case err == nil:
-		// All ok, quickly propagate to our peers
-		blockBroadcastOutTimer.UpdateSince(block.ReceivedAt)
-
-		go f.broadcastBlock(block, witness, true)
-
-	case isDeferredHeaderError(err):
-		// The header may become verifiable without changing its contents.
-
-	default:
-		// Something went very wrong, drop the peer
-		log.Debug("Propagated block verification failed", "peer", peer, "number", block.Number(), "hash", hash, "err", err)
-		f.observeInvalidHeader(peer, err)
-		f.dropPeer(peer)
-
+	if !f.verifyPropagatedBlock(peer, block, witness) {
 		return false
 	}
 	// Run the actual import and log any issues
@@ -1348,8 +1353,50 @@ func (f *BlockFetcher) runBlockImport(op *blockOrHeaderInject) (retryWitness boo
 	return false
 }
 
-func isDeferredHeaderError(err error) bool {
-	return errors.Is(err, consensus.ErrFutureBlock) || errors.Is(err, consensus.ErrAuthorizationPending)
+func (f *BlockFetcher) verifyPropagatedBlock(peer string, block *types.Block, witness *stateless.Witness) bool {
+	err := f.verifyHeader(block.Header())
+	if err == nil {
+		blockBroadcastOutTimer.UpdateSince(block.ReceivedAt)
+		go f.broadcastBlock(block, witness, true)
+		return true
+	}
+	if errors.Is(err, consensus.ErrFutureBlock) {
+		return true
+	}
+	if errors.Is(err, consensus.ErrAuthorizationPending) {
+		if !f.deferPendingAuthorization(peer) {
+			f.dropPeer(peer)
+		}
+		return false
+	}
+	f.observeInvalidHeader(peer, err)
+	f.dropPeer(peer)
+	return false
+}
+
+func (f *BlockFetcher) deferPendingAuthorization(peer string) bool {
+	f.authorizationMu.Lock()
+	defer f.authorizationMu.Unlock()
+	if f.pendingAuthorization == nil {
+		f.pendingAuthorization = make(map[string]pendingAuthorizationState)
+	}
+	now := time.Now()
+	state := f.pendingAuthorization[peer]
+	if pendingAuthorizationExpired(state.last, now) {
+		state.count = 0
+	}
+	state.count++
+	state.last = now
+	if state.count < maxPendingAuthorizations {
+		f.pendingAuthorization[peer] = state
+		return true
+	}
+	delete(f.pendingAuthorization, peer)
+	return false
+}
+
+func pendingAuthorizationExpired(last, now time.Time) bool {
+	return now.Sub(last) >= pendingAuthorizationWindow
 }
 
 // logTrackedImport emits the block-tracker insertion line with the

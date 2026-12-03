@@ -291,6 +291,9 @@ type Bor struct {
 	latestMilestoneBlock atomic.Uint64
 	authorizationRefresh atomic.Bool
 	authorizationResults *ttlcache.Cache[common.Hash, *authorizationRefreshResult]
+	authorizationQueueMu sync.Mutex
+	authorizationQueue   []authorizationRefreshRequest
+	authorizationQueued  map[common.Hash]struct{}
 
 	// The fields below are for testing only
 	fakeDiff      bool // Skip difficulty verifications
@@ -317,11 +320,6 @@ type Bor struct {
 type signer struct {
 	signer common.Address // Ethereum address of the signing key
 	signFn SignerFn       // Signer function to authorize hashes with
-}
-
-type authorizationRefreshResult struct {
-	spanID   uint64
-	snapshot *Snapshot
 }
 
 // New creates a Matic Bor consensus engine.
@@ -358,10 +356,7 @@ func New(
 		ttlcache.WithCapacity[common.Hash, *types.Header](inmemorySignatures),
 		ttlcache.WithDisableTouchOnHit[common.Hash, *types.Header](),
 	)
-	authorizationResults := ttlcache.New[common.Hash, *authorizationRefreshResult](
-		ttlcache.WithTTL[common.Hash, *authorizationRefreshResult](veblopBlockTimeout),
-		ttlcache.WithCapacity[common.Hash, *authorizationRefreshResult](authorizationResultLimit),
-	)
+	authorizationResults := newAuthorizationResults()
 
 	var rioBlock *big.Int
 	if borConfig != nil {
@@ -381,6 +376,7 @@ func New(
 		recents:                recents,
 		recentVerifiedHeaders:  recentVerifiedHeaders,
 		authorizationResults:   authorizationResults,
+		authorizationQueued:    make(map[common.Hash]struct{}),
 		signatures:             signatures,
 		spanner:                spanner,
 		GenesisContractsClient: genesisContracts,
@@ -876,10 +872,6 @@ func (c *Bor) getVeBlopSnapshotFromCache(ctx context.Context, targetHeader *type
 	if err != nil {
 		return nil, err
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
 	producers := make([]*valset.Validator, len(span.SelectedProducers))
 	for i, validator := range span.SelectedProducers {
 		producers[i] = &valset.Validator{
@@ -1054,76 +1046,6 @@ func (c *Bor) verifySeal(chain consensus.ChainHeaderReader, header *types.Header
 	}
 
 	return nil
-}
-
-func (c *Bor) authorizedSnapshot(header *types.Header, snap *Snapshot, signer common.Address) (*Snapshot, error) {
-	if snap.ValidatorSet.HasAddress(signer) || snap.isAllowedByValidatorSetOverride(signer, header.Number.Uint64()) {
-		return snap, nil
-	}
-	refreshed := c.refreshUnauthorizedSnapshot(header, snap, signer)
-	if refreshed.ValidatorSet.HasAddress(signer) || refreshed.isAllowedByValidatorSetOverride(signer, header.Number.Uint64()) {
-		return refreshed, nil
-	}
-	// Check the UnauthorizedSignerError.Error() msg to see why we pass number-1.
-	return nil, &UnauthorizedSignerError{Number: header.Number.Uint64(), Signer: signer.Bytes(), AllowedSigners: refreshed.ValidatorSet.Validators, spanUnsettled: refreshed.spanUnsettled}
-}
-
-func (c *Bor) refreshUnauthorizedSnapshot(header *types.Header, snap *Snapshot, signer common.Address) *Snapshot {
-	if snap.spanUnsettled || !c.config.IsRio(header.Number) {
-		return snap
-	}
-	if item := c.authorizationResults.Get(header.Hash()); item != nil {
-		result := item.Value()
-		if latest := c.spanStore.latestSpanCache.Load(); latest != nil && result.spanID == latest.Id {
-			if result.snapshot != nil {
-				return result.snapshot
-			}
-			return snap
-		}
-	}
-	// Seal verification is latency-sensitive; refresh Heimdall off-path and
-	// keep this verdict inconclusive until that exact header has been checked.
-	c.refreshAuthorizationAsync(header, signer)
-	unsettled := *snap
-	unsettled.spanUnsettled = true
-	return &unsettled
-}
-
-func (c *Bor) refreshAuthorizationAsync(header *types.Header, signer common.Address) {
-	if c.ctx.Err() != nil || !c.authorizationRefresh.CompareAndSwap(false, true) {
-		return
-	}
-	target := types.CopyHeader(header)
-	go c.refreshAuthorization(target, signer)
-}
-
-func (c *Bor) refreshAuthorization(target *types.Header, signer common.Address) {
-	defer c.authorizationRefresh.Store(false)
-	ctx, cancel := context.WithTimeout(c.ctx, authorizationRefreshTimeout)
-	defer cancel()
-	observedGeneration := c.spanStore.latestSpanGen.Load()
-	if err := c.spanStore.updateLatestSpanShared(ctx, observedGeneration); err != nil {
-		log.Debug("Failed to refresh latest span after unauthorized signer", "err", err)
-		return
-	}
-	generation := c.spanStore.latestSpanSuccessGen.Load()
-	latest := c.spanStore.latestSpanCache.Load()
-	refreshed, err := c.getVeBlopSnapshotFromCache(ctx, target)
-	if err != nil {
-		log.Debug("Failed to rebuild snapshot after latest span refresh", "err", err)
-		return
-	}
-	current := c.spanStore.latestSpanCache.Load()
-	if c.spanStore.latestSpanSuccessGen.Load() != generation || current == nil || current.Id != latest.Id {
-		return
-	}
-	result := &authorizationRefreshResult{
-		spanID: latest.Id,
-	}
-	if refreshed.ValidatorSet.HasAddress(signer) || refreshed.isAllowedByValidatorSetOverride(signer, target.Number.Uint64()) {
-		result.snapshot = refreshed
-	}
-	c.authorizationResults.Set(target.Hash(), result, ttlcache.DefaultTTL)
 }
 
 // IsBlockEarly returns true if the header time is earlier than expected (according to consensus rules). This
@@ -2373,20 +2295,6 @@ func (c *Bor) SetHeimdallClient(h IHeimdallClient) {
 	c.HeimdallClient = h
 	// Update the heimdall client in span store
 	c.spanStore.setHeimdallClient(h)
-}
-
-// authorizationRefreshTimeout bounds the latest-span fetch behind
-// RefreshAuthorization.
-const authorizationRefreshTimeout = 5 * time.Second
-
-// RefreshAuthorization fetches the latest span now, so the next verification
-// judges signers against what Heimdall holds rather than the poll loop's last
-// view, which can predate a span committed since.
-func (c *Bor) RefreshAuthorization() error {
-	ctx, cancel := context.WithTimeout(c.ctx, authorizationRefreshTimeout)
-	defer cancel()
-
-	return c.spanStore.updateLatestSpan(ctx)
 }
 
 // PurgeCache clears all cached snapshots and span data. This is useful in tests

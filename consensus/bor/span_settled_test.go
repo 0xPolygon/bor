@@ -303,13 +303,68 @@ func TestAuthorizationRefreshKeepsResultsForMultipleHeaders(t *testing.T) {
 	header2 := &types.Header{Number: big.NewInt(401), Extra: []byte{2}}
 	snap := newSnapshot(b.chainConfig, b.signatures, 400, header1.Hash(), []*valset.Validator{validator})
 
-	b.authorizationRefresh.Store(true)
-	b.refreshAuthorization(header1, newSigner)
-	b.authorizationRefresh.Store(true)
-	b.refreshAuthorization(header2, newSigner)
+	b.refreshAuthorization(t.Context(), header1, newSigner)
+	b.refreshAuthorization(t.Context(), header2, newSigner)
 
 	_, err := b.authorizedSnapshot(header1, snap, newSigner)
 	require.ErrorIs(t, err, consensus.ErrUnauthorizedSigner)
+}
+
+func TestAuthorizationRefreshQueuesConcurrentHeaders(t *testing.T) {
+	oldSigner := common.HexToAddress("0x0000000000000000000000000000000000000001")
+	newSigner := common.HexToAddress("0x0000000000000000000000000000000000000002")
+	spans := rotatedSpans()
+	client := &pollingCountClient{dynamicHeimdallClient: newDynamicHeimdallClient(), latestEnter: make(chan struct{}, 1)}
+	client.setSpans(map[uint64]*borTypes.Span{0: spans[0], 1: spans[1]}, spans[1])
+	borCfg := &params.BorConfig{Sprint: map[string]uint64{"0": 64}, Period: map[string]uint64{"0": 2}, RioBlock: big.NewInt(0)}
+	_, b := newChainAndBorForTest(t, &fakeSpanner{}, borCfg, false, common.Address{}, uint64(time.Now().Unix()))
+	b.spanStore = newSettledTestStore(t, client.dynamicHeimdallClient, time.Millisecond)
+	b.spanStore.heimdallClient = client
+	validator := valset.NewValidator(oldSigner, 100)
+	header1 := &types.Header{Number: big.NewInt(400), Extra: []byte{1}}
+	header2 := &types.Header{Number: big.NewInt(401), Extra: []byte{2}}
+	snap := newSnapshot(b.chainConfig, b.signatures, 400, header1.Hash(), []*valset.Validator{validator})
+	block := make(chan struct{})
+	client.latestBlock = block
+
+	_, err := b.authorizedSnapshot(header1, snap, newSigner)
+	require.ErrorIs(t, err, consensus.ErrAuthorizationPending)
+	<-client.latestEnter
+	_, err = b.authorizedSnapshot(header2, snap, newSigner)
+	require.ErrorIs(t, err, consensus.ErrAuthorizationPending)
+	close(block)
+
+	require.Eventually(t, func() bool { return !b.authorizationRefresh.Load() }, time.Second, 10*time.Millisecond)
+	require.NotNil(t, b.authorizationResults.Get(header1.Hash()))
+	require.NotNil(t, b.authorizationResults.Get(header2.Hash()))
+}
+
+func TestAuthorizationRefreshDoesNotQueueAfterClose(t *testing.T) {
+	borCfg := &params.BorConfig{Sprint: map[string]uint64{"0": 64}, Period: map[string]uint64{"0": 2}, RioBlock: big.NewInt(0)}
+	_, b := newChainAndBorForTest(t, &fakeSpanner{}, borCfg, false, common.Address{}, uint64(time.Now().Unix()))
+	b.ctxCancel()
+
+	b.refreshAuthorizationAsync(&types.Header{Number: big.NewInt(400)}, common.Address{1})
+
+	require.Empty(t, b.authorizationQueue)
+	require.False(t, b.authorizationRefresh.Load())
+}
+
+func TestAuthorizationRefreshQueueIsBounded(t *testing.T) {
+	borCfg := &params.BorConfig{Sprint: map[string]uint64{"0": 64}, Period: map[string]uint64{"0": 2}, RioBlock: big.NewInt(0)}
+	_, b := newChainAndBorForTest(t, &fakeSpanner{}, borCfg, false, common.Address{}, uint64(time.Now().Unix()))
+	for i := range authorizationResultLimit {
+		b.authorizationQueued[common.BigToHash(big.NewInt(int64(i)))] = struct{}{}
+	}
+	b.authorizationRefresh.Store(true)
+	header := &types.Header{Number: big.NewInt(400), Extra: []byte{1}}
+
+	b.refreshAuthorizationAsync(header, common.Address{1})
+
+	_, queued := b.authorizationQueued[header.Hash()]
+	require.False(t, queued)
+	require.Len(t, b.authorizationQueued, authorizationResultLimit)
+	require.Empty(t, b.authorizationQueue)
 }
 
 type generationBumpClient struct {
@@ -317,6 +372,37 @@ type generationBumpClient struct {
 	store  *SpanStore
 	bumpID uint64
 	once   sync.Once
+}
+
+func TestAuthorizationRefreshRejectsCanceledRebuild(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	borCfg := &params.BorConfig{Sprint: map[string]uint64{"0": 64}, Period: map[string]uint64{"0": 2}, RioBlock: big.NewInt(0)}
+	_, b := newChainAndBorForTest(t, &fakeSpanner{}, borCfg, false, common.Address{}, uint64(time.Now().Unix()))
+	latest := makeTestSpan(2, 200, 399, "0x0000000000000000000000000000000000000001")
+	b.spanStore.latestSpanCache.Store(latest)
+	b.spanStore.latestSpanSuccessGen.Store(1)
+	header := &types.Header{Number: big.NewInt(400)}
+	signer := common.HexToAddress("0x0000000000000000000000000000000000000009")
+	snapshot := &Snapshot{ValidatorSet: valset.NewValidatorSet([]*valset.Validator{valset.NewValidator(signer, 1)})}
+
+	b.cacheAuthorization(ctx, header, signer, 1, latest, snapshot)
+
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	require.Nil(t, b.authorizationResults.Get(header.Hash()))
+}
+
+func TestAuthorizationRefreshRejectsMissingLatestSpan(t *testing.T) {
+	borCfg := &params.BorConfig{Sprint: map[string]uint64{"0": 64}, Period: map[string]uint64{"0": 2}, RioBlock: big.NewInt(0)}
+	_, b := newChainAndBorForTest(t, &fakeSpanner{}, borCfg, false, common.Address{}, uint64(time.Now().Unix()))
+	b.spanStore.latestSpanCache.Store(makeTestSpan(2, 200, 399, "0x0000000000000000000000000000000000000001"))
+	header := &types.Header{Number: big.NewInt(400)}
+	signer := common.HexToAddress("0x0000000000000000000000000000000000000009")
+	snapshot := &Snapshot{ValidatorSet: valset.NewValidatorSet([]*valset.Validator{valset.NewValidator(signer, 1)})}
+
+	b.cacheAuthorization(t.Context(), header, signer, 0, nil, snapshot)
+
+	require.Nil(t, b.authorizationResults.Get(header.Hash()))
 }
 
 func (c *generationBumpClient) GetSpan(ctx context.Context, spanID uint64) (*borTypes.Span, error) {
@@ -341,11 +427,9 @@ func TestAuthorizationRefreshDoesNotConfirmAcrossGenerationChange(t *testing.T) 
 	borCfg := &params.BorConfig{Sprint: map[string]uint64{"0": 64}, Period: map[string]uint64{"0": 2}, RioBlock: big.NewInt(0)}
 	_, b := newChainAndBorForTest(t, &fakeSpanner{}, borCfg, false, common.Address{}, uint64(time.Now().Unix()))
 	b.spanStore = store
-	b.authorizationRefresh.Store(true)
 	header := &types.Header{Number: big.NewInt(400)}
-	b.refreshAuthorization(header, common.HexToAddress("0x0000000000000000000000000000000000000009"))
+	b.refreshAuthorization(t.Context(), header, common.HexToAddress("0x0000000000000000000000000000000000000009"))
 	require.Nil(t, b.authorizationResults.Get(header.Hash()))
-	require.False(t, b.authorizationRefresh.Load())
 }
 
 func TestAuthorizationRefreshRequiresLatestSpan(t *testing.T) {
@@ -354,17 +438,15 @@ func TestAuthorizationRefreshRequiresLatestSpan(t *testing.T) {
 	spanner := &fakeSpanner{vals: []*valset.Validator{valset.NewValidator(oldSigner, 100)}}
 	borCfg := &params.BorConfig{Sprint: map[string]uint64{"0": 64}, Period: map[string]uint64{"0": 2}, RioBlock: big.NewInt(0)}
 	_, b := newChainAndBorForTest(t, spanner, borCfg, false, common.Address{}, uint64(time.Now().Unix()))
-	b.authorizationRefresh.Store(true)
 	header := &types.Header{Number: big.NewInt(100)}
 	snap, err := b.getVeBlopSnapshotFromCache(t.Context(), header)
 	require.NoError(t, err)
 	require.False(t, snap.ValidatorSet.HasAddress(newSigner))
 	require.Nil(t, b.spanStore.latestSpanCache.Load())
 
-	b.refreshAuthorization(header, newSigner)
+	b.refreshAuthorization(t.Context(), header, newSigner)
 
 	require.Nil(t, b.authorizationResults.Get(header.Hash()))
-	require.False(t, b.authorizationRefresh.Load())
 }
 
 func TestUnauthorizedSnapshotRebuildErrorIsUnsettled(t *testing.T) {
@@ -398,7 +480,7 @@ func TestUnauthorizedSnapshotRebuildErrorIsUnsettled(t *testing.T) {
 	}, time.Second, 10*time.Millisecond)
 }
 
-func TestSnapshotRebuildHonorsCallerContext(t *testing.T) {
+func TestSnapshotRebuildUsesCachedDataAfterEngineClose(t *testing.T) {
 	spans := rotatedSpans()
 	client := newDynamicHeimdallClient()
 	client.setSpans(map[uint64]*borTypes.Span{0: spans[0], 1: spans[1]}, spans[1])
@@ -417,8 +499,9 @@ func TestSnapshotRebuildHonorsCallerContext(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, err = b.getVeBlopSnapshotFromCache(ctx, header)
-	require.ErrorIs(t, err, context.Canceled)
+	refreshed, err := b.getVeBlopSnapshotFromCache(ctx, header)
+	require.NoError(t, err)
+	require.Equal(t, stale.ValidatorSet.Validators, refreshed.ValidatorSet.Validators)
 }
 
 func TestUnauthorizedSnapshotDoesNotUseVeBlopBeforeRio(t *testing.T) {
@@ -444,10 +527,12 @@ type deadlineCaptureClient struct {
 	*dynamicHeimdallClient
 	capture  atomic.Bool
 	deadline chan time.Duration
+	contexts chan context.Context
 }
 
 func (c *deadlineCaptureClient) GetLatestSpan(ctx context.Context) (*borTypes.Span, error) {
 	if c.capture.CompareAndSwap(true, false) {
+		c.contexts <- ctx
 		deadline, ok := ctx.Deadline()
 		if !ok {
 			c.deadline <- 0
@@ -462,7 +547,11 @@ func (c *deadlineCaptureClient) GetLatestSpan(ctx context.Context) (*borTypes.Sp
 func TestUnauthorizedSnapshotRefreshTimeoutIsUnsettled(t *testing.T) {
 	newSigner := common.HexToAddress("0x0000000000000000000000000000000000000002")
 	spans := rotatedSpans()
-	client := &deadlineCaptureClient{dynamicHeimdallClient: newDynamicHeimdallClient(), deadline: make(chan time.Duration, 1)}
+	client := &deadlineCaptureClient{
+		dynamicHeimdallClient: newDynamicHeimdallClient(),
+		deadline:              make(chan time.Duration, 1),
+		contexts:              make(chan context.Context, 1),
+	}
 	client.setSpans(map[uint64]*borTypes.Span{0: spans[0], 1: spans[1]}, spans[1])
 
 	borCfg := &params.BorConfig{Sprint: map[string]uint64{"0": 64}, Period: map[string]uint64{"0": 2}, RioBlock: big.NewInt(0)}
@@ -487,6 +576,8 @@ func TestUnauthorizedSnapshotRefreshTimeoutIsUnsettled(t *testing.T) {
 		t.Fatal("authorization refresh did not reach Heimdall")
 	}
 	require.Eventually(t, func() bool { return !b.authorizationRefresh.Load() }, time.Second, 10*time.Millisecond)
+	refreshCtx := <-client.contexts
+	require.Eventually(t, func() bool { return refreshCtx.Err() != nil }, time.Second, 10*time.Millisecond)
 	_, err = b.authorizedSnapshot(header, refreshed, newSigner)
 	require.Error(t, err)
 	require.NotErrorIs(t, err, consensus.ErrUnauthorizedSigner)

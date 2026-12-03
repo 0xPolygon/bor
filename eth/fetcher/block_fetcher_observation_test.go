@@ -16,6 +16,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/stateless"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/eth/protocols/eth"
+	"github.com/ethereum/go-ethereum/metrics"
 	"github.com/ethereum/go-ethereum/p2p"
 	"github.com/ethereum/go-ethereum/p2p/enode"
 	"github.com/ethereum/go-ethereum/p2p/peerpolicy"
@@ -236,19 +237,153 @@ func TestBlockFetcherPendingAuthorizationDoesNotDropPeer(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			f, observed := invalidHeaderFetcher(func(*types.Header) error { return consensus.ErrAuthorizationPending }, nil)
 			dropped := false
+			inserted := false
 			f.dropPeer = func(string) { dropped = true }
+			f.insertHeaders = func([]*types.Header) (int, error) { inserted = true; return 0, nil }
+			f.insertChain = func(types.Blocks, []*stateless.Witness) (int, error) { inserted = true; return 0, nil }
 			header := &types.Header{Number: big.NewInt(2), ParentHash: common.Hash{1}}
 
 			if mode == "header" {
 				f.importHeaders("supplier", header)
 				<-f.done
 			} else {
-				f.runBlockImport(&blockOrHeaderInject{origin: "supplier", block: types.NewBlockWithHeader(header)})
+				if f.runBlockImport(&blockOrHeaderInject{origin: "supplier", block: types.NewBlockWithHeader(header)}) {
+					t.Fatal("pending authorization requested witness retry")
+				}
 			}
 
-			if dropped || len(*observed) != 0 {
-				t.Fatalf("pending authorization dropped=%v observed=%v", dropped, *observed)
+			if dropped || inserted || len(*observed) != 0 {
+				t.Fatalf("pending authorization dropped=%v inserted=%v observed=%v", dropped, inserted, *observed)
 			}
 		})
+	}
+}
+
+func TestBlockFetcherDropsPeerAtPendingAuthorizationLimit(t *testing.T) {
+	for _, mode := range []string{"header", "block"} {
+		t.Run(mode, func(t *testing.T) {
+			f, _ := invalidHeaderFetcher(func(*types.Header) error { return consensus.ErrAuthorizationPending }, nil)
+			drops := 0
+			f.dropPeer = func(string) { drops++ }
+			header := &types.Header{Number: big.NewInt(2), ParentHash: common.Hash{1}}
+
+			for range maxPendingAuthorizations {
+				if mode == "header" {
+					f.importHeaders("supplier", header)
+					<-f.done
+				} else {
+					if f.runBlockImport(&blockOrHeaderInject{origin: "supplier", block: types.NewBlockWithHeader(header)}) {
+						t.Fatal("pending authorization requested witness retry")
+					}
+				}
+			}
+
+			if drops != 1 {
+				t.Fatalf("drops=%d, want 1", drops)
+			}
+			if _, ok := f.pendingAuthorization["supplier"]; ok {
+				t.Fatal("pending authorization count retained after peer drop")
+			}
+		})
+	}
+}
+
+func TestPendingAuthorizationLimitExpires(t *testing.T) {
+	f := &BlockFetcher{pendingAuthorization: map[string]pendingAuthorizationState{
+		"supplier": {count: maxPendingAuthorizations - 1, last: time.Now().Add(-pendingAuthorizationWindow - time.Second)},
+	}}
+
+	if !f.deferPendingAuthorization("supplier") {
+		t.Fatal("expired pending authorizations counted against peer")
+	}
+	if got := f.pendingAuthorization["supplier"].count; got != 1 {
+		t.Fatalf("pending count=%d, want 1", got)
+	}
+	now := time.Now()
+	if !pendingAuthorizationExpired(now.Add(-pendingAuthorizationWindow), now) {
+		t.Fatal("pending authorization window did not expire at its boundary")
+	}
+}
+
+func TestVerifyPropagatedHeaderOutcomes(t *testing.T) {
+	cases := []struct {
+		name      string
+		err       error
+		want      bool
+		wantFault bool
+	}{
+		{name: "valid", want: true},
+		{name: "future", err: consensus.ErrFutureBlock, want: true},
+		{name: "pending", err: consensus.ErrAuthorizationPending},
+		{name: "invalid", err: consensus.ErrInvalidNumber, wantFault: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f, observed := invalidHeaderFetcher(func(*types.Header) error { return tc.err }, nil)
+			dropped := false
+			f.dropPeer = func(string) { dropped = true }
+
+			got := f.verifyPropagatedHeader("supplier", &types.Header{Number: big.NewInt(2)})
+
+			if got != tc.want || dropped != tc.wantFault || (len(*observed) == 1) != tc.wantFault {
+				t.Fatalf("got=%v dropped=%v observed=%v", got, dropped, *observed)
+			}
+		})
+	}
+}
+
+func TestVerifyPropagatedBlockOutcomes(t *testing.T) {
+	cases := []struct {
+		name      string
+		err       error
+		want      bool
+		wantFault bool
+	}{
+		{name: "future", err: consensus.ErrFutureBlock, want: true},
+		{name: "pending", err: consensus.ErrAuthorizationPending},
+		{name: "invalid", err: consensus.ErrInvalidNumber, wantFault: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f, observed := invalidHeaderFetcher(func(*types.Header) error { return tc.err }, nil)
+			dropped := false
+			f.dropPeer = func(string) { dropped = true }
+			block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(2)})
+
+			got := f.verifyPropagatedBlock("supplier", block, nil)
+
+			if got != tc.want || dropped != tc.wantFault || (len(*observed) == 1) != tc.wantFault {
+				t.Fatalf("got=%v dropped=%v observed=%v", got, dropped, *observed)
+			}
+		})
+	}
+}
+
+func TestVerifyPropagatedBlockBroadcastsValidBlock(t *testing.T) {
+	if !metrics.Enabled() {
+		metrics.Enable()
+	}
+	previousTimer := blockBroadcastOutTimer
+	blockBroadcastOutTimer = metrics.NewTimer()
+	t.Cleanup(func() { blockBroadcastOutTimer = previousTimer })
+	f, _ := invalidHeaderFetcher(func(*types.Header) error { return nil }, nil)
+	broadcast := make(chan bool, 1)
+	f.broadcastBlock = func(_ *types.Block, _ *stateless.Witness, propagate bool) { broadcast <- propagate }
+	block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(2)})
+	before := blockBroadcastOutTimer.Snapshot().Count()
+
+	if !f.verifyPropagatedBlock("supplier", block, nil) {
+		t.Fatal("valid propagated block rejected")
+	}
+	select {
+	case propagate := <-broadcast:
+		if !propagate {
+			t.Fatal("valid propagated block was announced without propagation")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("valid propagated block was not broadcast")
+	}
+	if got := blockBroadcastOutTimer.Snapshot().Count(); got != before+1 {
+		t.Fatalf("broadcast timer count=%d, want %d", got, before+1)
 	}
 }
