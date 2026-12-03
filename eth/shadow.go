@@ -45,16 +45,20 @@ type ShadowRecord struct {
 	Error  string      `json:"error,omitempty"`
 
 	// Producer
-	BuildMs         float64 `json:"buildMs,omitempty"`
-	IntRootMs       float64 `json:"intRootMs,omitempty"`
-	FinalizeMs      float64 `json:"finalizeMs,omitempty"`
-	FillActiveMs    float64 `json:"fillActiveMs,omitempty"`
-	FillPasses      int     `json:"fillPasses,omitempty"`
-	NewHeadCut      bool    `json:"newHeadCut,omitempty"`
-	Synthetic       int     `json:"synthetic,omitempty"`
-	SentTo          int     `json:"sentTo,omitempty"`
-	SendMs          float64 `json:"sendMs,omitempty"`
-	HandoffToSendMs float64 `json:"handoffToSendMs,omitempty"`
+	BuildMs          float64 `json:"buildMs,omitempty"`
+	IntRootMs        float64 `json:"intRootMs,omitempty"`
+	FinalizeMs       float64 `json:"finalizeMs,omitempty"`
+	FillActiveMs     float64 `json:"fillActiveMs,omitempty"`
+	FillPasses       int     `json:"fillPasses,omitempty"`
+	NewHeadCut       bool    `json:"newHeadCut,omitempty"`
+	Synthetic        int     `json:"synthetic,omitempty"`
+	SentTo           int     `json:"sentTo,omitempty"`
+	SendMs           float64 `json:"sendMs,omitempty"`
+	HandoffToSendMs  float64 `json:"handoffToSendMs,omitempty"`
+	SlackMs          float64 `json:"slackMs,omitempty"`          // deadline - build done (negative = missed)
+	Replaced         int     `json:"replaced,omitempty"`         // earlier builds of this height dropped
+	ReleasedEarly    bool    `json:"releasedEarly,omitempty"`    // a higher height arrived before the deadline
+	DeadlineToSendMs float64 `json:"deadlineToSendMs,omitempty"` // send start - deadline (encode + dry commit + lateness)
 
 	// Importer
 	TransitMs    float64 `json:"transitMs,omitempty"`
@@ -247,7 +251,9 @@ func (n *shadowNode) send(b *miner.ShadowBuild) {
 		FillActiveMs: ms(b.FillActive), FillPasses: b.FillPasses, NewHeadCut: b.NewHeadCut,
 		Synthetic: b.SyntheticIncluded, SentTo: sent, SendMs: ms(time.Since(start)),
 		HandoffToSendMs: ms(start.Sub(b.HandoffAt)),
-		WitnessBytes:    b.WitnessBytes, WitnessEncMs: ms(b.WitnessEncode),
+		SlackMs:         ms(b.Slack), Replaced: b.Replaced, ReleasedEarly: b.ReleasedEarly,
+		DeadlineToSendMs: ms(start.Sub(b.Deadline)),
+		WitnessBytes:     b.WitnessBytes, WitnessEncMs: ms(b.WitnessEncode),
 		DryCommitMs: ms(b.DryCommitTime), Commit: b.Commit,
 	}
 	if sent == 0 {
@@ -257,7 +263,8 @@ func (n *shadowNode) send(b *miner.ShadowBuild) {
 
 	log.Info("Shadow block built", "number", r.Number, "txs", r.Txs, "synthetic", r.Synthetic, "gas", r.Gas,
 		"bytes", r.Bytes, "buildMs", r.BuildMs, "witnessBytes", r.WitnessBytes,
-		"commitBytes", r.Commit.TotalWriteBytes, "sentTo", sent, "sendMs", r.SendMs)
+		"commitBytes", r.Commit.TotalWriteBytes, "sentTo", sent, "sendMs", r.SendMs,
+		"slackMs", r.SlackMs, "replaced", r.Replaced, "early", r.ReleasedEarly, "deadlineToSendMs", r.DeadlineToSendMs)
 }
 
 // receive runs on the shadow/1 read loop (importer), one block at a time.

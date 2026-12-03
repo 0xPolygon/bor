@@ -39,6 +39,9 @@ var (
 	shadowBlocksMeter      = metrics.NewRegisteredMeter("shadow/blocks/built", nil)
 	shadowNewHeadCutMeter  = metrics.NewRegisteredMeter("shadow/blocks/newhead_cut", nil)
 	shadowHandoffDropMeter = metrics.NewRegisteredMeter("shadow/blocks/handoff_dropped", nil)
+	shadowReplacedMeter    = metrics.NewRegisteredMeter("shadow/blocks/replaced", nil)
+	shadowStaleMeter       = metrics.NewRegisteredMeter("shadow/blocks/stale", nil)
+	shadowLateMeter        = metrics.NewRegisteredMeter("shadow/blocks/late", nil)
 	shadowBlockGasHist     = metrics.NewRegisteredHistogram("shadow/block/gas", nil, metrics.NewExpDecaySample(1028, 0.015))
 	shadowBlockBytesHist   = metrics.NewRegisteredHistogram("shadow/block/rlp_bytes", nil, metrics.NewExpDecaySample(1028, 0.015))
 	shadowWitnessBytesHist = metrics.NewRegisteredHistogram("shadow/block/witness_bytes", nil, metrics.NewExpDecaySample(1028, 0.015))
@@ -55,7 +58,12 @@ type ShadowBuild struct {
 	Receipts []*types.Receipt
 
 	BuildStart           time.Time
-	HandoffAt            time.Time
+	BuildDoneAt          time.Time     // when the worker handed the task to the shadow source
+	Deadline             time.Time     // header actual time: when a real producer seals
+	Slack                time.Duration // Deadline - BuildDoneAt (negative = the build missed the deadline)
+	Replaced             int           // earlier builds of this height that this one replaced
+	ReleasedEarly        bool          // released before the deadline because a higher height arrived
+	HandoffAt            time.Time     // release time (deadline, or earlier/later as above)
 	ProductionElapsed    time.Duration
 	IntermediateRootTime time.Duration
 	FinalizeElapsed      time.Duration
@@ -87,6 +95,12 @@ type ShadowSource struct {
 
 	handoff chan shadowJob
 	send    func(*ShadowBuild)
+
+	// Deadline gate: one shadow block per height, released at the time a
+	// real producer would seal it (header actual time).
+	gateMu    sync.Mutex
+	gated     *shadowJob
+	gateTimer *time.Timer
 }
 
 type shadowQueued struct {
@@ -291,11 +305,15 @@ func (s *ShadowSource) onTask(t *task, newHeadCut bool) bool {
 		return true
 	}
 
+	now := time.Now()
+	deadline := t.block.Header().GetActualTime()
 	b := &ShadowBuild{
 		Block:                t.block,
 		Receipts:             t.receipts,
 		BuildStart:           t.createdAt.Add(-t.productionElapsed),
-		HandoffAt:            time.Now(),
+		BuildDoneAt:          now,
+		Deadline:             deadline,
+		Slack:                deadline.Sub(now),
 		ProductionElapsed:    t.productionElapsed,
 		IntermediateRootTime: t.intermediateRootTime,
 		FinalizeElapsed:      t.finalizeElapsed,
@@ -305,14 +323,81 @@ func (s *ShadowSource) onTask(t *task, newHeadCut bool) bool {
 		NewHeadCut:           newHeadCut,
 	}
 
-	select {
-	case s.handoff <- shadowJob{b: b, state: t.state}:
-	default:
-		shadowHandoffDropMeter.Mark(1)
-		log.Warn("Shadow hand-off queue full, dropping shadow block", "number", t.block.NumberU64())
-	}
+	s.gate(shadowJob{b: b, state: t.state})
 
 	return true // never seal or keep a shadow task
+}
+
+// gate keeps the newest build of the current height and releases it at its
+// deadline, like a real producer that seals once at header time. A build for
+// a higher height releases the waiting one at once (the real next block is
+// in); builds for lower heights are stale and dropped.
+func (s *ShadowSource) gate(job shadowJob) {
+	s.gateMu.Lock()
+	defer s.gateMu.Unlock()
+
+	n := job.b.Block.NumberU64()
+
+	if g := s.gated; g != nil {
+		switch gn := g.b.Block.NumberU64(); {
+		case n < gn:
+			shadowStaleMeter.Mark(1)
+			return
+		case n == gn:
+			// Same height rebuilt (recommit): keep the newer build and the timer.
+			job.b.Replaced = g.b.Replaced + 1
+			shadowReplacedMeter.Mark(1)
+			s.gated = &job
+
+			return
+		default:
+			g.b.ReleasedEarly = true
+			s.releaseLocked()
+		}
+	}
+
+	s.gated = &job
+
+	delay := time.Until(job.b.Deadline)
+	if delay <= 0 {
+		shadowLateMeter.Mark(1)
+		s.releaseLocked()
+
+		return
+	}
+
+	s.gateTimer = time.AfterFunc(delay, func() {
+		s.gateMu.Lock()
+		defer s.gateMu.Unlock()
+
+		if s.gated != nil && s.gated.b.Block.NumberU64() == n {
+			s.releaseLocked()
+		}
+	})
+}
+
+// releaseLocked sends the gated job to the hand-off goroutine. gateMu held.
+func (s *ShadowSource) releaseLocked() {
+	if s.gateTimer != nil {
+		s.gateTimer.Stop()
+		s.gateTimer = nil
+	}
+
+	job := s.gated
+	s.gated = nil
+
+	if job == nil {
+		return
+	}
+
+	job.b.HandoffAt = time.Now()
+
+	select {
+	case s.handoff <- *job:
+	default:
+		shadowHandoffDropMeter.Mark(1)
+		log.Warn("Shadow hand-off queue full, dropping shadow block", "number", job.b.Block.NumberU64())
+	}
 }
 
 func (s *ShadowSource) handoffLoop() {

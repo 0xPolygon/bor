@@ -585,11 +585,11 @@ type worker struct {
 	// Test hooks
 	newTaskHook  func(*task)                        // Method to call upon receiving a new sealing task.
 	skipSealHook func(*task) bool                   // Method to decide whether skipping the sealing.
+	fullTaskHook func()                             // Method to call before pushing the full sealing task.
+	resubmitHook func(time.Duration, time.Duration) // Method to call upon updating resubmitting interval.
 
 	// shadow is LAB-ONLY (live-shadow load test); nil on every real node.
 	shadow *ShadowSource
-	fullTaskHook func()                             // Method to call before pushing the full sealing task.
-	resubmitHook func(time.Duration, time.Duration) // Method to call upon updating resubmitting interval.
 
 	// Interrupt commit to stop block building on time. Develop-compatible
 	// sequential builds use the worker-global flag; pipelined builds switch to

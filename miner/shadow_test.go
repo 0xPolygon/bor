@@ -52,7 +52,7 @@ func TestShadowSource_SubmitMergeConsume(t *testing.T) {
 	accepted, errs := s.Submit([]*types.Transaction{
 		tx1,
 		tx2,
-		shadowTestTx(t, opKey, signer, 1, 1000e9),      // nonce != 0
+		shadowTestTx(t, opKey, signer, 1, 1000e9),       // nonce != 0
 		shadowTestTx(t, strangerKey, signer, 0, 1000e9), // not an operator
 	})
 	if accepted != 2 || len(errs) != 2 {
@@ -116,6 +116,76 @@ func TestShadowSource_Expiry(t *testing.T) {
 
 	if len(pending) != 0 {
 		t.Fatal("expired tx merged")
+	}
+}
+
+func gateJob(number int64, deadline time.Time, tag byte) shadowJob {
+	b := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(number), Extra: []byte{tag}})
+	return shadowJob{b: &ShadowBuild{Block: b, Deadline: deadline}}
+}
+
+func recvJob(t *testing.T, ch chan shadowJob, within time.Duration) *shadowJob {
+	t.Helper()
+
+	select {
+	case j := <-ch:
+		return &j
+	case <-time.After(within):
+		return nil
+	}
+}
+
+// One block per height, released at the deadline, newest build wins.
+func TestShadowGate_OnePerHeightAtDeadline(t *testing.T) {
+	s := &ShadowSource{handoff: make(chan shadowJob, 4)}
+	deadline := time.Now().Add(80 * time.Millisecond)
+
+	s.gate(gateJob(10, deadline, 1))
+	s.gate(gateJob(10, deadline, 2)) // recommit rebuild
+
+	if j := recvJob(t, s.handoff, 40*time.Millisecond); j != nil {
+		t.Fatal("released before the deadline")
+	}
+
+	j := recvJob(t, s.handoff, time.Second)
+	if j == nil || j.b.Block.Extra()[0] != 2 || j.b.Replaced != 1 {
+		t.Fatalf("want newest build with Replaced=1, got %+v", j)
+	}
+	if j.b.HandoffAt.Before(deadline) {
+		t.Fatal("handed off before the deadline")
+	}
+	if extra := recvJob(t, s.handoff, 100*time.Millisecond); extra != nil {
+		t.Fatal("more than one block for the height")
+	}
+}
+
+// A higher height releases the waiting block at once; lower heights are dropped.
+func TestShadowGate_HigherReleasesStaleDropped(t *testing.T) {
+	s := &ShadowSource{handoff: make(chan shadowJob, 4)}
+	far := time.Now().Add(time.Hour)
+
+	s.gate(gateJob(10, far, 1))
+	s.gate(gateJob(11, far, 2))
+
+	j := recvJob(t, s.handoff, time.Second)
+	if j == nil || j.b.Block.NumberU64() != 10 || !j.b.ReleasedEarly {
+		t.Fatalf("want 10 released early, got %+v", j)
+	}
+
+	s.gate(gateJob(9, far, 3)) // stale
+	if j := recvJob(t, s.handoff, 50*time.Millisecond); j != nil {
+		t.Fatalf("stale height released: %d", j.b.Block.NumberU64())
+	}
+}
+
+// A build that finishes after its deadline goes out at once.
+func TestShadowGate_LateBuildImmediate(t *testing.T) {
+	s := &ShadowSource{handoff: make(chan shadowJob, 4)}
+
+	s.gate(gateJob(12, time.Now().Add(-time.Second), 1))
+
+	if j := recvJob(t, s.handoff, 100*time.Millisecond); j == nil || j.b.Block.NumberU64() != 12 {
+		t.Fatal("late build not released at once")
 	}
 }
 
