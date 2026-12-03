@@ -237,8 +237,8 @@ func (ix *index) classify(c Change, seeds, direct map[string]bool) bool {
 }
 
 // markEmbeddingAncestors marks the packages in file's directory or above it
-// that embed anything: HEAD's embed lists no longer name a deleted file, and a
-// go:embed pattern in any of them may have matched it. It reports whether it
+// that embed anything: HEAD's embed lists no longer name a deleted file, and an
+// embed pattern in any of them may have matched it. It reports whether it
 // marked one.
 func (ix *index) markEmbeddingAncestors(file string, seeds, direct map[string]bool) bool {
 	found := false
