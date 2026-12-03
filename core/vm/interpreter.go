@@ -69,6 +69,11 @@ type Config struct {
 	// ResultCacheConsumer tags this EVM's executor for the per-consumer
 	// cache hit/miss metrics. Set by SharedResultCaches.ApplyTo.
 	ResultCacheConsumer CacheConsumer
+	// ShadowEcrecover is LAB-ONLY (live-shadow load test). When non-nil, the
+	// ecrecover result is remapped via the table after the real call. It must
+	// never be set on the chain's own VM config; shadow code sets it only on
+	// local copies and the node asserts it is nil at startup.
+	ShadowEcrecover *ShadowEcrecoverTable
 }
 
 // ScopeContext contains the things that are per-call, such as stack and memory,

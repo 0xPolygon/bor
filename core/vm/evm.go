@@ -55,6 +55,18 @@ var ecrecoverAddr = common.BytesToAddress([]byte{0x01})
 // is checked before the CGo call. The prefetcher populates the cache during
 // warm-up so V2 workers typically hit it, saving ~1µs CGo overhead per call.
 func (evm *EVM) runPrecompile(p PrecompiledContract, addr common.Address, input []byte, gas uint64) ([]byte, uint64, error) {
+	ret, gasLeft, err := evm.runPrecompileReal(p, addr, input, gas)
+	// Lab-only live-shadow remap (nil on every production config). Applied
+	// after the real call and after the cache, so the cache only ever holds
+	// real results.
+	if t := evm.Config.ShadowEcrecover; t != nil && err == nil && addr == ecrecoverAddr {
+		ret = t.remap(input, ret)
+	}
+
+	return ret, gasLeft, err
+}
+
+func (evm *EVM) runPrecompileReal(p PrecompiledContract, addr common.Address, input []byte, gas uint64) ([]byte, uint64, error) {
 	cache := evm.Config.EcrecoverCache
 	// The cache is keyed only by address (0x01) + input, not by the concrete
 	// PrecompiledContract implementation. RPC/simulation/tracing paths can
