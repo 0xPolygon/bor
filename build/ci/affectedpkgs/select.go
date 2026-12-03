@@ -1,0 +1,250 @@
+package main
+
+import (
+	"path"
+	"regexp"
+	"sort"
+	"strings"
+)
+
+// Package is the subset of `go list -deps -json` output the selection needs.
+// Dir and every file path are relative to the repository root, slash-separated.
+// DepOnly marks a dependency outside the repository: it is never selected, but
+// its imports still carry changes, because a dependency can import this
+// module's packages back.
+type Package struct {
+	ImportPath      string
+	Dir             string
+	DepOnly         bool
+	GoFiles         []string
+	TestGoFiles     []string
+	XTestGoFiles    []string
+	Imports         []string
+	TestImports     []string
+	XTestImports    []string
+	EmbedFiles      []string
+	TestEmbedFiles  []string
+	XTestEmbedFiles []string
+}
+
+// Change is one changed file. Content is the file's text at HEAD, or at the
+// merge base when the change deletes it; empty for non-Go files.
+type Change struct {
+	Path    string
+	Content string
+}
+
+// Selection is either All (with the reason) or the packages to test.
+type Selection struct {
+	All      bool
+	Reason   string
+	Packages []string
+}
+
+var allFiles = map[string]bool{
+	"go.mod": true, "go.sum": true, "go.work": true, "go.work.sum": true, "Makefile": true,
+}
+
+var nativeExts = map[string]bool{
+	".c": true, ".h": true, ".cc": true, ".cpp": true, ".m": true, ".s": true, ".S": true, ".syso": true,
+}
+
+var constraintRe = regexp.MustCompile(`(?m)^(//go:build|// \+build)\s|^import\s+"C"|^\s+"C"$`)
+
+// fallbackReason returns why a changed file forces the full suite, or "".
+func fallbackReason(c Change) string {
+	base := path.Base(c.Path)
+	switch {
+	case allFiles[base] || strings.HasSuffix(base, ".mk"):
+		return c.Path + " is build configuration"
+	case strings.HasPrefix(c.Path, ".github/"):
+		return c.Path + " is CI configuration"
+	case nativeExts[path.Ext(base)]:
+		return c.Path + " is a cgo or assembly source"
+	case path.Ext(base) == ".go" && constraintRe.MatchString(c.Content):
+		return c.Path + " has build constraints or uses cgo"
+	}
+	return ""
+}
+
+type index struct {
+	byDir     map[string]*Package
+	byPath    map[string]*Package
+	embeds    map[string]*Package // non-test embedded file -> package
+	testFiles map[string]*Package // test-only embedded file -> package
+	relRefs   []relRef
+}
+
+type relRef struct {
+	prefix string
+	pkg    *Package
+}
+
+func newIndex(pkgs []*Package, refs []relRef) *index {
+	ix := &index{
+		byDir:     map[string]*Package{},
+		byPath:    map[string]*Package{},
+		embeds:    map[string]*Package{},
+		testFiles: map[string]*Package{},
+		relRefs:   refs,
+	}
+	for _, p := range pkgs {
+		ix.byDir[p.Dir] = p
+		ix.byPath[p.ImportPath] = p
+		for _, f := range p.EmbedFiles {
+			ix.embeds[path.Join(p.Dir, f)] = p
+		}
+		for _, f := range concat(p.TestEmbedFiles, p.XTestEmbedFiles) {
+			ix.testFiles[path.Join(p.Dir, f)] = p
+		}
+	}
+	return ix
+}
+
+// owner returns the package that file belongs to: the package embedding it, or
+// the package whose directory holds it, looking up through testdata only.
+func (ix *index) owner(file string) *Package {
+	if p := ix.embeds[file]; p != nil {
+		return p
+	}
+	if p := ix.testFiles[file]; p != nil {
+		return p
+	}
+	dir := path.Dir(file)
+	if p := ix.byDir[dir]; p != nil {
+		return p
+	}
+	for d := dir; d != "."; d = path.Dir(d) {
+		if path.Base(d) != "testdata" {
+			continue
+		}
+		if p := ix.byDir[path.Dir(d)]; p != nil {
+			return p
+		}
+	}
+	return nil
+}
+
+// propagates reports whether a change to file reaches the importers of its
+// package p: true for embedded files and non-test Go files.
+func (ix *index) propagates(file string, p *Package) bool {
+	if ix.embeds[file] == p {
+		return true
+	}
+	return path.Dir(file) == p.Dir && path.Ext(file) == ".go" && !strings.HasSuffix(file, "_test.go")
+}
+
+// readers returns the packages whose sources reference file through a ../ path.
+func (ix *index) readers(file string) []*Package {
+	var out []*Package
+	for _, r := range ix.relRefs {
+		if strings.HasPrefix(file, r.prefix) {
+			out = append(out, r.pkg)
+		}
+	}
+	return out
+}
+
+// Select maps the changed files to the packages whose tests they can affect.
+func Select(pkgs []*Package, refs []relRef, changes []Change) Selection {
+	if len(changes) == 0 {
+		return Selection{All: true, Reason: "no changed files"}
+	}
+	ix := newIndex(pkgs, refs)
+	seeds, direct := map[string]bool{}, map[string]bool{}
+	for _, c := range changes {
+		if reason := fallbackReason(c); reason != "" {
+			return Selection{All: true, Reason: reason}
+		}
+		if !ix.classify(c.Path, seeds, direct) {
+			return Selection{All: true, Reason: c.Path + " is not in a Go package or read by one"}
+		}
+	}
+	// Test importers are found from the propagated closure only: a change to a
+	// package's tests or testdata doesn't reach other packages' tests.
+	closure := reverseClosure(pkgs, seeds)
+	addTestImporters(pkgs, closure)
+	for _, p := range sortedKeys(direct) {
+		closure[p] = true
+	}
+	for _, p := range pkgs {
+		if p.DepOnly {
+			closure[p.ImportPath] = false
+		}
+	}
+	return Selection{Packages: sortedKeys(closure)}
+}
+
+// classify records the packages a changed file affects. seeds propagate to
+// importers; direct do not. It reports false when no package claims the file.
+func (ix *index) classify(file string, seeds, direct map[string]bool) bool {
+	readers := ix.readers(file)
+	for _, p := range readers {
+		direct[p.ImportPath] = true
+	}
+	p := ix.owner(file)
+	if p == nil {
+		return len(readers) > 0
+	}
+	if ix.propagates(file, p) {
+		seeds[p.ImportPath] = true
+	} else {
+		direct[p.ImportPath] = true
+	}
+	return true
+}
+
+// reverseClosure returns seeds plus every package that imports one of them,
+// transitively, through non-test imports.
+func reverseClosure(pkgs []*Package, seeds map[string]bool) map[string]bool {
+	importers := map[string][]string{}
+	for _, p := range pkgs {
+		for _, imp := range p.Imports {
+			importers[imp] = append(importers[imp], p.ImportPath)
+		}
+	}
+	queue := sortedKeys(seeds)
+	out := make(map[string]bool, len(queue))
+	for _, s := range queue {
+		out[s] = true
+	}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, imp := range importers[cur] {
+			if !out[imp] {
+				out[imp] = true
+				queue = append(queue, imp)
+			}
+		}
+	}
+	return out
+}
+
+// addTestImporters adds every package whose tests import a package in set.
+// Test imports don't propagate: no other package compiles them.
+func addTestImporters(pkgs []*Package, set map[string]bool) {
+	var add []string
+	for _, p := range pkgs {
+		for _, imp := range concat(p.TestImports, p.XTestImports) {
+			if set[imp] {
+				add = append(add, p.ImportPath)
+				break
+			}
+		}
+	}
+	for _, p := range add {
+		set[p] = true
+	}
+}
+
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k, ok := range m {
+		if ok {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
+}

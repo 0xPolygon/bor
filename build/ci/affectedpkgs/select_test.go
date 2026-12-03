@@ -1,0 +1,177 @@
+package main
+
+import (
+	"reflect"
+	"testing"
+)
+
+// a <- b <- c through non-test imports, and i imports both a and b; d's tests
+// import b; e's external tests import c; f embeds files; g imports f and
+// reads ../shared; h embeds a file for its external tests.
+func testPackages() []*Package {
+	return []*Package{
+		{ImportPath: "m/a", Dir: "a"},
+		{ImportPath: "m/b", Dir: "b", Imports: []string{"m/a"}},
+		{ImportPath: "m/c", Dir: "c", Imports: []string{"m/b"}},
+		{ImportPath: "m/d", Dir: "d", TestImports: []string{"m/b"}},
+		{ImportPath: "m/e", Dir: "e", XTestImports: []string{"m/c"}},
+		{ImportPath: "m/f", Dir: "f", EmbedFiles: []string{"assets/x.json"}, TestEmbedFiles: []string{"golden/y.json"}},
+		{ImportPath: "m/g", Dir: "g/sub", Imports: []string{"m/f"}},
+		{ImportPath: "m/h", Dir: "h", XTestEmbedFiles: []string{"cases/z.json"}},
+		{ImportPath: "m/i", Dir: "i", Imports: []string{"m/a", "m/b"}},
+		// A dependency outside the module that imports m/a back, and the
+		// package that reaches m/a only through it.
+		{ImportPath: "ext/x", Dir: "../mod/ext/x", DepOnly: true, Imports: []string{"m/a"}},
+		{ImportPath: "m/j", Dir: "j", Imports: []string{"ext/x"}},
+	}
+}
+
+func testRefs(pkgs []*Package) []relRef {
+	return []relRef{{prefix: "shared/fixtures", pkg: pkgs[6]}}
+}
+
+func TestSelect(t *testing.T) {
+	tests := []struct {
+		name    string
+		changes []Change
+		want    []string
+	}{
+		{"library change reaches importers and their test importers", []Change{{Path: "a/a.go"}}, []string{"m/a", "m/b", "m/c", "m/d", "m/e", "m/i", "m/j"}},
+		{"middle library change", []Change{{Path: "b/b.go"}}, []string{"m/b", "m/c", "m/d", "m/e", "m/i"}},
+		{"Go file in testdata stays local", []Change{{Path: "b/testdata/gen.go"}}, []string{"m/b"}},
+		{"leaf library change", []Change{{Path: "c/c.go"}}, []string{"m/c", "m/e"}},
+		{"test file change stays local", []Change{{Path: "a/a_test.go"}}, []string{"m/a"}},
+		{"non-Go file in package dir stays local", []Change{{Path: "b/README.md"}}, []string{"m/b"}},
+		{"testdata stays local", []Change{{Path: "b/testdata/deep/case.json"}}, []string{"m/b"}},
+		{"embedded file propagates", []Change{{Path: "f/assets/x.json"}}, []string{"m/f", "m/g"}},
+		{"test-embedded file stays local", []Change{{Path: "f/golden/y.json"}}, []string{"m/f"}},
+		{"external-test-embedded file stays local", []Change{{Path: "h/cases/z.json"}}, []string{"m/h"}},
+		{"../ fixture reaches its reader only", []Change{{Path: "shared/fixtures/genesis.json"}}, []string{"m/g"}},
+		{"several changes union", []Change{{Path: "c/c_test.go"}, {Path: "f/golden/y.json"}}, []string{"m/c", "m/f"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pkgs := testPackages()
+			got := Select(pkgs, testRefs(pkgs), tt.changes)
+			if got.All {
+				t.Fatalf("got all (%s), want %v", got.Reason, tt.want)
+			}
+			if !reflect.DeepEqual(got.Packages, tt.want) {
+				t.Fatalf("got %v, want %v", got.Packages, tt.want)
+			}
+		})
+	}
+}
+
+func TestSelectAll(t *testing.T) {
+	tests := []struct {
+		name    string
+		changes []Change
+		reason  string
+	}{
+		{"no changes", nil, "no changed files"},
+		{"go.mod", []Change{{Path: "go.mod"}}, "go.mod is build configuration"},
+		{"nested go.sum", []Change{{Path: "a/b.go"}, {Path: "tools/go.sum"}}, "tools/go.sum is build configuration"},
+		{"go.work", []Change{{Path: "go.work"}}, "go.work is build configuration"},
+		{"go.work.sum", []Change{{Path: "go.work.sum"}}, "go.work.sum is build configuration"},
+		{"Makefile", []Change{{Path: "Makefile"}}, "Makefile is build configuration"},
+		{"make include", []Change{{Path: "build/rules.mk"}}, "build/rules.mk is build configuration"},
+		{"workflow", []Change{{Path: ".github/workflows/ci.yml"}}, ".github/workflows/ci.yml is CI configuration"},
+		{"cgo source", []Change{{Path: "a/native.c"}}, "a/native.c is a cgo or assembly source"},
+		{"header", []Change{{Path: "a/native.h"}}, "a/native.h is a cgo or assembly source"},
+		{"assembly", []Change{{Path: "a/asm_amd64.s"}}, "a/asm_amd64.s is a cgo or assembly source"},
+		{"preprocessed assembly", []Change{{Path: "a/asm_arm64.S"}}, "a/asm_arm64.S is a cgo or assembly source"},
+		{"C++ source", []Change{{Path: "a/native.cc"}}, "a/native.cc is a cgo or assembly source"},
+		{"C++ source cpp", []Change{{Path: "a/native.cpp"}}, "a/native.cpp is a cgo or assembly source"},
+		{"Objective-C source", []Change{{Path: "a/native.m"}}, "a/native.m is a cgo or assembly source"},
+		{"syso object", []Change{{Path: "a/rsrc.syso"}}, "a/rsrc.syso is a cgo or assembly source"},
+		{"go:build tag", []Change{{Path: "a/x.go", Content: "//go:build linux\n\npackage a\n"}}, "a/x.go has build constraints or uses cgo"},
+		{"legacy +build tag", []Change{{Path: "a/x.go", Content: "// +build linux\n\npackage a\n"}}, "a/x.go has build constraints or uses cgo"},
+		{"import C", []Change{{Path: "a/x.go", Content: "package a\n\nimport \"C\"\n"}}, "a/x.go has build constraints or uses cgo"},
+		{"grouped import C", []Change{{Path: "a/x.go", Content: "package a\n\nimport (\n\t\"C\"\n\t\"fmt\"\n)\n"}}, "a/x.go has build constraints or uses cgo"},
+		{"file outside packages", []Change{{Path: "docs/guide.md"}}, "docs/guide.md is not in a Go package or read by one"},
+		{"non-testdata subdir of a package", []Change{{Path: "b/scripts/run.sh"}}, "b/scripts/run.sh is not in a Go package or read by one"},
+		{"deleted package dir", []Change{{Path: "gone/gone.go", Content: "package gone\n"}}, "gone/gone.go is not in a Go package or read by one"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pkgs := testPackages()
+			got := Select(pkgs, testRefs(pkgs), tt.changes)
+			if !got.All || got.Reason != tt.reason {
+				t.Fatalf("got %+v, want all with reason %q", got, tt.reason)
+			}
+		})
+	}
+}
+
+func TestFallbackReasonIgnoresPlainGo(t *testing.T) {
+	for _, content := range []string{
+		"package a\n\n// see //go:build docs\n",
+		"package a\n\nvar s = []string{\n\t\"C\",\n}\n",
+		"package a\n\nimport \"fmt\"\n",
+	} {
+		if r := fallbackReason(Change{Path: "a/x.go", Content: content}); r != "" {
+			t.Errorf("fallbackReason(%q) = %q, want none", content, r)
+		}
+	}
+}
+
+func TestRelPaths(t *testing.T) {
+	src := `package x
+var a = "../tests/bor/testdata/genesis.json"
+var b = filepath.Join("..", "..", "tests", "testdata", "KeyStoreTests")
+var c = filepath.Join("..")
+var d = "./local"
+var e = filepath.Join(dir, "..", "x")
+`
+	want := []string{"../tests/bor/testdata/genesis.json", "../../tests/testdata/KeyStoreTests", ".."}
+	if got := relPaths(src); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestResolve(t *testing.T) {
+	tests := []struct {
+		dir, rel, want string
+		ok             bool
+	}{
+		{"accounts/keystore", "../../tests/testdata", "tests/testdata", true},
+		{"core", "../builder/files/genesis.json", "builder/files/genesis.json", true},
+		{"core", "..", "", true},
+		{"core", "../..", "", false},
+		{"core", "../../outside", "", false},
+	}
+	for _, tt := range tests {
+		got, ok := resolve(tt.dir, tt.rel)
+		if got != tt.want || ok != tt.ok {
+			t.Errorf("resolve(%q, %q) = %q, %v; want %q, %v", tt.dir, tt.rel, got, ok, tt.want, tt.ok)
+		}
+	}
+}
+
+func TestRootReaderMatchesEverything(t *testing.T) {
+	pkgs := testPackages()
+	refs := []relRef{{prefix: "", pkg: pkgs[3]}}
+	got := Select(pkgs, refs, []Change{{Path: "docs/guide.md"}})
+	if got.All || !reflect.DeepEqual(got.Packages, []string{"m/d"}) {
+		t.Fatalf("got %+v, want [m/d]", got)
+	}
+}
+
+func TestDecodePackages(t *testing.T) {
+	out := []byte(`{"ImportPath":"m","Dir":"/repo"}
+{"ImportPath":"missing/pkg","DepOnly":true}
+{"ImportPath":"m/a/b","Dir":"/repo/a/b","Imports":["fmt"]}`)
+	pkgs, err := decodePackages("/repo", out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pkgs) != 3 || pkgs[0].Dir != "." || pkgs[1].Dir != "" || !pkgs[1].DepOnly || pkgs[2].Dir != "a/b" || pkgs[2].Imports[0] != "fmt" {
+		t.Fatalf("unexpected packages: %+v %+v %+v", pkgs[0], pkgs[1], pkgs[2])
+	}
+	for _, bad := range []string{`{"Dir":"/repo","Imports":1}`, `{"Dir":"relative"}`, `{"ImportPath":"./..."}`} {
+		if _, err := decodePackages("/repo", []byte(bad)); err == nil {
+			t.Errorf("decodePackages(%s): want an error", bad)
+		}
+	}
+}

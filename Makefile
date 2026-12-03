@@ -22,9 +22,13 @@ GO_LDFLAGS += -ldflags "-X ${PACKAGE}/params.GitCommit=${GIT_COMMIT}"
 
 TEST_SHARDS ?= 1
 TEST_SHARD ?= 0
+# Optional file listing the packages to test (output of build/ci/affectedpkgs).
+TEST_PKGS ?=
 # Puts the shard's packages in $$pkgs. Chained with &&, so a failed or empty
 # selection (which would make go test test only the root package) stops make.
-SELECT_PKGS = pkgs=$$(./build/test-shard.sh $(TEST_SHARDS) $(TEST_SHARD))
+SELECT_PKGS = pkgs=$$(./build/test-shard.sh $(TEST_SHARDS) $(TEST_SHARD) $(TEST_PKGS))
+# With TEST_PKGS a shard may have nothing to test: end the recipe successfully.
+HAS_PKGS = { [ -n "$$pkgs" ] || { echo "shard $(TEST_SHARD): no affected packages"; exit 0; }; }
 TESTE2E = ./tests/...
 # No GO_LDFLAGS: a per-commit GitCommit makes every test binary unique, so test
 # results could never be reused from the build cache.
@@ -68,17 +72,17 @@ ios:
 	@echo "Import \"$(GOBIN)/Geth.framework\" to use the library."
 
 test: test-build
-	$(SELECT_PKGS) && $(GOTEST) -p 1 --timeout 30m -cover -short -coverprofile=cover.out -covermode=atomic $$pkgs
+	$(SELECT_PKGS) && $(HAS_PKGS) && $(GOTEST) -p 1 --timeout 30m -cover -short -coverprofile=cover.out -covermode=atomic $$pkgs
 
 # Compile test binaries in parallel so the serial (-p 1) test run hits the build cache.
 test-build:
-	$(SELECT_PKGS) && $(GOTEST) -cover -short -covermode=atomic -run '^$$' $$pkgs
+	$(SELECT_PKGS) && $(HAS_PKGS) && $(GOTEST) -cover -short -covermode=atomic -run '^$$' $$pkgs
 
 test-txpool-race:
 	$(GOTEST) -run=TestPoolMiningDataRaces --timeout 600m -race -v ./core/
 
 test-race:
-	$(SELECT_PKGS) && $(GOTEST) -p 1 --timeout 45m -race -shuffle=on $$pkgs
+	$(SELECT_PKGS) && $(HAS_PKGS) && $(GOTEST) -p 1 --timeout 45m -race -shuffle=on $$pkgs
 
 gocovmerge-deps:
 	$(GOBUILD) -o $(GOBIN)/gocovmerge github.com/wadey/gocovmerge

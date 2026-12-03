@@ -9,24 +9,30 @@ on:
     branches:
       - '**'
     types: [opened, synchronize]
+  schedule:
+    - cron: '0 2 * * *' # nightly full suite on develop
+  workflow_dispatch:
 
 concurrency:
   group: build-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+# Pull requests to any branch but master get the fast gate: lint, and unit
+# tests for the packages the change affects (build/ci/affectedpkgs). Pushes,
+# the nightly run, manual runs and pull requests to master run the full suite:
+# every unit test, integration tests, the build and coverage.
+#
 # Caches: pull request jobs only restore. Pushes to develop/master save the
 # module cache (shard 0), one build cache per job (per shard for unit tests,
 # Go's test-result cache included) and the golangci-lint cache. Saving from every PR filled the 10 GB
 # repository cache limit and evicted the develop caches.
 jobs:
   build:
-    name: Build
-
-    if: (github.event.action != 'closed' || github.event.pull_request.merged == true)
-    strategy:
-      matrix:
-        os: [ubuntu-22.04] # List of OS: https://github.com/actions/virtual-environments
-    runs-on: ${{ matrix.os }}
+    # No matrix: a skipped matrix job reports under its unexpanded name, which
+    # wouldn't match the existing check name.
+    name: Build (ubuntu-22.04)
+    if: github.event_name != 'pull_request' || github.base_ref == 'master'
+    runs-on: ubuntu-22.04
 
     steps:
       - uses: actions/checkout@v7
@@ -101,6 +107,9 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
+        with:
+          # A pull request checks out its merge commit; the first parent is the base.
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
       - run: |
           git submodule update --init --recursive --force
           git fetch --no-tags --prune --depth=1 origin +refs/heads/master:refs/remotes/origin/master
@@ -110,10 +119,19 @@ jobs:
         with:
           build-cache: unit-${{ matrix.shard }}
 
-      - name: Test
-        run: make test TEST_SHARDS=${{ matrix.shards }} TEST_SHARD=${{ matrix.shard }}
+      # The full suite on develop pushes and nightly catches anything this
+      # selection misses within a day.
+      - name: Select affected packages
+        if: github.event_name == 'pull_request' && github.base_ref != 'master'
+        run: |
+          go run ./build/ci/affectedpkgs -base HEAD^1 > "$RUNNER_TEMP/affected-pkgs.txt"
+          echo "TEST_PKGS=$RUNNER_TEMP/affected-pkgs.txt" >> "$GITHUB_ENV"
 
-      - uses: PaloAltoNetworks/upload-secure-artifact@adc32ae37ec2b85e75fd45de1e889af803102e4b # v2.0.0
+      - name: Test
+        run: make test TEST_SHARDS=${{ matrix.shards }} TEST_SHARD=${{ matrix.shard }} ${TEST_PKGS:+TEST_PKGS=$TEST_PKGS}
+
+      - if: env.TEST_PKGS == ''
+        uses: PaloAltoNetworks/upload-secure-artifact@adc32ae37ec2b85e75fd45de1e889af803102e4b # v2.0.0
         with:
           name: unitTest-coverage-${{ matrix.shard }}
           path: cover.out
@@ -142,11 +160,9 @@ jobs:
       - run: test "${{ needs.unit-tests-shard.result }}" = success
 
   integration-tests:
-    if: (github.event.action != 'closed' || github.event.pull_request.merged == true)
-    strategy:
-      matrix:
-        os: [ubuntu-22.04] # List of OS: https://github.com/actions/virtual-environments
-    runs-on: ${{ matrix.os }}
+    name: integration-tests (ubuntu-22.04)
+    if: github.event_name != 'pull_request' || github.base_ref == 'master'
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
       - run: |
@@ -173,11 +189,9 @@ jobs:
           key: ${{ steps.go.outputs.build-cache-key }}
 
   codecov:
-    if: (github.event.action != 'closed' || github.event.pull_request.merged == true)
-    strategy:
-      matrix:
-        os: [ubuntu-22.04] # List of OS: https://github.com/actions/virtual-environments
-    runs-on: ${{ matrix.os }}
+    name: codecov (ubuntu-22.04)
+    if: github.event_name != 'pull_request' || github.base_ref == 'master'
+    runs-on: ubuntu-22.04
     needs: [unit-tests, integration-tests]
     steps:
       - name: Checkout

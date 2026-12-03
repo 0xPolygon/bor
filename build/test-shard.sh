@@ -4,13 +4,28 @@
 # (weights from build/test-durations.txt, plus a fixed per-package cost for
 # build and startup), so every shard job computes the same split.
 #
-# Exits non-zero if package discovery fails or the shard comes out empty: go
-# test given no packages would silently test only the repository root.
+# With PKGS_FILE (one package per line, or the single line "all", as printed by
+# build/ci/affectedpkgs), prints only the shard's packages listed there. Each
+# package keeps the shard it has in the full split, so it finds its results in
+# that shard's build cache. Such a shard may be empty.
+#
+# Exits non-zero if package discovery fails or a full shard comes out empty:
+# go test given no packages would silently test only the repository root.
 set -euo pipefail
 
-shards=${1:?usage: test-shard.sh SHARDS SHARD}
-shard=${2:?usage: test-shard.sh SHARDS SHARD}
+usage="usage: test-shard.sh SHARDS SHARD [PKGS_FILE]"
+shards=${1:?$usage}
+shard=${2:?$usage}
+pkgs_file=${3:-}
 durations=$(dirname "$0")/test-durations.txt
+
+if [ -n "$pkgs_file" ] && ! [ -r "$pkgs_file" ]; then
+	echo "cannot read $pkgs_file" >&2
+	exit 1
+fi
+if [ -n "$pkgs_file" ] && [ "$(cat "$pkgs_file")" = all ]; then
+	pkgs_file=
+fi
 
 if ! [ "$shard" -ge 0 ] 2>/dev/null || ! [ "$shard" -lt "$shards" ]; then
 	echo "invalid shard $shard of $shards" >&2
@@ -39,6 +54,11 @@ selected=$(grep -v 'go-ethereum/cmd/' <<<"$all" | awk -v durations="$durations" 
 if [ -z "$selected" ]; then
 	echo "shard $shard of $shards selected no packages" >&2
 	exit 1
+fi
+
+if [ -n "$pkgs_file" ]; then
+	grep -Fxf "$pkgs_file" <<<"$selected" || true
+	exit 0
 fi
 
 echo "$selected"
