@@ -74,18 +74,11 @@ func (pool *LegacyPool) existingCost(addr common.Address, nonce uint64) *big.Int
 // txs above nonce (after a reorg) run later, so they do not hold back lower
 // nonces.
 func (pool *LegacyPool) unminedPendingCost(addr common.Address, nonce uint64) *uint256.Int {
-	total := new(uint256.Int)
 	list := pool.pending[addr]
 	if list == nil {
-		return total
+		return new(uint256.Int)
 	}
-	mined := pool.currentState.GetNonce(addr)
-	for n, tx := range list.txs.items {
-		if n >= mined && n < nonce {
-			total.Add(total, uint256.MustFromBig(tx.Cost()))
-		}
-	}
-	return total
+	return list.costBetween(pool.currentState.GetNonce(addr), nonce)
 }
 
 // revalidateAfterRelock checks tx against the pool again after add() released

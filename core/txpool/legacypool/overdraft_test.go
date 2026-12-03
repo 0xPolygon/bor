@@ -19,6 +19,7 @@ package legacypool
 import (
 	"errors"
 	"math/big"
+	"runtime"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -414,5 +415,43 @@ func TestOverdraftPromotionCountsUnminedPending(t *testing.T) {
 	<-pool.requestPromoteExecutables(newAccountSet(pool.signer, addr))
 	if pending, queued := pool.Stats(); pending != 1 || queued != 1 {
 		t.Fatalf("pending %d, queued %d, want 1 and 1", pending, queued)
+	}
+}
+
+func TestUnminedPendingCostDoesNotAllocatePerTransaction(t *testing.T) {
+	pool, key := setupPool()
+	defer pool.Close()
+	addr := crypto.PubkeyToAddress(key.PublicKey)
+	list := newList(true)
+	for nonce := uint64(0); nonce < 128; nonce++ {
+		if inserted, _ := list.Add(pricedTransaction(nonce, 100000, big.NewInt(1), key), 0); !inserted {
+			t.Fatalf("tx %d not inserted", nonce)
+		}
+	}
+	pool.pending[addr] = list
+
+	allocs := testing.AllocsPerRun(100, func() {
+		cost := pool.unminedPendingCost(addr, 128)
+		runtime.KeepAlive(cost)
+	})
+	if allocs > 1 {
+		t.Fatalf("unmined pending cost allocated %.0f times, want at most one result allocation", allocs)
+	}
+}
+
+func BenchmarkUnminedPendingCost(b *testing.B) {
+	pool, key := setupPool()
+	defer pool.Close()
+	addr := crypto.PubkeyToAddress(key.PublicKey)
+	list := newList(true)
+	for nonce := uint64(0); nonce < 4096; nonce++ {
+		list.Add(pricedTransaction(nonce, 100000, big.NewInt(1), key), 0)
+	}
+	pool.pending[addr] = list
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		cost := pool.unminedPendingCost(addr, 4096)
+		runtime.KeepAlive(cost)
 	}
 }

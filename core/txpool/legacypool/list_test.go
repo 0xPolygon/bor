@@ -450,3 +450,29 @@ func TestSortedMapFirstElement(t *testing.T) {
 		t.Fatalf("first element nonce after removal = %d, want 5", got)
 	}
 }
+
+func TestListCostBetweenTracksMutations(t *testing.T) {
+	key, _ := crypto.GenerateKey()
+	list := newList(true)
+	tx0 := pricedTransaction(0, 100000, big.NewInt(1), key)
+	tx1 := pricedTransaction(1, 100000, big.NewInt(1), key)
+	tx2 := pricedTransaction(2, 100000, big.NewInt(1), key)
+	replacement := pricedTransaction(1, 100000, big.NewInt(2), key)
+	list.Add(tx0, 0)
+	list.Add(tx1, 0)
+	list.Add(tx2, 0)
+
+	want := new(uint256.Int).Add(uint256.MustFromBig(tx0.Cost()), uint256.MustFromBig(tx1.Cost()))
+	require.Equal(t, want, list.costBetween(0, 2))
+
+	inserted, old := list.Add(replacement, 0)
+	require.True(t, inserted)
+	require.Equal(t, tx1.Hash(), old.Hash())
+	want = new(uint256.Int).Add(uint256.MustFromBig(tx0.Cost()), uint256.MustFromBig(replacement.Cost()))
+	require.Equal(t, want, list.costBetween(0, 2))
+
+	removed, invalids := list.Remove(tx0)
+	require.True(t, removed)
+	require.Len(t, invalids, 2)
+	require.Zero(t, list.costBetween(0, 3).Cmp(new(uint256.Int)))
+}

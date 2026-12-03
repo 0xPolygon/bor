@@ -313,20 +313,25 @@ type list struct {
 	strict bool       // Whether nonces are strictly continuous or not
 	txs    *SortedMap // Heap indexed sorted hash map of the transactions
 
-	costcap   *uint256.Int // Price of the highest costing transaction (reset only if exceeds balance)
-	gascap    uint64       // Gas limit of the highest spending transaction (reset only if exceeds block limit)
-	totalcost *uint256.Int // Total cost of all transactions in the list
+	costcap     *uint256.Int // Price of the highest costing transaction (reset only if exceeds balance)
+	gascap      uint64       // Gas limit of the highest spending transaction (reset only if exceeds block limit)
+	totalcost   *uint256.Int // Total cost of all transactions in the list
+	costByNonce map[uint64]uint256.Int
 }
 
 // newList creates a new transaction list for maintaining nonce-indexable fast,
 // gapped, sortable transaction lists.
 func newList(strict bool) *list {
-	return &list{
+	l := &list{
 		strict:    strict,
 		txs:       NewSortedMap(),
 		costcap:   new(uint256.Int),
 		totalcost: new(uint256.Int),
 	}
+	if strict {
+		l.costByNonce = make(map[uint64]uint256.Int)
+	}
+	return l
 }
 
 // Contains returns whether the  list contains a transaction
@@ -382,6 +387,9 @@ func (l *list) Add(tx *types.Transaction, priceBump uint64) (bool, *types.Transa
 
 	// Otherwise overwrite the old transaction with the current one
 	l.txs.Put(tx)
+	if l.costByNonce != nil {
+		l.costByNonce[tx.Nonce()] = *cost
+	}
 	if l.costcap.Cmp(cost) < 0 {
 		l.costcap = cost
 	}
@@ -589,7 +597,18 @@ func (l *list) subTotalCost(txs []*types.Transaction) {
 		if underflow {
 			panic("totalcost underflow")
 		}
+		delete(l.costByNonce, tx.Nonce())
 	}
+}
+
+func (l *list) costBetween(from, to uint64) *uint256.Int {
+	total := new(uint256.Int)
+	for nonce, cost := range l.costByNonce {
+		if nonce >= from && nonce < to {
+			total.Add(total, &cost)
+		}
+	}
+	return total
 }
 
 // priceHeap is a heap.Interface implementation over transactions for retrieving
