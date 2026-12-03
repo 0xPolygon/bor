@@ -3374,14 +3374,15 @@ func (bc *BlockChain) handleHeaderVerificationError(block *types.Block, index in
 					"rejectedParent", block.ParentHash())
 				return fmt.Errorf("rejecting block %d: existing parent %s is valid", block.NumberU64(), existingBlock.Hash())
 			}
-			log.Info("Existing parent block is invalid, accepting reorg",
+			// No rewind here: the stateless importers hold chainmu, which SetHead
+			// would wait on forever, and re-verification can fail for transient
+			// reasons (e.g. span lookups). An invalid canonical header is rewound by
+			// background verification instead.
+			log.Warn("Existing parent block failed re-verification, rejecting new fork",
 				"existingParent", existingBlock.Hash(),
 				"newParent", block.ParentHash(),
 				"verifyErr", verifyErr)
-			if err := bc.SetHead(parentNum - 1); err != nil {
-				return fmt.Errorf("failed to rewind for reorg: %w", err)
-			}
-			return fmt.Errorf("reorg detected, rewound to block %d", parentNum-1)
+			return fmt.Errorf("rejecting block %d: existing parent %s failed re-verification: %w", block.NumberU64(), existingBlock.Hash(), verifyErr)
 		}
 		if index != 0 {
 			return hErr

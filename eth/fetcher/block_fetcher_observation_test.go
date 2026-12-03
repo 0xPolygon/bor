@@ -167,22 +167,31 @@ func TestBlockFetcherInvalidHeaderObservation(t *testing.T) {
 		insert        error
 		wantErrs      []error
 		missingParent bool
+		wantDrop      bool
+		number        int64
 	}{
 		{name: "valid header imports silently"},
 		{name: "future block is not the supplier's doing", verify: consensus.ErrFutureBlock},
 		{name: "unknown ancestor is not the supplier's doing", verify: consensus.ErrUnknownAncestor, wantErrs: []error{consensus.ErrUnknownAncestor}},
-		{name: "refused header reaches the observer", verify: wrapped, wantErrs: []error{wrapped}},
+		{name: "unknown ancestor from a non-consecutive number drops the supplier", verify: consensus.ErrUnknownAncestor, wantErrs: []error{consensus.ErrUnknownAncestor}, wantDrop: true, number: 5},
+		{name: "refused header reaches the observer", verify: wrapped, wantErrs: []error{wrapped}, wantDrop: true},
 		{name: "insertion failure is not a verification verdict", insert: errors.New("database closed")},
 		{name: "missing parent prevents verification", verify: sentinel, missingParent: true},
 	} {
 		for _, mode := range []string{"header", "block"} {
 			t.Run(tc.name+"/"+mode, func(t *testing.T) {
 				f, observed := invalidHeaderFetcher(func(*types.Header) error { return tc.verify }, tc.insert)
+				dropped := false
+				f.dropPeer = func(string) { dropped = true }
 				if tc.missingParent {
 					f.getHeader = func(common.Hash) *types.Header { return nil }
 					f.getBlock = func(common.Hash) *types.Block { return nil }
 				}
-				header := &types.Header{Number: big.NewInt(2), ParentHash: common.Hash{1}}
+				number := tc.number
+				if number == 0 {
+					number = 2
+				}
+				header := &types.Header{Number: big.NewInt(number), ParentHash: common.Hash{1}}
 
 				if mode == "header" {
 					f.importHeaders("supplier", header)
@@ -198,6 +207,9 @@ func TestBlockFetcherInvalidHeaderObservation(t *testing.T) {
 					if (*observed)[i].peer != "supplier" || !errors.Is((*observed)[i].err, want) {
 						t.Fatalf("observed %+v, want supplier/%v", (*observed)[i], want)
 					}
+				}
+				if dropped != tc.wantDrop {
+					t.Fatalf("dropped = %v, want %v", dropped, tc.wantDrop)
 				}
 			})
 		}
