@@ -17,10 +17,11 @@ concurrency:
   group: build-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
-# Pull requests to any branch but master get the fast gate: lint, and unit
-# tests for the packages the change affects (build/ci/affectedpkgs). Pushes,
-# the nightly run, manual runs and pull requests to master run the full suite:
-# every unit test, integration tests, the build and coverage.
+# Pull requests to any branch but master get the fast gate: lint, a compile of
+# every package and test file, and unit tests for the packages the change
+# affects (build/ci/affectedpkgs). Pushes, the nightly run, manual runs and pull
+# requests to master run the full suite: every unit test, integration tests,
+# make all and coverage.
 #
 # Caches: pull request jobs only restore. Pushes to develop/master save the
 # module cache (shard 0), one build cache per job (per shard for unit tests,
@@ -28,25 +29,34 @@ concurrency:
 # repository cache limit and evicted the develop caches.
 jobs:
   build:
-    # No matrix: a skipped matrix job reports under its unexpanded name, which
-    # wouldn't match the existing check name.
+    # Same check name as before the fast gate, so required checks don't change.
     name: Build (ubuntu-22.04)
-    if: github.event_name != 'pull_request' || github.base_ref == 'master'
+    if: (github.event.action != 'closed' || github.event.pull_request.merged == true)
     runs-on: ubuntu-22.04
 
     steps:
       - uses: actions/checkout@v7
-      - run: |
-          git submodule update --init --recursive --force
-          git fetch --no-tags --prune --depth=1 origin +refs/heads/master:refs/remotes/origin/master
+      - run: git submodule update --init --recursive --force
 
       - id: go
         uses: ./.github/actions/setup-go
         with:
           build-cache: build
 
-      - name: Build
-        run: make all
+      # Every run: compile all non-test code with make all's tags, and
+      # type-check every test file without linking. copylocks and stdmethods
+      # are off because develop already has findings for them.
+      - name: Compile
+        run: |
+          go build -tags urfave_cli_no_docs,ckzg ./...
+          go vet -tags urfave_cli_no_docs,ckzg -copylocks=false -stdmethods=false ./...
+
+      # Full suite only: every cmd binary, as make all builds them for release.
+      - name: Build release binaries
+        if: github.event_name != 'pull_request' || github.base_ref == 'master'
+        run: |
+          git fetch --no-tags --prune --depth=1 origin +refs/heads/master:refs/remotes/origin/master
+          make all
 
       - if: github.event_name == 'push'
         uses: actions/cache/save@v5
