@@ -8,6 +8,8 @@ on:
   pull_request:
   schedule:
     - cron: '0 0 * * *'
+  # Full analysis of a branch by hand, e.g. before a risky develop pull request.
+  workflow_dispatch:
 
 jobs:
   # Fast gate or full suite, from the pull request's live base (see
