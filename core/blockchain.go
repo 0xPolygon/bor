@@ -635,6 +635,11 @@ type BlockChain struct {
 	witnessCache  *lru.Cache[common.Hash, []byte] // Witness cache for RLP-encoded witnesses
 	witnessStore  rawdb.WitnessStore
 
+	// rewinds counts the rewinds that have deleted blocks. GetBlock reads it
+	// around a database read, so a block deleted meanwhile is not left in
+	// blockCache.
+	rewinds atomic.Uint64
+
 	txLookupLock  sync.RWMutex
 	txLookupCache *lru.Cache[common.Hash, txLookup]
 
@@ -2301,6 +2306,12 @@ func (bc *BlockChain) setHeadBeyondRoot(head uint64, time uint64, root common.Ha
 			bc.hc.SetHead(head, updateFn, delFn)
 		}
 	}
+	// A reader may have fetched a block just before it was deleted and be about
+	// to cache it. Counting the rewind between the delete and the purge covers
+	// it: either its entry lands before the purge, or GetBlock sees the count
+	// moved and drops the entry itself.
+	bc.rewinds.Add(1)
+
 	// Clear out any stale content from the caches
 	bc.bodyCache.Purge()
 	bc.bodyRLPCache.Purge()
