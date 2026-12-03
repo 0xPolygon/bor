@@ -7024,15 +7024,14 @@ func TestWitnessCache(t *testing.T) {
 	rawdb.WriteWitness(chain.db, testHash2, testWitness3)
 	// Don't add to cache - simulate cache miss
 
-	// GetWitness should read from DB and cache it
+	// GetWitness should read from DB without admitting an unknown hash into the
+	// import-critical cache window.
 	retrieved = chain.GetWitness(testHash2)
 	require.NotNil(t, retrieved, "witness should be retrieved from DB")
 	require.Equal(t, testWitness3, retrieved, "retrieved witness should match DB witness")
 
-	// Verify it's now in cache
-	cached, ok = chain.witnessCache.Get(testHash2)
-	require.True(t, ok, "witness should be cached after GetWitness")
-	require.Equal(t, testWitness3, cached, "cached witness should match")
+	_, ok = chain.witnessCache.Get(testHash2)
+	require.False(t, ok, "unknown witness should not enter the recent cache")
 
 	// Test 5: Test non-existent witness
 	nonExistentHash := common.HexToHash("0x0000000000000000000000000000000000000000000000000000000000000000")
@@ -7050,6 +7049,7 @@ func TestWitnessCache(t *testing.T) {
 	retrieved = chain.GetWitness(testHash2)
 	require.NotNil(t, retrieved, "witness should still be retrievable from DB after cache purge")
 	require.Equal(t, testWitness3, retrieved, "retrieved witness should match DB witness")
+	require.False(t, chain.witnessCache.Contains(testHash2), "unknown witness should remain uncached")
 
 	// Test 7: Test that witness is cached during block import
 	// Create a block and witness, then import it
@@ -7106,6 +7106,99 @@ func TestWitnessCache(t *testing.T) {
 	cached, ok = chain.witnessCache.Get(testHash6)
 	require.True(t, ok, "witness should be in cache after WriteWitness")
 	require.Equal(t, testWitness6, cached, "cached witness should match written witness")
+}
+
+func TestWitnessCacheBoundedToInFlightWindow(t *testing.T) {
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), &Genesis{Config: params.TestChainConfig}, ethash.NewFaker(), DefaultConfig())
+	if err != nil {
+		t.Fatalf("failed to create blockchain: %v", err)
+	}
+	defer chain.Stop()
+
+	for i := 0; i <= witnessWaitRecencyWindow+1; i++ {
+		chain.CacheWitness(common.BigToHash(big.NewInt(int64(i))), []byte{byte(i)})
+	}
+	require.Equal(t, witnessWaitRecencyWindow+1, chain.witnessCache.Len())
+	require.False(t, chain.witnessCache.Contains(common.Hash{}), "oldest witness should be evicted")
+}
+
+func TestWitnessCacheReadsDoNotChangeEvictionOrder(t *testing.T) {
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), &Genesis{Config: params.TestChainConfig}, ethash.NewFaker(), DefaultConfig())
+	if err != nil {
+		t.Fatalf("failed to create blockchain: %v", err)
+	}
+	defer chain.Stop()
+
+	for i := int64(1); i <= witnessCacheLimit; i++ {
+		chain.CacheWitness(common.BigToHash(big.NewInt(i)), []byte{byte(i)})
+	}
+	first := common.BigToHash(big.NewInt(1))
+	require.NotNil(t, chain.GetWitness(first))
+	chain.CacheWitness(common.BigToHash(big.NewInt(witnessCacheLimit+1)), []byte("new"))
+	require.False(t, chain.witnessCache.Contains(first), "oldest height should be evicted despite a recent read")
+	require.True(t, chain.witnessCache.Contains(common.BigToHash(big.NewInt(2))), "read promotion evicted a newer height")
+}
+
+func TestWriteWitnessUncachedInvalidatesExistingEntry(t *testing.T) {
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), &Genesis{Config: params.TestChainConfig}, ethash.NewFaker(), DefaultConfig())
+	if err != nil {
+		t.Fatalf("failed to create blockchain: %v", err)
+	}
+	defer chain.Stop()
+
+	hash := common.HexToHash("0x1234")
+	chain.CacheWitness(hash, []byte("stale"))
+	chain.WriteWitnessUncached(hash, []byte("fresh"))
+	require.False(t, chain.witnessCache.Contains(hash), "external overwrite should invalidate cached value")
+	require.Equal(t, []byte("fresh"), chain.GetWitness(hash))
+}
+
+func TestWitnessCacheReadMissDoesNotChangeEvictionOrder(t *testing.T) {
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), &Genesis{Config: params.TestChainConfig}, ethash.NewFaker(), DefaultConfig())
+	if err != nil {
+		t.Fatalf("failed to create blockchain: %v", err)
+	}
+	defer chain.Stop()
+
+	for i := int64(1); i <= witnessCacheLimit; i++ {
+		chain.CacheWitness(common.BigToHash(big.NewInt(i)), []byte{byte(i)})
+	}
+	first := common.BigToHash(big.NewInt(1))
+	chain.WriteWitnessUncached(first, []byte("fresh"))
+	require.Equal(t, []byte("fresh"), chain.GetWitness(first))
+	require.False(t, chain.witnessCache.Contains(first), "read miss should not reinsert an old height")
+
+	chain.CacheWitness(common.BigToHash(big.NewInt(witnessCacheLimit+1)), []byte("new"))
+	require.True(t, chain.witnessCache.Contains(common.BigToHash(big.NewInt(2))), "read miss evicted a newer height")
+}
+
+func TestWitnessCacheOldReadDoesNotEvictRecentWindow(t *testing.T) {
+	engine := ethash.NewFaker()
+	gspec := &Genesis{Config: params.TestChainConfig}
+	genDB, blocks, _ := GenerateChainWithGenesis(gspec, engine, witnessWaitRecencyWindow+2, nil)
+	chain, err := NewBlockChain(genDB, gspec, engine, DefaultConfig())
+	if err != nil {
+		t.Fatalf("failed to create blockchain: %v", err)
+	}
+	defer chain.Stop()
+	if _, err := chain.InsertChain(blocks, false); err != nil {
+		t.Fatalf("failed to insert chain: %v", err)
+	}
+
+	for _, block := range blocks[1:] {
+		chain.CacheWitness(block.Hash(), []byte{byte(block.NumberU64())})
+	}
+	old := blocks[0]
+	rawdb.WriteWitness(chain.db, old.Hash(), []byte("old witness"))
+	require.NotNil(t, chain.GetWitness(old.Hash()))
+	require.False(t, chain.witnessCache.Contains(old.Hash()), "old read should not enter the recent cache")
+	require.True(t, chain.witnessCache.Contains(blocks[1].Hash()), "old read evicted the oldest in-window witness")
+
+	oldestRecent := blocks[1]
+	chain.witnessCache.Remove(oldestRecent.Hash())
+	rawdb.WriteWitness(chain.db, oldestRecent.Hash(), []byte("oldest recent witness"))
+	require.NotNil(t, chain.GetWitness(oldestRecent.Hash()))
+	require.False(t, chain.witnessCache.Contains(oldestRecent.Hash()), "read miss should not alter cache order")
 }
 
 // TestWitnessCachePurgeOnReorg tests that the witness cache is properly purged during chain reorganization
@@ -7165,9 +7258,10 @@ func TestWitnessCachePurgeOnReorg(t *testing.T) {
 		witness := chain.GetWitness(block.Hash())
 		require.NotNil(t, witness, "witness for block %d should still be in DB after reorg", i)
 
-		// After GetWitness, it should be back in cache
+		// Reads never re-enter the import-critical cache; only import/write paths
+		// populate it.
 		_, ok := chain.witnessCache.Get(block.Hash())
-		require.True(t, ok, "witness for block %d should be re-cached after GetWitness", i)
+		require.False(t, ok, "read witness for block %d should remain uncached", i)
 	}
 }
 
