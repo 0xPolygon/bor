@@ -864,6 +864,23 @@ func TestLatestSpanSharedRetriesFailedFetch(t *testing.T) {
 	require.Equal(t, int64(1), client.latestCalls.Load())
 }
 
+func TestLatestSpanSharedHonorsRetryCooldown(t *testing.T) {
+	client := &pollingCountClient{dynamicHeimdallClient: newDynamicHeimdallClient()}
+	span := makeTestSpan(1, 100, 200, "97538585a02A3f1B1297EB9979cE1b34ff953f1E")
+	client.setSpans(map[uint64]*types.Span{1: span}, span)
+	store := NewSpanStore(nil, nil, "1337", nil)
+	defer store.Close()
+	store.heimdallClient = client
+	require.NoError(t, store.updateLatestSpan(t.Context()))
+	client.latestCalls.Store(0)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	err := store.updateLatestSpanShared(ctx, store.latestSpanGen.Load())
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Zero(t, client.latestCalls.Load())
+}
+
 func TestLatestSpanRefreshThrottlesFailedAttempts(t *testing.T) {
 	client := &pollingCountClient{dynamicHeimdallClient: newDynamicHeimdallClient()}
 	store := NewSpanStore(nil, nil, "1337", nil)

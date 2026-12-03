@@ -34,6 +34,7 @@ type SpanStore struct {
 	latestSpanFetch      chan struct{}
 	latestSpanGen        atomic.Uint64
 	latestSpanSuccessGen atomic.Uint64
+	latestSpanAttemptAt  atomic.Int64
 	latestSpanFailureAt  atomic.Int64
 
 	heimdallClient IHeimdallClient

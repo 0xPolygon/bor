@@ -19,10 +19,14 @@ func (s *SpanStore) updateLatestSpanShared(ctx context.Context, observedGenerati
 	if s.latestSpanSuccessGen.Load() > observedGeneration {
 		return nil
 	}
+	if err := s.waitLatestSpanRetry(ctx, heimdallPollInterval); err != nil {
+		return err
+	}
 	return s.fetchLatestSpanTracked(ctx)
 }
 
 func (s *SpanStore) fetchLatestSpanTracked(ctx context.Context) error {
+	s.latestSpanAttemptAt.Store(time.Now().UnixNano())
 	generation := s.latestSpanGen.Add(1)
 	if err := s.fetchLatestSpan(ctx); err != nil {
 		s.latestSpanFailureAt.Store(time.Now().UnixNano())
@@ -30,6 +34,18 @@ func (s *SpanStore) fetchLatestSpanTracked(ctx context.Context) error {
 	}
 	s.latestSpanSuccessGen.Store(generation)
 	return nil
+}
+
+func (s *SpanStore) waitLatestSpanRetry(ctx context.Context, interval time.Duration) error {
+	delay := time.Until(time.Unix(0, s.latestSpanAttemptAt.Load()).Add(interval))
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (s *SpanStore) updateLatestSpanIfOlder(ctx context.Context, maxAge time.Duration) error {
