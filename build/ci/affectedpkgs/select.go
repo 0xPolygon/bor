@@ -23,6 +23,7 @@ type Package struct {
 	Imports         []string
 	TestImports     []string
 	XTestImports    []string
+	EmbedPatterns   []string
 	EmbedFiles      []string
 	TestEmbedFiles  []string
 	XTestEmbedFiles []string
@@ -77,9 +78,14 @@ type index struct {
 	relRefs   []relRef
 }
 
+// relRef records that pkg's sources read the files under prefix. A broad ref
+// names pkg's own directory or one above it ("..", "../.."): it still selects
+// pkg, but doesn't claim the files it covers, so a file nothing else claims
+// still selects everything.
 type relRef struct {
 	prefix string
 	pkg    *Package
+	broad  bool
 }
 
 func newIndex(pkgs []*Package, refs []relRef) *index {
@@ -133,23 +139,35 @@ func (ix *index) propagates(c Change, p *Package) bool {
 	if ix.embeds[c.Path] == p {
 		return true
 	}
-	if path.Dir(c.Path) != p.Dir || strings.HasSuffix(c.Path, "_test.go") {
+	if strings.HasSuffix(c.Path, "_test.go") {
 		return false
 	}
-	// HEAD's EmbedFiles no longer lists a deleted file, so a deleted asset may
-	// have been embedded: treat it like a source change.
-	return path.Ext(c.Path) == ".go" || c.Deleted
+	// HEAD's EmbedFiles no longer lists a deleted file, so when p embeds
+	// anything, a pattern may have matched it: treat it like a source change.
+	if c.Deleted && len(p.EmbedPatterns) > 0 {
+		return true
+	}
+	return path.Dir(c.Path) == p.Dir && path.Ext(c.Path) == ".go"
 }
 
-// readers returns the packages whose sources reference file through a ../ path.
-func (ix *index) readers(file string) []*Package {
+// readers returns the packages whose sources reference file through a
+// relative path, and whether any of those references is specific to it.
+func (ix *index) readers(file string) ([]*Package, bool) {
 	var out []*Package
+	specific := false
 	for _, r := range ix.relRefs {
-		if strings.HasPrefix(file, r.prefix) {
+		if within(file, r.prefix) {
 			out = append(out, r.pkg)
+			specific = specific || !r.broad
 		}
 	}
-	return out
+	return out, specific
+}
+
+// within reports whether file is dir or lies below it. The empty dir is the
+// repository root.
+func within(file, dir string) bool {
+	return dir == "" || file == dir || strings.HasPrefix(file, dir+"/")
 }
 
 // Select maps the changed files to the packages whose tests they can affect.
@@ -185,13 +203,13 @@ func Select(pkgs []*Package, refs []relRef, changes []Change) Selection {
 // classify records the packages a changed file affects. seeds propagate to
 // importers; direct do not. It reports false when no package claims the file.
 func (ix *index) classify(c Change, seeds, direct map[string]bool) bool {
-	readers := ix.readers(c.Path)
+	readers, specific := ix.readers(c.Path)
 	for _, p := range readers {
 		direct[p.ImportPath] = true
 	}
 	p := ix.owner(c.Path)
 	if p == nil {
-		return len(readers) > 0
+		return specific
 	}
 	if ix.propagates(c, p) {
 		seeds[p.ImportPath] = true

@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -121,11 +122,13 @@ func TestRunDeletedFile(t *testing.T) {
 
 func TestRunDeletedAsset(t *testing.T) {
 	dir, _ := newRepo(t)
+	writeFile(t, dir, "a/embed.go", "package a\n\nimport \"embed\"\n\n//go:embed *.js\nvar tracers embed.FS\n")
+	writeFile(t, dir, "a/keep.js", "{}\n")
 	writeFile(t, dir, "a/tracer.js", "{}\n")
-	commitAll(t, dir, "add asset")
+	commitAll(t, dir, "add assets")
 	base := gitIn(t, dir, "rev-parse", "HEAD")
 	gitIn(t, dir, "rm", "-q", "a/tracer.js")
-	commitAll(t, dir, "remove it")
+	commitAll(t, dir, "remove one")
 
 	// HEAD no longer says whether the asset was embedded, so importers count.
 	got, _, err := runIn(t, dir, "-base", base)
@@ -134,6 +137,33 @@ func TestRunDeletedAsset(t *testing.T) {
 	}
 	if want := "m/a\nm/b\n"; got != want {
 		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestScanRelRefs(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "x/x_test.go", `package x
+var (
+	parent  = filepath.Join("..")
+	shared  = "../shared/f.json"
+	cases   = filepath.Glob("sub/*")
+	notDir  = "testdata/missing/case.json"
+	imports = "github.com/foo/bar"
+)
+`)
+	x := &Package{ImportPath: "m/x", Dir: "x", TestGoFiles: []string{"x_test.go"}}
+	pkgs := []*Package{
+		x,
+		{ImportPath: "m/x/sub/y", Dir: "x/sub/y"},
+		{ImportPath: "ext/z", Dir: "../ext/z", DepOnly: true, GoFiles: []string{"z.go"}},
+	}
+	want := []relRef{
+		{prefix: "shared/f.json", pkg: x},
+		{prefix: "", pkg: x, broad: true},
+		{prefix: "x/sub", pkg: x},
+	}
+	if got := scanRelRefs(root, pkgs); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v, want %+v", got, want)
 	}
 }
 

@@ -183,35 +183,78 @@ var (
 	// path below the package over-selects at worst.
 	dirJoinRe = regexp.MustCompile(`Join\((?:[^"(),]|\([^()]*\))+((?:\s*,\s*"[^"]*")+)\s*\)`)
 	quotedRe  = regexp.MustCompile(`"([^"]*)"`)
+	// "a/b" with no leading . or /, space or colon: excludes ../ and ./
+	// paths, absolute paths and URLs.
+	forwardRe = regexp.MustCompile(`"([^"\s:./][^"\s:]*/[^"\s:]*)"`)
 )
 
-// scanRelRefs finds the ../ paths each package's sources mention.
+// scanRelRefs finds the relative paths each package's sources mention.
 func scanRelRefs(root string, pkgs []*Package) []relRef {
+	dirs := packageDirs(pkgs)
 	var refs []relRef
 	for _, p := range pkgs {
 		if p.DepOnly {
 			continue
 		}
 		for _, f := range concat(p.GoFiles, p.TestGoFiles, p.XTestGoFiles) {
-			refs = append(refs, fileRefs(root, p, f)...)
+			refs = append(refs, fileRefs(root, p, f, dirs)...)
 		}
 	}
 	return refs
 }
 
-// fileRefs returns the in-repository ../ paths that source file f of p mentions.
-func fileRefs(root string, p *Package, f string) []relRef {
-	src, err := os.ReadFile(filepath.Join(root, p.Dir, f))
+// packageDirs returns the module's package directories and every directory
+// above them.
+func packageDirs(pkgs []*Package) map[string]bool {
+	dirs := map[string]bool{}
+	for _, p := range pkgs {
+		if p.DepOnly {
+			continue
+		}
+		for d := p.Dir; d != "." && d != "" && !dirs[d]; d = path.Dir(d) {
+			dirs[d] = true
+		}
+	}
+	return dirs
+}
+
+// fileRefs returns the in-repository paths that source file f of p reads: its
+// ../ paths, and the paths below p.Dir that lead to another package's
+// directory, such as a test globbing its subpackages' fixtures.
+func fileRefs(root string, p *Package, f string, dirs map[string]bool) []relRef {
+	b, err := os.ReadFile(filepath.Join(root, p.Dir, f))
 	if err != nil {
 		return nil
 	}
+	src := string(b)
 	var refs []relRef
-	for _, rel := range relPaths(string(src)) {
+	for _, rel := range relPaths(src) {
 		if prefix, ok := resolve(p.Dir, rel); ok {
+			refs = append(refs, relRef{prefix: prefix, pkg: p, broad: within(p.Dir, prefix)})
+		}
+	}
+	for _, rel := range forwardPaths(src) {
+		if prefix, ok := resolve(p.Dir, rel); ok && dirs[prefix] && prefix != p.Dir {
 			refs = append(refs, relRef{prefix: prefix, pkg: p})
 		}
 	}
 	return refs
+}
+
+// forwardPaths returns the string literals in src that look like paths below
+// the package directory, cut before any glob or format verb.
+func forwardPaths(src string) []string {
+	var out []string
+	for _, m := range forwardRe.FindAllStringSubmatch(src, -1) {
+		s := m[1]
+		if i := strings.IndexAny(s, "*?[%"); i >= 0 {
+			s = s[:i]
+		}
+		if s = strings.TrimSuffix(s, "/"); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // relPaths returns the paths relative to the package directory that src

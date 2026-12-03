@@ -15,7 +15,7 @@ func testPackages() []*Package {
 		{ImportPath: "m/c", Dir: "c", Imports: []string{"m/b"}},
 		{ImportPath: "m/d", Dir: "d", TestImports: []string{"m/b"}},
 		{ImportPath: "m/e", Dir: "e", XTestImports: []string{"m/c"}},
-		{ImportPath: "m/f", Dir: "f", EmbedFiles: []string{"assets/x.json"}, TestEmbedFiles: []string{"golden/y.json"}},
+		{ImportPath: "m/f", Dir: "f", EmbedPatterns: []string{"assets/*"}, EmbedFiles: []string{"assets/x.json"}, TestEmbedFiles: []string{"golden/y.json"}},
 		{ImportPath: "m/g", Dir: "g/sub", Imports: []string{"m/f"}},
 		{ImportPath: "m/h", Dir: "h", XTestEmbedFiles: []string{"cases/z.json"}},
 		{ImportPath: "m/i", Dir: "i", Imports: []string{"m/a", "m/b"}},
@@ -44,7 +44,9 @@ func TestSelect(t *testing.T) {
 		{"non-Go file in package dir stays local", []Change{{Path: "b/README.md"}}, []string{"m/b"}},
 		{"testdata stays local", []Change{{Path: "b/testdata/deep/case.json"}}, []string{"m/b"}},
 		{"embedded file propagates", []Change{{Path: "f/assets/x.json"}}, []string{"m/f", "m/g"}},
-		{"deleted asset in package dir propagates", []Change{{Path: "f/old.js", Deleted: true}}, []string{"m/f", "m/g"}},
+		{"deleted file of an embedding package propagates", []Change{{Path: "f/old.js", Deleted: true}}, []string{"m/f", "m/g"}},
+		{"deleted file of a package without embeds stays local", []Change{{Path: "b/old.txt", Deleted: true}}, []string{"m/b"}},
+		{"deleted Go file propagates", []Change{{Path: "b/old.go", Deleted: true}}, []string{"m/b", "m/c", "m/d", "m/e", "m/i"}},
 		{"deleted test file stays local", []Change{{Path: "f/f_test.go", Deleted: true}}, []string{"m/f"}},
 		{"deleted testdata file stays local", []Change{{Path: "b/testdata/case.json", Deleted: true}}, []string{"m/b"}},
 		{"test-embedded file stays local", []Change{{Path: "f/golden/y.json"}}, []string{"m/f"}},
@@ -158,12 +160,33 @@ func TestResolve(t *testing.T) {
 	}
 }
 
-func TestRootReaderMatchesEverything(t *testing.T) {
-	pkgs := testPackages()
-	refs := []relRef{{prefix: "", pkg: pkgs[3]}}
-	got := Select(pkgs, refs, []Change{{Path: "docs/guide.md"}})
-	if got.All || !reflect.DeepEqual(got.Packages, []string{"m/d"}) {
-		t.Fatalf("got %+v, want [m/d]", got)
+func TestReaderRefs(t *testing.T) {
+	tests := []struct {
+		name   string
+		ref    relRef
+		change string
+		want   []string // nil: everything
+	}{
+		{"specific ref claims a file", relRef{prefix: "docs"}, "docs/guide.md", []string{"m/d"}},
+		{"ref matches on a path boundary only", relRef{prefix: "doc"}, "docs/guide.md", nil},
+		{"broad ref doesn't claim a file", relRef{prefix: "", broad: true}, "docs/guide.md", nil},
+		{"broad ref still selects its reader", relRef{prefix: "", broad: true}, "a/a_test.go", []string{"m/a", "m/d"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pkgs := testPackages()
+			tt.ref.pkg = pkgs[3]
+			got := Select(pkgs, []relRef{tt.ref}, []Change{{Path: tt.change}})
+			if tt.want == nil {
+				if !got.All {
+					t.Fatalf("got %v, want all", got.Packages)
+				}
+				return
+			}
+			if got.All || !reflect.DeepEqual(got.Packages, tt.want) {
+				t.Fatalf("got %+v, want %v", got, tt.want)
+			}
+		})
 	}
 }
 

@@ -4,6 +4,9 @@
 # changed. Go reuses a cached `go test -run '^$'` result only when the test
 # binary is unchanged, so after building the parent, the packages that don't
 # report (cached) on the commit are exactly the ones whose tests it can change.
+# That covers compile-time dependencies only: -run '^$' opens no files, so a
+# test whose data file changed stays (cached). The testdata, embed and
+# relative-path rules are covered by the unit tests, not by this replay.
 #
 # Usage, from the repository root: build/ci/affectedpkgs/backtest.sh [branch] [N]
 # Prints one row per commit and exits non-zero if any selection missed a package.
