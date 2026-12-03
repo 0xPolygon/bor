@@ -169,7 +169,7 @@ var (
 		{prefix: "shared/f.json", pkg: x},
 		{prefix: "", pkg: x, broad: true},
 		{prefix: "x/sub", pkg: x},
-		{prefix: "x/sub/y", pkg: x, broad: true},
+		{prefix: "x/sub/y", pkg: x, broad: true, flat: true},
 	}
 	if got := scanRelRefs(root, pkgs); !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, want %+v", got, want)

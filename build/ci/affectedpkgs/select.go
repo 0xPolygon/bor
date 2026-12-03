@@ -88,6 +88,10 @@ type relRef struct {
 	prefix string
 	pkg    *Package
 	broad  bool
+	// flat limits the ref to files directly in prefix: an import path names
+	// one package, not the tree below it (the module root's path would
+	// otherwise cover every file).
+	flat bool
 }
 
 func newIndex(pkgs []*Package, refs []relRef) *index {
@@ -151,12 +155,23 @@ func (ix *index) readers(file string) ([]*Package, bool) {
 	var out []*Package
 	specific := false
 	for _, r := range ix.relRefs {
-		if within(file, r.prefix) {
+		if r.covers(file) {
 			out = append(out, r.pkg)
 			specific = specific || !r.broad
 		}
 	}
 	return out, specific
+}
+
+func (r relRef) covers(file string) bool {
+	if !r.flat {
+		return within(file, r.prefix)
+	}
+	dir := path.Dir(file)
+	if dir == "." {
+		dir = ""
+	}
+	return dir == r.prefix
 }
 
 // within reports whether file is dir or lies below it. The empty dir is the

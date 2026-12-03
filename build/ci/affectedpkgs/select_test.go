@@ -171,6 +171,7 @@ func TestReaderRefs(t *testing.T) {
 		{"ref matches on a path boundary only", relRef{prefix: "doc"}, "docs/guide.md", nil},
 		{"broad ref doesn't claim a file", relRef{prefix: "", broad: true}, "docs/guide.md", nil},
 		{"broad ref still selects its reader", relRef{prefix: "", broad: true}, "a/a_test.go", []string{"m/a", "m/d"}},
+		{"import-path ref covers its directory only", relRef{prefix: "", broad: true, flat: true}, "a/a_test.go", []string{"m/a"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
