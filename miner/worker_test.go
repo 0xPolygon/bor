@@ -503,6 +503,21 @@ func countGoroutinesCreatedIn(pkgPrefix string) int {
 	return strings.Count(string(buf), "created by "+pkgPrefix)
 }
 
+// steadyGoroutinesCreatedIn returns countGoroutinesCreatedIn once it has held
+// for 500ms, or the last count at the timeout.
+func steadyGoroutinesCreatedIn(pkgPrefix string, timeout time.Duration) int {
+	deadline := time.Now().Add(timeout)
+	n := countGoroutinesCreatedIn(pkgPrefix)
+	since := time.Now()
+	for time.Now().Before(deadline) && time.Since(since) < 500*time.Millisecond {
+		time.Sleep(50 * time.Millisecond)
+		if m := countGoroutinesCreatedIn(pkgPrefix); m != n {
+			n, since = m, time.Now()
+		}
+	}
+	return n
+}
+
 func waitGoroutineDelta(before, maxDelta int, timeout time.Duration) int {
 	deadline := time.Now().Add(timeout)
 
@@ -2774,8 +2789,10 @@ func TestPrefetchE2E(t *testing.T) {
 	// Count only goroutines the miner package started: running the worker also
 	// starts process-wide pools lazily (the tx sender cacher starts one goroutine
 	// per CPU), which a raw NumGoroutine delta reports as a leak. Taken before
-	// the worker exists, so after close() the count must be back at it.
-	minerBefore := countGoroutinesCreatedIn("github.com/ethereum/go-ethereum/miner.")
+	// the worker exists, so after close() the count must be back at it. Earlier
+	// tests' workers may still be winding down, so wait for a steady count first:
+	// one of them exiting later would otherwise hide a leak here.
+	minerBefore := steadyGoroutinesCreatedIn("github.com/ethereum/go-ethereum/miner.", 5*time.Second)
 
 	w, b, engine, ctrl := setupBorWorkerWithPrefetch(t, 100, 1*time.Second)
 	defer engine.Close()

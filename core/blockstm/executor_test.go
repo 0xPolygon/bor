@@ -284,7 +284,7 @@ func shortGrid(totalTxs, numReads, numWrites, numNonIO []int) ([]int, []int, []i
 		return []int{xs[0], xs[len(xs)-1]}
 	}
 
-	return ends(totalTxs), ends(numReads), ends(numWrites), numNonIO[:1]
+	return ends(totalTxs), ends(numReads), ends(numWrites), numNonIO[:min(1, len(numNonIO))]
 }
 
 func testExecutorComb(t *testing.T, totalTxs []int, numReads []int, numWrites []int, numNonIO []int, taskRunner TaskRunner) {
