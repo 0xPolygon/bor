@@ -28,6 +28,13 @@ permissions:
 jobs:
   rerun:
     if: github.event.changes.base.ref.from && github.event.pull_request.base.ref != 'develop'
+    # One handler per pull request at a time, so an older one can't cancel the
+    # runs a newer one re-ran. A queued handler waits instead of cancelling the
+    # active one; the older one stops at its next head/base check. At job level,
+    # so skipped title and body edits don't take the queued slot.
+    concurrency:
+      group: retarget-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     steps:
       - name: Re-run the full suite
