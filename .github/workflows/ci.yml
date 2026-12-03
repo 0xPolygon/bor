@@ -85,7 +85,10 @@ jobs:
         if: env.CI_SCOPE == 'full'
         run: |
           git fetch --no-tags --prune --depth=1 origin +refs/heads/master:refs/remotes/origin/master
-          make all
+          # ci.go stamps the binaries with GITHUB_SHA's commit and date, but the
+          # checkout is the scope job's merge commit, which can differ: GitHub's
+          # one isn't fetched.
+          GITHUB_SHA=$(git rev-parse HEAD) make all
 
       - if: github.event_name == 'push'
         run: find ~/.cache/go-build -type f ! -newer "$RUNNER_TEMP/gobuild-used-since" -delete
