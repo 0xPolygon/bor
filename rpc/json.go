@@ -121,8 +121,13 @@ func (msg *jsonrpcMessage) response(result interface{}) *jsonrpcMessage {
 	)
 	// Avoid the validation and compaction pass json.Marshal repeats on output
 	// that a Marshaler has already encoded.
-	if marshaler, ok := result.(json.Marshaler); ok {
+	value := reflect.ValueOf(result)
+	marshaler, encoded := result.(json.Marshaler)
+	if encoded && !(value.Kind() == reflect.Ptr && value.IsNil()) {
 		enc, err = marshaler.MarshalJSON()
+		if err == nil && !json.Valid(enc) {
+			err = fmt.Errorf("marshaler returned invalid JSON")
+		}
 	} else {
 		enc, err = json.Marshal(result)
 	}
