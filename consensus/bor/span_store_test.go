@@ -597,6 +597,7 @@ type pollingCountClient struct {
 	*dynamicHeimdallClient
 	latestCalls atomic.Int64
 	statusCalls atomic.Int64
+	latestBlock <-chan struct{}
 }
 
 type spanPollLogCapture struct {
@@ -620,6 +621,13 @@ func (c *spanPollLogCapture) Handle(_ context.Context, record slog.Record) error
 
 func (c *pollingCountClient) GetLatestSpan(ctx context.Context) (*types.Span, error) {
 	c.latestCalls.Add(1)
+	if c.latestBlock != nil {
+		select {
+		case <-c.latestBlock:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	return c.dynamicHeimdallClient.GetLatestSpan(ctx)
 }
 
@@ -732,25 +740,56 @@ func TestConcurrentRotationRefreshesShareLatestSpanFetch(t *testing.T) {
 	store := NewSpanStore(client, nil, "1337", nil)
 	defer store.Close()
 	store.stopPollLoop()
+	require.NoError(t, store.updateLatestSpan(t.Context()))
 	client.latestCalls.Store(0)
 	store.latestSpanAt.Store(0)
+	block := make(chan struct{})
+	client.latestBlock = block
 
 	const waiters = 8
 	start := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Add(waiters)
+	ready := make(chan struct{}, waiters)
+	done := make(chan error, waiters)
 	for range waiters {
 		go func() {
-			defer wg.Done()
+			ready <- struct{}{}
 			<-start
 			_, err := store.refreshSpanByBlockNumber(t.Context(), 150)
-			require.NoError(t, err)
+			done <- err
 		}()
 	}
+	for range waiters {
+		<-ready
+	}
 	close(start)
-	wg.Wait()
+	for range waiters - 1 {
+		require.NoError(t, <-done)
+	}
 
 	require.Equal(t, int64(1), client.latestCalls.Load())
+	close(block)
+	require.NoError(t, <-done)
+}
+
+func TestRotationRefreshHonorsCanceledContext(t *testing.T) {
+	client := &pollingCountClient{dynamicHeimdallClient: newDynamicHeimdallClient()}
+	store := NewSpanStore(client, nil, "1337", nil)
+	defer store.Close()
+	store.stopPollLoop()
+	client.latestCalls.Store(0)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, store.updateLatestSpanIfOlder(ctx, heimdallPollInterval), context.Canceled)
+	require.Zero(t, client.latestCalls.Load())
+}
+
+func TestLatestSpanIsRecent(t *testing.T) {
+	store := new(SpanStore)
+	store.latestSpanAt.Store(time.Now().UnixNano())
+	require.True(t, store.latestSpanIsRecent(heimdallPollInterval))
+	store.latestSpanAt.Store(time.Now().Add(-2 * heimdallPollInterval).UnixNano())
+	require.False(t, store.latestSpanIsRecent(heimdallPollInterval))
 }
 
 func newDynamicHeimdallClient() *dynamicHeimdallClient {

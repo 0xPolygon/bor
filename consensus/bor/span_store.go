@@ -221,13 +221,13 @@ func (s *SpanStore) updateLatestSpanIfOlder(ctx context.Context, maxAge time.Dur
 	if s.heimdallClient == nil || s.latestSpanIsRecent(maxAge) {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	select {
 	case s.latestSpanFetch <- struct{}{}:
 		defer func() { <-s.latestSpanFetch }()
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	if s.latestSpanIsRecent(maxAge) {
+	default:
 		return nil
 	}
 	return s.fetchLatestSpan(ctx)
