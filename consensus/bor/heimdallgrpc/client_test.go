@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	cmtproto "github.com/cometbft/cometbft/proto/tendermint/types"
 	"github.com/cosmos/cosmos-sdk/client/grpc/cmtservice"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -160,6 +161,7 @@ func TestLatestBlockTime(t *testing.T) {
 		{"node without the CometBFT service uses HTTP status", &fakeCmtServiceClient{err: status.Error(codes.Unimplemented, "unknown service")}, httpTime, false},
 		{"proxy refusing the call uses HTTP status", &fakeCmtServiceClient{err: status.Error(codes.PermissionDenied, "not allowed")}, httpTime, false},
 		{"block over the receive limit uses HTTP status", &fakeCmtServiceClient{err: status.Error(codes.ResourceExhausted, "too large")}, httpTime, false},
+		{"block in the deprecated field", &fakeCmtServiceClient{res: &cmtservice.GetLatestBlockResponse{Block: &cmtproto.Block{Header: cmtproto.Header{Time: grpcTime}}}}, grpcTime, false},
 		{"response without a block uses HTTP status", &fakeCmtServiceClient{res: &cmtservice.GetLatestBlockResponse{}}, httpTime, false},
 		{"unreachable node is reported", &fakeCmtServiceClient{err: status.Error(codes.Unavailable, "down")}, time.Time{}, true},
 		{"timed out node is reported", &fakeCmtServiceClient{err: status.Error(codes.DeadlineExceeded, "slow")}, time.Time{}, true},

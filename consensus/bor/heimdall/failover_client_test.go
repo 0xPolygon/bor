@@ -479,7 +479,8 @@ func (m *blockTimeMock) LatestBlockTime(_ context.Context) (time.Time, error) {
 func TestFailover_StateSyncEventsRequireBlockPastCutoff(t *testing.T) {
 	const cutoff = int64(1_700_000_000)
 
-	margin := int64(stateSyncCutoffMargin / time.Second)
+	// stateSyncCutoffMargin, written out so a change to it shows up here.
+	const margin = 10
 
 	behind := func(_ context.Context) (*ctypes.SyncInfo, error) {
 		return &ctypes.SyncInfo{LatestBlockTime: time.Unix(cutoff, 0)}, nil
@@ -496,16 +497,16 @@ func TestFailover_StateSyncEventsRequireBlockPastCutoff(t *testing.T) {
 	}
 
 	tests := []struct {
-		name            string
-		primaryStatus   func(context.Context) (*ctypes.SyncInfo, error)
-		primaryID       uint64 // 0 answers with an empty list
-		secondaryStatus func(context.Context) (*ctypes.SyncInfo, error)
-		secondaryErr    error
-		secondaryBehind bool // same-node block time says behind, whatever FetchStatus says
-		wantIDs         []uint64
-		wantErr         bool
-		wantActive      int
-		wantQueries     int32
+		name             string
+		primaryStatus    func(context.Context) (*ctypes.SyncInfo, error)
+		primaryID        uint64 // 0 answers with an empty list
+		secondaryStatus  func(context.Context) (*ctypes.SyncInfo, error)
+		secondaryErr     error
+		secondaryOwnTime int64 // when set, the block time of the secondary's own node, unlike its FetchStatus
+		wantIDs          []uint64
+		wantErr          bool
+		wantActive       int
+		wantQueries      int32
 	}{
 		// The primary's empty answer is what a lagging Heimdall returns.
 		{name: "behind primary, current secondary", primaryStatus: behind, secondaryStatus: current, wantIDs: []uint64{2}, wantActive: 1, wantQueries: 1},
@@ -521,7 +522,7 @@ func TestFailover_StateSyncEventsRequireBlockPastCutoff(t *testing.T) {
 		{name: "behind primary, current secondary query fails", primaryStatus: behind, secondaryStatus: current, secondaryErr: testConnErr, wantErr: true, wantQueries: 1},
 		// Nothing answered, so there is nothing to fall back to.
 		{name: "every status down", primaryStatus: statusDown, secondaryStatus: statusDown, wantErr: true},
-		{name: "same-node block time overrides status", primaryStatus: behind, secondaryStatus: current, secondaryBehind: true, wantIDs: []uint64{}, wantQueries: 1},
+		{name: "same-node block time overrides status", primaryStatus: behind, secondaryStatus: behind, secondaryOwnTime: cutoff + margin + 1, wantIDs: []uint64{2}, wantActive: 1, wantQueries: 1},
 	}
 
 	for _, tt := range tests {
@@ -545,8 +546,8 @@ func TestFailover_StateSyncEventsRequireBlockPastCutoff(t *testing.T) {
 			secondaryMock := &mockHeimdallClient{fetchStatusFn: tt.secondaryStatus, stateSyncEventsFn: answer(2, tt.secondaryErr)}
 
 			var secondary Endpoint = secondaryMock
-			if tt.secondaryBehind {
-				secondary = &blockTimeMock{mockHeimdallClient: secondaryMock, latest: time.Unix(cutoff, 0)}
+			if tt.secondaryOwnTime != 0 {
+				secondary = &blockTimeMock{mockHeimdallClient: secondaryMock, latest: time.Unix(tt.secondaryOwnTime, 0)}
 			}
 
 			fc, err := NewMultiHeimdallClient(primary, secondary)
