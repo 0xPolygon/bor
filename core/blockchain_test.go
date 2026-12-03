@@ -7153,6 +7153,25 @@ func TestWriteWitnessUncachedInvalidatesExistingEntry(t *testing.T) {
 	require.Equal(t, []byte("fresh"), chain.GetWitness(hash))
 }
 
+func TestWitnessCacheReadMissDoesNotChangeEvictionOrder(t *testing.T) {
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), &Genesis{Config: params.TestChainConfig}, ethash.NewFaker(), DefaultConfig())
+	if err != nil {
+		t.Fatalf("failed to create blockchain: %v", err)
+	}
+	defer chain.Stop()
+
+	for i := int64(1); i <= witnessCacheLimit; i++ {
+		chain.CacheWitness(common.BigToHash(big.NewInt(i)), []byte{byte(i)})
+	}
+	first := common.BigToHash(big.NewInt(1))
+	chain.WriteWitnessUncached(first, []byte("fresh"))
+	require.Equal(t, []byte("fresh"), chain.GetWitness(first))
+	require.False(t, chain.witnessCache.Contains(first), "read miss should not reinsert an old height")
+
+	chain.CacheWitness(common.BigToHash(big.NewInt(witnessCacheLimit+1)), []byte("new"))
+	require.True(t, chain.witnessCache.Contains(common.BigToHash(big.NewInt(2))), "read miss evicted a newer height")
+}
+
 func TestWitnessCacheOldReadDoesNotEvictRecentWindow(t *testing.T) {
 	engine := ethash.NewFaker()
 	gspec := &Genesis{Config: params.TestChainConfig}
@@ -7179,7 +7198,7 @@ func TestWitnessCacheOldReadDoesNotEvictRecentWindow(t *testing.T) {
 	chain.witnessCache.Remove(oldestRecent.Hash())
 	rawdb.WriteWitness(chain.db, oldestRecent.Hash(), []byte("oldest recent witness"))
 	require.NotNil(t, chain.GetWitness(oldestRecent.Hash()))
-	require.True(t, chain.witnessCache.Contains(oldestRecent.Hash()), "64-block boundary should remain cacheable")
+	require.False(t, chain.witnessCache.Contains(oldestRecent.Hash()), "read miss should not alter cache order")
 }
 
 // TestWitnessCachePurgeOnReorg tests that the witness cache is properly purged during chain reorganization
@@ -7239,14 +7258,10 @@ func TestWitnessCachePurgeOnReorg(t *testing.T) {
 		witness := chain.GetWitness(block.Hash())
 		require.NotNil(t, witness, "witness for block %d should still be in DB after reorg", i)
 
-		// Only witnesses that remain canonical at the rewound head may re-enter
-		// the import-critical cache.
+		// Reads never re-enter the import-critical cache; only import/write paths
+		// populate it.
 		_, ok := chain.witnessCache.Get(block.Hash())
-		if block.NumberU64() <= 2 {
-			require.True(t, ok, "canonical witness for block %d should be re-cached", i)
-		} else {
-			require.False(t, ok, "non-canonical witness for block %d should remain uncached", i)
-		}
+		require.False(t, ok, "read witness for block %d should remain uncached", i)
 	}
 }
 

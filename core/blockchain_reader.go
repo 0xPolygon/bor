@@ -178,24 +178,7 @@ func (bc *BlockChain) GetWitness(hash common.Hash) []byte {
 	if len(witness) == 0 {
 		return nil
 	}
-	// Only canonical witnesses in the active import window may displace entries.
-	bc.cacheRecentWitness(hash, witness)
 	return witness
-}
-
-// cacheRecentWitness admits canonical witnesses from the active import window.
-// Old RPC reads must not evict entries that import and WIT serving still use.
-func (bc *BlockChain) cacheRecentWitness(hash common.Hash, witness []byte) {
-	header := bc.GetHeaderByHash(hash)
-	head := bc.CurrentBlock()
-	if header == nil || head == nil {
-		return
-	}
-	number, headNumber := header.Number.Uint64(), head.Number.Uint64()
-	if number > headNumber || headNumber-number > witnessWaitRecencyWindow || bc.GetCanonicalHash(number) != hash {
-		return
-	}
-	bc.witnessCache.Add(hash, witness)
 }
 
 // witnessWaitRecencyWindow bounds how far behind the current head a block may
