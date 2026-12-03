@@ -24,7 +24,7 @@ func writeFile(t *testing.T, dir, name, content string) {
 func gitIn(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	base := []string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"}
-	out, err := exec.Command("git", append(base, args...)...).CombinedOutput()
+	out, err := exec.CommandContext(t.Context(), "git", append(base, args...)...).CombinedOutput()
 	if err != nil {
 		t.Fatalf("git %v: %v\n%s", args, err, out)
 	}

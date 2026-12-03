@@ -44,6 +44,8 @@ type Selection struct {
 	Packages []string
 }
 
+const goExt = ".go"
+
 var allFiles = map[string]bool{
 	"go.mod": true, "go.sum": true, "go.work": true, "go.work.sum": true, "Makefile": true,
 }
@@ -64,7 +66,7 @@ func fallbackReason(c Change) string {
 		return c.Path + " is CI configuration"
 	case nativeExts[path.Ext(base)]:
 		return c.Path + " is a cgo or assembly source"
-	case path.Ext(base) == ".go" && constraintRe.MatchString(c.Content):
+	case path.Ext(base) == goExt && constraintRe.MatchString(c.Content):
 		return c.Path + " has build constraints or uses cgo"
 	}
 	return ""
@@ -147,7 +149,7 @@ func (ix *index) propagates(c Change, p *Package) bool {
 	if c.Deleted && len(p.EmbedPatterns) > 0 {
 		return true
 	}
-	return path.Dir(c.Path) == p.Dir && path.Ext(c.Path) == ".go"
+	return path.Dir(c.Path) == p.Dir && path.Ext(c.Path) == goExt
 }
 
 // readers returns the packages whose sources reference file through a

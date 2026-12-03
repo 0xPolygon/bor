@@ -10,6 +10,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -68,7 +69,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 
 func output(name string, args ...string) ([]byte, error) {
 	var stderr bytes.Buffer
-	cmd := exec.Command(name, args...)
+	cmd := exec.CommandContext(context.Background(), name, args...)
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
@@ -166,7 +167,7 @@ func changedFiles(base string) ([]Change, error) {
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
 			c.Deleted = true
-		case err == nil && path.Ext(name) == ".go":
+		case err == nil && path.Ext(name) == goExt:
 			c.Content = string(b)
 		}
 		changes = append(changes, c)
