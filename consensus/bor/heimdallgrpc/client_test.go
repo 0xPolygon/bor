@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -182,6 +183,69 @@ func TestLatestBlockTime(t *testing.T) {
 
 			require.NoError(t, err)
 			require.True(t, tt.want.Equal(got), "got %v want %v", got, tt.want)
+		})
+	}
+}
+
+// flakyCmtServer fails GetLatestBlock with code for its first failures calls.
+type flakyCmtServer struct {
+	cmtservice.UnimplementedServiceServer
+	code     codes.Code
+	failures int32
+	calls    atomic.Int32
+	time     time.Time
+}
+
+func (s *flakyCmtServer) GetLatestBlock(_ context.Context, _ *cmtservice.GetLatestBlockRequest) (*cmtservice.GetLatestBlockResponse, error) {
+	if s.calls.Add(1) <= s.failures {
+		return nil, status.Error(s.code, "not now")
+	}
+
+	return &cmtservice.GetLatestBlockResponse{SdkBlock: &cmtservice.Block{Header: cmtservice.Header{Time: s.time}}}, nil
+}
+
+func TestLatestBlockTime_Retries(t *testing.T) {
+	grpcTime := time.Unix(2_000, 0).UTC()
+	httpTime := time.Unix(1_000, 0).UTC()
+
+	statusServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"latest_block_time":%q}`, httpTime.Format(time.RFC3339Nano))
+	}))
+	t.Cleanup(statusServer.Close)
+
+	tests := []struct {
+		name      string
+		code      codes.Code
+		want      time.Time
+		wantCalls int32
+	}{
+		// A brief outage is retried inside the call.
+		{"unavailable once", codes.Unavailable, grpcTime, 2},
+		// A refused call goes to the HTTP status without retrying.
+		{"not found", codes.NotFound, httpTime, 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+
+			cmt := &flakyCmtServer{code: tt.code, failures: 1, time: grpcTime}
+			srv := grpc.NewServer()
+			cmtservice.RegisterServiceServer(srv, cmt)
+
+			go func() { _ = srv.Serve(lis) }()
+			t.Cleanup(srv.Stop)
+
+			client, err := NewHeimdallGRPCClient(lis.Addr().String(), statusServer.URL, 30*time.Second)
+			require.NoError(t, err)
+			t.Cleanup(client.Close)
+
+			got, err := client.LatestBlockTime(t.Context())
+			require.NoError(t, err)
+			require.True(t, tt.want.Equal(got), "got %v want %v", got, tt.want)
+			require.Equal(t, tt.wantCalls, cmt.calls.Load())
 		})
 	}
 }

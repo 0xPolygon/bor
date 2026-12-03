@@ -186,8 +186,9 @@ func (h *HeimdallGRPCClient) FetchStatus(ctx context.Context) (*ctypes.SyncInfo,
 // address. FetchStatus goes to the HTTP URL, which can be a different node.
 func (h *HeimdallGRPCClient) LatestBlockTime(ctx context.Context) (time.Time, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, h.timeout)
-	// Failover decides what to try next, so don't retry inside the call.
-	res, err := h.cmtServiceClient.GetLatestBlock(reqCtx, &cmtservice.GetLatestBlockRequest{}, grpcRetry.WithMax(0))
+	// Ride out a brief outage like the clerk query this check gates, but don't
+	// retry refused calls: they go to the HTTP status below.
+	res, err := h.cmtServiceClient.GetLatestBlock(reqCtx, &cmtservice.GetLatestBlockRequest{}, grpcRetry.WithCodes(codes.Unavailable))
 	cancel()
 
 	if err == nil {
