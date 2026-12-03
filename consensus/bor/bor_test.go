@@ -5475,7 +5475,7 @@ func TestRunMilestoneFetcher_ContextHasDeadline(t *testing.T) {
 	b := newBorForMilestoneFetcherTest(t)
 	b.HeimdallClient = client
 
-	go b.runMilestoneFetcher()
+	go b.runMilestoneFetcher(milestoneFetchTimeout)
 	defer close(b.quit)
 
 	select {
@@ -5497,7 +5497,7 @@ func TestRunMilestoneFetcher_StoresMilestoneBlock(t *testing.T) {
 	b := newBorForMilestoneFetcherTest(t)
 	b.HeimdallClient = client
 
-	go b.runMilestoneFetcher()
+	go b.runMilestoneFetcher(milestoneFetchTimeout)
 	defer close(b.quit)
 
 	require.Eventually(t, func() bool {
@@ -5524,7 +5524,7 @@ func TestRunMilestoneFetcher_ErrorDoesNotUpdateBlock(t *testing.T) {
 	b := newBorForMilestoneFetcherTest(t)
 	b.HeimdallClient = client
 
-	go b.runMilestoneFetcher()
+	go b.runMilestoneFetcher(milestoneFetchTimeout)
 	defer close(b.quit)
 
 	select {
@@ -5559,15 +5559,14 @@ func TestRunMilestoneFetcher_BlockingCallRespectsTimeout(t *testing.T) {
 	b := newBorForMilestoneFetcherTest(t)
 	b.HeimdallClient = client
 
-	go b.runMilestoneFetcher()
+	go b.runMilestoneFetcher(500 * time.Millisecond)
 	defer close(b.quit)
 
-	// The context timeout is 30s; the blocked call should eventually return.
-	// We use a generous test timeout but this verifies the call doesn't block forever.
+	// The blocked call must return once the (shortened) context timeout fires.
 	select {
 	case <-callReturned:
 		// Success: the blocking FetchMilestone returned because the context timed out
-	case <-time.After(35 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("FetchMilestone blocked beyond the context timeout; goroutine would leak without the fix")
 	}
 }
@@ -6139,4 +6138,39 @@ func TestFinalizeAndAssembleForSimulationSkipsSprintCommits(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, block)
 	require.Equal(t, uint64(16), block.NumberU64())
+}
+
+func TestRunMilestoneFetcher_UsesDefaultTimeout(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	client := mocks.NewMockIHeimdallClient(ctrl)
+
+	remaining := make(chan time.Duration, 1)
+
+	client.EXPECT().FetchMilestone(gomock.Any()).DoAndReturn(func(ctx context.Context) (*milestone.Milestone, error) {
+		deadline, ok := ctx.Deadline()
+		if ok {
+			select {
+			case remaining <- time.Until(deadline):
+			default:
+			}
+		}
+		return nil, errors.New("unavailable")
+	}).AnyTimes()
+
+	b := newBorForMilestoneFetcherTest(t)
+	b.HeimdallClient = client
+
+	go b.runMilestoneFetcher(milestoneFetchTimeout)
+	defer close(b.quit)
+
+	select {
+	case d := <-remaining:
+		if d <= 25*time.Second || d > 30*time.Second {
+			t.Fatalf("milestone fetch deadline %v away, want about 30s", d)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("FetchMilestone was not called")
+	}
 }
