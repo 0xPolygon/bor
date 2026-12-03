@@ -5475,7 +5475,7 @@ func TestRunMilestoneFetcher_ContextHasDeadline(t *testing.T) {
 	b := newBorForMilestoneFetcherTest(t)
 	b.HeimdallClient = client
 
-	go b.runMilestoneFetcher()
+	go b.runMilestoneFetcher(milestoneFetchTimeout)
 	defer close(b.quit)
 
 	select {
@@ -5497,7 +5497,7 @@ func TestRunMilestoneFetcher_StoresMilestoneBlock(t *testing.T) {
 	b := newBorForMilestoneFetcherTest(t)
 	b.HeimdallClient = client
 
-	go b.runMilestoneFetcher()
+	go b.runMilestoneFetcher(milestoneFetchTimeout)
 	defer close(b.quit)
 
 	require.Eventually(t, func() bool {
@@ -5524,7 +5524,7 @@ func TestRunMilestoneFetcher_ErrorDoesNotUpdateBlock(t *testing.T) {
 	b := newBorForMilestoneFetcherTest(t)
 	b.HeimdallClient = client
 
-	go b.runMilestoneFetcher()
+	go b.runMilestoneFetcher(milestoneFetchTimeout)
 	defer close(b.quit)
 
 	select {
@@ -5559,7 +5559,7 @@ func TestRunMilestoneFetcher_BlockingCallRespectsTimeout(t *testing.T) {
 	b := newBorForMilestoneFetcherTest(t)
 	b.HeimdallClient = client
 
-	go b.runMilestoneFetcherWithTimeout(500 * time.Millisecond)
+	go b.runMilestoneFetcher(500 * time.Millisecond)
 	defer close(b.quit)
 
 	// The blocked call must return once the (shortened) context timeout fires.
@@ -6162,7 +6162,7 @@ func TestRunMilestoneFetcher_UsesDefaultTimeout(t *testing.T) {
 	b := newBorForMilestoneFetcherTest(t)
 	b.HeimdallClient = client
 
-	go b.runMilestoneFetcher()
+	go b.runMilestoneFetcher(milestoneFetchTimeout)
 	defer close(b.quit)
 
 	select {

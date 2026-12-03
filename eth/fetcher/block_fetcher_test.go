@@ -1186,13 +1186,15 @@ func testSequentialAnnouncementsWithTimeout(t *testing.T, light bool) {
 func TestRescheduleCompleteSubtractsElapsed(t *testing.T) {
 	t.Parallel()
 
-	tester := newTesterWithGatherSlack(false, time.Second)
-	defer tester.fetcher.Stop()
-	tester.fetcher.fetched[common.Hash{1}] = []*blockAnnounce{{time: time.Now().Add(-900 * time.Millisecond)}}
+	// Not started, so no loop reads fetched while the test writes it.
+	f := &BlockFetcher{
+		fetched:     map[common.Hash][]*blockAnnounce{{1}: {{time: time.Now().Add(-900 * time.Millisecond)}}},
+		gatherSlack: time.Second,
+	}
 
 	complete := time.NewTimer(time.Hour)
 	defer complete.Stop()
-	tester.fetcher.rescheduleComplete(complete)
+	f.rescheduleComplete(complete)
 
 	select {
 	case <-complete.C:
