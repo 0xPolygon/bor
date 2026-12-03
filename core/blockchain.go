@@ -3962,7 +3962,8 @@ func (bc *BlockChain) insertChainWithWitnesses(chain types.Blocks, setHead bool,
 		// from. Fall back to the serial path for such blocks, and collect any
 		// in-flight SRC before the backend is swapped.
 		witnessFed := witnesses != nil && len(witnesses) > it.processed()-1 && witnesses[it.processed()-1] != nil
-		pipelineActive := bc.cfg.EnablePipelinedImportSRC && setHead && !bc.cfg.Stateless && !witnessFed
+		pipelineActive := bc.cfg.EnablePipelinedImportSRC && setHead && !bc.cfg.Stateless && !witnessFed &&
+			bc.pipelineExtendsHead(block)
 		var pipeOpts *PipelineImportOpts
 		if pipelineActive {
 			pipeOpts = bc.buildPipelineImportOpts(block, parent)
@@ -6194,6 +6195,25 @@ func (bc *BlockChain) logSlowNormalImport(block *types.Block, process, validatio
 		"witnessCollection", common.PrettyDuration(statedb.WitnessCollection))
 }
 
+// pipelineExtendsHead reports whether block may enter the import pipeline,
+// which exposes it as head before its root is verified. Fork choice runs
+// only after the write, so a block that doesn't extend the head (a side or
+// reorg block) is imported serially instead: exposing it, and rolling it
+// back on failure, as if it were the head would rewrite the canonical chain
+// around it. The in-flight SRC is collected first, as buildPipelineImportOpts
+// does on a mismatch; a failure there belongs to the pending block, which is
+// rolled back, and after that the block may extend the new head.
+func (bc *BlockChain) pipelineExtendsHead(block *types.Block) bool {
+	if block.ParentHash() == bc.CurrentBlock().Hash() {
+		return true
+	}
+	if err := bc.flushPendingImportSRC(true); err != nil {
+		log.Error("Pipelined import: flush failed before off-head block",
+			"block", block.NumberU64(), "hash", block.Hash(), "err", err)
+	}
+	return block.ParentHash() == bc.CurrentBlock().Hash()
+}
+
 // collectPrevImportSRCIfAny blocks on the auto-collection channel of the
 // previous pending SRC (if any) and returns its committed root. If no SRC
 // is pending (first block of the insertChain call), parent.Root is the
@@ -6375,7 +6395,27 @@ func (bc *BlockChain) recoverFailedPipelinedImport(p *pendingImportSRCState) {
 	// Stop serving the rejected block's post-state via StateAt/PostExecState.
 	bc.SetLastFlatDiff(nil, 0, common.Hash{}, common.Hash{})
 
+	// SRC committed its own (divergent) root before the mismatch was noticed.
+	// SRC holds no reference to it, but in hash mode it keeps trie nodes alive
+	// until dereferenced. Another block can hold the same root, so take a
+	// reference first: the pair frees the root only if nothing else holds it.
+	// Path mode has no per-root release here; the layer is not reachable from
+	// any canonical head and is dropped on restart.
+	if p.divergentRoot != (common.Hash{}) && bc.triedb.Scheme() == rawdb.HashScheme {
+		bc.triedb.Reference(p.divergentRoot, common.Hash{})
+		bc.triedb.Dereference(p.divergentRoot)
+	}
+
 	bad := p.block
+	// Only a block that extended the head is pipelined, so the rejected block
+	// is canonical unless something reorged past it before collection. In
+	// that case the canonical chain doesn't go through it: leave the head and
+	// the canonical markers alone.
+	if rawdb.ReadCanonicalHash(bc.db, bad.NumberU64()) != bad.Hash() {
+		log.Error("Pipelined import: rejected block is not canonical, head kept",
+			"block", bad.NumberU64(), "hash", bad.Hash(), "head", bc.CurrentBlock().Number)
+		return
+	}
 	parent := bc.GetBlock(bad.ParentHash(), bad.NumberU64()-1)
 	if parent == nil {
 		log.Error("Pipelined import: cannot roll back rejected block, parent missing",
@@ -6388,15 +6428,37 @@ func (bc *BlockChain) recoverFailedPipelinedImport(p *pendingImportSRCState) {
 	// filter/subscription clients get the same retraction a reorg would send.
 	deletedLogs := bc.collectLogs(bad, true)
 
-	// writeHeadBlock only rewrites the markers of the block handed to it, and
-	// SetCurrentHeader deletes nothing, so the rejected block's canonical hash
-	// and transaction lookups would keep resolving through RPC after the head
-	// moved back. Remove them explicitly — and not just for the rejected block:
-	// SRC verification trails the insert, so a batch can publish descendants of
-	// the rejected block before its failure surfaces. Their markers must go
-	// too, or number-based lookups keep resolving blocks above the head.
+	bc.deleteCanonicalSuffix(bad.NumberU64())
+	bc.writeHeadBlock(parent)
+
+	if len(deletedLogs) > 0 {
+		bc.rmLogsFeed.Send(RemovedLogsEvent{deletedLogs})
+	}
+
+	// Subscribers were told the rejected block was head (ChainEvent, logs and
+	// ChainHeadEvent all fired before verification). Announce the parent so the
+	// txpool re-resets against committed state instead of the rejected root.
+	bc.chainHeadFeed.Send(ChainHeadEvent{Header: parent.Header()})
+
+	log.Warn("Pipelined import: rolled back rejected block",
+		"block", bad.NumberU64(), "hash", bad.Hash(), "head", parent.NumberU64())
+}
+
+// deleteCanonicalSuffix removes the canonical hashes and transaction lookups
+// from number upwards. writeHeadBlock only rewrites the markers of the block
+// handed to it, and SetCurrentHeader deletes nothing, so a rejected pipelined
+// block's markers would keep resolving through RPC after the head moved back.
+// The suffix goes too: SRC verification trails the insert, so a batch can
+// publish descendants of the rejected block before its failure surfaces.
+//
+// The lookup cache is purged under the same lock as the deletion, as in
+// reorg, so a reader can't re-cache an entry between the two.
+func (bc *BlockChain) deleteCanonicalSuffix(number uint64) {
+	bc.txLookupLock.Lock()
+	defer bc.txLookupLock.Unlock()
+
 	batch := bc.db.NewBatch()
-	for n := bad.NumberU64(); ; n++ {
+	for n := number; ; n++ {
 		hash := rawdb.ReadCanonicalHash(bc.db, n)
 		if hash == (common.Hash{}) {
 			break
@@ -6411,27 +6473,7 @@ func (bc *BlockChain) recoverFailedPipelinedImport(p *pendingImportSRCState) {
 	if err := batch.Write(); err != nil {
 		log.Crit("Failed to remove rejected pipelined block indexes", "err", err)
 	}
-	bc.writeHeadBlock(parent)
-
-	if len(deletedLogs) > 0 {
-		bc.rmLogsFeed.Send(RemovedLogsEvent{deletedLogs})
-	}
-
-	// SRC committed its own (divergent) root before the mismatch was noticed.
-	// Nothing references it, but in hash mode it holds trie nodes alive until
-	// dereferenced. Path mode has no per-root release here; the layer is not
-	// reachable from any canonical head and is dropped on restart.
-	if p.divergentRoot != (common.Hash{}) && bc.triedb.Scheme() == rawdb.HashScheme {
-		bc.triedb.Dereference(p.divergentRoot)
-	}
-
-	// Subscribers were told the rejected block was head (ChainEvent, logs and
-	// ChainHeadEvent all fired before verification). Announce the parent so the
-	// txpool re-resets against committed state instead of the rejected root.
-	bc.chainHeadFeed.Send(ChainHeadEvent{Header: parent.Header()})
-
-	log.Warn("Pipelined import: rolled back rejected block",
-		"block", bad.NumberU64(), "hash", bad.Hash(), "head", parent.NumberU64())
+	bc.txLookupCache.Purge()
 }
 
 // publishImportWitness persists the SRC-computed witness bytes to the
