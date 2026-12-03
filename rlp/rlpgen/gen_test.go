@@ -27,6 +27,11 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	// init loads package rlp from source before go test records the files a
+	// test opens, so only this dependency invalidates cached results when rlp
+	// changes.
+	_ "github.com/ethereum/go-ethereum/rlp"
 )
 
 // Package RLP is loaded only once and reused for all tests.
