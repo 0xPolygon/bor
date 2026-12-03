@@ -514,6 +514,8 @@ func TestFailover_StateSyncEventsRequireBlockPastCutoff(t *testing.T) {
 		{name: "primary status down, current secondary", primaryStatus: statusDown, primaryID: 1, secondaryStatus: current, wantIDs: []uint64{2}, wantActive: 1, wantQueries: 1},
 		// Nobody can do better than the active endpoint's answer.
 		{name: "every endpoint behind", primaryStatus: behind, secondaryStatus: behind, wantIDs: []uint64{}, wantQueries: 1},
+		// The secondary may already serve records, so the primary's empty list can't stand in.
+		{name: "behind primary, secondary within the margin", primaryStatus: behind, secondaryStatus: withinMargin, wantErr: true},
 		{name: "behind primary, current secondary down", primaryStatus: behind, secondaryStatus: statusDown, wantIDs: []uint64{}, wantQueries: 1},
 		// A current endpoint exists, so the lagging one's empty list must not be used.
 		{name: "behind primary, current secondary query fails", primaryStatus: behind, secondaryStatus: current, secondaryErr: testConnErr, wantErr: true, wantQueries: 1},

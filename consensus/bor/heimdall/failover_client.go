@@ -148,13 +148,13 @@ func (f *MultiHeimdallClient) StateSyncEvents(ctx context.Context, fromID uint64
 		return query(ctx, c)
 	})
 
-	// Every endpoint that answered was behind the cutoff, and none has ever
-	// reported a block past it, so none can give more than an empty list. Query
-	// without the check instead of failing the block. Once an endpoint has been
-	// past the cutoff, for this page or an earlier one of the same block, a
-	// lagging endpoint's empty list would cut the block's state syncs short, so
-	// the error stands, as it does when no endpoint answered at all.
-	if err != nil && behind && f.latestSeen.Load() <= threshold && ctx.Err() == nil {
+	// No endpoint has ever reported a block past the cutoff itself, so none can
+	// give more than an empty list. Query without the check instead of failing
+	// the block. Once one has, even inside the margin or for an earlier page of
+	// the same block, it may already serve records, and a lagging endpoint's
+	// empty list would cut the block's state syncs short. The error stands then,
+	// as it does when no endpoint answered at all, and the block is retried.
+	if err != nil && behind && f.latestSeen.Load() <= to && ctx.Err() == nil {
 		log.Warn("Heimdall failover: no endpoint past the state-sync cutoff, querying unchecked", "fromID", fromID, "to", to, "err", err)
 		return callWithFailover(f, ctx, query)
 	}
