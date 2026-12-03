@@ -701,7 +701,7 @@ func (f *BlockFetcher) loop() {
 			for hash, announces := range f.announced {
 				// In current LES protocol(les2/les3), only header announce is
 				// available, no need to wait too much time for header broadcast.
-				timeout := arriveTimeout - gatherSlack
+				timeout := arriveTimeout - f.gatherSlack
 				if f.light {
 					timeout = 0
 				}
