@@ -564,7 +564,12 @@ type pendingImportSRCState struct {
 
 	// collectedCh is closed when auto-collection completes (verify root,
 	// write witness, trie GC). Callers block on <-collectedCh.
-	collectedCh   chan struct{}
+	collectedCh chan struct{}
+	// verifiedCh is closed once the root is verified or the SRC has failed,
+	// before witness publishing and trie GC. collectedRoot and collectedErr
+	// are final by then. Readers that only need the committed state wait on
+	// it, so a slow trie flush doesn't hold them up.
+	verifiedCh    chan struct{}
 	collectedRoot common.Hash // verified root (set before closing collectedCh)
 	collectedErr  error       // non-nil if SRC failed or root mismatch
 	// divergentRoot is the root SRC computed and committed when it disagreed
@@ -597,15 +602,19 @@ type BlockChain struct {
 	chainConfig *params.ChainConfig // Chain & network configuration
 	cfg         *BlockChainConfig   // Blockchain configuration
 
-	db            ethdb.Database                   // Low level persistent database to store final content in
-	snaps         *snapshot.Tree                   // Snapshot tree for fast trie leaf access
-	triegc        *prque.Prque[int64, common.Hash] // Priority queue mapping block numbers to tries to gc
-	gcproc        time.Duration                    // Accumulates canonical block processing for trie dumping
-	lastWrite     uint64                           // Last block when the state was flushed
-	flushInterval atomic.Int64                     // Time interval (processing time) after which to flush a state
-	triedb        *triedb.Database                 // The database handler for maintaining trie nodes.
-	statedb       *state.CachingDB                 // State database to reuse between imports (contains state cache)
-	txIndexer     *txIndexer                       // Transaction indexer, might be nil if not enabled
+	db        ethdb.Database                   // Low level persistent database to store final content in
+	snaps     *snapshot.Tree                   // Snapshot tree for fast trie leaf access
+	triegc    *prque.Prque[int64, common.Hash] // Priority queue mapping block numbers to tries to gc
+	gcproc    time.Duration                    // Accumulates canonical block processing for trie dumping
+	lastWrite uint64                           // Last block when the state was flushed
+	// trieGCMu guards triegc, gcproc and lastWrite. Pipelined import runs its
+	// trie GC on the collection goroutine, outside chainmu, and a sealed block
+	// can be written while that GC is still running.
+	trieGCMu      sync.Mutex
+	flushInterval atomic.Int64     // Time interval (processing time) after which to flush a state
+	triedb        *triedb.Database // The database handler for maintaining trie nodes.
+	statedb       *state.CachingDB // State database to reuse between imports (contains state cache)
+	txIndexer     *txIndexer       // Transaction indexer, might be nil if not enabled
 
 	hc               *HeaderChain
 	rmLogsFeed       event.Feed
@@ -3161,6 +3170,8 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 		return []*types.Log{}, bc.triedb.Commit(root, false)
 	}
 	// Full but not archive node, do proper garbage collection
+	bc.trieGCMu.Lock()
+	defer bc.trieGCMu.Unlock()
 	bc.triedb.Reference(root, common.Hash{}) // metadata reference to keep trie alive
 	bc.triegc.Push(root, -int64(block.NumberU64()))
 
@@ -4215,7 +4226,9 @@ func (bc *BlockChain) insertChainWithWitnesses(chain types.Blocks, setHead bool,
 		if !setHead {
 			// After merge we expect few side chains. Simply count
 			// all blocks the CL gives us for GC processing time
+			bc.trieGCMu.Lock()
 			bc.gcproc += proctime
+			bc.trieGCMu.Unlock()
 			return witness, it.index, nil // Direct block insertion of a single block
 		}
 
@@ -4237,7 +4250,9 @@ func (bc *BlockChain) insertChainWithWitnesses(chain types.Blocks, setHead bool,
 			lastCanon = block
 
 			// Only count canonical blocks for GC processing time
+			bc.trieGCMu.Lock()
 			bc.gcproc += proctime
+			bc.trieGCMu.Unlock()
 
 		case SideStatTy:
 			log.Debug("Inserted forked block", "number", block.Number(), "hash", block.Hash(),
@@ -5752,7 +5767,6 @@ func waitForSRCState(pending *pendingSRCState) (common.Hash, []byte, error) {
 func (bc *BlockChain) flushPendingImportSRC(rollback bool) error {
 	bc.pendingImportSRCMu.Lock()
 	pending := bc.pendingImportSRC
-	bc.pendingImportSRC = nil
 	bc.pendingImportSRCMu.Unlock()
 
 	if pending == nil {
@@ -5761,11 +5775,20 @@ func (bc *BlockChain) flushPendingImportSRC(rollback bool) error {
 
 	pipelineImportFallbackCounter.Inc(1)
 
-	// Wait for auto-collection to finish (it handles verify, witness, trie GC)
+	// Wait for auto-collection to finish (it handles verify, witness, trie GC).
+	// The entry stays registered until then, so WaitForPipelinedStateCommit
+	// keeps blocking on it instead of treating the root as settled.
 	<-pending.collectedCh
 	if pending.collectedErr != nil && rollback {
+		// Drops the entry along with the rejected block.
 		bc.recoverFailedPipelinedImport(pending)
+		return pending.collectedErr
 	}
+	bc.pendingImportSRCMu.Lock()
+	if bc.pendingImportSRC == pending {
+		bc.pendingImportSRC = nil
+	}
+	bc.pendingImportSRCMu.Unlock()
 	return pending.collectedErr
 }
 
@@ -5824,9 +5847,30 @@ func (bc *BlockChain) clearPendingImportHeadState(block *types.Block) {
 	bc.pendingImportHeadStart = time.Time{}
 }
 
+// holdImportRoot references a verified root in hash mode and returns the
+// release. Readers are woken at verification, before witness publishing and
+// trie GC; a reader that references and releases the root in that gap would
+// otherwise drop it to zero and free it before GC takes the chain's own
+// reference. Released once GC has run.
+func (bc *BlockChain) holdImportRoot(root common.Hash) func() {
+	if bc.triedb.Scheme() != rawdb.HashScheme {
+		return func() {}
+	}
+	bc.triedb.Reference(root, common.Hash{})
+	if bc.cfg.ArchiveMode {
+		// Archive GC commits the root, which drops it from the dirty cache
+		// along with this reference. If the commit fails, the reference keeps
+		// the unwritten nodes in memory instead of releasing them.
+		return func() {}
+	}
+	return func() { bc.triedb.Dereference(root) }
+}
+
 // handleImportTrieGC performs trie garbage collection after a pipelined import
 // SRC has committed the state. Replicates writeBlockWithState's GC logic.
 func (bc *BlockChain) handleImportTrieGC(root common.Hash, blockNum uint64, procTime time.Duration) {
+	bc.trieGCMu.Lock()
+	defer bc.trieGCMu.Unlock()
 	bc.gcproc += procTime
 	if bc.triedb.Scheme() == rawdb.PathScheme {
 		return
@@ -6109,6 +6153,7 @@ func (bc *BlockChain) persistPipelinedImport(block *types.Block, parent *types.H
 		makeWitness:   makeWitness,
 		src:           src,
 		collectedCh:   make(chan struct{}),
+		verifiedCh:    make(chan struct{}),
 	}
 	bc.pendingImportSRCMu.Lock()
 	bc.pendingImportSRC = newPending
@@ -6295,8 +6340,16 @@ func (bc *BlockChain) runImportAutoCollection(p *pendingImportSRCState) {
 	// original behaviour where close(p.collectedCh) happens before wg.Done.
 	// The total timer wraps the full goroutine wall time so the main path's
 	// collect-wait can be reconciled against (src + verify + publish + gc).
+	verified := false
+	markVerified := func() {
+		if !verified {
+			verified = true
+			close(p.verifiedCh)
+		}
+	}
 	defer func() {
 		pipelineImportAutoCollectTotalTimer.UpdateSince(autoCollectStart)
+		markVerified()
 		close(p.collectedCh)
 	}()
 	srcStart := time.Now()
@@ -6314,6 +6367,8 @@ func (bc *BlockChain) runImportAutoCollection(p *pendingImportSRCState) {
 		return
 	}
 	p.collectedRoot = root
+	defer bc.holdImportRoot(root)()
+	markVerified()
 	if bc.cfg.PipelinedImportSRCLogs {
 		log.Info("Pipelined import: SRC verified", "block", p.block.NumberU64(), "root", root)
 	}
@@ -6495,10 +6550,12 @@ func (bc *BlockChain) SetLastFlatDiff(diff *state.FlatDiff, blockNum uint64, par
 }
 
 // pipelinedStateCommitWaitCap bounds WaitForPipelinedStateCommit. SRC settles
-// in single-digit milliseconds; the cap only guards a pathological stall, in
-// which case the caller proceeds and fails on the trie open as it would have
-// without the wait.
+// in single-digit milliseconds; the cap only guards a pathological stall.
 const pipelinedStateCommitWaitCap = 5 * time.Second
+
+// errPipelinedStateCommitTimeout is returned when the pending SRC for a root
+// didn't settle within pipelinedStateCommitWaitCap.
+var errPipelinedStateCommitTimeout = errors.New("pipelined state commit not settled")
 
 // WaitForPipelinedStateCommit blocks until the in-flight pipelined import SRC
 // for the block with the given state root (if any) has committed. It is a
@@ -6508,22 +6565,58 @@ const pipelinedStateCommitWaitCap = 5 * time.Second
 // instead of failing transiently. The FlatDiff overlay cannot serve those
 // handlers: a proof is made of trie nodes, which do not exist until SRC
 // builds them.
+//
+// It returns nil only once the root has been verified and committed. A
+// failed SRC or root mismatch returns the collection error, and a stalled SRC
+// returns errPipelinedStateCommitTimeout: the header's root is unverified in
+// both cases, so callers can't build on or serve state at it.
 func (bc *BlockChain) WaitForPipelinedStateCommit(ctx context.Context, root common.Hash) error {
-	bc.pendingImportSRCMu.Lock()
-	p := bc.pendingImportSRC
-	bc.pendingImportSRCMu.Unlock()
-	if p == nil || p.block.Root() != root {
-		return nil
-	}
 	timer := time.NewTimer(pipelinedStateCommitWaitCap)
 	defer timer.Stop()
+	p, err := bc.pendingImportSRCForRoot(ctx, root, timer.C)
+	if p == nil || err != nil {
+		return err
+	}
 	select {
-	case <-p.collectedCh:
-		return nil
+	case <-p.verifiedCh:
+		return p.collectedErr
 	case <-timer.C:
-		return nil
+		return fmt.Errorf("%w: block %d root %x", errPipelinedStateCommitTimeout, p.block.NumberU64(), root)
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+// pendingImportSRCPollInterval is how often pendingImportSRCForRoot rechecks
+// while a head is published but its SRC isn't registered yet.
+const pendingImportSRCPollInterval = time.Millisecond
+
+// pendingImportSRCForRoot returns the in-flight SRC of the block with the
+// given root, or nil if there is none. The pipelined import writes the head
+// before it registers the SRC, under the head marker; while the marker names
+// this root, it waits for the registration so the caller doesn't take an
+// unverified root for a settled one.
+func (bc *BlockChain) pendingImportSRCForRoot(ctx context.Context, root common.Hash, deadline <-chan time.Time) (*pendingImportSRCState, error) {
+	ticker := time.NewTicker(pendingImportSRCPollInterval)
+	defer ticker.Stop()
+	for {
+		bc.pendingImportSRCMu.Lock()
+		p := bc.pendingImportSRC
+		publishing := !bc.pendingImportHeadStart.IsZero() && bc.pendingImportHeadRoot == root
+		bc.pendingImportSRCMu.Unlock()
+		if !publishing {
+			if p != nil && p.block.Root() == root {
+				return p, nil
+			}
+			return nil, nil
+		}
+		select {
+		case <-ticker.C:
+		case <-deadline:
+			return nil, fmt.Errorf("%w: root %x", errPipelinedStateCommitTimeout, root)
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 }
 
