@@ -689,7 +689,7 @@ func TestSpanStoreRetriesLatestSpanPollErrorAtStatusInterval(t *testing.T) {
 
 	require.Eventually(t, func() bool {
 		return client.latestCalls.Load() >= 2
-	}, 2*heimdallPollInterval, 10*time.Millisecond)
+	}, latestSpanPollInterval-heimdallPollInterval, 10*time.Millisecond)
 }
 
 func TestRefreshSpanByBlockNumberUsesCachedSpanWhenRefreshFails(t *testing.T) {
