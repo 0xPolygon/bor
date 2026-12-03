@@ -3,26 +3,25 @@ name: 'CodeQL'
 on:
   push:
     branches: ['master', 'develop']
-  # Pushes to develop and the nightly run cover develop.
   pull_request:
-    branches: ['master']
+    branches: ['master', 'develop']
   schedule:
     - cron: '0 0 * * *'
 
 jobs:
   analyze:
-    name: Analyze
-    runs-on: ${{ (matrix.language == 'swift' && 'macos-latest') || 'ubuntu24.04-16core-64GB-600SSD-bor' }}
-    timeout-minutes: ${{ (matrix.language == 'swift' && 120) || 360 }}
+    # Fixed name rather than a matrix: a skipped matrix job reports under its
+    # unexpanded name, and this check must report the same name either way.
+    name: Analyze (go)
+    # Full suite only. Pull requests to develop report this check as skipped;
+    # pushes to develop and the daily run cover develop.
+    if: github.event_name != 'pull_request' || github.base_ref == 'master'
+    runs-on: ubuntu24.04-16core-64GB-600SSD-bor
+    timeout-minutes: 360
     permissions:
       actions: read
       contents: read
       security-events: write
-
-    strategy:
-      fail-fast: false
-      matrix:
-        language: ['go']
 
     steps:
       - name: Checkout repository
@@ -36,7 +35,7 @@ jobs:
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
         with:
-          languages: ${{ matrix.language }}
+          languages: go
 
       - name: Autobuild
         uses: github/codeql-action/autobuild@v4
@@ -44,4 +43,4 @@ jobs:
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v4
         with:
-          category: '/language:${{matrix.language}}'
+          category: '/language:go'

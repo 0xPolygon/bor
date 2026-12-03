@@ -7,10 +7,10 @@ on:
     branches:
       - 'master'
       - 'develop'
-  # Part of the full suite: pull requests to develop get ci.yml's fast gate,
-  # and the nightly run covers develop.
+  # Part of the full suite. Pull requests to develop still trigger this
+  # workflow, but the image builds skip, so every leg reports as skipped; the
+  # nightly run covers develop.
   pull_request:
-    branches: ['master']
     types: [opened, synchronize, reopened]
   schedule:
     - cron: '30 2 * * *'
@@ -32,6 +32,7 @@ env:
 
 jobs:
   build-bor:
+    if: github.event_name != 'pull_request' || github.base_ref == 'master'
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -56,6 +57,7 @@ jobs:
           retention-days: 1
 
   build-heimdall-v2:
+    if: github.event_name != 'pull_request' || github.base_ref == 'master'
     permissions:
       contents: read
     runs-on: ubuntu-latest
