@@ -56,21 +56,49 @@ func TestRebroadcastMissedTickPublishesOverflow(t *testing.T) {
 		pool.mu.Unlock()
 
 		time.Sleep(2*interval + 5*time.Millisecond)
-		firstBatch := <-ch
-		require.Equal(t, []*types.Transaction{first}, firstBatch.Txs)
 		pool.mu.RLock()
 		firstTick := pool.rebroadcastTick
 		pool.mu.RUnlock()
+		firstBatch := <-ch
+		require.Equal(t, []*types.Transaction{first}, firstBatch.Txs)
 		synctest.Wait()
 		pool.mu.RLock()
 		require.Equal(t, firstTick.Add(interval), pool.rebroadcastTick)
 		pool.mu.RUnlock()
+
+		time.Sleep(interval + 5*time.Millisecond)
+		secondBatch := <-ch
+		require.Equal(t, []*types.Transaction{second}, secondBatch.Txs)
+		synctest.Wait()
+		pool.mu.RLock()
+		require.Equal(t, firstTick.Add(2*interval), pool.rebroadcastTick)
+		pool.mu.RUnlock()
 		select {
-		case secondBatch := <-ch:
-			require.Equal(t, []*types.Transaction{second}, secondBatch.Txs)
+		case thirdBatch := <-ch:
+			require.Equal(t, []*types.Transaction{first}, thirdBatch.Txs)
 		default:
-			t.Fatal("missed tick did not publish the next due batch")
+			t.Fatal("earlier batch did not retry on the next due tick")
 		}
+	})
+}
+
+func TestRecordRebroadcastPendingPrunesDueEntries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		interval := 30 * time.Second
+		now := time.Now()
+		due := types.NewTx(&types.LegacyTx{Nonce: 1})
+		fresh := types.NewTx(&types.LegacyTx{Nonce: 2})
+		current := types.NewTx(&types.LegacyTx{Nonce: 3})
+		pending := map[common.Hash]time.Time{
+			due.Hash():   now.Add(-interval),
+			fresh.Hash(): now.Add(-interval + time.Nanosecond),
+		}
+
+		recordRebroadcastPending(pending, []*types.Transaction{current}, now, interval)
+
+		require.NotContains(t, pending, due.Hash())
+		require.Equal(t, now.Add(-interval+time.Nanosecond), pending[fresh.Hash()])
+		require.Equal(t, now, pending[current.Hash()])
 	})
 }
 

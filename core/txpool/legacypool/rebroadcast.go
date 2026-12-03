@@ -54,28 +54,14 @@ func (pool *LegacyPool) publishRebroadcastTransactions(txs []*types.Transaction)
 	}
 }
 
-func (pool *LegacyPool) publishBufferedRebroadcastTransactions(ticks <-chan time.Time, published []*types.Transaction) {
-	excluded := make(map[common.Hash]struct{}, len(published))
-	for _, tx := range published {
-		excluded[tx.Hash()] = struct{}{}
+func recordRebroadcastPending(pending map[common.Hash]time.Time, txs []*types.Transaction, published time.Time, interval time.Duration) {
+	for hash, published := range pending {
+		if time.Since(published) >= interval {
+			delete(pending, hash)
+		}
 	}
-	for {
-		select {
-		case tick := <-ticks:
-			pool.setRebroadcastTick(tick)
-		default:
-			return
-		}
-		pool.mu.RLock()
-		stuckTxs := pool.identifyStuckTransactionsExcluding(excluded)
-		pool.mu.RUnlock()
-		if len(stuckTxs) == 0 {
-			continue
-		}
-		pool.publishRebroadcastTransactions(stuckTxs)
-		for _, tx := range stuckTxs {
-			excluded[tx.Hash()] = struct{}{}
-		}
+	for _, tx := range txs {
+		pending[tx.Hash()] = published
 	}
 }
 

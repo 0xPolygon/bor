@@ -488,6 +488,7 @@ func (pool *LegacyPool) loop() {
 		rebroadcast = time.NewTicker(pool.config.RebroadcastInterval)
 		defer rebroadcast.Stop()
 	}
+	rebroadcastPending := make(map[common.Hash]time.Time)
 
 	// Notify tests that the init phase is done
 	close(pool.initDoneCh)
@@ -523,13 +524,16 @@ func (pool *LegacyPool) loop() {
 			// Use RLock for reading to minimize contention with add()/reorg()
 			identifyStart := time.Now()
 			pool.mu.RLock()
-			stuckTxs := pool.identifyStuckTransactions()
+			stuckTxs := pool.identifyStuckTransactionsPending(rebroadcastPending)
 			pool.mu.RUnlock()
 			rebroadcastIdentifyTimer.Update(time.Since(identifyStart))
 
 			if len(stuckTxs) > 0 {
 				pool.publishRebroadcastTransactions(stuckTxs)
-				pool.publishBufferedRebroadcastTransactions(rebroadcastC, stuckTxs)
+				pool.mu.RLock()
+				published := pool.rebroadcastTime()
+				pool.mu.RUnlock()
+				recordRebroadcastPending(rebroadcastPending, stuckTxs, published, pool.config.RebroadcastInterval)
 				log.Debug("Identified stuck transactions for rebroadcast", "count", len(stuckTxs))
 			}
 
