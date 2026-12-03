@@ -184,34 +184,36 @@ func (h *HeimdallGRPCClient) FetchStatus(ctx context.Context) (*ctypes.SyncInfo,
 
 // LatestBlockTime returns the latest block time of the node behind the gRPC
 // address. FetchStatus goes to the HTTP URL, which can be a different node.
-// A node that doesn't serve the CometBFT gRPC service falls back to it.
 func (h *HeimdallGRPCClient) LatestBlockTime(ctx context.Context) (time.Time, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, h.timeout)
-	res, err := h.cmtServiceClient.GetLatestBlock(reqCtx, &cmtservice.GetLatestBlockRequest{})
+	// Failover decides what to try next, so don't retry inside the call.
+	res, err := h.cmtServiceClient.GetLatestBlock(reqCtx, &cmtservice.GetLatestBlockRequest{}, grpcRetry.WithMax(0))
 	cancel()
 
-	if status.Code(err) == codes.Unimplemented {
-		syncInfo, err := h.client.FetchStatus(ctx)
-		if err != nil {
-			return time.Time{}, err
+	if err == nil {
+		if b := res.GetSdkBlock(); b != nil {
+			return b.Header.Time, nil
 		}
 
-		return syncInfo.LatestBlockTime, nil
+		if b := res.GetBlock(); b != nil {
+			return b.Header.Time, nil
+		}
 	}
 
+	switch status.Code(err) {
+	case codes.Unavailable, codes.DeadlineExceeded, codes.Canceled:
+		return time.Time{}, err
+	}
+
+	// The node answered but can't serve this call: no CometBFT service, a proxy
+	// that only routes module queries, or a block over the receive limit. Use
+	// the HTTP status rather than treat a working node as down.
+	syncInfo, err := h.client.FetchStatus(ctx)
 	if err != nil {
 		return time.Time{}, err
 	}
 
-	if b := res.GetSdkBlock(); b != nil {
-		return b.Header.Time, nil
-	}
-
-	if b := res.GetBlock(); b != nil {
-		return b.Header.Time, nil
-	}
-
-	return time.Time{}, fmt.Errorf("latest block response has no block")
+	return syncInfo.LatestBlockTime, nil
 }
 
 // isLocalhost returns true if host/port refers to localhost/loopback.

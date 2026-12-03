@@ -157,8 +157,11 @@ func TestLatestBlockTime(t *testing.T) {
 	}{
 		{"gRPC node's block time", &fakeCmtServiceClient{res: &cmtservice.GetLatestBlockResponse{SdkBlock: &cmtservice.Block{Header: cmtservice.Header{Time: grpcTime}}}}, grpcTime, false},
 		{"node without the CometBFT service uses HTTP status", &fakeCmtServiceClient{err: status.Error(codes.Unimplemented, "unknown service")}, httpTime, false},
-		{"other errors are returned", &fakeCmtServiceClient{err: status.Error(codes.Unavailable, "down")}, time.Time{}, true},
-		{"response without a block", &fakeCmtServiceClient{res: &cmtservice.GetLatestBlockResponse{}}, time.Time{}, true},
+		{"proxy refusing the call uses HTTP status", &fakeCmtServiceClient{err: status.Error(codes.PermissionDenied, "not allowed")}, httpTime, false},
+		{"block over the receive limit uses HTTP status", &fakeCmtServiceClient{err: status.Error(codes.ResourceExhausted, "too large")}, httpTime, false},
+		{"response without a block uses HTTP status", &fakeCmtServiceClient{res: &cmtservice.GetLatestBlockResponse{}}, httpTime, false},
+		{"unreachable node is reported", &fakeCmtServiceClient{err: status.Error(codes.Unavailable, "down")}, time.Time{}, true},
+		{"timed out node is reported", &fakeCmtServiceClient{err: status.Error(codes.DeadlineExceeded, "slow")}, time.Time{}, true},
 	}
 
 	for _, tt := range tests {
