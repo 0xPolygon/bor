@@ -64,11 +64,13 @@ jobs:
             echo "::error::GitHub hasn't rebuilt #$PR's merge ref on $BASE_REF after 5 minutes; push a commit to start a full-suite run"
             exit 1
           fi
-          # The head SHA alone can match another pull request's run: take the
-          # latest run for this pull request number. Fork runs list no pull
+          # A run's pull_requests lists every open pull request with this head
+          # branch, so another pull request's run can list this one too:
+          # re-run all of them. Each re-run reads its own pull request's base,
+          # so this pull request's run is among them. Fork runs list no pull
           # requests, so fall back to every run of the head repository and
-          # branch at this SHA; each re-run reads its own pull request's base.
-          own='[.workflow_runs[] | select(.pull_requests | any(.number == ($ENV.PR | tonumber)))][0].id // empty'
+          # branch at this SHA.
+          own='.workflow_runs[] | select(.pull_requests | any(.number == ($ENV.PR | tonumber))) | .id'
           fork='.workflow_runs[] | select((.pull_requests | length == 0) and .head_repository.full_name == $ENV.HEAD_REPO and .head_branch == $ENV.HEAD_REF) | .id'
           rc=0
           for wf in ci.yml codeql.yml kurtosis-e2e.yml; do
