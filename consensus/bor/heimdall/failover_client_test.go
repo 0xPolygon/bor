@@ -465,6 +465,70 @@ func TestFailover_StateSyncEvents(t *testing.T) {
 	assert.Equal(t, uint64(42), events[0].ID)
 }
 
+func TestFailover_StateSyncEventsRequireBlockPastCutoff(t *testing.T) {
+	const cutoff = int64(1_700_000_000)
+
+	behind := func(_ context.Context) (*ctypes.SyncInfo, error) {
+		return &ctypes.SyncInfo{LatestBlockTime: time.Unix(cutoff, 0)}, nil
+	}
+	current := func(_ context.Context) (*ctypes.SyncInfo, error) {
+		return &ctypes.SyncInfo{LatestBlockTime: time.Unix(cutoff+1, 0)}, nil
+	}
+	statusDown := func(_ context.Context) (*ctypes.SyncInfo, error) {
+		return nil, testConnErr
+	}
+	answer := func(id uint64) func(context.Context, uint64, int64) ([]*clerk.EventRecordWithTime, error) {
+		return func(_ context.Context, _ uint64, _ int64) ([]*clerk.EventRecordWithTime, error) {
+			if id == 0 {
+				return []*clerk.EventRecordWithTime{}, nil
+			}
+			return []*clerk.EventRecordWithTime{{EventRecord: clerk.EventRecord{ID: id}}}, nil
+		}
+	}
+
+	tests := []struct {
+		name            string
+		primaryStatus   func(context.Context) (*ctypes.SyncInfo, error)
+		primaryID       uint64 // 0 answers with an empty list
+		secondaryStatus func(context.Context) (*ctypes.SyncInfo, error)
+		wantIDs         []uint64
+		wantActive      int
+	}{
+		// The primary's empty answer is what a lagging Heimdall returns.
+		{"behind primary, current secondary", behind, 0, current, []uint64{2}, 1},
+		{"current primary", current, 1, current, []uint64{1}, 0},
+		{"primary status down, current secondary", statusDown, 1, current, []uint64{2}, 1},
+		// Nobody can do better than the active endpoint's answer.
+		{"every endpoint behind", behind, 0, behind, []uint64{}, 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			primary := &mockHeimdallClient{fetchStatusFn: tt.primaryStatus, stateSyncEventsFn: answer(tt.primaryID)}
+			secondary := &mockHeimdallClient{fetchStatusFn: tt.secondaryStatus, stateSyncEventsFn: answer(2)}
+
+			fc, err := NewMultiHeimdallClient(primary, secondary)
+			require.NoError(t, err)
+			// Stopping before the first call keeps background probes out of the test.
+			fc.registry.Stop()
+			defer fc.Close()
+
+			fc.registry.SetHealth(1, EndpointHealth{Healthy: true})
+
+			events, err := fc.StateSyncEvents(context.Background(), 1, cutoff)
+			require.NoError(t, err)
+
+			ids := make([]uint64, 0, len(events))
+			for _, e := range events {
+				ids = append(ids, e.ID)
+			}
+
+			assert.Equal(t, tt.wantIDs, ids)
+			assert.Equal(t, tt.wantActive, fc.registry.Active())
+		})
+	}
+}
+
 func TestFailover_GetLatestSpan(t *testing.T) {
 	primary := &mockHeimdallClient{
 		getLatestSpanFn: func(_ context.Context) (*types.Span, error) {
@@ -631,6 +695,9 @@ func TestIsFailoverError(t *testing.T) {
 
 	// ErrServiceUnavailable should NOT trigger failover
 	assert.False(t, isFailoverError(ErrServiceUnavailable, ctx), "ErrServiceUnavailable should not trigger failover")
+
+	// An endpoint that can't show a block past the state-sync cutoff should trigger failover
+	assert.True(t, isFailoverError(fmt.Errorf("%w: behind", errStateSyncUnconfirmed), ctx), "errStateSyncUnconfirmed should trigger failover")
 
 	// Caller context cancelled should NOT trigger failover
 	cancelledCtx, cancel := context.WithCancel(ctx)

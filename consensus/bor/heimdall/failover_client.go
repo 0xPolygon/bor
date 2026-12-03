@@ -103,10 +103,53 @@ func (f *MultiHeimdallClient) ensureHealthRegistry() {
 	}
 }
 
+// errStateSyncUnconfirmed marks an endpoint that couldn't show it has a block
+// past a state-sync cutoff.
+var errStateSyncUnconfirmed = errors.New("heimdall endpoint has no block past the state-sync cutoff")
+
+// StateSyncEvents only takes an answer from an endpoint whose latest block is
+// past the cutoff. Heimdall settles which records a cutoff covers once it has
+// such a block and returns an empty list until then, so a lagging endpoint's
+// empty list differs from a current one's answer and from the block other
+// nodes build.
 func (f *MultiHeimdallClient) StateSyncEvents(ctx context.Context, fromID uint64, to int64) ([]*clerk.EventRecordWithTime, error) {
-	return callWithFailover(f, ctx, func(ctx context.Context, c Endpoint) ([]*clerk.EventRecordWithTime, error) {
+	query := func(ctx context.Context, c Endpoint) ([]*clerk.EventRecordWithTime, error) {
 		return c.StateSyncEvents(ctx, fromID, to)
+	}
+
+	unconfirmed := false
+	events, err := callWithFailover(f, ctx, func(ctx context.Context, c Endpoint) ([]*clerk.EventRecordWithTime, error) {
+		if err := requireBlockPast(ctx, c, to); err != nil {
+			unconfirmed = true
+			return nil, err
+		}
+
+		return query(ctx, c)
 	})
+
+	// No endpoint could confirm, so none would give a fuller answer. Query
+	// without the check instead of failing the block.
+	if err != nil && unconfirmed && ctx.Err() == nil {
+		log.Warn("Heimdall failover: no endpoint past the state-sync cutoff, querying unchecked", "fromID", fromID, "to", to, "err", err)
+		return callWithFailover(f, ctx, query)
+	}
+
+	return events, err
+}
+
+// requireBlockPast returns errStateSyncUnconfirmed unless c's latest block time
+// is after cutoff (unix seconds).
+func requireBlockPast(ctx context.Context, c Endpoint, cutoff int64) error {
+	status, err := c.FetchStatus(ctx)
+	if err != nil {
+		return fmt.Errorf("%w: status: %w", errStateSyncUnconfirmed, err)
+	}
+
+	if latest := status.LatestBlockTime.Unix(); latest <= cutoff {
+		return fmt.Errorf("%w: latest block time %d, cutoff %d", errStateSyncUnconfirmed, latest, cutoff)
+	}
+
+	return nil
 }
 
 func (f *MultiHeimdallClient) GetSpan(ctx context.Context, spanID uint64) (*types.Span, error) {
@@ -273,6 +316,10 @@ func isFailoverError(err error, callerCtx context.Context) bool {
 	// Shutdown detected - not a transport error
 	if errors.Is(err, ErrShutdownDetected) {
 		return false
+	}
+
+	if errors.Is(err, errStateSyncUnconfirmed) {
+		return true
 	}
 
 	// 503 is a Heimdall feature-gate, not a transport issue
