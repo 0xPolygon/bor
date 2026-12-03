@@ -284,6 +284,10 @@ func TestUnauthorizedSnapshotAsyncRefreshConfirmsSigner(t *testing.T) {
 
 	_, err = b.authorizedSnapshot(header, snap, newSigner)
 	require.ErrorIs(t, err, consensus.ErrUnauthorizedSigner)
+
+	require.NoError(t, b.RefreshAuthorization())
+	_, err = b.authorizedSnapshot(header, snap, newSigner)
+	require.ErrorIs(t, err, consensus.ErrUnauthorizedSigner)
 }
 
 type generationBumpClient struct {
@@ -317,6 +321,25 @@ func TestAuthorizationRefreshDoesNotConfirmAcrossGenerationChange(t *testing.T) 
 	b.spanStore = store
 	b.authorizationRefresh.Store(true)
 	b.refreshAuthorization(&types.Header{Number: big.NewInt(400)}, common.HexToAddress("0x0000000000000000000000000000000000000009"))
+	require.Nil(t, b.authorizationResult.Load())
+	require.False(t, b.authorizationRefresh.Load())
+}
+
+func TestAuthorizationRefreshRequiresLatestSpan(t *testing.T) {
+	oldSigner := common.HexToAddress("0x0000000000000000000000000000000000000001")
+	newSigner := common.HexToAddress("0x0000000000000000000000000000000000000002")
+	spanner := &fakeSpanner{vals: []*valset.Validator{valset.NewValidator(oldSigner, 100)}}
+	borCfg := &params.BorConfig{Sprint: map[string]uint64{"0": 64}, Period: map[string]uint64{"0": 2}, RioBlock: big.NewInt(0)}
+	_, b := newChainAndBorForTest(t, spanner, borCfg, false, common.Address{}, uint64(time.Now().Unix()))
+	b.authorizationRefresh.Store(true)
+	header := &types.Header{Number: big.NewInt(100)}
+	snap, err := b.getVeBlopSnapshotFromCache(t.Context(), header)
+	require.NoError(t, err)
+	require.False(t, snap.ValidatorSet.HasAddress(newSigner))
+	require.Nil(t, b.spanStore.latestSpanCache.Load())
+
+	b.refreshAuthorization(header, newSigner)
+
 	require.Nil(t, b.authorizationResult.Load())
 	require.False(t, b.authorizationRefresh.Load())
 }

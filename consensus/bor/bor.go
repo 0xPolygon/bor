@@ -320,7 +320,7 @@ type signer struct {
 
 type authorizationRefreshResult struct {
 	headerHash common.Hash
-	generation uint64
+	spanID     uint64
 }
 
 // New creates a Matic Bor consensus engine.
@@ -1063,8 +1063,10 @@ func (c *Bor) refreshUnauthorizedSnapshot(header *types.Header, snap *Snapshot, 
 	if snap.spanUnsettled || !c.config.IsRio(header.Number) {
 		return snap
 	}
-	if result := c.authorizationResult.Load(); result != nil && result.headerHash == header.Hash() && result.generation == c.spanStore.latestSpanSuccessGen.Load() {
-		return snap
+	if result := c.authorizationResult.Load(); result != nil && result.headerHash == header.Hash() {
+		if latest := c.spanStore.latestSpanCache.Load(); latest != nil && result.spanID == latest.Id {
+			return snap
+		}
 	}
 	// Seal verification is latency-sensitive; refresh Heimdall off-path and
 	// keep this verdict inconclusive until that exact header has been checked.
@@ -1092,12 +1094,14 @@ func (c *Bor) refreshAuthorization(target *types.Header, signer common.Address) 
 		return
 	}
 	generation := c.spanStore.latestSpanSuccessGen.Load()
+	latest := c.spanStore.latestSpanCache.Load()
 	refreshed, err := c.getVeBlopSnapshotFromCache(ctx, target)
 	if err != nil {
 		log.Debug("Failed to rebuild snapshot after latest span refresh", "err", err)
 		return
 	}
-	if c.spanStore.latestSpanSuccessGen.Load() != generation {
+	current := c.spanStore.latestSpanCache.Load()
+	if c.spanStore.latestSpanSuccessGen.Load() != generation || current == nil || current.Id != latest.Id {
 		return
 	}
 	if refreshed.ValidatorSet.HasAddress(signer) || refreshed.isAllowedByValidatorSetOverride(signer, target.Number.Uint64()) {
@@ -1105,7 +1109,7 @@ func (c *Bor) refreshAuthorization(target *types.Header, signer common.Address) 
 	}
 	c.authorizationResult.Store(&authorizationRefreshResult{
 		headerHash: target.Hash(),
-		generation: generation,
+		spanID:     latest.Id,
 	})
 }
 
