@@ -279,6 +279,12 @@ jobs:
       # coverage run (bor's cmd/ packages, say) produces no profile at all, and
       # one whose packages have no statements a profile with only its mode line.
       # Either gives Codecov nothing to report.
+      # integration-tests is the only run that covers ./tests/... (TESTE2E), and
+      # develop pull requests skip it: their unit profile has those lines at
+      # zero, which the patch status would count as uncovered.
+      - name: Drop ./tests/... from a develop pull request's profile
+        if: needs.scope.outputs.scope == 'fast'
+        run: find . -name cover.out -exec sed -i '\#^github.com/ethereum/go-ethereum/tests/#d' {} +
       - name: Check for coverage
         id: coverage
         run: |
