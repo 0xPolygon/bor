@@ -7108,6 +7108,20 @@ func TestWitnessCache(t *testing.T) {
 	require.Equal(t, testWitness6, cached, "cached witness should match written witness")
 }
 
+func TestWitnessCacheBoundedToInFlightWindow(t *testing.T) {
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), &Genesis{Config: params.TestChainConfig}, ethash.NewFaker(), DefaultConfig())
+	if err != nil {
+		t.Fatalf("failed to create blockchain: %v", err)
+	}
+	defer chain.Stop()
+
+	for i := 0; i <= witnessWaitRecencyWindow+1; i++ {
+		chain.CacheWitness(common.BigToHash(big.NewInt(int64(i))), []byte{byte(i)})
+	}
+	require.Equal(t, witnessWaitRecencyWindow+1, chain.witnessCache.Len())
+	require.False(t, chain.witnessCache.Contains(common.Hash{}), "oldest witness should be evicted")
+}
+
 // TestWitnessCachePurgeOnReorg tests that the witness cache is properly purged during chain reorganization
 func TestWitnessCachePurgeOnReorg(t *testing.T) {
 	// Create a test blockchain

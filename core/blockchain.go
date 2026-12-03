@@ -295,6 +295,8 @@ const (
 	blockCacheLimit    = 256
 	receiptsCacheLimit = 1024
 	txLookupCacheLimit = 1024
+	// Cover the head plus every predecessor in the recent in-flight import window.
+	witnessCacheLimit = witnessWaitRecencyWindow + 1
 
 	slowImportBlockThreshold    = time.Second
 	slowImportPostExecThreshold = 500 * time.Millisecond
@@ -759,7 +761,7 @@ func NewBlockChain(db ethdb.Database, genesis *Genesis, engine consensus.Engine,
 		receiptsCache:       lru.NewCache[common.Hash, []*types.Receipt](receiptsCacheLimit),
 		blockCache:          lru.NewCache[common.Hash, *types.Block](blockCacheLimit),
 		txLookupCache:       lru.NewCache[common.Hash, txLookup](txLookupCacheLimit),
-		witnessCache:        lru.NewCache[common.Hash, []byte](bodyCacheLimit),
+		witnessCache:        lru.NewCache[common.Hash, []byte](witnessCacheLimit),
 		witnessStore:        rawdb.GetWitnessStore(db),
 		engine:              engine,
 		borReceiptsCache:    lru.NewCache[common.Hash, *types.Receipt](receiptsCacheLimit),
