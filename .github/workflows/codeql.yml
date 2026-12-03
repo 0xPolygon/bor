@@ -28,6 +28,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: bash .github/scripts/ci-scope.sh >> "$GITHUB_OUTPUT"
 
   analyze:
@@ -51,7 +52,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.scope.outputs.merge || (github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.pull_request.number)) || '' }}
+          ref: ${{ needs.scope.outputs.merge || github.sha }}
 
       - name: Install Go
         uses: actions/setup-go@v7
@@ -70,3 +71,7 @@ jobs:
         uses: github/codeql-action/analyze@v4
         with:
           category: '/language:go'
+          # The checkout is a bare SHA, so name the merge ref: otherwise a re-run
+          # whose merge commit moved files its results under refs/pull/N/head.
+          ref: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
+          sha: ${{ github.event_name == 'pull_request' && (needs.scope.outputs.merge || github.sha) || '' }}
