@@ -8,13 +8,15 @@ on:
   pull_request:
     branches:
       - '**'
-    types: [opened, synchronize]
+    types: [opened, synchronize, reopened]
   schedule:
     - cron: '0 2 * * *' # nightly full suite on develop
   workflow_dispatch:
+  # retarget.yml runs the full suite when a pull request moves onto master.
+  workflow_call:
 
 concurrency:
-  group: build-${{ github.event.pull_request.number || github.ref }}
+  group: build-${{ github.event.pull_request.number || format('{0}-{1}', github.ref, github.event_name) }}
   cancel-in-progress: true
 
 # Pull requests to any branch but master get the fast gate: lint, a compile of
@@ -140,11 +142,12 @@ jobs:
       - name: Test
         run: make test TEST_SHARDS=${{ matrix.shards }} TEST_SHARD=${{ matrix.shard }} ${TEST_PKGS:+TEST_PKGS=$TEST_PKGS}
 
-      - if: env.TEST_PKGS == ''
-        uses: PaloAltoNetworks/upload-secure-artifact@adc32ae37ec2b85e75fd45de1e889af803102e4b # v2.0.0
+      - uses: PaloAltoNetworks/upload-secure-artifact@adc32ae37ec2b85e75fd45de1e889af803102e4b # v2.0.0
         with:
           name: unitTest-coverage-${{ matrix.shard }}
           path: cover.out
+          # With TEST_PKGS a shard can have nothing to test, and no profile.
+          if-no-files-found: ignore
 
       - if: github.event_name == 'push' && matrix.shard == 0 && steps.go.outputs.gomod-hit != 'true'
         uses: actions/cache/save@v5
@@ -200,7 +203,11 @@ jobs:
 
   codecov:
     name: codecov (ubuntu-22.04)
-    if: github.event_name != 'pull_request' || github.base_ref == 'master'
+    # Develop pull requests upload the affected packages' coverage under the
+    # affected flag, so Codecov still posts patch coverage on them; only the
+    # full flag counts toward project coverage (codecov.yml).
+    # integration-tests skips on develop pull requests.
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     runs-on: ubuntu-22.04
     needs: [unit-tests, integration-tests]
     steps:
@@ -212,5 +219,6 @@ jobs:
         uses: codecov/codecov-action@v3
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
+          flags: ${{ github.event_name == 'pull_request' && github.base_ref != 'master' && 'affected' || 'full' }}
           fail_ci_if_error: true
           verbose: true

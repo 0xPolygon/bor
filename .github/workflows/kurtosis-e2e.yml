@@ -19,9 +19,11 @@ on:
       heimdall_ref:
         description: heimdall-v2 ref to test against, e.g. the matching release candidate branch
         default: develop
+  workflow_call:
 
 concurrency:
-  group: kurtosis-e2e-${{ github.event.pull_request.number || github.ref }}
+  # Pushes, nightly and manual runs on the same ref don't cancel each other.
+  group: kurtosis-e2e-${{ github.event.pull_request.number || format('{0}-{1}-{2}', github.ref, github.event_name, inputs.heimdall_ref) }}
   cancel-in-progress: true
 
 env:

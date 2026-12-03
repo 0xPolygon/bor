@@ -1,0 +1,30 @@
+name: Full suite on retarget
+
+# ci.yml, codeql.yml and kurtosis-e2e.yml pick the fast gate or the full suite
+# from a pull request's base branch, but changing the base fires `edited`, which
+# they don't listen to. This runs them again when a pull request moves onto
+# master. It's a workflow of its own so that other edits, which skip it, can't
+# replace those workflows' results with skipped jobs.
+on:
+  pull_request:
+    types: [edited]
+    branches: ['master']
+
+jobs:
+  ci:
+    if: github.event.changes.base != null
+    uses: ./.github/workflows/ci.yml
+    secrets: inherit
+
+  codeql:
+    if: github.event.changes.base != null
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    uses: ./.github/workflows/codeql.yml
+
+  kurtosis:
+    if: github.event.changes.base != null
+    uses: ./.github/workflows/kurtosis-e2e.yml
+    secrets: inherit
