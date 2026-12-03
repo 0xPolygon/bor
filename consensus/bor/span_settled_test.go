@@ -578,7 +578,7 @@ func TestUnauthorizedSnapshotRefreshTimeoutIsUnsettled(t *testing.T) {
 	require.Eventually(t, func() bool { return !b.authorizationRefresh.Load() }, time.Second, 10*time.Millisecond)
 	refreshCtx := <-client.contexts
 	require.Eventually(t, func() bool { return refreshCtx.Err() != nil }, time.Second, 10*time.Millisecond)
-	_, err = b.authorizedSnapshot(header, refreshed, newSigner)
+	_, err = b.authorizedSnapshot(header, stale, newSigner)
 	require.Error(t, err)
 	require.NotErrorIs(t, err, consensus.ErrUnauthorizedSigner)
 }
