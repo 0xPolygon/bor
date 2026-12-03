@@ -228,6 +228,8 @@ func TestSelectDeletedSharedEmbed(t *testing.T) {
 		{"embedding ancestor of a directory without a package", Change{Path: "f/static/old.css", Deleted: true}, []string{"m/f", "m/g"}},
 		{"test-embedding ancestor of a directory without a package", Change{Path: "h/static/old.json", Deleted: true}, []string{"m/h"}},
 		{"ancestor without embeds", Change{Path: "b/data/old.txt", Deleted: true}, nil},
+		{"embedded Go file without a package", Change{Path: "f/static/tmpl.go", Deleted: true}, []string{"m/f", "m/g"}},
+		{"embedded Go file in testdata", Change{Path: "f/testdata/tmpl.go", Deleted: true}, []string{"m/f", "m/g"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -242,6 +244,18 @@ func TestSelectDeletedSharedEmbed(t *testing.T) {
 				t.Fatalf("got %+v, want %v", got, c.want)
 			}
 		})
+	}
+}
+
+// m/b reads f/static by relative path, which claims the deleted Go file; m/f's
+// embed pattern may have matched it too, so m/f and its importers still count.
+func TestSelectDeletedGoFileReadAndEmbedded(t *testing.T) {
+	pkgs := testPackages()
+	refs := []relRef{{prefix: "f/static", pkg: pkgs[1]}}
+	got := Select(pkgs, refs, []Change{{Path: "f/static/tmpl.go", Deleted: true}})
+	want := []string{"m/b", "m/f", "m/g"}
+	if got.All || !reflect.DeepEqual(got.Packages, want) {
+		t.Fatalf("got %+v, want %v", got, want)
 	}
 }
 

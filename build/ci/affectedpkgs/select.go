@@ -225,10 +225,13 @@ func (ix *index) classify(c Change, seeds, direct map[string]bool) bool {
 	mark(seeds, embedders)
 	mark(direct, testEmbedders)
 	claimed = claimed || len(embedders) > 0 || len(testEmbedders) > 0
-	if c.Deleted && path.Ext(c.Path) != goExt && ix.markEmbeddingAncestors(c.Path, seeds, direct) {
+	p := ix.owner(c.Path)
+	// A Go file outside its package's own directory (testdata, a directory
+	// without a package) is an asset like any other, so it may have been embedded.
+	ownSource := p != nil && path.Dir(c.Path) == p.Dir && path.Ext(c.Path) == goExt
+	if c.Deleted && !ownSource && ix.markEmbeddingAncestors(c.Path, seeds, direct) {
 		claimed = true
 	}
-	p := ix.owner(c.Path)
 	if p == nil {
 		return claimed
 	}
