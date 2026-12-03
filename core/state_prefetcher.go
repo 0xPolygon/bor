@@ -18,6 +18,7 @@ package core
 
 import (
 	"bytes"
+	"errors"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -250,6 +251,20 @@ func (p *StatePrefetcher) prefetchOneTx(
 	evm.SetInterrupt(interrupt)
 
 	result, err := ApplyMessage(evm, msg, new(GasPool).AddGas(header.GasLimit))
+	if c := cfg.ShadowCounters; c != nil {
+		switch {
+		case err != nil:
+			c.PrefetchFailed.Add(1)
+		case errors.Is(result.Err, vm.ErrInterrupt):
+			c.PrefetchTxs.Add(1)
+			c.PrefetchInterrupted.Add(1)
+		case result.Err != nil:
+			c.PrefetchTxs.Add(1)
+			c.PrefetchReverted.Add(1)
+		default:
+			c.PrefetchTxs.Add(1)
+		}
+	}
 	if err != nil {
 		fails.Add(1)
 		return 0, false

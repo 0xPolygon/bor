@@ -73,17 +73,22 @@ type ShadowRecord struct {
 	WitnessEncMs float64              `json:"witnessEncMs,omitempty"`
 	DryCommitMs  float64              `json:"dryCommitMs,omitempty"`
 	Commit       state.DryCommitStats `json:"commit"`
-	At           time.Time            `json:"at"`
+
+	// Block-owned measurements (reader hit/miss, prefetch readiness, VM counters)
+	Build  *miner.ShadowBuildMeasure `json:"build,omitempty"`  // producer
+	Import *ShadowImportMeasure      `json:"import,omitempty"` // importer
+	At     time.Time                 `json:"at"`
 }
 
 type shadowNode struct {
-	role    string
-	chain   *core.BlockChain
-	table   *vm.ShadowEcrecoverTable
-	overlay *state.ShadowOverlay
-	source  *miner.ShadowSource // producer only
-	hub     *shadow.Hub
-	peers   []*enode.Node
+	role      string
+	chain     *core.BlockChain
+	table     *vm.ShadowEcrecoverTable
+	overlay   *state.ShadowOverlay
+	mulmodOff bool
+	source    *miner.ShadowSource // producer only
+	hub       *shadow.Hub
+	peers     []*enode.Node
 
 	mu      sync.Mutex
 	records []ShadowRecord
@@ -125,11 +130,12 @@ func setupShadow(eth *Ethereum, cfg ethconfig.ShadowConfig) (*shadowNode, error)
 	}
 
 	n := &shadowNode{
-		role:    cfg.Role,
-		chain:   eth.blockchain,
-		table:   vm.NewShadowEcrecoverTable(),
-		overlay: overlay,
-		quit:    make(chan struct{}),
+		role:      cfg.Role,
+		chain:     eth.blockchain,
+		table:     vm.NewShadowEcrecoverTable(),
+		overlay:   overlay,
+		mulmodOff: cfg.MulmodMemoOff,
+		quit:      make(chan struct{}),
 	}
 
 	allow := make([]enode.ID, 0, len(cfg.Peers))
@@ -156,13 +162,14 @@ func setupShadow(eth *Ethereum, cfg ethconfig.ShadowConfig) (*shadowNode, error)
 		}
 		n.hub = shadow.NewHub(allow, nil)
 		n.source = miner.NewShadowSource(miner.ShadowConfig{
-			Overlay:   overlay,
-			Table:     n.table,
-			GasLimit:  cfg.GasLimit,
-			FillPoll:  cfg.FillPoll,
-			Signer:    types.LatestSigner(eth.blockchain.Config()),
-			Operators: ops,
-			Send:      n.send,
+			Overlay:       overlay,
+			Table:         n.table,
+			GasLimit:      cfg.GasLimit,
+			FillPoll:      cfg.FillPoll,
+			MulmodMemoOff: cfg.MulmodMemoOff,
+			Signer:        types.LatestSigner(eth.blockchain.Config()),
+			Operators:     ops,
+			Send:          n.send,
 		})
 		eth.miner.SetShadow(n.source)
 
@@ -171,7 +178,7 @@ func setupShadow(eth *Ethereum, cfg ethconfig.ShadowConfig) (*shadowNode, error)
 	}
 
 	log.Warn("LIVE SHADOW ENABLED (lab only)", "role", cfg.Role, "peers", len(allow),
-		"overlayAccounts", overlay.Len(), "overlayHash", overlay.Hash(), "gasLimit", cfg.GasLimit, "fillPoll", cfg.FillPoll)
+		"overlayAccounts", overlay.Len(), "overlayHash", overlay.Hash(), "gasLimit", cfg.GasLimit, "fillPoll", cfg.FillPoll, "mulmodMemoOff", cfg.MulmodMemoOff)
 
 	return n, nil
 }
@@ -257,6 +264,7 @@ func (n *shadowNode) send(b *miner.ShadowBuild) {
 		DeadlineToSendMs: ms(start.Sub(b.Deadline)),
 		WitnessBytes:     b.WitnessBytes, WitnessEncMs: ms(b.WitnessEncode),
 		DryCommitMs: ms(b.DryCommitTime), Commit: b.Commit,
+		Build: b.Measure,
 	}
 	if sent == 0 {
 		r.Error = "no shadow peer connected"
@@ -267,6 +275,7 @@ func (n *shadowNode) send(b *miner.ShadowBuild) {
 		"bytes", r.Bytes, "buildMs", r.BuildMs, "witnessBytes", r.WitnessBytes,
 		"commitBytes", r.Commit.TotalWriteBytes, "sentTo", sent, "sendMs", r.SendMs,
 		"slackMs", r.SlackMs, "replaced", r.Replaced, "early", r.ReleasedEarly, "deadlineToSendMs", r.DeadlineToSendMs)
+	logShadowBuildMeasure(r.Number, b.Measure)
 }
 
 // receive runs on the shadow/1 read loop (importer), one block at a time.
@@ -290,7 +299,7 @@ func (n *shadowNode) receive(rcv shadow.Received) {
 	}
 	r.ParentWaitMs = ms(time.Since(waitStart))
 
-	st, err := n.chain.ProcessShadowBlock(b, core.ShadowImportOpts{Table: n.table, Overlay: n.overlay})
+	st, err := n.chain.ProcessShadowBlock(b, core.ShadowImportOpts{Table: n.table, Overlay: n.overlay, MulmodMemoOff: n.mulmodOff})
 	r.LockWaitMs, r.ProcessMs, r.TotalMs = ms(st.LockWait), ms(st.Process), ms(st.Total)
 	r.WitnessBytes, r.WitnessEncMs = st.WitnessBytes, ms(st.WitnessEncode)
 	r.DryCommitMs, r.Commit = ms(st.DryCommit), st.Commit
@@ -305,6 +314,8 @@ func (n *shadowNode) receive(rcv shadow.Received) {
 		log.Info("Shadow block imported", "number", r.Number, "txs", r.Txs, "gas", r.Gas, "gasLimit", r.GasLimit, "bytes", r.Bytes,
 			"transitMs", r.TransitMs, "parentWaitMs", r.ParentWaitMs, "lockWaitMs", r.LockWaitMs,
 			"processMs", r.ProcessMs, "totalMs", r.TotalMs, "commitBytes", r.Commit.TotalWriteBytes)
+		r.Import = newShadowImportMeasure(st)
+		logShadowImportMeasure(r.Number, r.Import)
 	}
 	n.record(r)
 }

@@ -20,6 +20,7 @@ import (
 	"errors"
 	"math/big"
 	"sync/atomic"
+	"time"
 
 	"github.com/holiman/uint256"
 
@@ -55,7 +56,16 @@ var ecrecoverAddr = common.BytesToAddress([]byte{0x01})
 // is checked before the CGo call. The prefetcher populates the cache during
 // warm-up so V2 workers typically hit it, saving ~1µs CGo overhead per call.
 func (evm *EVM) runPrecompile(p PrecompiledContract, addr common.Address, input []byte, gas uint64) ([]byte, uint64, error) {
+	var shadowStart time.Time
+	if c := evm.Config.ShadowCounters; c != nil && addr == ecrecoverAddr {
+		shadowStart = time.Now()
+	}
 	ret, gasLeft, err := evm.runPrecompileReal(p, addr, input, gas)
+	if !shadowStart.IsZero() {
+		c := evm.Config.ShadowCounters
+		c.EcrecoverCalls.Add(1)
+		c.EcrecoverNanos.Add(int64(time.Since(shadowStart)))
+	}
 	// Lab-only live-shadow remap (nil on every production config). Applied
 	// after the real call and after the cache, so the cache only ever holds
 	// real results.
@@ -95,6 +105,9 @@ func (evm *EVM) runEcrecoverWithCache(p PrecompiledContract, input []byte, gas u
 	meters := evm.Config.ResultCacheConsumer.ecrecoverMeters()
 	if cached, ok := cache.Load(key); ok {
 		meters.hit.Mark(1)
+		if c := evm.Config.ShadowCounters; c != nil {
+			c.EcrecoverCacheHit.Add(1)
+		}
 		gasCost := p.RequiredGas(input)
 		if gas < gasCost {
 			return nil, 0, ErrOutOfGas
@@ -114,6 +127,9 @@ func (evm *EVM) runEcrecoverWithCache(p PrecompiledContract, input []byte, gas u
 		return out, gas, nil
 	}
 	meters.miss.Mark(1)
+	if c := evm.Config.ShadowCounters; c != nil {
+		c.EcrecoverCacheMiss.Add(1)
+	}
 	ret, remainingGas, err := RunPrecompiledContract(p, input, gas, evm.Config.Tracer)
 	if err == nil {
 		// Clone before storing: ret is also handed back to this (miss) caller
@@ -262,6 +278,7 @@ func NewEVM(blockCtx BlockContext, statedb StateDB, chainConfig *params.ChainCon
 		hasher:      crypto.NewKeccakState(),
 	}
 	evm.precompiles = activePrecompiledContracts(evm.chainRules)
+	evm.mulmodMemo.c = config.ShadowCounters // lab-only, nil in production
 
 	switch {
 	case evm.chainRules.IsChicago:

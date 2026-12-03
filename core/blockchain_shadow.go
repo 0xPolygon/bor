@@ -39,6 +39,8 @@ var (
 type ShadowImportOpts struct {
 	Table   *vm.ShadowEcrecoverTable // ecrecover remap, must match the producer's
 	Overlay *state.ShadowOverlay     // set-only state edits, must match the producer's
+
+	MulmodMemoOff bool // A/B: MULMOD without the reciprocal memo
 }
 
 // ShadowImportStats is what one shadow import measured.
@@ -55,6 +57,57 @@ type ShadowImportStats struct {
 	DryCommit     time.Duration
 	Commit        state.DryCommitStats
 	Total         time.Duration // from lock acquired to the end
+
+	Proc ShadowProcStats           // where the process time and the state reads went
+	VM   vm.ShadowCountersSnapshot // MULMOD memo, ecrecover, prefetch outcomes (all import stages)
+}
+
+// ShadowProcStats breaks down one shadow import's processBlockWithConfig run.
+// Reader stats are block-owned (the three readers of this block), read after
+// the winner returned and the loser drained; the import prefetcher may still
+// be stopping, so its numbers are "at return".
+type ShadowProcStats struct {
+	Winner        string        `json:"winner"` // "parallel" or "serial"
+	Exec          time.Duration `json:"-"`      // winner execution (execTo - execFrom)
+	StateValidate time.Duration `json:"-"`      // winner state validation (includes root hashing)
+	Race          time.Duration `json:"-"`      // execStart -> after the loser drained
+	AccountReads  time.Duration `json:"-"`      // winner statedb timers (zero for V2: SkipTimers)
+	StorageReads  time.Duration `json:"-"`
+	AccountHashes time.Duration `json:"-"`
+	StorageHashes time.Duration `json:"-"`
+	AccountLoaded int           `json:"accountLoaded"` // winner statedb
+	StorageLoaded int           `json:"storageLoaded"`
+
+	Prefetch        state.ReaderStats   `json:"prefetch"`
+	Serial          state.ReaderStats   `json:"serial"`
+	Parallel        state.ReaderStats   `json:"parallel"`
+	PrefetchInserts state.PrefetchStats `json:"prefetchInserts"`
+	SerialAttrib    state.PrefetchStats `json:"serialAttrib"`
+	ParallelAttrib  state.PrefetchStats `json:"parallelAttrib"`
+}
+
+func (s *ShadowProcStats) fill(r *processorResult, execStart time.Time, prefetch, process, parallel state.ReaderWithStats) {
+	s.Winner = "serial"
+	if r.parallel {
+		s.Winner = "parallel"
+	}
+	s.Exec = r.execTo.Sub(r.execFrom)
+	s.StateValidate = r.vtime
+	s.Race = time.Since(execStart)
+	if db := r.statedb; db != nil {
+		s.AccountReads, s.StorageReads = db.AccountReads, db.StorageReads
+		s.AccountHashes, s.StorageHashes = db.AccountHashes, db.StorageHashes
+		s.AccountLoaded, s.StorageLoaded = db.AccountLoaded, db.StorageLoaded
+	}
+	if prefetch != nil {
+		s.Prefetch, s.PrefetchInserts = prefetch.GetStats(), prefetch.GetPrefetchStats()
+	}
+	if process != nil {
+		s.Serial, s.SerialAttrib = process.GetStats(), process.GetPrefetchStats()
+	}
+	if parallel != nil {
+		s.Parallel, s.ParallelAttrib = parallel.GetStats(), parallel.GetPrefetchStats()
+	}
 }
 
 // ProcessShadowBlock executes and validates a shadow block on top of its real
@@ -99,14 +152,17 @@ func (bc *BlockChain) ProcessShadowBlock(block *types.Block, opts ShadowImportOp
 
 	baseCfg := bc.cfg.VmConfig
 	baseCfg.ShadowEcrecover = opts.Table
+	counters := vm.NewShadowCounters(opts.MulmodMemoOff)
+	baseCfg.ShadowCounters = counters
 
 	var followupInterrupt atomic.Bool
 
 	procStart := time.Now()
 	// pipeOpts nil: never the pipelined state-root path.
-	_, _, usedGas, statedb, _, err := bc.processBlockWithConfig(block, parent, witness, &followupInterrupt, nil, baseCfg, opts.Overlay)
+	_, _, usedGas, statedb, _, err := bc.processBlockWithConfig(block, parent, witness, &followupInterrupt, nil, baseCfg, opts.Overlay, &stats.Proc)
 	followupInterrupt.Store(true)
 	stats.Process = time.Since(procStart)
+	stats.VM = counters.Snapshot()
 	if statedb != nil {
 		defer statedb.StopPrefetcher()
 	}

@@ -74,6 +74,9 @@ type Config struct {
 	// never be set on the chain's own VM config; shadow code sets it only on
 	// local copies and the node asserts it is nil at startup.
 	ShadowEcrecover *ShadowEcrecoverTable
+	// ShadowCounters is LAB-ONLY per-block instrumentation (see
+	// shadow_counters.go). Nil on every production config.
+	ShadowCounters *ShadowCounters
 }
 
 // ScopeContext contains the things that are per-call, such as stack and memory,

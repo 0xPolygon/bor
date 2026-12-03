@@ -496,4 +496,5 @@ type ShadowConfig struct {
 	OperatorsFile string        // producer: one operator address per line
 	GasLimit      uint64        // producer: shadow header gas limit (0 = normal)
 	FillPoll      time.Duration // producer: refill cadence until announce (0 = fill once)
+	MulmodMemoOff bool          // A/B: run MULMOD without the reciprocal memo (both roles)
 }

@@ -36,6 +36,8 @@ type modReciprocal struct {
 	mod uint256.Int
 	mu  [5]uint64
 	ok  bool
+
+	c *ShadowCounters // lab-only live-shadow counters and A/B switch; nil in production
 }
 
 // mulmod computes z = (x * y) % z in place, mirroring the exact semantics of
@@ -53,6 +55,10 @@ type modReciprocal struct {
 // m == 0 — never reach the reciprocal reduction inside MulMod, so they fall
 // through to the stock call unchanged.
 func (mm *modReciprocal) mulmod(x, y, z *uint256.Int) {
+	if mm.c != nil {
+		mm.mulmodShadow(x, y, z)
+		return
+	}
 	if z[3] != 0 {
 		if !mm.ok || mm.mod != *z {
 			mm.mod = *z
@@ -63,4 +69,28 @@ func (mm *modReciprocal) mulmod(x, y, z *uint256.Int) {
 		return
 	}
 	z.MulMod(x, y, z)
+}
+
+// mulmodShadow is mulmod with lab-only counting and the memo-off switch.
+func (mm *modReciprocal) mulmodShadow(x, y, z *uint256.Int) {
+	c := mm.c
+	if z[3] == 0 {
+		c.MulmodNarrow.Add(1)
+		z.MulMod(x, y, z)
+		return
+	}
+	if c.MulmodMemoOff {
+		c.MulmodOff.Add(1)
+		z.MulMod(x, y, z)
+		return
+	}
+	if !mm.ok || mm.mod != *z {
+		c.MulmodMiss.Add(1)
+		mm.mod = *z
+		mm.mu = uint256.Reciprocal(z)
+		mm.ok = true
+	} else {
+		c.MulmodHit.Add(1)
+	}
+	z.MulModWithReciprocal(x, y, z, &mm.mu)
 }

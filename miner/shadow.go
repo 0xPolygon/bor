@@ -71,6 +71,7 @@ type ShadowBuild struct {
 	FillPending          time.Duration
 	FillPasses           int
 	NewHeadCut           bool
+	Measure              *ShadowBuildMeasure // block-owned reader/prefetch/VM numbers (nil if not collected)
 
 	SyntheticIncluded int
 	BlockRLPBytes     int
@@ -82,12 +83,13 @@ type ShadowBuild struct {
 
 // ShadowSource holds the live-shadow configuration and the synthetic tx queue.
 type ShadowSource struct {
-	overlay  *state.ShadowOverlay
-	table    *vm.ShadowEcrecoverTable
-	gasLimit uint64        // 0 = keep the normal header gas limit
-	fillPoll time.Duration // >0: refill until announce like a sequencing BP
-	maxAge   time.Duration
-	signer   types.Signer
+	overlay       *state.ShadowOverlay
+	table         *vm.ShadowEcrecoverTable
+	gasLimit      uint64        // 0 = keep the normal header gas limit
+	fillPoll      time.Duration // >0: refill until announce like a sequencing BP
+	mulmodMemoOff bool          // A/B: MULMOD without the reciprocal memo
+	maxAge        time.Duration
+	signer        types.Signer
 
 	operators map[common.Address]struct{}
 
@@ -113,29 +115,31 @@ type shadowQueued struct {
 
 // ShadowConfig configures a ShadowSource.
 type ShadowConfig struct {
-	Overlay   *state.ShadowOverlay
-	Table     *vm.ShadowEcrecoverTable
-	GasLimit  uint64
-	FillPoll  time.Duration // >0: refill from the txpool every FillPoll until announce (active-BP style)
-	MaxAge    time.Duration // synthetic txs older than this are dropped (0 = 2 minutes)
-	Signer    types.Signer
-	Operators []common.Address
-	Send      func(*ShadowBuild) // called from one background goroutine, in build order
+	Overlay       *state.ShadowOverlay
+	Table         *vm.ShadowEcrecoverTable
+	GasLimit      uint64
+	FillPoll      time.Duration // >0: refill from the txpool every FillPoll until announce (active-BP style)
+	MulmodMemoOff bool          // A/B: MULMOD without the reciprocal memo
+	MaxAge        time.Duration // synthetic txs older than this are dropped (0 = 2 minutes)
+	Signer        types.Signer
+	Operators     []common.Address
+	Send          func(*ShadowBuild) // called from one background goroutine, in build order
 }
 
 // NewShadowSource builds a source and starts its hand-off goroutine.
 func NewShadowSource(cfg ShadowConfig) *ShadowSource {
 	s := &ShadowSource{
-		overlay:   cfg.Overlay,
-		table:     cfg.Table,
-		gasLimit:  cfg.GasLimit,
-		fillPoll:  cfg.FillPoll,
-		maxAge:    cfg.MaxAge,
-		signer:    cfg.Signer,
-		operators: make(map[common.Address]struct{}, len(cfg.Operators)),
-		queues:    make(map[common.Address][]shadowQueued),
-		handoff:   make(chan shadowJob, 16),
-		send:      cfg.Send,
+		overlay:       cfg.Overlay,
+		table:         cfg.Table,
+		gasLimit:      cfg.GasLimit,
+		fillPoll:      cfg.FillPoll,
+		mulmodMemoOff: cfg.MulmodMemoOff,
+		maxAge:        cfg.MaxAge,
+		signer:        cfg.Signer,
+		operators:     make(map[common.Address]struct{}, len(cfg.Operators)),
+		queues:        make(map[common.Address][]shadowQueued),
+		handoff:       make(chan shadowJob, 16),
+		send:          cfg.Send,
 	}
 	if s.maxAge == 0 {
 		s.maxAge = 2 * time.Minute
@@ -326,6 +330,7 @@ func (s *ShadowSource) onTask(t *task, newHeadCut bool) bool {
 		FillPending:          t.fill.pending,
 		FillPasses:           len(t.fill.passes),
 		NewHeadCut:           newHeadCut,
+		Measure:              t.shadowMeasure,
 	}
 
 	s.gate(shadowJob{b: b, state: t.state})

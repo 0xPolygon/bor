@@ -866,6 +866,9 @@ type ShadowConfig struct {
 	// the announce time, like a BP with a sequencer (empty = fill once)
 	FillPoll    time.Duration `hcl:"-,optional" toml:"-"`
 	FillPollRaw string        `hcl:"fillpoll,optional" toml:"fillpoll,optional"`
+
+	// MulmodMemoOff runs MULMOD without the reciprocal memo in shadow work (A/B off arm)
+	MulmodMemoOff bool `hcl:"mulmodmemo-off,optional" toml:"mulmodmemo-off,optional"`
 }
 
 type WitnessConfig struct {
@@ -1971,6 +1974,7 @@ func (c *Config) buildEth(stack *node.Node, accountManager *accounts.Manager) (*
 			OperatorsFile: c.Shadow.Operators,
 			GasLimit:      c.Shadow.GasLimit,
 			FillPoll:      c.Shadow.FillPoll,
+			MulmodMemoOff: c.Shadow.MulmodMemoOff,
 		}
 	}
 	n.SyncAndProduceWitnesses = c.Witness.ProduceWitnesses

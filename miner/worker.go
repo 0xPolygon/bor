@@ -309,6 +309,7 @@ type environment struct {
 	// shadowNewHeadCut marks a live-shadow build that a new head cut short and
 	// that was committed anyway (lab-only).
 	shadowNewHeadCut bool
+	shadowApply      *shadowApplyStats // lab-only live shadow: per-tx readiness at apply start (nil when off)
 
 	// Observability for pre block building phase
 	makeEnvDuration    time.Duration
@@ -369,6 +370,7 @@ func (env *environment) copy() *environment {
 		pendingDuration:    env.pendingDuration,
 		fill:               env.fill.clone(),
 		shadowNewHeadCut:   env.shadowNewHeadCut,
+		shadowApply:        env.shadowApply,
 	}
 
 	if env.gasPool != nil {
@@ -401,14 +403,15 @@ type task struct {
 	state                *state.StateDB
 	block                *types.Block
 	createdAt            time.Time
-	announceStart        time.Time     // when the producer was first allowed to build this block (see buildToAnnounceStart); worker/build_to_announce runs from here to mux.Post
-	productionElapsed    time.Duration // elapsed from after prepareWork to task submission (excludes sealing wait); used for workerMgaspsTimer and workerBlockExecutionTimer
-	intermediateRootTime time.Duration // time spent in IntermediateRoot inside FinalizeAndAssemble; subtracted when computing workerBlockExecutionTimer
-	finalizeElapsed      time.Duration // FinalizeAndAssemble wall time; part of the busy time for worker/chain/mgasps_active
-	fill                 fillStats     // builder busy time across fill passes, from the environment copy
-	pipelined            bool          // If true, state was already committed by SRC goroutine — skip CommitWithUpdate in writeBlockWithState
-	witnessBytes         []byte        // RLP-encoded witness from SRC goroutine (for pipelined blocks)
-	shadowNewHeadCut     bool          // lab-only live shadow: build was cut by a new head and committed anyway
+	announceStart        time.Time           // when the producer was first allowed to build this block (see buildToAnnounceStart); worker/build_to_announce runs from here to mux.Post
+	productionElapsed    time.Duration       // elapsed from after prepareWork to task submission (excludes sealing wait); used for workerMgaspsTimer and workerBlockExecutionTimer
+	intermediateRootTime time.Duration       // time spent in IntermediateRoot inside FinalizeAndAssemble; subtracted when computing workerBlockExecutionTimer
+	finalizeElapsed      time.Duration       // FinalizeAndAssemble wall time; part of the busy time for worker/chain/mgasps_active
+	fill                 fillStats           // builder busy time across fill passes, from the environment copy
+	pipelined            bool                // If true, state was already committed by SRC goroutine — skip CommitWithUpdate in writeBlockWithState
+	witnessBytes         []byte              // RLP-encoded witness from SRC goroutine (for pipelined blocks)
+	shadowNewHeadCut     bool                // lab-only live shadow: build was cut by a new head and committed anyway
+	shadowMeasure        *ShadowBuildMeasure // lab-only live shadow: per-build measurements
 }
 
 // stateSyncReserveFor returns the block-size budget to hold back for the state-sync
@@ -1707,6 +1710,7 @@ func (w *worker) makeEnv(header *types.Header, coinbase common.Address, witness 
 	if genParams.vmCaches != nil {
 		genParams.vmCaches.ApplyTo(&vmCfg, vm.CacheConsumerBuildSeal)
 	}
+	vmCfg.ShadowCounters = genParams.shadowSeal // lab-only, nil when shadow is off
 
 	// Note the passed coinbase may be different with header.Coinbase.
 	env := &environment{
@@ -1725,6 +1729,9 @@ func (w *worker) makeEnv(header *types.Header, coinbase common.Address, witness 
 	timeoutInterrupt, _ := w.interruptStateForEnv(env)
 	env.evm.SetInterrupt(timeoutInterrupt)
 	env.stateSyncReserve = stateSyncReserveFor(w.chainConfig, header.Number)
+	if w.shadow != nil {
+		env.shadowApply = &shadowApplyStats{}
+	}
 
 	// Keep track of transactions which return errors so they can be removed
 	env.tcount = 0
@@ -1965,8 +1972,15 @@ mainloop:
 
 		// Capture gas pool before execution so we can compute freed gas afterwards.
 		gasPoolBefore := env.gasPool.Gas()
+		var probe shadowTxProbe
+		if env.shadowApply != nil {
+			probe = shadowProbe(env, tx)
+		}
 		logs, err := w.commitTransaction(env, tx)
 		txDuration := time.Since(lastCommitStart)
+		if env.shadowApply != nil {
+			env.shadowApply.record(env, probe, err)
+		}
 
 		// Set mock delay (if any) between transactions for tests
 		time.Sleep(time.Duration(w.mockTxDelay) * time.Millisecond)
@@ -2089,6 +2103,8 @@ type generateParams struct {
 	production                bool                    // Set only by commitWork: payload-building (generateWork) must never touch the sequencer
 	sequencerMuted            bool                    // Signer cannot seal (Seal would refuse): build locally, publish nothing to the store
 	vmCaches                  *vm.SharedResultCaches  // per-building-cycle shared VM result caches; nil unless EnablePrecompileCache
+	shadowSeal                *vm.ShadowCounters      // lab-only live shadow: sealing EVM counters (nil when shadow is off)
+	shadowPrefetch            *vm.ShadowCounters      // lab-only live shadow: build prefetcher counters
 }
 
 // makeHeader creates a new block header for sealing. The caller must hold w.mu
@@ -2688,6 +2704,10 @@ func (w *worker) buildAttempt(interrupt *atomic.Int32, noempty bool, timestamp i
 	// Attach the per-building-cycle shared VM result caches before the prefetch
 	// goroutine launches below (see newBuildVMCaches for why the ordering matters).
 	genParams.vmCaches = w.newBuildVMCaches()
+	if w.shadow != nil {
+		genParams.shadowSeal = vm.NewShadowCounters(w.shadow.mulmodMemoOff)
+		genParams.shadowPrefetch = vm.NewShadowCounters(w.shadow.mulmodMemoOff)
+	}
 
 	var interruptPrefetch atomic.Bool
 	w.maybeStartPrefetch(parent, throwaway, &genParams, &interruptPrefetch)
@@ -3112,6 +3132,7 @@ func (w *worker) runPrefetcher(parent *types.Header, throwaway *state.StateDB, g
 		if genParams.vmCaches != nil {
 			genParams.vmCaches.ApplyTo(&vmCfg, vm.CacheConsumerBuildPrefetch)
 		}
+		vmCfg.ShadowCounters = genParams.shadowPrefetch // lab-only, nil when shadow is off
 		prefetcher.PrefetchStream(header, throwaway, vmCfg, false,
 			hardKill, evmAbort, txsCh, onSuccess)
 	}()
@@ -3581,8 +3602,13 @@ func (w *worker) commit(env *environment, interval func(), update bool, start ti
 		productionStart := firstNonZeroTime(productionStartFrom(genParams), start)
 		announceStart := w.buildToAnnounceStart(block.Header(), firstNonZeroTime(buildStartFrom(genParams), productionStart))
 
+		var shadowMeasure *ShadowBuildMeasure
+		if w.shadow != nil {
+			shadowMeasure = shadowMeasureBuild(env, genParams)
+		}
+
 		select {
-		case w.taskCh <- &task{receipts: env.receipts, state: env.state, block: block, createdAt: time.Now(), announceStart: announceStart, productionElapsed: time.Since(productionStart), intermediateRootTime: commitTime, finalizeElapsed: finalizeDuration, fill: env.fill, shadowNewHeadCut: env.shadowNewHeadCut}:
+		case w.taskCh <- &task{receipts: env.receipts, state: env.state, block: block, createdAt: time.Now(), announceStart: announceStart, productionElapsed: time.Since(productionStart), intermediateRootTime: commitTime, finalizeElapsed: finalizeDuration, fill: env.fill, shadowNewHeadCut: env.shadowNewHeadCut, shadowMeasure: shadowMeasure}:
 			fees := totalFees(block, env.receipts)
 			feesInEther := new(big.Float).Quo(new(big.Float).SetInt(fees), big.NewFloat(params.Ether))
 			log.Info("Commit new sealing work",

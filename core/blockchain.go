@@ -1310,13 +1310,13 @@ func (bc *BlockChain) prefetchBlock(block *types.Block, throwaway *state.StateDB
 }
 
 func (bc *BlockChain) ProcessBlock(block *types.Block, parent *types.Header, witness *stateless.Witness, followupInterrupt *atomic.Bool, pipeOpts *PipelineImportOpts) (_ types.Receipts, _ []*types.Log, _ uint64, _ *state.StateDB, vtime time.Duration, blockEndErr error) {
-	return bc.processBlockWithConfig(block, parent, witness, followupInterrupt, pipeOpts, bc.cfg.VmConfig, nil)
+	return bc.processBlockWithConfig(block, parent, witness, followupInterrupt, pipeOpts, bc.cfg.VmConfig, nil, nil)
 }
 
 // processBlockWithConfig is ProcessBlock with an explicit base VM config and an optional
 // lab-only live-shadow overlay (applied to all three state DBs right after they
 // are opened). The real import path always passes bc.cfg.VmConfig and nil.
-func (bc *BlockChain) processBlockWithConfig(block *types.Block, parent *types.Header, witness *stateless.Witness, followupInterrupt *atomic.Bool, pipeOpts *PipelineImportOpts, baseCfg vm.Config, overlay *state.ShadowOverlay) (_ types.Receipts, _ []*types.Log, _ uint64, _ *state.StateDB, vtime time.Duration, blockEndErr error) {
+func (bc *BlockChain) processBlockWithConfig(block *types.Block, parent *types.Header, witness *stateless.Witness, followupInterrupt *atomic.Bool, pipeOpts *PipelineImportOpts, baseCfg vm.Config, overlay *state.ShadowOverlay, shadowOut *ShadowProcStats) (_ types.Receipts, _ []*types.Log, _ uint64, _ *state.StateDB, vtime time.Duration, blockEndErr error) {
 	// Process the block using processor and parallelProcessor at the same time, take the one which finishes first, cancel the other, and return the result
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1486,6 +1486,10 @@ func (bc *BlockChain) processBlockWithConfig(block *types.Block, parent *types.H
 	if processorCount == 2 {
 		second_result := <-resultChan
 		second_result.statedb.StopPrefetcher()
+	}
+
+	if shadowOut != nil {
+		shadowOut.fill(&result, execStart, prefetch, process, parallel)
 	}
 
 	return result.receipts, result.logs, result.usedGas, result.statedb, result.vtime, result.err
