@@ -115,7 +115,17 @@ func (msg *jsonrpcMessage) errorResponse(err error) *jsonrpcMessage {
 }
 
 func (msg *jsonrpcMessage) response(result interface{}) *jsonrpcMessage {
-	enc, err := json.Marshal(result)
+	var (
+		enc []byte
+		err error
+	)
+	// Avoid the validation and compaction pass json.Marshal repeats on output
+	// that a Marshaler has already encoded.
+	if marshaler, ok := result.(json.Marshaler); ok {
+		enc, err = marshaler.MarshalJSON()
+	} else {
+		enc, err = json.Marshal(result)
+	}
 	if err != nil {
 		return msg.errorResponse(&internalServerError{errcodeMarshalError, err.Error()})
 	}
