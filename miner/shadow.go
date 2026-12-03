@@ -84,7 +84,8 @@ type ShadowBuild struct {
 type ShadowSource struct {
 	overlay  *state.ShadowOverlay
 	table    *vm.ShadowEcrecoverTable
-	gasLimit uint64 // 0 = keep the normal header gas limit
+	gasLimit uint64        // 0 = keep the normal header gas limit
+	fillPoll time.Duration // >0: refill until announce like a sequencing BP
 	maxAge   time.Duration
 	signer   types.Signer
 
@@ -102,6 +103,7 @@ type ShadowSource struct {
 	gated        *shadowJob
 	gateTimer    *time.Timer
 	lastReleased uint64 // highest height already handed off; later builds of it are dropped
+	lastHead     uint64 // highest real head seen; a build at or below it goes out at once
 }
 
 type shadowQueued struct {
@@ -114,6 +116,7 @@ type ShadowConfig struct {
 	Overlay   *state.ShadowOverlay
 	Table     *vm.ShadowEcrecoverTable
 	GasLimit  uint64
+	FillPoll  time.Duration // >0: refill from the txpool every FillPoll until announce (active-BP style)
 	MaxAge    time.Duration // synthetic txs older than this are dropped (0 = 2 minutes)
 	Signer    types.Signer
 	Operators []common.Address
@@ -126,6 +129,7 @@ func NewShadowSource(cfg ShadowConfig) *ShadowSource {
 		overlay:   cfg.Overlay,
 		table:     cfg.Table,
 		gasLimit:  cfg.GasLimit,
+		fillPoll:  cfg.FillPoll,
 		maxAge:    cfg.MaxAge,
 		signer:    cfg.Signer,
 		operators: make(map[common.Address]struct{}, len(cfg.Operators)),
@@ -365,6 +369,15 @@ func (s *ShadowSource) gate(job shadowJob) {
 
 	s.gated = &job
 
+	// The real block of this height is already in (the build was cut by the
+	// new head, or was slow): the real producer has broadcast, so go now.
+	if n <= s.lastHead {
+		job.b.ReleasedEarly = time.Now().Before(job.b.Deadline)
+		s.releaseLocked()
+
+		return
+	}
+
 	delay := time.Until(job.b.Deadline)
 	if delay <= 0 {
 		shadowLateMeter.Mark(1)
@@ -393,6 +406,10 @@ func (s *ShadowSource) onNewHead(number uint64) {
 
 	s.gateMu.Lock()
 	defer s.gateMu.Unlock()
+
+	if number > s.lastHead {
+		s.lastHead = number
+	}
 
 	if g := s.gated; g != nil && g.b.Block.NumberU64() <= number {
 		g.b.ReleasedEarly = time.Now().Before(g.b.Deadline)
@@ -497,4 +514,13 @@ func encodeWitness(b *ShadowBuild, st *state.StateDB) {
 func (m *Miner) SetShadow(s *ShadowSource) {
 	m.worker.shadow = s
 	m.worker.skipSealHook = func(t *task) bool { return s.onTask(t, t.shadowNewHeadCut) }
+}
+
+// fillPollInterval is the shadow refill cadence (0 = stock one-shot fill). Nil-safe.
+func (s *ShadowSource) fillPollInterval() time.Duration {
+	if s == nil {
+		return 0
+	}
+
+	return s.fillPoll
 }

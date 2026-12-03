@@ -201,11 +201,12 @@ func TestShadowGate_NewHeadReleasesLateDuplicateDropped(t *testing.T) {
 		t.Fatal("late duplicate released")
 	}
 
-	// A build whose real block already arrived goes out at once (not a dup).
+	// A build whose real block already arrived (cut by the new head) goes out
+	// at once, even with its deadline still ahead.
 	s.onNewHead(21)
-	s.gate(gateJob(21, time.Now().Add(-time.Millisecond), 3))
-	if j := recvJob(t, s.handoff, 100*time.Millisecond); j == nil || j.b.Block.NumberU64() != 21 {
-		t.Fatal("slow build of a height whose real block is in was not released")
+	s.gate(gateJob(21, far, 3))
+	if j := recvJob(t, s.handoff, 100*time.Millisecond); j == nil || j.b.Block.NumberU64() != 21 || !j.b.ReleasedEarly {
+		t.Fatalf("build of a height whose real block is in was not released at once: %+v", j)
 	}
 
 	var nilSource *ShadowSource

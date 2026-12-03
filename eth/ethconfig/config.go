@@ -490,9 +490,10 @@ func CreateConsensusEngine(chainConfig *params.ChainConfig, ethConfig *Config, d
 
 // ShadowConfig is the lab-only live-shadow setup (never on a production node).
 type ShadowConfig struct {
-	Role          string   // "", "producer" or "importer"
-	Peers         []string // enode URLs of the other shadow node(s); the only shadow/1 peers
-	OverlayFile   string   // JSON state overlay, identical on producer and importer
-	OperatorsFile string   // producer: one operator address per line
-	GasLimit      uint64   // producer: shadow header gas limit (0 = normal)
+	Role          string        // "", "producer" or "importer"
+	Peers         []string      // enode URLs of the other shadow node(s); the only shadow/1 peers
+	OverlayFile   string        // JSON state overlay, identical on producer and importer
+	OperatorsFile string        // producer: one operator address per line
+	GasLimit      uint64        // producer: shadow header gas limit (0 = normal)
+	FillPoll      time.Duration // producer: refill cadence until announce (0 = fill once)
 }

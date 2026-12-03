@@ -861,6 +861,11 @@ type ShadowConfig struct {
 
 	// GasLimit is the producer's shadow header gas limit (0 = normal)
 	GasLimit uint64 `hcl:"gaslimit,optional" toml:"gaslimit,optional"`
+
+	// FillPoll makes the producer refill from the txpool every FillPoll until
+	// the announce time, like a BP with a sequencer (empty = fill once)
+	FillPoll    time.Duration `hcl:"-,optional" toml:"-"`
+	FillPollRaw string        `hcl:"fillpoll,optional" toml:"fillpoll,optional"`
 }
 
 type WitnessConfig struct {
@@ -1322,6 +1327,14 @@ func (c *Config) fillTimeDurations() error {
 		{"p2p.peer-idle-reconnect-cooldown", &c.P2P.PeerIdleReconnectCooldown, &c.P2P.PeerIdleReconnectCooldownRaw},
 		{"rpc.txsync.defaulttimeout", &c.JsonRPC.TxSyncDefaultTimeout, &c.JsonRPC.TxSyncDefaultTimeoutRaw},
 		{"rpc.txsync.maxtimeout", &c.JsonRPC.TxSyncMaxTimeout, &c.JsonRPC.TxSyncMaxTimeoutRaw},
+	}
+
+	if c.Shadow != nil {
+		tds = append(tds, struct {
+			path string
+			td   *time.Duration
+			str  *string
+		}{"shadow.fillpoll", &c.Shadow.FillPoll, &c.Shadow.FillPollRaw})
 	}
 
 	if c.Sequencer != nil {
@@ -1957,6 +1970,7 @@ func (c *Config) buildEth(stack *node.Node, accountManager *accounts.Manager) (*
 			OverlayFile:   c.Shadow.Overlay,
 			OperatorsFile: c.Shadow.Operators,
 			GasLimit:      c.Shadow.GasLimit,
+			FillPoll:      c.Shadow.FillPoll,
 		}
 	}
 	n.SyncAndProduceWitnesses = c.Witness.ProduceWitnesses

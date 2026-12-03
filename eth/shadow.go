@@ -159,6 +159,7 @@ func setupShadow(eth *Ethereum, cfg ethconfig.ShadowConfig) (*shadowNode, error)
 			Overlay:   overlay,
 			Table:     n.table,
 			GasLimit:  cfg.GasLimit,
+			FillPoll:  cfg.FillPoll,
 			Signer:    types.LatestSigner(eth.blockchain.Config()),
 			Operators: ops,
 			Send:      n.send,
@@ -170,7 +171,7 @@ func setupShadow(eth *Ethereum, cfg ethconfig.ShadowConfig) (*shadowNode, error)
 	}
 
 	log.Warn("LIVE SHADOW ENABLED (lab only)", "role", cfg.Role, "peers", len(allow),
-		"overlayAccounts", overlay.Len(), "overlayHash", overlay.Hash(), "gasLimit", cfg.GasLimit)
+		"overlayAccounts", overlay.Len(), "overlayHash", overlay.Hash(), "gasLimit", cfg.GasLimit, "fillPoll", cfg.FillPoll)
 
 	return n, nil
 }

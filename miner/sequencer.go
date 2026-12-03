@@ -75,6 +75,10 @@ func (w *worker) fillBlock(interrupt *atomic.Int32, work *environment, genParams
 	}
 
 	poll := w.sequencerPoll(work.header.Number)
+	if poll <= 0 && !work.sequencerMuted {
+		// Lab-only live shadow: refill like the active (sequencing) BP. Nil-safe.
+		poll = w.shadow.fillPollInterval()
+	}
 	if poll <= 0 || work.sequencerMuted {
 		return w.fillTransactions(interrupt, work, genParams)
 	}
