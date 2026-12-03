@@ -40,6 +40,14 @@ runs:
         key: ${{ runner.os }}-gobuild-${{ inputs.build-cache }}-${{ github.sha }}
         restore-keys: ${{ runner.os }}-gobuild-${{ inputs.build-cache }}-
 
+    # Go refreshes a cache entry's mtime when it is used and the mtime is over
+    # an hour old, so after the job every entry it used is newer than this
+    # marker. The prune before each save drops the rest, keeping develop's
+    # caches from growing with every push.
+    - if: inputs.build-cache != ''
+      shell: bash
+      run: touch -d '-1 hour' "$RUNNER_TEMP/gobuild-used-since"
+
     # A fresh checkout stamps every file with the current time, and go test keys
     # cached results on the mtimes of the files a test opens. Content-derived
     # mtimes let restored results match only for identical file contents.

@@ -86,6 +86,9 @@ jobs:
           make all
 
       - if: github.event_name == 'push'
+        run: find ~/.cache/go-build -type f ! -newer "$RUNNER_TEMP/gobuild-used-since" -delete
+
+      - if: github.event_name == 'push'
         uses: actions/cache/save@v5
         with:
           path: ~/.cache/go-build
@@ -122,6 +125,9 @@ jobs:
 
       - name: Lint
         run: make lint
+
+      - if: github.event_name == 'push'
+        run: find ~/.cache/go-build -type f ! -newer "$RUNNER_TEMP/gobuild-used-since" -delete
 
       - if: github.event_name == 'push'
         uses: actions/cache/save@v5
@@ -190,6 +196,9 @@ jobs:
           key: ${{ runner.os }}-gomod-${{ hashFiles('**/go.sum') }}
 
       - if: github.event_name == 'push'
+        run: find ~/.cache/go-build -type f ! -newer "$RUNNER_TEMP/gobuild-used-since" -delete
+
+      - if: github.event_name == 'push'
         uses: actions/cache/save@v5
         with:
           path: ~/.cache/go-build
@@ -231,6 +240,9 @@ jobs:
         with:
           name: integrationTest-coverage
           path: cover.out
+
+      - if: github.event_name == 'push'
+        run: find ~/.cache/go-build -type f ! -newer "$RUNNER_TEMP/gobuild-used-since" -delete
 
       - if: github.event_name == 'push'
         uses: actions/cache/save@v5
