@@ -143,24 +143,33 @@ func TestRunDeletedAsset(t *testing.T) {
 func TestScanRelRefs(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, root, "x/x_test.go", `package x
+
+import (
+	"m/z"
+)
+
 var (
 	parent  = filepath.Join("..")
 	shared  = "../shared/f.json"
 	cases   = filepath.Glob("sub/*")
 	notDir  = "testdata/missing/case.json"
 	imports = "github.com/foo/bar"
+	source  = "m/x/sub/y"
+	self    = "m/x"
 )
 `)
 	x := &Package{ImportPath: "m/x", Dir: "x", TestGoFiles: []string{"x_test.go"}}
 	pkgs := []*Package{
 		x,
 		{ImportPath: "m/x/sub/y", Dir: "x/sub/y"},
+		{ImportPath: "m/z", Dir: "z"},
 		{ImportPath: "ext/z", Dir: "../ext/z", DepOnly: true, GoFiles: []string{"z.go"}},
 	}
 	want := []relRef{
 		{prefix: "shared/f.json", pkg: x},
 		{prefix: "", pkg: x, broad: true},
 		{prefix: "x/sub", pkg: x},
+		{prefix: "x/sub/y", pkg: x, broad: true},
 	}
 	if got := scanRelRefs(root, pkgs); !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, want %+v", got, want)

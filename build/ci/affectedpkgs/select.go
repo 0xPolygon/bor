@@ -75,8 +75,8 @@ func fallbackReason(c Change) string {
 type index struct {
 	byDir     map[string]*Package
 	byPath    map[string]*Package
-	embeds    map[string]*Package // non-test embedded file -> package
-	testFiles map[string]*Package // test-only embedded file -> package
+	embeds    map[string][]*Package // non-test embedded file -> packages
+	testFiles map[string][]*Package // test-only embedded file -> packages
 	relRefs   []relRef
 }
 
@@ -94,32 +94,28 @@ func newIndex(pkgs []*Package, refs []relRef) *index {
 	ix := &index{
 		byDir:     map[string]*Package{},
 		byPath:    map[string]*Package{},
-		embeds:    map[string]*Package{},
-		testFiles: map[string]*Package{},
+		embeds:    map[string][]*Package{},
+		testFiles: map[string][]*Package{},
 		relRefs:   refs,
 	}
 	for _, p := range pkgs {
 		ix.byDir[p.Dir] = p
 		ix.byPath[p.ImportPath] = p
 		for _, f := range p.EmbedFiles {
-			ix.embeds[path.Join(p.Dir, f)] = p
+			f = path.Join(p.Dir, f)
+			ix.embeds[f] = append(ix.embeds[f], p)
 		}
 		for _, f := range concat(p.TestEmbedFiles, p.XTestEmbedFiles) {
-			ix.testFiles[path.Join(p.Dir, f)] = p
+			f = path.Join(p.Dir, f)
+			ix.testFiles[f] = append(ix.testFiles[f], p)
 		}
 	}
 	return ix
 }
 
-// owner returns the package that file belongs to: the package embedding it, or
-// the package whose directory holds it, looking up through testdata only.
+// owner returns the package whose directory holds file, looking up through
+// testdata only.
 func (ix *index) owner(file string) *Package {
-	if p := ix.embeds[file]; p != nil {
-		return p
-	}
-	if p := ix.testFiles[file]; p != nil {
-		return p
-	}
 	dir := path.Dir(file)
 	if p := ix.byDir[dir]; p != nil {
 		return p
@@ -135,12 +131,9 @@ func (ix *index) owner(file string) *Package {
 	return nil
 }
 
-// propagates reports whether a change to file reaches the importers of its
-// package p: true for embedded files and non-test Go files.
-func (ix *index) propagates(c Change, p *Package) bool {
-	if ix.embeds[c.Path] == p {
-		return true
-	}
+// propagates reports whether a change to file reaches the importers of the
+// package p whose directory holds it: true for non-test Go files.
+func propagates(c Change, p *Package) bool {
 	if strings.HasSuffix(c.Path, "_test.go") {
 		return false
 	}
@@ -205,20 +198,30 @@ func Select(pkgs []*Package, refs []relRef, changes []Change) Selection {
 // classify records the packages a changed file affects. seeds propagate to
 // importers; direct do not. It reports false when no package claims the file.
 func (ix *index) classify(c Change, seeds, direct map[string]bool) bool {
-	readers, specific := ix.readers(c.Path)
-	for _, p := range readers {
-		direct[p.ImportPath] = true
-	}
+	readers, claimed := ix.readers(c.Path)
+	mark(direct, readers)
+	// Every package embedding the file is affected, and those embedding it in
+	// non-test code carry the change to their importers.
+	embedders, testEmbedders := ix.embeds[c.Path], ix.testFiles[c.Path]
+	mark(seeds, embedders)
+	mark(direct, testEmbedders)
+	claimed = claimed || len(embedders) > 0 || len(testEmbedders) > 0
 	p := ix.owner(c.Path)
 	if p == nil {
-		return specific
+		return claimed
 	}
-	if ix.propagates(c, p) {
+	if propagates(c, p) {
 		seeds[p.ImportPath] = true
 	} else {
 		direct[p.ImportPath] = true
 	}
 	return true
+}
+
+func mark(set map[string]bool, pkgs []*Package) {
+	for _, p := range pkgs {
+		set[p.ImportPath] = true
+	}
 }
 
 // reverseClosure returns seeds plus every package that imports one of them,

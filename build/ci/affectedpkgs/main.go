@@ -184,21 +184,35 @@ var (
 	// path below the package over-selects at worst.
 	dirJoinRe = regexp.MustCompile(`Join\((?:[^"(),]|\([^()]*\))+((?:\s*,\s*"[^"]*")+)\s*\)`)
 	quotedRe  = regexp.MustCompile(`"([^"]*)"`)
+	// Import declarations, single or grouped: their paths are already edges.
+	importDeclRe = regexp.MustCompile(`(?ms)^import\s*\(.*?^\)|^import\s+[^\n]*`)
 	// "a/b" with no leading . or /, space or colon: excludes ../ and ./
 	// paths, absolute paths and URLs.
 	forwardRe = regexp.MustCompile(`"([^"\s:./][^"\s:]*/[^"\s:]*)"`)
 )
 
-// scanRelRefs finds the relative paths each package's sources mention.
+// module holds the repository's package directories (and every directory
+// above them), and each package's directory by import path.
+type module struct {
+	dirs     map[string]bool
+	byImport map[string]string
+}
+
+// scanRelRefs finds the paths each package's sources read.
 func scanRelRefs(root string, pkgs []*Package) []relRef {
-	dirs := packageDirs(pkgs)
+	mod := module{dirs: packageDirs(pkgs), byImport: map[string]string{}}
+	for _, p := range pkgs {
+		if !p.DepOnly {
+			mod.byImport[p.ImportPath] = p.Dir
+		}
+	}
 	var refs []relRef
 	for _, p := range pkgs {
 		if p.DepOnly {
 			continue
 		}
 		for _, f := range concat(p.GoFiles, p.TestGoFiles, p.XTestGoFiles) {
-			refs = append(refs, fileRefs(root, p, f, dirs)...)
+			refs = append(refs, fileRefs(root, p, f, mod)...)
 		}
 	}
 	return refs
@@ -220,9 +234,11 @@ func packageDirs(pkgs []*Package) map[string]bool {
 }
 
 // fileRefs returns the in-repository paths that source file f of p reads: its
-// ../ paths, and the paths below p.Dir that lead to another package's
-// directory, such as a test globbing its subpackages' fixtures.
-func fileRefs(root string, p *Package, f string, dirs map[string]bool) []relRef {
+// ../ paths, the paths below p.Dir that lead to another package's directory,
+// such as a test globbing its subpackages' fixtures, and the directories of the
+// module packages it names by import path outside its imports, such as
+// rlp/rlpgen's tests loading rlp's source.
+func fileRefs(root string, p *Package, f string, mod module) []relRef {
 	b, err := os.ReadFile(filepath.Join(root, p.Dir, f))
 	if err != nil {
 		return nil
@@ -235,8 +251,22 @@ func fileRefs(root string, p *Package, f string, dirs map[string]bool) []relRef 
 		}
 	}
 	for _, rel := range forwardPaths(src) {
-		if prefix, ok := resolve(p.Dir, rel); ok && dirs[prefix] && prefix != p.Dir {
+		if prefix, ok := resolve(p.Dir, rel); ok && mod.dirs[prefix] && prefix != p.Dir {
 			refs = append(refs, relRef{prefix: prefix, pkg: p})
+		}
+	}
+	return append(refs, importPathRefs(src, p, mod)...)
+}
+
+// importPathRefs returns refs to the directories of the module packages src
+// names by import path outside its import declarations. They're broad: the
+// reader is selected for the named package's changes, but doesn't claim files
+// in its subdirectories.
+func importPathRefs(src string, p *Package, mod module) []relRef {
+	var refs []relRef
+	for _, q := range quotedRe.FindAllStringSubmatch(importDeclRe.ReplaceAllString(src, ""), -1) {
+		if dir, ok := mod.byImport[q[1]]; ok && dir != p.Dir {
+			refs = append(refs, relRef{prefix: dir, pkg: p, broad: true})
 		}
 	}
 	return refs

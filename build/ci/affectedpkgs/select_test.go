@@ -190,6 +190,19 @@ func TestReaderRefs(t *testing.T) {
 	}
 }
 
+// f/assets/x.json is embedded by m/f and by m/l, whose directory holds it;
+// m/n imports m/l. Both embedders and their importers are affected.
+func TestSelectSharedEmbed(t *testing.T) {
+	pkgs := append(testPackages(),
+		&Package{ImportPath: "m/l", Dir: "f/assets", EmbedFiles: []string{"x.json"}},
+		&Package{ImportPath: "m/n", Dir: "n", Imports: []string{"m/l"}},
+	)
+	got := Select(pkgs, nil, []Change{{Path: "f/assets/x.json"}})
+	if want := []string{"m/f", "m/g", "m/l", "m/n"}; got.All || !reflect.DeepEqual(got.Packages, want) {
+		t.Fatalf("got %+v, want %v", got, want)
+	}
+}
+
 // A dependency only m/b's tests import, which imports m/a back, is listed only
 // as a test variant; changing m/a must still select m/b.
 func TestDecodeTestVariants(t *testing.T) {
