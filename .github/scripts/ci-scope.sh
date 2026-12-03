@@ -10,46 +10,71 @@
 # commit refs/pull/<PR>/merge points to now, so a re-run after a retarget tests
 # the pull request merged into its new base. A re-run of failed jobs keeps this
 # job's outputs, so it tests the same commit (and the same shard split) as the
-# jobs that passed. The live merge commit is used only if it merges the head
-# the event was for (PR_HEAD), so a run approved for one head never builds a
-# head pushed later, and only if its base side is on the base read above, so a
-# merge ref GitHub hasn't rebuilt since a retarget isn't taken. Otherwise, or if it can't be read, it's the event's own merge
-# commit (GITHUB_SHA) on a first attempt. On a re-run that commit may predate a
-# retarget, so it prints none and fails instead: the jobs then fail on checkout
-# rather than pass on the old base. Empty outside pull requests.
+# jobs that passed. The live merge commit is used only once it is verified:
+# GitHub has rebuilt it for the current base (mergeable, and it is the pull
+# request's merge_commit_sha), its base side is on that base, and it merges the
+# head the event was for (PR_HEAD), so a run approved for one head never builds
+# a head pushed later. Otherwise it's the event's own merge commit (GITHUB_SHA)
+# on a first attempt. On a re-run that commit may predate a retarget, so it
+# prints none and fails instead: the jobs then fail on checkout rather than pass
+# on the old base. Empty outside pull requests.
 # BASE_REF is the live base it read, empty if it couldn't.
+# Only name=value lines go to stdout, which callers append to GITHUB_OUTPUT.
 # Env: PR (the pull request number, empty outside pull requests), PR_HEAD,
 # GH_TOKEN, GITHUB_RUN_ATTEMPT.
 set -euo pipefail
+
+# verify_live sets live to refs/pull/$PR/merge and succeeds only if it can be
+# trusted for this run; otherwise it prints why to stderr.
+verify_live() {
+	live=$(git ls-remote origin "refs/pull/$PR/merge" | cut -f1) || live=
+	if [ -z "$live" ]; then
+		echo "ci-scope: can't read refs/pull/$PR/merge" >&2
+		return 1
+	fi
+	# Right after a retarget GitHub may not have rebuilt the merge ref yet, and
+	# it never does while the pull request conflicts with the new base.
+	if [ "$mergeable" != true ] || [ "$live" != "$expected" ]; then
+		echo "ci-scope: refs/pull/$PR/merge ($live) isn't GitHub's merge for ${base:-the base} yet (mergeable=${mergeable:-unreadable}, merge_commit_sha=${expected:-none})" >&2
+		return 1
+	fi
+	local parents merged_base head rel
+	if ! parents=$(gh api "repos/$GITHUB_REPOSITORY/commits/$live" --jq '[.parents[].sha] | join(" ")'); then
+		echo "ci-scope: can't read the parents of $live" >&2
+		return 1
+	fi
+	read -r merged_base head _ <<<"$parents"
+	if [ "${head:-}" != "$PR_HEAD" ]; then
+		echo "ci-scope: refs/pull/$PR/merge now merges ${head:-nothing}, not $PR_HEAD" >&2
+		return 1
+	fi
+	if ! rel=$(gh api "repos/$GITHUB_REPOSITORY/compare/$merged_base...$base" --jq .status 2>/dev/null) || { [ "$rel" != identical ] && [ "$rel" != ahead ]; }; then
+		echo "ci-scope: refs/pull/$PR/merge merges into $merged_base, which isn't on ${base:-the base} (${rel:-unreadable})" >&2
+		return 1
+	fi
+}
+
 scope=full
 merge=
 base=
 rc=0
 if [ -n "${PR:-}" ]; then
-	if ! base=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .base.ref); then
-		echo "ci-scope: can't read the base of #$PR, running the full suite" >&2
-		base=
+	pr=
+	if ! pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '[.base.ref, (.mergeable | tostring), (.merge_commit_sha // "")] | join(" ")'); then
+		echo "ci-scope: can't read #$PR, running the full suite" >&2
+		pr=
 	fi
-	if [ "$base" = develop ]; then
+	read -r base mergeable expected _ <<<"$pr"
+	if [ "${base:-}" = develop ]; then
 		scope=fast
 	fi
-	merge=$GITHUB_SHA
-	if ! live=$(git ls-remote origin "refs/pull/$PR/merge" | cut -f1) || [ -z "$live" ]; then
-		echo "ci-scope: can't read refs/pull/$PR/merge, checking out the event's merge commit" >&2
-	elif ! parents=$(gh api "repos/$GITHUB_REPOSITORY/commits/$live" --jq '[.parents[].sha] | join(" ")'); then
-		echo "ci-scope: can't read the parents of $live, checking out the event's merge commit" >&2
-	elif read -r merged_base head _ <<<"$parents" && [ "${head:-}" != "$PR_HEAD" ]; then
-		echo "ci-scope: refs/pull/$PR/merge now merges ${head:-nothing}, not $PR_HEAD; checking out the event's merge commit" >&2
-	# Right after a retarget GitHub may not have rebuilt the merge ref yet, so
-	# its base side has to be on the current base too.
-	elif ! rel=$(gh api "repos/$GITHUB_REPOSITORY/compare/$merged_base...$base" --jq .status 2>/dev/null) || { [ "$rel" != identical ] && [ "$rel" != ahead ]; }; then
-		echo "ci-scope: refs/pull/$PR/merge merges into $merged_base, which isn't on ${base:-the base} (${rel:-unreadable}); checking out the event's merge commit" >&2
-	else
+	if verify_live; then
 		merge=$live
-	fi
-	if [ "$merge" != "${live:-}" ] && [ "${GITHUB_RUN_ATTEMPT:-1}" != 1 ]; then
-		echo "::error::no verified merge commit for #$PR on this re-run, so it would test the event's old merge; push a commit or re-run once refs/pull/$PR/merge is up to date"
-		merge=
+	elif [ "${GITHUB_RUN_ATTEMPT:-1}" = 1 ]; then
+		echo "ci-scope: checking out the event's merge commit" >&2
+		merge=$GITHUB_SHA
+	else
+		echo "::error::no verified merge commit for #$PR on this re-run, so it would test the event's old merge; push a commit or re-run once refs/pull/$PR/merge is up to date" >&2
 		rc=1
 	fi
 fi
