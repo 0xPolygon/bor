@@ -91,12 +91,12 @@ func ParseShadowOverlay(raw []byte) (*ShadowOverlay, error) {
 		}
 
 		for k, v := range a.Storage {
-			kb, err := hexutil.Decode(k)
+			kb, err := decodeShadowWord(k)
 			if err != nil || len(kb) > 32 {
 				return nil, fmt.Errorf("shadow overlay: bad storage key %q for %s", k, addr)
 			}
 
-			vb, err := hexutil.Decode(v)
+			vb, err := decodeShadowWord(v)
 			if err != nil || len(vb) > 32 {
 				return nil, fmt.Errorf("shadow overlay: bad storage value %q for %s", v, addr)
 			}
@@ -142,4 +142,13 @@ func (o *ShadowOverlay) Apply(s *StateDB) {
 			s.SetState(a.addr, kv.key, kv.value)
 		}
 	}
+}
+
+// decodeShadowWord decodes 0x-prefixed hex and accepts odd lengths ("0x2").
+func decodeShadowWord(s string) ([]byte, error) {
+	if len(s) >= 2 && (s[:2] == "0x" || s[:2] == "0X") && len(s)%2 == 1 {
+		s = "0x0" + s[2:]
+	}
+
+	return hexutil.Decode(s)
 }

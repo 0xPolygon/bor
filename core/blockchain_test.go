@@ -9404,7 +9404,7 @@ func TestProcessBlock_FlagOff_LegacyEcrecoverCacheMetered(t *testing.T) {
 	missBefore := miss.Snapshot().Count()
 
 	caches := bc.newSharedBlockCaches()
-	bc.prefetchBlock(blocks[1], throwaway, caches, new(atomic.Bool))
+	bc.prefetchBlock(blocks[1], throwaway, caches, new(atomic.Bool), bc.cfg.VmConfig)
 
 	if missDelta := miss.Snapshot().Count() - missBefore; missDelta < 1 {
 		t.Fatalf("import_prefetch ecrecover miss delta = %d, want >=1 (the prefetcher must use the legacy ecrecover cache with the flag off)", missDelta)

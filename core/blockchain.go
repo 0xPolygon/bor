@@ -1290,17 +1290,16 @@ func (bc *BlockChain) newSharedBlockCaches() *vm.SharedResultCaches {
 // the background. It runs the block with tracing disabled to warm caches
 // for the real processors.
 func (bc *BlockChain) startPrefetchGoroutine(block *types.Block, throwaway *state.StateDB,
-	caches *vm.SharedResultCaches, followupInterrupt *atomic.Bool) {
-	go bc.prefetchBlock(block, throwaway, caches, followupInterrupt)
+	caches *vm.SharedResultCaches, followupInterrupt *atomic.Bool, vmCfg vm.Config) {
+	go bc.prefetchBlock(block, throwaway, caches, followupInterrupt, vmCfg)
 }
 
 // prefetchBlock runs the block on the throwaway statedb with tracing disabled,
 // filling the shared VM result caches and the state caches. It returns when
 // the block is done or followupInterrupt is set.
 func (bc *BlockChain) prefetchBlock(block *types.Block, throwaway *state.StateDB,
-	caches *vm.SharedResultCaches, followupInterrupt *atomic.Bool) {
+	caches *vm.SharedResultCaches, followupInterrupt *atomic.Bool, vmCfg vm.Config) {
 	start := time.Now()
-	vmCfg := bc.cfg.VmConfig
 	vmCfg.Tracer = nil
 	caches.ApplyTo(&vmCfg, vm.CacheConsumerImportPrefetch)
 	bc.prefetcher.Prefetch(block, throwaway, vmCfg, false, followupInterrupt)
@@ -1311,6 +1310,13 @@ func (bc *BlockChain) prefetchBlock(block *types.Block, throwaway *state.StateDB
 }
 
 func (bc *BlockChain) ProcessBlock(block *types.Block, parent *types.Header, witness *stateless.Witness, followupInterrupt *atomic.Bool, pipeOpts *PipelineImportOpts) (_ types.Receipts, _ []*types.Log, _ uint64, _ *state.StateDB, vtime time.Duration, blockEndErr error) {
+	return bc.processBlockWithConfig(block, parent, witness, followupInterrupt, pipeOpts, bc.cfg.VmConfig, nil)
+}
+
+// processBlockWithConfig is ProcessBlock with an explicit base VM config and an optional
+// lab-only live-shadow overlay (applied to all three state DBs right after they
+// are opened). The real import path always passes bc.cfg.VmConfig and nil.
+func (bc *BlockChain) processBlockWithConfig(block *types.Block, parent *types.Header, witness *stateless.Witness, followupInterrupt *atomic.Bool, pipeOpts *PipelineImportOpts, baseCfg vm.Config, overlay *state.ShadowOverlay) (_ types.Receipts, _ []*types.Log, _ uint64, _ *state.StateDB, vtime time.Duration, blockEndErr error) {
 	// Process the block using processor and parallelProcessor at the same time, take the one which finishes first, cancel the other, and return the result
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1329,9 +1335,15 @@ func (bc *BlockChain) ProcessBlock(block *types.Block, parent *types.Header, wit
 	}
 	defer reportReaderStats(prefetch, process, parallel)
 
+	if overlay != nil {
+		overlay.Apply(throwaway)
+		overlay.Apply(statedb)
+		overlay.Apply(parallelStatedb)
+	}
+
 	// Shared caches for this block — used by both prefetcher and V2 workers.
 	sharedCaches := bc.newSharedBlockCaches()
-	bc.startPrefetchGoroutine(block, throwaway, sharedCaches, followupInterrupt)
+	bc.startPrefetchGoroutine(block, throwaway, sharedCaches, followupInterrupt, baseCfg)
 
 	var resultChanLen int = 2
 	if bc.enforceParallelProcessor {
@@ -1349,7 +1361,7 @@ func (bc *BlockChain) ProcessBlock(block *types.Block, parent *types.Header, wit
 		go func() {
 			pstart := time.Now()
 			parallelStatedb.StartPrefetcher("chain", witness, nil)
-			v2VmCfg := bc.cfg.VmConfig
+			v2VmCfg := baseCfg
 			sharedCaches.ApplyTo(&v2VmCfg, vm.CacheConsumerImportParallel)
 			res, err := bc.parallelProcessor.Process(block, parallelStatedb, v2VmCfg, nil, ctx)
 			pend := time.Now()
@@ -1391,7 +1403,7 @@ func (bc *BlockChain) ProcessBlock(block *types.Block, parent *types.Header, wit
 		processorCount++
 
 		go func() {
-			resultChan <- bc.runSerialProcessor(ctx, block, statedb, witness, pipeOpts, sharedCaches)
+			resultChan <- bc.runSerialProcessorWithConfig(ctx, block, statedb, witness, pipeOpts, sharedCaches, baseCfg)
 		}()
 	}
 
@@ -1424,7 +1436,7 @@ func (bc *BlockChain) ProcessBlock(block *types.Block, parent *types.Header, wit
 		} else if errors.Is(result.err, errV2WriteBudgetExhausted) && bc.processor != nil {
 			// Says nothing about the block's validity, so even with the
 			// parallel processor enforced the serial result decides.
-			result = bc.runSerialProcessor(ctx, block, statedb, witness, pipeOpts, sharedCaches)
+			result = bc.runSerialProcessorWithConfig(ctx, block, statedb, witness, pipeOpts, sharedCaches, baseCfg)
 			result.statedb.StopPrefetcher()
 		}
 	}
@@ -1432,8 +1444,8 @@ func (bc *BlockChain) ProcessBlock(block *types.Block, parent *types.Header, wit
 	// parallel processor is enforced) read the shared caches, so its failure
 	// is not an independent check. Before rejecting the block, run the serial
 	// processor once more without them.
-	if result.err != nil && bc.cfg.VmConfig.EnablePrecompileCache && bc.processor != nil && ctx.Err() == nil {
-		result = bc.retrySerialWithoutSharedCaches(ctx, block, parent, witness, pipeOpts, result)
+	if result.err != nil && baseCfg.EnablePrecompileCache && bc.processor != nil && ctx.Err() == nil {
+		result = bc.retrySerialWithoutSharedCaches(ctx, block, parent, witness, pipeOpts, result, baseCfg, overlay)
 	}
 	if result.err == nil {
 		recordPipelinedImportExecutionMetrics(pipeOpts, result.execFrom, result.execTo)
@@ -1501,7 +1513,7 @@ type processorResult struct {
 // event is logged and counted. If it fails too, the block is invalid and the
 // retry's error is returned. On a setup error the original result is kept.
 func (bc *BlockChain) retrySerialWithoutSharedCaches(ctx context.Context, block *types.Block, parent *types.Header,
-	witness *stateless.Witness, pipeOpts *PipelineImportOpts, failed processorResult) processorResult {
+	witness *stateless.Witness, pipeOpts *PipelineImportOpts, failed processorResult, baseCfg vm.Config, overlay *state.ShadowOverlay) processorResult {
 	blockSerialNoCacheRetryCounter.Inc(1)
 	statedb, err := state.New(pipelineReaderRoot(parent, pipeOpts), bc.statedb)
 	if err != nil {
@@ -1509,10 +1521,11 @@ func (bc *BlockChain) retrySerialWithoutSharedCaches(ctx context.Context, block 
 		return failed
 	}
 	applyFlatDiffOverlayToAll(pipeOpts, statedb)
+	overlay.Apply(statedb)
 	// No tracer on the retry: the failed run already sent this block's
 	// transactions to the tracer inside the same OnBlockStart/OnBlockEnd, and
 	// sending them again would duplicate them.
-	vmCfg := bc.cfg.VmConfig
+	vmCfg := baseCfg
 	vmCfg.Tracer = nil
 	retry := bc.runSerialProcessorWithConfig(ctx, block, statedb, witness, pipeOpts, nil, vmCfg)
 	if retry.err == nil {
