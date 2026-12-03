@@ -16,11 +16,13 @@
 # commit (GITHUB_SHA) on a first attempt. On a re-run that commit may predate a
 # retarget, so it prints none and fails instead: the jobs then fail on checkout
 # rather than pass on the old base. Empty outside pull requests.
+# BASE_REF is the live base it read, empty if it couldn't.
 # Env: PR (the pull request number, empty outside pull requests), PR_HEAD,
 # GH_TOKEN, GITHUB_RUN_ATTEMPT.
 set -euo pipefail
 scope=full
 merge=
+base=
 rc=0
 if [ -n "${PR:-}" ]; then
 	if ! base=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .base.ref); then
@@ -47,5 +49,6 @@ if [ -n "${PR:-}" ]; then
 	fi
 fi
 echo "CI_SCOPE=$scope"
+echo "BASE_REF=${base:-}"
 echo "MERGE_SHA=$merge"
 exit $rc

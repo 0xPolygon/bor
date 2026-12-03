@@ -86,6 +86,9 @@ jobs:
           own='[.workflow_runs[] | select(.pull_requests | any(.number == ($ENV.PR | tonumber)))] | if all(.pull_requests | length == 1) then .[:1] else . end | .[].id'
           fork='.workflow_runs[] | select((.pull_requests | length == 0) and .head_repository.full_name == $ENV.HEAD_REPO and .head_branch == $ENV.HEAD_REF) | .id'
           rc=0
+          # codeql.yml's re-run fails by design after a base change: code scanning
+          # compares with the base in the event payload, so it asks for a push
+          # rather than report against the old base (see its "Check the base").
           for wf in ci.yml codeql.yml kurtosis-e2e.yml; do
             # One workflow failing must not stop the others from being re-run.
             # bash ignores set -e inside a tested subshell, so every command

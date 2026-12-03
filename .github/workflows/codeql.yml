@@ -20,6 +20,7 @@ jobs:
     outputs:
       scope: ${{ steps.scope.outputs.CI_SCOPE }}
       merge: ${{ steps.scope.outputs.MERGE_SHA }}
+      base: ${{ steps.scope.outputs.BASE_REF }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -49,6 +50,24 @@ jobs:
       security-events: write
 
     steps:
+      # Code scanning compares a pull request's results with the base in the
+      # event payload, which a re-run keeps. After a retarget that is the old
+      # base, so alerts new to the current one would go unreported: fail and
+      # ask for a push, whose run carries the current base.
+      - name: Check the base
+        if: github.event_name == 'pull_request'
+        env:
+          LIVE_BASE: ${{ needs.scope.outputs.base }}
+          EVENT_BASE: ${{ github.event.pull_request.base.ref }}
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          if [ -z "$LIVE_BASE" ] && [ "$ATTEMPT" = 1 ]; then
+            exit 0
+          fi
+          if [ "$LIVE_BASE" != "$EVENT_BASE" ]; then
+            echo "::error::this run compares with $EVENT_BASE, but the base is now ${LIVE_BASE:-unknown}; push a commit to analyze against it"
+            exit 1
+          fi
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
