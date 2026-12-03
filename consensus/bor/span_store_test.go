@@ -864,6 +864,37 @@ func TestLatestSpanSharedRetriesFailedFetch(t *testing.T) {
 	require.Equal(t, int64(1), client.latestCalls.Load())
 }
 
+func TestLatestSpanRefreshThrottlesFailedAttempts(t *testing.T) {
+	client := &pollingCountClient{dynamicHeimdallClient: newDynamicHeimdallClient()}
+	store := NewSpanStore(nil, nil, "1337", nil)
+	defer store.Close()
+	store.heimdallClient = client
+	client.setError(errors.New("fetch failed"))
+
+	require.Error(t, store.updateLatestSpanIfOlder(t.Context(), heimdallPollInterval))
+	require.NoError(t, store.updateLatestSpanIfOlder(t.Context(), heimdallPollInterval))
+	require.Equal(t, int64(1), client.latestCalls.Load())
+
+	store.latestSpanFailureAt.Store(time.Now().Add(-2 * heimdallPollInterval).UnixNano())
+	require.Error(t, store.updateLatestSpanIfOlder(t.Context(), heimdallPollInterval))
+	require.Equal(t, int64(2), client.latestCalls.Load())
+}
+
+func TestFetchLatestSpanIfOlderRechecksFreshness(t *testing.T) {
+	client := &pollingCountClient{dynamicHeimdallClient: newDynamicHeimdallClient()}
+	span := makeTestSpan(1, 100, 200, "97538585a02A3f1B1297EB9979cE1b34ff953f1E")
+	client.setSpans(map[uint64]*types.Span{1: span}, span)
+	store := NewSpanStore(nil, nil, "1337", nil)
+	defer store.Close()
+	store.heimdallClient = client
+	require.NoError(t, store.updateLatestSpan(t.Context()))
+	client.latestCalls.Store(0)
+	store.latestSpanFailureAt.Store(0)
+
+	require.NoError(t, store.fetchLatestSpanIfOlder(t.Context(), heimdallPollInterval))
+	require.Zero(t, client.latestCalls.Load())
+}
+
 func newDynamicHeimdallClient() *dynamicHeimdallClient {
 	return &dynamicHeimdallClient{spans: make(map[uint64]*types.Span)}
 }

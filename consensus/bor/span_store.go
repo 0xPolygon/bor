@@ -34,6 +34,7 @@ type SpanStore struct {
 	latestSpanFetch      chan struct{}
 	latestSpanGen        atomic.Uint64
 	latestSpanSuccessGen atomic.Uint64
+	latestSpanFailureAt  atomic.Int64
 
 	heimdallClient IHeimdallClient
 	spanner        Spanner
@@ -215,22 +216,6 @@ func (s *SpanStore) updateLatestSpan(ctx context.Context) error {
 		defer func() { <-s.latestSpanFetch }()
 	case <-ctx.Done():
 		return ctx.Err()
-	}
-	return s.fetchLatestSpanTracked(ctx)
-}
-
-func (s *SpanStore) updateLatestSpanIfOlder(ctx context.Context, maxAge time.Duration) error {
-	if s.heimdallClient == nil || s.latestSpanIsRecent(maxAge) {
-		return nil
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	select {
-	case s.latestSpanFetch <- struct{}{}:
-		defer func() { <-s.latestSpanFetch }()
-	default:
-		return nil
 	}
 	return s.fetchLatestSpanTracked(ctx)
 }

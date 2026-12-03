@@ -853,13 +853,13 @@ func (c *Bor) getVeBlopSnapshot(chain consensus.ChainHeaderReader, targetHeader 
 			return nil, err
 		}
 	}
-	return c.getVeBlopSnapshotFromCache(targetHeader)
+	return c.getVeBlopSnapshotFromCache(c.ctx, targetHeader)
 }
 
-func (c *Bor) getVeBlopSnapshotFromCache(targetHeader *types.Header) (*Snapshot, error) {
+func (c *Bor) getVeBlopSnapshotFromCache(ctx context.Context, targetHeader *types.Header) (*Snapshot, error) {
 	number := targetHeader.Number.Uint64()
 
-	span, settled, err := c.spanStore.settledSpanByBlockNumber(c.ctx, number)
+	span, settled, err := c.spanStore.settledSpanByBlockNumber(ctx, number)
 	if err != nil {
 		return nil, err
 	}
@@ -1044,10 +1044,7 @@ func (c *Bor) authorizedSnapshot(chain consensus.ChainHeaderReader, header *type
 	if snap.ValidatorSet.HasAddress(signer) || snap.isAllowedByValidatorSetOverride(signer, header.Number.Uint64()) {
 		return snap, nil
 	}
-	refreshed, err := c.refreshUnauthorizedSnapshot(chain, header, parents, snap)
-	if err != nil {
-		return nil, err
-	}
+	refreshed := c.refreshUnauthorizedSnapshot(chain, header, parents, snap)
 	if refreshed.ValidatorSet.HasAddress(signer) || refreshed.isAllowedByValidatorSetOverride(signer, header.Number.Uint64()) {
 		return refreshed, nil
 	}
@@ -1055,9 +1052,9 @@ func (c *Bor) authorizedSnapshot(chain consensus.ChainHeaderReader, header *type
 	return nil, &UnauthorizedSignerError{Number: header.Number.Uint64(), Signer: signer.Bytes(), AllowedSigners: refreshed.ValidatorSet.Validators, spanUnsettled: refreshed.spanUnsettled}
 }
 
-func (c *Bor) refreshUnauthorizedSnapshot(chain consensus.ChainHeaderReader, header *types.Header, parents []*types.Header, snap *Snapshot) (*Snapshot, error) {
+func (c *Bor) refreshUnauthorizedSnapshot(chain consensus.ChainHeaderReader, header *types.Header, parents []*types.Header, snap *Snapshot) *Snapshot {
 	if snap.spanUnsettled || !c.config.IsRio(header.Number) {
-		return snap, nil
+		return snap
 	}
 	observedGeneration := c.spanStore.latestSpanGen.Load()
 	ctx, cancel := context.WithTimeout(c.ctx, authorizationRefreshTimeout)
@@ -1066,9 +1063,16 @@ func (c *Bor) refreshUnauthorizedSnapshot(chain consensus.ChainHeaderReader, hea
 		log.Debug("Failed to refresh latest span after unauthorized signer", "err", err)
 		unsettled := *snap
 		unsettled.spanUnsettled = true
-		return &unsettled, nil
+		return &unsettled
 	}
-	return c.getVeBlopSnapshotFromCache(header)
+	refreshed, err := c.getVeBlopSnapshotFromCache(ctx, header)
+	if err != nil {
+		log.Debug("Failed to rebuild snapshot after latest span refresh", "err", err)
+		unsettled := *snap
+		unsettled.spanUnsettled = true
+		return &unsettled
+	}
+	return refreshed
 }
 
 // IsBlockEarly returns true if the header time is earlier than expected (according to consensus rules). This
