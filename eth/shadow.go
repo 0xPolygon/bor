@@ -36,13 +36,14 @@ const (
 
 // ShadowRecord is one producer build or importer import, for shadow_stats.
 type ShadowRecord struct {
-	Role   string      `json:"role"`
-	Number uint64      `json:"number"`
-	Hash   common.Hash `json:"hash"`
-	Txs    int         `json:"txs"`
-	Gas    uint64      `json:"gas"`
-	Bytes  int         `json:"bytes"` // producer: block RLP; importer: wire message
-	Error  string      `json:"error,omitempty"`
+	Role     string      `json:"role"`
+	Number   uint64      `json:"number"`
+	Hash     common.Hash `json:"hash"`
+	Txs      int         `json:"txs"`
+	Gas      uint64      `json:"gas"`
+	GasLimit uint64      `json:"gasLimit"`
+	Bytes    int         `json:"bytes"` // producer: block RLP; importer: wire message
+	Error    string      `json:"error,omitempty"`
 
 	// Producer
 	BuildMs          float64 `json:"buildMs,omitempty"`
@@ -246,7 +247,7 @@ func (n *shadowNode) send(b *miner.ShadowBuild) {
 
 	r := ShadowRecord{
 		Role: shadowRoleProducer, Number: b.Block.NumberU64(), Hash: b.Block.Hash(),
-		Txs: len(b.Block.Transactions()), Gas: b.Block.GasUsed(), Bytes: b.BlockRLPBytes,
+		Txs: len(b.Block.Transactions()), Gas: b.Block.GasUsed(), GasLimit: b.Block.GasLimit(), Bytes: b.BlockRLPBytes,
 		BuildMs: ms(b.ProductionElapsed), IntRootMs: ms(b.IntermediateRootTime), FinalizeMs: ms(b.FinalizeElapsed),
 		FillActiveMs: ms(b.FillActive), FillPasses: b.FillPasses, NewHeadCut: b.NewHeadCut,
 		Synthetic: b.SyntheticIncluded, SentTo: sent, SendMs: ms(time.Since(start)),
@@ -261,7 +262,7 @@ func (n *shadowNode) send(b *miner.ShadowBuild) {
 	}
 	n.record(r)
 
-	log.Info("Shadow block built", "number", r.Number, "txs", r.Txs, "synthetic", r.Synthetic, "gas", r.Gas,
+	log.Info("Shadow block built", "number", r.Number, "txs", r.Txs, "synthetic", r.Synthetic, "gas", r.Gas, "gasLimit", r.GasLimit,
 		"bytes", r.Bytes, "buildMs", r.BuildMs, "witnessBytes", r.WitnessBytes,
 		"commitBytes", r.Commit.TotalWriteBytes, "sentTo", sent, "sendMs", r.SendMs,
 		"slackMs", r.SlackMs, "replaced", r.Replaced, "early", r.ReleasedEarly, "deadlineToSendMs", r.DeadlineToSendMs)
@@ -272,7 +273,7 @@ func (n *shadowNode) receive(rcv shadow.Received) {
 	b := rcv.Block
 	r := ShadowRecord{
 		Role: shadowRoleImporter, Number: b.NumberU64(), Hash: b.Hash(),
-		Txs: len(b.Transactions()), Gas: b.GasUsed(), Bytes: int(rcv.Size),
+		Txs: len(b.Transactions()), Gas: b.GasUsed(), GasLimit: b.GasLimit(), Bytes: int(rcv.Size),
 		TransitMs: ms(rcv.RecvAt.Sub(rcv.SentAt)),
 	}
 
@@ -300,7 +301,7 @@ func (n *shadowNode) receive(rcv shadow.Received) {
 			log.Warn("Shadow import failed", "number", r.Number, "hash", r.Hash, "err", err)
 		}
 	} else {
-		log.Info("Shadow block imported", "number", r.Number, "txs", r.Txs, "gas", r.Gas, "bytes", r.Bytes,
+		log.Info("Shadow block imported", "number", r.Number, "txs", r.Txs, "gas", r.Gas, "gasLimit", r.GasLimit, "bytes", r.Bytes,
 			"transitMs", r.TransitMs, "parentWaitMs", r.ParentWaitMs, "lockWaitMs", r.LockWaitMs,
 			"processMs", r.ProcessMs, "totalMs", r.TotalMs, "commitBytes", r.Commit.TotalWriteBytes)
 	}
