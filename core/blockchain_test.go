@@ -7024,15 +7024,14 @@ func TestWitnessCache(t *testing.T) {
 	rawdb.WriteWitness(chain.db, testHash2, testWitness3)
 	// Don't add to cache - simulate cache miss
 
-	// GetWitness should read from DB and cache it
+	// GetWitness should read from DB without admitting an unknown hash into the
+	// import-critical cache window.
 	retrieved = chain.GetWitness(testHash2)
 	require.NotNil(t, retrieved, "witness should be retrieved from DB")
 	require.Equal(t, testWitness3, retrieved, "retrieved witness should match DB witness")
 
-	// Verify it's now in cache
-	cached, ok = chain.witnessCache.Get(testHash2)
-	require.True(t, ok, "witness should be cached after GetWitness")
-	require.Equal(t, testWitness3, cached, "cached witness should match")
+	_, ok = chain.witnessCache.Get(testHash2)
+	require.False(t, ok, "unknown witness should not enter the recent cache")
 
 	// Test 5: Test non-existent witness
 	nonExistentHash := common.HexToHash("0x0000000000000000000000000000000000000000000000000000000000000000")
@@ -7050,6 +7049,7 @@ func TestWitnessCache(t *testing.T) {
 	retrieved = chain.GetWitness(testHash2)
 	require.NotNil(t, retrieved, "witness should still be retrievable from DB after cache purge")
 	require.Equal(t, testWitness3, retrieved, "retrieved witness should match DB witness")
+	require.False(t, chain.witnessCache.Contains(testHash2), "unknown witness should remain uncached")
 
 	// Test 7: Test that witness is cached during block import
 	// Create a block and witness, then import it
@@ -7122,6 +7122,35 @@ func TestWitnessCacheBoundedToInFlightWindow(t *testing.T) {
 	require.False(t, chain.witnessCache.Contains(common.Hash{}), "oldest witness should be evicted")
 }
 
+func TestWitnessCacheOldReadDoesNotEvictRecentWindow(t *testing.T) {
+	engine := ethash.NewFaker()
+	gspec := &Genesis{Config: params.TestChainConfig}
+	genDB, blocks, _ := GenerateChainWithGenesis(gspec, engine, witnessWaitRecencyWindow+2, nil)
+	chain, err := NewBlockChain(genDB, gspec, engine, DefaultConfig())
+	if err != nil {
+		t.Fatalf("failed to create blockchain: %v", err)
+	}
+	defer chain.Stop()
+	if _, err := chain.InsertChain(blocks, false); err != nil {
+		t.Fatalf("failed to insert chain: %v", err)
+	}
+
+	for _, block := range blocks[1:] {
+		chain.CacheWitness(block.Hash(), []byte{byte(block.NumberU64())})
+	}
+	old := blocks[0]
+	rawdb.WriteWitness(chain.db, old.Hash(), []byte("old witness"))
+	require.NotNil(t, chain.GetWitness(old.Hash()))
+	require.False(t, chain.witnessCache.Contains(old.Hash()), "old read should not enter the recent cache")
+	require.True(t, chain.witnessCache.Contains(blocks[1].Hash()), "old read evicted the oldest in-window witness")
+
+	oldestRecent := blocks[1]
+	chain.witnessCache.Remove(oldestRecent.Hash())
+	rawdb.WriteWitness(chain.db, oldestRecent.Hash(), []byte("oldest recent witness"))
+	require.NotNil(t, chain.GetWitness(oldestRecent.Hash()))
+	require.True(t, chain.witnessCache.Contains(oldestRecent.Hash()), "64-block boundary should remain cacheable")
+}
+
 // TestWitnessCachePurgeOnReorg tests that the witness cache is properly purged during chain reorganization
 func TestWitnessCachePurgeOnReorg(t *testing.T) {
 	// Create a test blockchain
@@ -7179,9 +7208,14 @@ func TestWitnessCachePurgeOnReorg(t *testing.T) {
 		witness := chain.GetWitness(block.Hash())
 		require.NotNil(t, witness, "witness for block %d should still be in DB after reorg", i)
 
-		// After GetWitness, it should be back in cache
+		// Only witnesses that remain canonical at the rewound head may re-enter
+		// the import-critical cache.
 		_, ok := chain.witnessCache.Get(block.Hash())
-		require.True(t, ok, "witness for block %d should be re-cached after GetWitness", i)
+		if block.NumberU64() <= 2 {
+			require.True(t, ok, "canonical witness for block %d should be re-cached", i)
+		} else {
+			require.False(t, ok, "non-canonical witness for block %d should remain uncached", i)
+		}
 	}
 }
 

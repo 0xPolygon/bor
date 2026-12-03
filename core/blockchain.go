@@ -5545,7 +5545,7 @@ func (bc *BlockChain) runSRCCompute(pending *pendingSRCState, block *types.Block
 		bc.stateSizer.Notify(stateUpdate)
 	}
 	if makeWitness {
-		bc.encodeAndCachePendingWitness(pending, witness, block)
+		bc.encodePendingWitness(pending, witness, block)
 	}
 	pending.root = root
 }
@@ -5695,13 +5695,10 @@ func emitSRCStateDBMetrics(tmpDB *state.StateDB) {
 	witnessCollectionTimer.Update(tmpDB.WitnessCollection)
 }
 
-// encodeAndCachePendingWitness RLP-encodes the witness (complete only after
-// CommitWithUpdate has run) and pushes it into the pending state + cache.
-// For imported blocks the hash is already final; for mined blocks the real
-// hash isn't known until Seal() finalises Extra, so the caller retrieves
-// the bytes via WaitForSRC and writes to DB under the sealed hash in
-// resultLoop.
-func (bc *BlockChain) encodeAndCachePendingWitness(pending *pendingSRCState, witness *stateless.Witness, block *types.Block) {
+// encodePendingWitness RLP-encodes the witness after CommitWithUpdate and
+// stores it in pending state. The sealed/imported path caches it under the
+// final block hash; the pre-seal hash must never consume a cache entry.
+func (bc *BlockChain) encodePendingWitness(pending *pendingSRCState, witness *stateless.Witness, block *types.Block) {
 	if witness == nil {
 		return
 	}
@@ -5713,7 +5710,6 @@ func (bc *BlockChain) encodeAndCachePendingWitness(pending *pendingSRCState, wit
 	}
 	witnessEncodeTimer.UpdateSince(encodeStart)
 	pending.witness = witBuf.Bytes()
-	bc.witnessCache.Add(block.Hash(), pending.witness)
 }
 
 // WaitForSRC blocks until the pending SRC goroutine completes and returns the
