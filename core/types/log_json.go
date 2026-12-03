@@ -18,8 +18,10 @@ package types
 
 import (
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"math/bits"
+	"reflect"
 	"strconv"
 	"strings"
 )
@@ -69,6 +71,18 @@ func (l *Log) UnmarshalJSON(input []byte) error {
 	err := (*logJSON)(l).UnmarshalJSON(input)
 	if err == nil {
 		return nil
+	}
+	var typeError *json.UnmarshalTypeError
+	if errors.As(err, &typeError) {
+		normalized := *typeError
+		logType := reflect.TypeFor[Log]()
+		if normalized.Type.Name() == "logJSON" && normalized.Type.PkgPath() == logType.PkgPath() {
+			normalized.Type = logType
+		}
+		if normalized.Struct == "logJSON" {
+			normalized.Struct = "Log"
+		}
+		return &normalized
 	}
 	message, ok := strings.CutSuffix(err.Error(), " for logJSON")
 	if !ok {

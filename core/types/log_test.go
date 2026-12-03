@@ -198,6 +198,48 @@ func TestUnmarshalLogPreservesDecoderErrors(t *testing.T) {
 	}
 }
 
+func TestUnmarshalLogPreservesTypeErrors(t *testing.T) {
+	tests := []struct {
+		name       string
+		input      string
+		message    string
+		structName string
+		field      string
+		typeOf     reflect.Type
+	}{
+		{
+			name:       "field",
+			input:      `{"removed":"yes"}`,
+			message:    "json: cannot unmarshal string into Go struct field Log.removed of type bool",
+			structName: "Log",
+			field:      "removed",
+			typeOf:     reflect.TypeFor[bool](),
+		},
+		{
+			name:    "value",
+			input:   `[]`,
+			message: "json: cannot unmarshal array into Go value of type types.Log",
+			typeOf:  reflect.TypeFor[Log](),
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var log Log
+			err := log.UnmarshalJSON([]byte(test.input))
+			var typeError *json.UnmarshalTypeError
+			if !errors.As(err, &typeError) {
+				t.Fatalf("got %T %v, want *json.UnmarshalTypeError", err, err)
+			}
+			if err.Error() != test.message {
+				t.Fatalf("got %q, want %q", err, test.message)
+			}
+			if typeError.Struct != test.structName || typeError.Field != test.field || typeError.Type != test.typeOf {
+				t.Fatalf("got Struct=%q Field=%q Type=%v, want Struct=%q Field=%q Type=%v", typeError.Struct, typeError.Field, typeError.Type, test.structName, test.field, test.typeOf)
+			}
+		})
+	}
+}
+
 func BenchmarkMarshalLogs(b *testing.B) {
 	for _, count := range []int{1_000, 10_000} {
 		logs := benchmarkLogs(count)
