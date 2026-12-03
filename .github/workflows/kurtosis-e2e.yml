@@ -39,6 +39,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       scope: ${{ steps.scope.outputs.CI_SCOPE }}
+      merge: ${{ steps.scope.outputs.MERGE_SHA }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -62,7 +63,7 @@ jobs:
       - name: Checkout bor
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
+          ref: ${{ needs.scope.outputs.merge || (github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.pull_request.number)) || '' }}
           persist-credentials: false
 
       - name: Build bor docker image
