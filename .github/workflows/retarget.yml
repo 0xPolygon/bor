@@ -2,8 +2,10 @@ name: Full suite on retarget
 
 # Pull requests to develop get the fast gate and every other base the full
 # suite. Changing a pull request's base doesn't re-run anything, so when one
-# moves off develop (onto master, a release candidate or a hotfix branch) this
-# re-runs its latest CI, CodeQL and Kurtosis runs. Their scope job reads the
+# moves to any base but develop (master, a release candidate or a hotfix branch)
+# this re-runs its latest CI, CodeQL and Kurtosis runs. That includes moves
+# between non-develop bases: when edits come in quick succession, only the
+# last one re-runs, and it may not start from develop. Their scope job reads the
 # live base (.github/scripts/ci-scope.sh) and their checkouts take the pull
 # request's live merge ref, so the re-runs test the merge with the new base
 # under the same check names.
@@ -25,7 +27,7 @@ permissions:
 
 jobs:
   rerun:
-    if: github.event.changes.base.ref.from == 'develop'
+    if: github.event.changes.base.ref.from && github.event.pull_request.base.ref != 'develop'
     runs-on: ubuntu-latest
     steps:
       - name: Re-run the full suite
