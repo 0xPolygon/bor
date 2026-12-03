@@ -35,7 +35,7 @@ export GOCACHE=$work/gocache
 rebuilt() {
 	local out=$work/gotest.out
 	(cd "$tree" && go test -short -run '^$' ./...) >"$out" 2>&1 || true
-	if grep '^go: ' "$out" | grep -qv '^go: downloading ' || ! grep -qE '^(ok|FAIL|\?) ' "$out"; then
+	if grep '^go: ' "$out" | grep -qv '^go: downloading ' || ! grep -qE '^(ok|FAIL|\?)[[:space:]]' "$out"; then
 		echo "go test could not load the packages:" >&2
 		grep -vE '^(ok|\?) ' "$out" | head -20 >&2
 		return 1
@@ -72,7 +72,7 @@ run_real() {
 	[ -n "$pkgs" ] || return 0
 	# shellcheck disable=SC2086
 	(cd "$tree" && go test -short -timeout 20m $pkgs) >"$out" 2>&1 || true
-	if grep '^go: ' "$out" | grep -qv '^go: downloading ' || ! grep -qE '^(ok|FAIL|\?) ' "$out"; then
+	if grep '^go: ' "$out" | grep -qv '^go: downloading ' || ! grep -qE '^(ok|FAIL|\?)[[:space:]]' "$out"; then
 		echo "go test could not load the data-file candidates:" >&2
 		grep -vE '^(ok|\?) ' "$out" | head -20 >&2
 		return 1
