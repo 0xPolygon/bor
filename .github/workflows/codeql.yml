@@ -36,7 +36,9 @@ jobs:
     # Full suite only. Pull requests to develop report this check as skipped;
     # pushes to develop and the daily run cover develop.
     needs: scope
-    if: needs.scope.outputs.scope == 'full'
+    # Not 'fast': a scope job that fails outright runs the full suite rather
+    # than skip it, since a skipped check counts as passed.
+    if: ${{ !cancelled() && needs.scope.outputs.scope != 'fast' }}
     runs-on: ubuntu24.04-16core-64GB-600SSD-bor
     timeout-minutes: 360
     permissions:

@@ -48,11 +48,11 @@ jobs:
   build:
     # Same check name as before the fast gate, so required checks don't change.
     name: Build (ubuntu-22.04)
-    if: (github.event.action != 'closed' || github.event.pull_request.merged == true)
+    if: ${{ !cancelled() && (github.event.action != 'closed' || github.event.pull_request.merged == true) }}
     # The scope job's decision, so the tests run and the coverage flag agree.
     needs: scope
     env:
-      CI_SCOPE: ${{ needs.scope.outputs.scope }}
+      CI_SCOPE: ${{ needs.scope.outputs.scope || 'full' }}
     runs-on: ubuntu-22.04
 
     steps:
@@ -141,11 +141,11 @@ jobs:
 
   unit-tests-shard:
     name: unit-tests (shard ${{ matrix.shard }})
-    if: (github.event.action != 'closed' || github.event.pull_request.merged == true)
+    if: ${{ !cancelled() && (github.event.action != 'closed' || github.event.pull_request.merged == true) }}
     # The scope job's decision, so the tests run and the coverage flag agree.
     needs: scope
     env:
-      CI_SCOPE: ${{ needs.scope.outputs.scope }}
+      CI_SCOPE: ${{ needs.scope.outputs.scope || 'full' }}
     strategy:
       fail-fast: false
       matrix:
@@ -214,7 +214,9 @@ jobs:
   integration-tests:
     name: integration-tests (ubuntu-22.04)
     needs: scope
-    if: needs.scope.outputs.scope == 'full'
+    # Not 'fast': a scope job that fails outright runs the full suite rather
+    # than skip it, since a skipped check counts as passed.
+    if: ${{ !cancelled() && needs.scope.outputs.scope != 'fast' }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
