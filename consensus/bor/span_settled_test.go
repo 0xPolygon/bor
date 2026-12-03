@@ -179,6 +179,7 @@ func TestSettledSpanByBlockNumber(t *testing.T) {
 			span, settled, err := s.settledSpanByBlockNumber(t.Context(), 400)
 			if tc.wantErr {
 				require.Error(t, err)
+				require.False(t, settled)
 				_, err = s.spanByBlockNumber(t.Context(), 400)
 				require.Error(t, err)
 				return
@@ -439,10 +440,29 @@ func TestUnauthorizedSnapshotDoesNotUseVeBlopBeforeRio(t *testing.T) {
 	require.Equal(t, uint64(1), b.spanStore.latestSpanCache.Load().Id)
 }
 
+type deadlineCaptureClient struct {
+	*dynamicHeimdallClient
+	capture  atomic.Bool
+	deadline chan time.Duration
+}
+
+func (c *deadlineCaptureClient) GetLatestSpan(ctx context.Context) (*borTypes.Span, error) {
+	if c.capture.CompareAndSwap(true, false) {
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			c.deadline <- 0
+		} else {
+			c.deadline <- time.Until(deadline)
+		}
+		return nil, context.DeadlineExceeded
+	}
+	return c.dynamicHeimdallClient.GetLatestSpan(ctx)
+}
+
 func TestUnauthorizedSnapshotRefreshTimeoutIsUnsettled(t *testing.T) {
 	newSigner := common.HexToAddress("0x0000000000000000000000000000000000000002")
 	spans := rotatedSpans()
-	client := &pollingCountClient{dynamicHeimdallClient: newDynamicHeimdallClient()}
+	client := &deadlineCaptureClient{dynamicHeimdallClient: newDynamicHeimdallClient(), deadline: make(chan time.Duration, 1)}
 	client.setSpans(map[uint64]*borTypes.Span{0: spans[0], 1: spans[1]}, spans[1])
 
 	borCfg := &params.BorConfig{Sprint: map[string]uint64{"0": 64}, Period: map[string]uint64{"0": 2}, RioBlock: big.NewInt(0)}
@@ -456,11 +476,17 @@ func TestUnauthorizedSnapshotRefreshTimeoutIsUnsettled(t *testing.T) {
 	header := &types.Header{Number: big.NewInt(400)}
 	stale, err := b.getVeBlopSnapshot(chain.HeaderChain(), header, nil, false)
 	require.NoError(t, err)
-	client.latestBlock = make(chan struct{})
-	started := time.Now()
+	client.capture.Store(true)
 	refreshed := b.refreshUnauthorizedSnapshot(header, stale, newSigner)
-	require.Less(t, time.Since(started), authorizationRefreshTimeout+time.Second)
 	require.True(t, refreshed.spanUnsettled)
+	select {
+	case remaining := <-client.deadline:
+		require.Greater(t, remaining, authorizationRefreshTimeout-time.Second)
+		require.LessOrEqual(t, remaining, authorizationRefreshTimeout)
+	case <-time.After(time.Second):
+		t.Fatal("authorization refresh did not reach Heimdall")
+	}
+	require.Eventually(t, func() bool { return !b.authorizationRefresh.Load() }, time.Second, 10*time.Millisecond)
 	_, err = b.authorizedSnapshot(header, refreshed, newSigner)
 	require.Error(t, err)
 	require.NotErrorIs(t, err, consensus.ErrUnauthorizedSigner)

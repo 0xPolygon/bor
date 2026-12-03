@@ -931,6 +931,24 @@ func TestSpanLookupDoesNotRefetchLatestWithinCooldown(t *testing.T) {
 	require.Equal(t, int64(2), client.latestCalls.Load())
 }
 
+func TestRotationRefreshColdCacheMakesOneLatestRequest(t *testing.T) {
+	client := &pollingCountClient{dynamicHeimdallClient: newDynamicHeimdallClient()}
+	client.setError(errors.New("latest span unavailable"))
+	store := NewSpanStore(nil, nil, "1337", big.NewInt(0))
+	defer store.Close()
+	store.heimdallClient = client
+	require.NoError(t, store.updateHeimdallStatus(t.Context()))
+
+	_, err := store.refreshSpanByBlockNumber(t.Context(), 300)
+
+	require.Error(t, err)
+	require.Equal(t, int64(1), client.latestCalls.Load())
+	_, settled, err := store.lookupSpanByBlockNumber(t.Context(), 300, false)
+	require.Error(t, err)
+	require.False(t, settled)
+	require.Equal(t, int64(1), client.latestCalls.Load())
+}
+
 func TestFetchLatestSpanIfOlderRechecksFreshness(t *testing.T) {
 	client := &pollingCountClient{dynamicHeimdallClient: newDynamicHeimdallClient()}
 	span := makeTestSpan(1, 100, 200, "97538585a02A3f1B1297EB9979cE1b34ff953f1E")
@@ -1356,17 +1374,15 @@ func TestSpanStore_WaitForNewSpan(t *testing.T) {
 		require.False(t, found)
 	})
 
-	t.Run("error from heimdall", func(t *testing.T) {
+	t.Run("heimdall unavailable is inconclusive", func(t *testing.T) {
 		client := newDynamicHeimdallClient()
-		expectedErr := fmt.Errorf("heimdall connection error")
-		client.setError(expectedErr)
+		client.setError(fmt.Errorf("heimdall connection error"))
 
 		store := NewSpanStore(client, nil, "1337", nil)
 		defer store.Close()
 
-		found, err := store.waitForNewSpan(150, author1Address, 1*time.Second)
-		require.Error(t, err)
-		require.Contains(t, err.Error(), expectedErr.Error())
+		found, err := store.waitForNewSpan(150, author1Address, 250*time.Millisecond)
+		require.NoError(t, err)
 		require.False(t, found)
 	})
 

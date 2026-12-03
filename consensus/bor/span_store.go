@@ -2,7 +2,6 @@ package bor
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math/big"
 	"sync"
@@ -364,9 +363,18 @@ func (s *SpanStore) settledSpanByBlockNumber(ctx context.Context, blockNumber ui
 func (s *SpanStore) lookupSpanByBlockNumber(ctx context.Context, blockNumber uint64, refreshLaggingLatest bool) (*borTypes.Span, bool, error) {
 	s.waitUntilHeimdallIsSynced(ctx)
 
-	latestSpan, err := s.getLatestSpan(ctx)
-	if err != nil {
-		return nil, false, err
+	var latestSpan *borTypes.Span
+	var err error
+	if refreshLaggingLatest {
+		latestSpan, err = s.getLatestSpan(ctx)
+		if err != nil {
+			return nil, false, err
+		}
+	} else {
+		latestSpan = s.latestSpanCache.Load()
+		if latestSpan == nil {
+			return nil, false, fmt.Errorf("%w: latest span cache is empty", errSpanNotFound)
+		}
 	}
 	settled := time.Since(time.Unix(0, s.latestSpanAt.Load())) < latestSpanFreshness
 
@@ -454,33 +462,6 @@ func (s *SpanStore) Close() {
 	s.stopPollLoop()
 	s.stopRangeWarmup()
 	s.closeLifetime()
-}
-
-// Wait for a new span whose selected producers are different from the current header author
-func (s *SpanStore) waitForNewSpan(targetBlockNumber uint64, currentHeaderAuthor common.Address, timeout time.Duration) (bool, error) {
-	delay := heimdallPollInterval
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
-	currentSpan, err := s.refreshSpanByBlockNumber(ctx, targetBlockNumber)
-
-	for {
-		if err != nil && !errors.Is(err, errSpanNotFound) {
-			return false, err
-		}
-		if err == nil && currentSpan.StartBlock <= targetBlockNumber && currentSpan.EndBlock >= targetBlockNumber {
-			if len(currentSpan.SelectedProducers) > 0 && common.HexToAddress(currentSpan.SelectedProducers[0].Signer) != currentHeaderAuthor {
-				return true, nil
-			}
-		}
-
-		select {
-		case <-ctx.Done():
-			return false, nil
-		case <-time.After(delay):
-			currentSpan, err = s.refreshSpanByBlockNumber(ctx, targetBlockNumber)
-		}
-	}
 }
 
 func (s *SpanStore) refreshSpanByBlockNumber(ctx context.Context, blockNumber uint64) (*borTypes.Span, error) {

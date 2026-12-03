@@ -2,8 +2,40 @@ package bor
 
 import (
 	"context"
+	"errors"
 	"time"
+
+	borTypes "github.com/0xPolygon/heimdall-v2/x/bor/types"
+
+	"github.com/ethereum/go-ethereum/common"
 )
+
+// Wait for a new span whose selected producers are different from the current header author.
+func (s *SpanStore) waitForNewSpan(targetBlockNumber uint64, currentHeaderAuthor common.Address, timeout time.Duration) (bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	currentSpan, err := s.refreshSpanByBlockNumber(ctx, targetBlockNumber)
+	for {
+		if err != nil && !errors.Is(err, errSpanNotFound) {
+			return false, err
+		}
+		if err == nil && spanSelectsDifferentProducer(currentSpan, targetBlockNumber, currentHeaderAuthor) {
+			return true, nil
+		}
+		select {
+		case <-ctx.Done():
+			return false, nil
+		case <-time.After(heimdallPollInterval):
+			currentSpan, err = s.refreshSpanByBlockNumber(ctx, targetBlockNumber)
+		}
+	}
+}
+
+func spanSelectsDifferentProducer(currentSpan *borTypes.Span, targetBlockNumber uint64, currentHeaderAuthor common.Address) bool {
+	return currentSpan.StartBlock <= targetBlockNumber && currentSpan.EndBlock >= targetBlockNumber &&
+		common.HexToAddress(currentSpan.SelectedProducers[0].Signer) != currentHeaderAuthor
+}
 
 // updateLatestSpanShared waits for an in-flight refresh and reuses it, or starts one.
 func (s *SpanStore) updateLatestSpanShared(ctx context.Context, observedGeneration uint64) error {
