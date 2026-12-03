@@ -56,13 +56,17 @@ func (c *Bor) refreshUnauthorizedSnapshot(header *types.Header, snap *Snapshot, 
 			return snap
 		}
 	}
-	c.refreshAuthorizationAsync(header, signer)
+	observedGeneration := snap.spanGeneration
+	if observedGeneration == 0 {
+		observedGeneration = c.spanStore.latestSpanGen.Load()
+	}
+	c.refreshAuthorizationAsync(header, signer, observedGeneration)
 	unsettled := *snap
 	unsettled.spanUnsettled = true
 	return &unsettled
 }
 
-func (c *Bor) refreshAuthorizationAsync(header *types.Header, signer common.Address) {
+func (c *Bor) refreshAuthorizationAsync(header *types.Header, signer common.Address, observedGeneration uint64) {
 	if c.ctx.Err() != nil {
 		return
 	}
@@ -72,7 +76,7 @@ func (c *Bor) refreshAuthorizationAsync(header *types.Header, signer common.Addr
 		c.authorizationQueue = append(c.authorizationQueue, authorizationRefreshRequest{
 			header:             types.CopyHeader(header),
 			signer:             signer,
-			observedGeneration: c.spanStore.latestSpanSuccessGen.Load(),
+			observedGeneration: observedGeneration,
 		})
 		c.authorizationQueued[hash] = struct{}{}
 	}

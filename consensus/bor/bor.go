@@ -867,6 +867,7 @@ func (c *Bor) getVeBlopSnapshot(chain consensus.ChainHeaderReader, targetHeader 
 
 func (c *Bor) getVeBlopSnapshotFromCache(ctx context.Context, targetHeader *types.Header) (*Snapshot, error) {
 	number := targetHeader.Number.Uint64()
+	spanGeneration := c.spanStore.latestSpanGen.Load()
 
 	span, settled, err := c.spanStore.settledSpanByBlockNumber(ctx, number)
 	if err != nil {
@@ -885,6 +886,7 @@ func (c *Bor) getVeBlopSnapshotFromCache(ctx context.Context, targetHeader *type
 
 	snap := newSnapshot(c.chainConfig, c.signatures, number, targetHeader.Hash(), sortedProducers)
 	snap.spanUnsettled = !settled
+	snap.spanGeneration = spanGeneration
 
 	c.recents.Set(snap.Hash, snap, ttlcache.DefaultTTL)
 	return snap, nil

@@ -325,6 +325,7 @@ func TestAuthorizationRefreshQueuesConcurrentHeaders(t *testing.T) {
 	header1 := &types.Header{Number: big.NewInt(400), Extra: []byte{1}}
 	header2 := &types.Header{Number: big.NewInt(401), Extra: []byte{2}}
 	snap := newSnapshot(b.chainConfig, b.signatures, 400, header1.Hash(), []*valset.Validator{validator})
+	snap.spanGeneration = b.spanStore.latestSpanGen.Load()
 	block := make(chan struct{})
 	client.latestBlock = block
 
@@ -346,7 +347,7 @@ func TestAuthorizationRefreshDoesNotQueueAfterClose(t *testing.T) {
 	_, b := newChainAndBorForTest(t, &fakeSpanner{}, borCfg, false, common.Address{}, uint64(time.Now().Unix()))
 	b.ctxCancel()
 
-	b.refreshAuthorizationAsync(&types.Header{Number: big.NewInt(400)}, common.Address{1})
+	b.refreshAuthorizationAsync(&types.Header{Number: big.NewInt(400)}, common.Address{1}, 0)
 
 	require.Empty(t, b.authorizationQueue)
 	require.False(t, b.authorizationRefresh.Load())
@@ -361,7 +362,7 @@ func TestAuthorizationRefreshQueueIsBounded(t *testing.T) {
 	b.authorizationRefresh.Store(true)
 	header := &types.Header{Number: big.NewInt(400), Extra: []byte{1}}
 
-	b.refreshAuthorizationAsync(header, common.Address{1})
+	b.refreshAuthorizationAsync(header, common.Address{1}, 0)
 
 	_, queued := b.authorizationQueued[header.Hash()]
 	require.False(t, queued)
@@ -592,6 +593,43 @@ type stallingLatestClient struct {
 	stall   atomic.Bool
 	entered chan struct{}
 	release chan struct{}
+}
+
+func TestAuthorizationRefreshDoesNotReusePreSnapshotFetch(t *testing.T) {
+	newSigner := common.HexToAddress("0x0000000000000000000000000000000000000002")
+	spans := rotatedSpans()
+	client := &stallingLatestClient{
+		dynamicHeimdallClient: newDynamicHeimdallClient(),
+		entered:               make(chan struct{}),
+		release:               make(chan struct{}),
+	}
+	client.setSpans(map[uint64]*borTypes.Span{0: spans[0], 1: spans[1]}, spans[1])
+	borCfg := &params.BorConfig{Sprint: map[string]uint64{"0": 64}, Period: map[string]uint64{"0": 2}, RioBlock: big.NewInt(0)}
+	_, b := newChainAndBorForTest(t, &fakeSpanner{}, borCfg, false, common.Address{}, uint64(time.Now().Unix()))
+	store := newSettledTestStore(t, client.dynamicHeimdallClient, time.Millisecond)
+	store.heimdallClient = client
+	b.spanStore = store
+
+	client.stall.Store(true)
+	pollDone := make(chan error, 1)
+	go func() { pollDone <- store.updateLatestSpan(t.Context()) }()
+	<-client.entered
+	header := &types.Header{Number: big.NewInt(400)}
+	stale, err := b.getVeBlopSnapshotFromCache(t.Context(), header)
+	require.NoError(t, err)
+	require.Equal(t, store.latestSpanGen.Load(), stale.spanGeneration)
+	client.setSpans(spans, spans[2])
+
+	_, err = b.authorizedSnapshot(header, stale, newSigner)
+	require.ErrorIs(t, err, consensus.ErrAuthorizationPending)
+	close(client.release)
+	require.NoError(t, <-pollDone)
+	require.Eventually(t, func() bool { return !b.authorizationRefresh.Load() }, time.Second, 10*time.Millisecond)
+
+	refreshed, err := b.authorizedSnapshot(header, stale, newSigner)
+	require.NoError(t, err)
+	_, err = refreshed.GetSignerSuccessionNumber(newSigner)
+	require.NoError(t, err)
 }
 
 func (c *stallingLatestClient) GetLatestSpan(ctx context.Context) (*borTypes.Span, error) {

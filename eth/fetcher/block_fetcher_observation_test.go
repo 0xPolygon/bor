@@ -365,6 +365,24 @@ func TestPendingBlockRetryBounds(t *testing.T) {
 	}
 }
 
+func TestPendingBlockRetryStopsWhenParentDisappears(t *testing.T) {
+	f, _ := invalidHeaderFetcher(func(*types.Header) error { return nil }, nil)
+	f.getBlock = func(common.Hash) *types.Block { return nil }
+	op := &blockOrHeaderInject{
+		origin:               "supplier",
+		block:                types.NewBlockWithHeader(&types.Header{Number: big.NewInt(2), ParentHash: common.Hash{1}}),
+		authorizationPending: true,
+		authorizationRetries: 1,
+	}
+
+	if f.runBlockImport(op) {
+		t.Fatal("missing parent requested witness retry")
+	}
+	if op.authorizationPending || f.retryPendingBlock(op) {
+		t.Fatal("missing parent retained pending authorization retry")
+	}
+}
+
 func TestHeaderInsertionFailureDoesNotImport(t *testing.T) {
 	f, _ := invalidHeaderFetcher(func(*types.Header) error { return nil }, errors.New("insert failed"))
 	imported := false

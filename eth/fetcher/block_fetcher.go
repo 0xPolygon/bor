@@ -1266,13 +1266,13 @@ func (f *BlockFetcher) importBlocks(op *blockOrHeaderInject) {
 func (f *BlockFetcher) runBlockImport(op *blockOrHeaderInject) (retryWitness bool) {
 	peer, block, witness := op.origin, op.block, op.witness
 	hash := block.Hash()
+	op.authorizationPending = false
 
 	// If the parent's unknown, abort insertion
 	if f.getBlock(block.ParentHash()) == nil {
 		log.Debug("Unknown parent of propagated block", "peer", peer, "number", block.Number(), "hash", hash, "parent", block.ParentHash())
 		return false
 	}
-	op.authorizationPending = false
 	switch f.verifyPropagatedBlock(peer, block, witness) {
 	case propagatedRejected:
 		return false
