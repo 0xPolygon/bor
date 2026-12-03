@@ -108,22 +108,26 @@ func TestUnauthorizedErrorsMatchSentinel(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
-		name string
-		err  error
-		want bool
+		name         string
+		err          error
+		unauthorized bool
+		pending      bool
+		unknown      bool
 	}{
-		{name: "signer", err: &UnauthorizedSignerError{Number: 5, Signer: common.Address{0x1}.Bytes()}, want: true},
-		{name: "proposer", err: &UnauthorizedProposerError{Number: 5, Proposer: common.Address{0x1}.Bytes()}, want: true},
-		{name: "wrapped signer", err: fmt.Errorf("verify: %w", &UnauthorizedSignerError{Number: 5}), want: true},
-		{name: "signer on an unsettled span", err: &UnauthorizedSignerError{Number: 5, spanUnsettled: true}, want: false},
-		{name: "proposer on an unsettled span", err: &UnauthorizedProposerError{Number: 5, spanUnsettled: true}, want: false},
-		{name: "wrong difficulty", err: &WrongDifficultyError{Number: 5}, want: false},
-		{name: "unknown ancestor", err: consensus.ErrUnknownAncestor, want: false},
+		{name: "signer", err: &UnauthorizedSignerError{Number: 5, Signer: common.Address{0x1}.Bytes()}, unauthorized: true},
+		{name: "proposer", err: &UnauthorizedProposerError{Number: 5, Proposer: common.Address{0x1}.Bytes()}, unauthorized: true},
+		{name: "wrapped signer", err: fmt.Errorf("verify: %w", &UnauthorizedSignerError{Number: 5}), unauthorized: true},
+		{name: "signer on an unsettled span", err: &UnauthorizedSignerError{Number: 5, spanUnsettled: true}, pending: true},
+		{name: "proposer on an unsettled span", err: &UnauthorizedProposerError{Number: 5, spanUnsettled: true}, pending: true},
+		{name: "wrong difficulty", err: &WrongDifficultyError{Number: 5}},
+		{name: "unknown ancestor", err: consensus.ErrUnknownAncestor, unknown: true},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, errors.Is(tc.err, consensus.ErrUnauthorizedSigner))
+			require.Equal(t, tc.unauthorized, errors.Is(tc.err, consensus.ErrUnauthorizedSigner))
+			require.Equal(t, tc.pending, errors.Is(tc.err, consensus.ErrAuthorizationPending))
+			require.Equal(t, tc.unknown, errors.Is(tc.err, consensus.ErrUnknownAncestor))
 		})
 	}
 
