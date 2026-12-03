@@ -168,6 +168,8 @@ type Ethereum struct {
 
 	p2pServer *p2p.Server
 
+	shadow *shadowNode // lab-only live shadow, nil when off
+
 	lock sync.RWMutex // Protects the variadic fields (e.g. gas price and etherbase)
 
 	closeCh chan struct{} // Channel to signal the background processes to exit
@@ -580,6 +582,11 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 		return nil, err
 	}
 
+	// Lab-only live shadow (nil unless [shadow] role is set).
+	if eth.shadow, err = setupShadow(eth, config.Shadow); err != nil {
+		return nil, err
+	}
+
 	// 1.14.8: NewOracle function definition was changed to accept (startPrice *big.Int) param.
 	eth.APIBackend.gpo = gasprice.NewOracle(eth.APIBackend, config.GPO, config.Miner.GasPrice)
 	eth.APIBackend.gpo.ProcessCache()
@@ -641,6 +648,10 @@ func (s *Ethereum) APIs() []rpc.API {
 	// avoiding constructor changed by introducing new method to set genesis
 	publicFilterAPI.SetChainConfig(s.blockchain.Config())
 	// BOR change ends
+
+	if s.shadow != nil {
+		apis = append(apis, rpc.API{Namespace: "shadow", Service: &ShadowAPI{n: s.shadow}})
+	}
 
 	// Append all the local APIs and return
 	return append(apis, []rpc.API{
@@ -853,6 +864,9 @@ func (s *Ethereum) Protocols() []p2p.Protocol {
 	if s.config.WitnessProtocol {
 		protos = append(protos, wit.MakeProtocols((*witHandler)(s.handler), s.networkID)...)
 	}
+	if s.shadow != nil {
+		protos = append(protos, s.shadow.hub.Protocol())
+	}
 
 	return protos
 }
@@ -879,6 +893,10 @@ func (s *Ethereum) Start() error {
 	// start log indexer
 	s.filterMaps.Start()
 	go s.updateFilterMapsHeads()
+
+	if s.shadow != nil {
+		s.shadow.start(s)
+	}
 
 	return nil
 }
@@ -1182,6 +1200,10 @@ func (s *Ethereum) getHandler() (*ethHandler, *bor.Bor, error) {
 func (s *Ethereum) Stop() error {
 	// Stop all the peer-related stuff first.
 	s.discmix.Close()
+
+	if s.shadow != nil {
+		s.shadow.stop()
+	}
 
 	// Close the tx relay service if enabled
 	if s.APIBackend.relay != nil {

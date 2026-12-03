@@ -298,6 +298,9 @@ type Config struct {
 	// WitnessProtocol enabless the wit protocol
 	WitnessProtocol bool
 
+	// Shadow is the lab-only live-shadow setup. Empty Role = off.
+	Shadow ShadowConfig `toml:",omitempty"`
+
 	// NoSnapServing disables the snap/1 sub-protocol, preventing this node from
 	// serving snap sync state to peers. Useful for block producers that should
 	// not spend resources on snap sync serving.
@@ -483,4 +486,13 @@ func CreateConsensusEngine(chainConfig *params.ChainConfig, ethConfig *Config, d
 		}
 	}
 	return beacon.New(ethash.NewFaker()), nil
+}
+
+// ShadowConfig is the lab-only live-shadow setup (never on a production node).
+type ShadowConfig struct {
+	Role          string   // "", "producer" or "importer"
+	Peers         []string // enode URLs of the other shadow node(s); the only shadow/1 peers
+	OverlayFile   string   // JSON state overlay, identical on producer and importer
+	OperatorsFile string   // producer: one operator address per line
+	GasLimit      uint64   // producer: shadow header gas limit (0 = normal)
 }

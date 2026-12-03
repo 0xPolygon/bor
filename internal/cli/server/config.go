@@ -169,6 +169,9 @@ type Config struct {
 	// Witness has the witness related settings
 	Witness *WitnessConfig `hcl:"witness,block" toml:"witness,block"`
 
+	// Shadow is the lab-only live-shadow setup (off unless role is set)
+	Shadow *ShadowConfig `hcl:"shadow,block" toml:"shadow,block"`
+
 	// Develop Fake Author mode to produce blocks without authorisation
 	DevFakeAuthor bool `hcl:"devfakeauthor,optional" toml:"devfakeauthor,optional"`
 
@@ -839,6 +842,25 @@ type ParallelEVMConfig struct {
 	SpeculativeProcesses int `hcl:"procs,optional" toml:"procs,optional"`
 
 	Enforce bool `hcl:"enforce,optional" toml:"enforce,optional"`
+}
+
+// ShadowConfig is the lab-only live-shadow setup. Never set it on a
+// production node.
+type ShadowConfig struct {
+	// Role is "producer" or "importer"; empty disables the shadow
+	Role string `hcl:"role,optional" toml:"role,optional"`
+
+	// Peers are the enode URLs of the other shadow node(s)
+	Peers []string `hcl:"peers,optional" toml:"peers,optional"`
+
+	// Overlay is the JSON state overlay file (same file on both nodes)
+	Overlay string `hcl:"overlay,optional" toml:"overlay,optional"`
+
+	// Operators is the producer's operator address file (one per line)
+	Operators string `hcl:"operators,optional" toml:"operators,optional"`
+
+	// GasLimit is the producer's shadow header gas limit (0 = normal)
+	GasLimit uint64 `hcl:"gaslimit,optional" toml:"gaslimit,optional"`
 }
 
 type WitnessConfig struct {
@@ -1928,6 +1950,15 @@ func (c *Config) buildEth(stack *node.Node, accountManager *accounts.Manager) (*
 		n.WitnessProtocol = true
 	}
 	n.SyncWithWitnesses = c.Witness.SyncWithWitnesses
+	if c.Shadow != nil {
+		n.Shadow = ethconfig.ShadowConfig{
+			Role:          c.Shadow.Role,
+			Peers:         c.Shadow.Peers,
+			OverlayFile:   c.Shadow.Overlay,
+			OperatorsFile: c.Shadow.Operators,
+			GasLimit:      c.Shadow.GasLimit,
+		}
+	}
 	n.SyncAndProduceWitnesses = c.Witness.ProduceWitnesses
 	n.EnableParallelStatelessImport = c.Witness.EnableParallelStatelessImport
 	n.EnableParallelStatelessImportWorkers = c.Witness.ParallelStatelessImportWorkers
