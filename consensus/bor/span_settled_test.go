@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math/big"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/consensus/bor/valset"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
 )
@@ -27,6 +29,49 @@ func rotatedSpans() map[uint64]*borTypes.Span {
 		1: makeTestSpan(1, 256, 6655, "0x0000000000000000000000000000000000000001"),
 		2: makeTestSpan(2, 300, 6699, "0x0000000000000000000000000000000000000002"),
 	}
+}
+
+func TestVerifySealUnauthorizedSignerDoesNotWaitForHeimdall(t *testing.T) {
+	setup := newSignedChainSetup(t)
+	setup.bor.fakeDiff = true
+	setup.bor.config.RioBlock = big.NewInt(0)
+
+	client := &pollingCountClient{dynamicHeimdallClient: newDynamicHeimdallClient()}
+	span := makeTestSpan(1, 0, 200, setup.signerAddr.Hex())
+	client.setSpans(map[uint64]*borTypes.Span{1: span}, span)
+	store := NewSpanStore(nil, nil, "1337", big.NewInt(0))
+	store.heimdallClient = client
+	require.NoError(t, store.updateHeimdallStatus(t.Context()))
+	require.NoError(t, store.updateLatestSpan(t.Context()))
+	setup.bor.spanStore.Close()
+	setup.bor.spanStore = store
+
+	otherKey, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	header := setup.makeSignedHeader(t, 1, setup.genesis)
+	sig, err := crypto.Sign(SealHash(header, setup.borCfg).Bytes(), otherKey)
+	require.NoError(t, err)
+	copy(header.Extra[len(header.Extra)-65:], sig)
+
+	block := make(chan struct{})
+	client.latestBlock = block
+	var closeBlock sync.Once
+	t.Cleanup(func() { closeBlock.Do(func() { close(block) }) })
+	started := time.Now()
+	err = setup.bor.verifySeal(setup.chain.HeaderChain(), header, []*types.Header{setup.genesis})
+	require.Less(t, time.Since(started), 100*time.Millisecond)
+	var authErr *UnauthorizedSignerError
+	require.ErrorAs(t, err, &authErr)
+	require.NotErrorIs(t, err, consensus.ErrUnauthorizedSigner)
+	require.Eventually(t, func() bool { return client.latestCalls.Load() >= 2 }, time.Second, 10*time.Millisecond)
+
+	started = time.Now()
+	err = setup.bor.verifySeal(setup.chain.HeaderChain(), header, []*types.Header{setup.genesis})
+	require.Less(t, time.Since(started), 100*time.Millisecond)
+	require.NotErrorIs(t, err, consensus.ErrUnauthorizedSigner)
+	closeBlock.Do(func() { close(block) })
+	require.Eventually(t, func() bool { return !setup.bor.authorizationRefresh.Load() }, time.Second, 10*time.Millisecond)
+	require.Never(t, func() bool { return client.latestCalls.Load() > 2 }, 300*time.Millisecond, 10*time.Millisecond)
 }
 
 // newSettledTestStore returns a store without the poll loop, whose latest span
@@ -182,7 +227,7 @@ func TestRefreshUnauthorizedSnapshotAfterRotation(t *testing.T) {
 	require.NoError(t, err)
 
 	client.setError(errors.New("heimdall unavailable"))
-	same, err := b.authorizedSnapshot(chain.HeaderChain(), header, nil, stale, oldSigner)
+	same, err := b.authorizedSnapshot(header, stale, oldSigner)
 	require.NoError(t, err)
 	require.Same(t, stale, same)
 
@@ -191,7 +236,7 @@ func TestRefreshUnauthorizedSnapshotAfterRotation(t *testing.T) {
 	log.SetDefault(log.NewLogger(capture))
 	t.Cleanup(func() { log.SetDefault(previous) })
 	client.setError(errors.New("heimdall unavailable"))
-	_, err = b.authorizedSnapshot(chain.HeaderChain(), header, nil, stale, newSigner)
+	_, err = b.authorizedSnapshot(header, stale, newSigner)
 	require.Error(t, err)
 	require.NotErrorIs(t, err, consensus.ErrUnauthorizedSigner)
 	require.Eventually(t, func() bool {
@@ -202,22 +247,89 @@ func TestRefreshUnauthorizedSnapshotAfterRotation(t *testing.T) {
 			return false
 		}
 	}, time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return !b.authorizationRefresh.Load() }, time.Second, 10*time.Millisecond)
 	client.setError(nil)
 
-	refreshed, err := b.authorizedSnapshot(chain.HeaderChain(), header, nil, stale, newSigner)
+	_, err = b.authorizedSnapshot(header, stale, newSigner)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, consensus.ErrUnauthorizedSigner)
+	require.Eventually(t, func() bool { return !b.authorizationRefresh.Load() }, time.Second, 10*time.Millisecond)
+	require.Nil(t, b.authorizationResult.Load())
+	refreshed, err := b.getVeBlopSnapshotFromCache(t.Context(), header)
+	require.NoError(t, err)
+	refreshed, err = b.authorizedSnapshot(header, refreshed, newSigner)
 	require.NoError(t, err)
 	_, err = refreshed.GetSignerSuccessionNumber(newSigner)
 	require.NoError(t, err)
 }
 
+func TestUnauthorizedSnapshotAsyncRefreshConfirmsSigner(t *testing.T) {
+	oldSigner := common.HexToAddress("0x0000000000000000000000000000000000000001")
+	newSigner := common.HexToAddress("0x0000000000000000000000000000000000000002")
+	spans := rotatedSpans()
+	client := newDynamicHeimdallClient()
+	client.setSpans(map[uint64]*borTypes.Span{0: spans[0], 1: spans[1]}, spans[1])
+
+	borCfg := &params.BorConfig{Sprint: map[string]uint64{"0": 64}, Period: map[string]uint64{"0": 2}, RioBlock: big.NewInt(0)}
+	_, b := newChainAndBorForTest(t, &fakeSpanner{}, borCfg, false, common.Address{}, uint64(time.Now().Unix()))
+	b.spanStore = newSettledTestStore(t, client, time.Millisecond)
+	header := &types.Header{Number: big.NewInt(400), Extra: []byte{1}}
+	validator := valset.NewValidator(oldSigner, 100)
+	snap := newSnapshot(b.chainConfig, b.signatures, 400, header.Hash(), []*valset.Validator{validator})
+
+	_, err := b.authorizedSnapshot(header, snap, newSigner)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, consensus.ErrUnauthorizedSigner)
+	require.Eventually(t, func() bool { return !b.authorizationRefresh.Load() }, time.Second, 10*time.Millisecond)
+
+	_, err = b.authorizedSnapshot(header, snap, newSigner)
+	require.ErrorIs(t, err, consensus.ErrUnauthorizedSigner)
+}
+
+type generationBumpClient struct {
+	*dynamicHeimdallClient
+	store  *SpanStore
+	bumpID uint64
+	once   sync.Once
+}
+
+func (c *generationBumpClient) GetSpan(ctx context.Context, spanID uint64) (*borTypes.Span, error) {
+	if spanID == c.bumpID {
+		c.once.Do(func() { c.store.latestSpanSuccessGen.Add(1) })
+	}
+	return c.dynamicHeimdallClient.GetSpan(ctx, spanID)
+}
+
+func TestAuthorizationRefreshDoesNotConfirmAcrossGenerationChange(t *testing.T) {
+	spans := rotatedSpans()
+	spans[3] = makeTestSpan(3, 7000, 13399, "0x0000000000000000000000000000000000000003")
+	spans[4] = makeTestSpan(4, 7100, 13499, "0x0000000000000000000000000000000000000004")
+	dynamic := newDynamicHeimdallClient()
+	dynamic.setSpans(spans, spans[4])
+	client := &generationBumpClient{dynamicHeimdallClient: dynamic, bumpID: 4}
+	store := NewSpanStore(nil, nil, "1337", big.NewInt(0))
+	store.heimdallClient = client
+	client.store = store
+	require.NoError(t, store.updateHeimdallStatus(t.Context()))
+
+	borCfg := &params.BorConfig{Sprint: map[string]uint64{"0": 64}, Period: map[string]uint64{"0": 2}, RioBlock: big.NewInt(0)}
+	_, b := newChainAndBorForTest(t, &fakeSpanner{}, borCfg, false, common.Address{}, uint64(time.Now().Unix()))
+	b.spanStore = store
+	b.authorizationRefresh.Store(true)
+	b.refreshAuthorization(&types.Header{Number: big.NewInt(400)}, common.HexToAddress("0x0000000000000000000000000000000000000009"))
+	require.Nil(t, b.authorizationResult.Load())
+	require.False(t, b.authorizationRefresh.Load())
+}
+
 func TestUnauthorizedSnapshotRebuildErrorIsUnsettled(t *testing.T) {
+	newSigner := common.HexToAddress("0x0000000000000000000000000000000000000002")
 	spans := rotatedSpans()
 	spans[4] = makeTestSpan(4, 7000, 13399, "0x0000000000000000000000000000000000000004")
 	client := newDynamicHeimdallClient()
 	client.setSpans(map[uint64]*borTypes.Span{0: spans[0], 1: spans[1]}, spans[1])
 
 	borCfg := &params.BorConfig{Sprint: map[string]uint64{"0": 64}, Period: map[string]uint64{"0": 2}, RioBlock: big.NewInt(0)}
-	chain, b := newChainAndBorForTest(t, &fakeSpanner{}, borCfg, false, common.Address{}, uint64(time.Now().Unix()))
+	_, b := newChainAndBorForTest(t, &fakeSpanner{}, borCfg, false, common.Address{}, uint64(time.Now().Unix()))
 	b.spanStore = newSettledTestStore(t, client, time.Millisecond)
 	header := &types.Header{Number: big.NewInt(400)}
 	stale, err := b.getVeBlopSnapshotFromCache(t.Context(), header)
@@ -228,7 +340,7 @@ func TestUnauthorizedSnapshotRebuildErrorIsUnsettled(t *testing.T) {
 	previous := log.Root()
 	log.SetDefault(log.NewLogger(capture))
 	t.Cleanup(func() { log.SetDefault(previous) })
-	refreshed := b.refreshUnauthorizedSnapshot(chain.HeaderChain(), header, nil, stale)
+	refreshed := b.refreshUnauthorizedSnapshot(header, stale, newSigner)
 	require.True(t, refreshed.spanUnsettled)
 	require.Eventually(t, func() bool {
 		select {
@@ -271,13 +383,13 @@ func TestUnauthorizedSnapshotDoesNotUseVeBlopBeforeRio(t *testing.T) {
 	client.setSpans(map[uint64]*borTypes.Span{0: spans[0], 1: spans[1]}, spans[1])
 
 	borCfg := &params.BorConfig{Sprint: map[string]uint64{"0": 64}, Period: map[string]uint64{"0": 2}, RioBlock: big.NewInt(1_000)}
-	chain, b := newChainAndBorForTest(t, &fakeSpanner{}, borCfg, false, common.Address{}, uint64(time.Now().Unix()))
+	_, b := newChainAndBorForTest(t, &fakeSpanner{}, borCfg, false, common.Address{}, uint64(time.Now().Unix()))
 	b.spanStore = newSettledTestStore(t, client, time.Millisecond)
 	client.setSpans(spans, spans[2])
 
 	validator := valset.NewValidator(oldSigner, 100)
 	snap := newSnapshot(b.chainConfig, b.signatures, 400, common.Hash{}, []*valset.Validator{validator})
-	_, err := b.authorizedSnapshot(chain.HeaderChain(), &types.Header{Number: big.NewInt(400)}, nil, snap, newSigner)
+	_, err := b.authorizedSnapshot(&types.Header{Number: big.NewInt(400)}, snap, newSigner)
 	require.ErrorIs(t, err, consensus.ErrUnauthorizedSigner)
 	require.Equal(t, uint64(1), b.spanStore.latestSpanCache.Load().Id)
 }
@@ -301,10 +413,10 @@ func TestUnauthorizedSnapshotRefreshTimeoutIsUnsettled(t *testing.T) {
 	require.NoError(t, err)
 	client.latestBlock = make(chan struct{})
 	started := time.Now()
-	refreshed := b.refreshUnauthorizedSnapshot(chain.HeaderChain(), header, nil, stale)
+	refreshed := b.refreshUnauthorizedSnapshot(header, stale, newSigner)
 	require.Less(t, time.Since(started), authorizationRefreshTimeout+time.Second)
 	require.True(t, refreshed.spanUnsettled)
-	_, err = b.authorizedSnapshot(chain.HeaderChain(), header, nil, refreshed, newSigner)
+	_, err = b.authorizedSnapshot(header, refreshed, newSigner)
 	require.Error(t, err)
 	require.NotErrorIs(t, err, consensus.ErrUnauthorizedSigner)
 }

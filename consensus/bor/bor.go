@@ -288,6 +288,8 @@ type Bor struct {
 
 	spanStore            *SpanStore // Store to save previous span data from heimdall
 	latestMilestoneBlock atomic.Uint64
+	authorizationRefresh atomic.Bool
+	authorizationResult  atomic.Pointer[authorizationRefreshResult]
 
 	// The fields below are for testing only
 	fakeDiff      bool // Skip difficulty verifications
@@ -314,6 +316,11 @@ type Bor struct {
 type signer struct {
 	signer common.Address // Ethereum address of the signing key
 	signFn SignerFn       // Signer function to authorize hashes with
+}
+
+type authorizationRefreshResult struct {
+	headerHash common.Hash
+	generation uint64
 }
 
 // New creates a Matic Bor consensus engine.
@@ -984,7 +991,7 @@ func (c *Bor) verifySeal(chain consensus.ChainHeaderReader, header *types.Header
 		return err
 	}
 
-	snap, err = c.authorizedSnapshot(chain, header, parents, snap, signer)
+	snap, err = c.authorizedSnapshot(header, snap, signer)
 	if err != nil {
 		return err
 	}
@@ -1043,39 +1050,63 @@ func (c *Bor) verifySeal(chain consensus.ChainHeaderReader, header *types.Header
 	return nil
 }
 
-func (c *Bor) authorizedSnapshot(chain consensus.ChainHeaderReader, header *types.Header, parents []*types.Header, snap *Snapshot, signer common.Address) (*Snapshot, error) {
+func (c *Bor) authorizedSnapshot(header *types.Header, snap *Snapshot, signer common.Address) (*Snapshot, error) {
 	if snap.ValidatorSet.HasAddress(signer) || snap.isAllowedByValidatorSetOverride(signer, header.Number.Uint64()) {
 		return snap, nil
 	}
-	refreshed := c.refreshUnauthorizedSnapshot(chain, header, parents, snap)
-	if refreshed.ValidatorSet.HasAddress(signer) || refreshed.isAllowedByValidatorSetOverride(signer, header.Number.Uint64()) {
-		return refreshed, nil
-	}
+	refreshed := c.refreshUnauthorizedSnapshot(header, snap, signer)
 	// Check the UnauthorizedSignerError.Error() msg to see why we pass number-1.
 	return nil, &UnauthorizedSignerError{Number: header.Number.Uint64(), Signer: signer.Bytes(), AllowedSigners: refreshed.ValidatorSet.Validators, spanUnsettled: refreshed.spanUnsettled}
 }
 
-func (c *Bor) refreshUnauthorizedSnapshot(chain consensus.ChainHeaderReader, header *types.Header, parents []*types.Header, snap *Snapshot) *Snapshot {
+func (c *Bor) refreshUnauthorizedSnapshot(header *types.Header, snap *Snapshot, signer common.Address) *Snapshot {
 	if snap.spanUnsettled || !c.config.IsRio(header.Number) {
 		return snap
 	}
-	observedGeneration := c.spanStore.latestSpanGen.Load()
+	if result := c.authorizationResult.Load(); result != nil && result.headerHash == header.Hash() && result.generation == c.spanStore.latestSpanSuccessGen.Load() {
+		return snap
+	}
+	// Seal verification is latency-sensitive; refresh Heimdall off-path and
+	// keep this verdict inconclusive until that exact header has been checked.
+	c.refreshAuthorizationAsync(header, signer)
+	unsettled := *snap
+	unsettled.spanUnsettled = true
+	return &unsettled
+}
+
+func (c *Bor) refreshAuthorizationAsync(header *types.Header, signer common.Address) {
+	if c.ctx.Err() != nil || !c.authorizationRefresh.CompareAndSwap(false, true) {
+		return
+	}
+	target := types.CopyHeader(header)
+	go c.refreshAuthorization(target, signer)
+}
+
+func (c *Bor) refreshAuthorization(target *types.Header, signer common.Address) {
+	defer c.authorizationRefresh.Store(false)
 	ctx, cancel := context.WithTimeout(c.ctx, authorizationRefreshTimeout)
 	defer cancel()
+	observedGeneration := c.spanStore.latestSpanGen.Load()
 	if err := c.spanStore.updateLatestSpanShared(ctx, observedGeneration); err != nil {
 		log.Debug("Failed to refresh latest span after unauthorized signer", "err", err)
-		unsettled := *snap
-		unsettled.spanUnsettled = true
-		return &unsettled
+		return
 	}
-	refreshed, err := c.getVeBlopSnapshotFromCache(ctx, header)
+	generation := c.spanStore.latestSpanSuccessGen.Load()
+	refreshed, err := c.getVeBlopSnapshotFromCache(ctx, target)
 	if err != nil {
 		log.Debug("Failed to rebuild snapshot after latest span refresh", "err", err)
-		unsettled := *snap
-		unsettled.spanUnsettled = true
-		return &unsettled
+		return
 	}
-	return refreshed
+	if c.spanStore.latestSpanSuccessGen.Load() != generation {
+		return
+	}
+	if refreshed.ValidatorSet.HasAddress(signer) || refreshed.isAllowedByValidatorSetOverride(signer, target.Number.Uint64()) {
+		return
+	}
+	c.authorizationResult.Store(&authorizationRefreshResult{
+		headerHash: target.Hash(),
+		generation: generation,
+	})
 }
 
 // IsBlockEarly returns true if the header time is earlier than expected (according to consensus rules). This

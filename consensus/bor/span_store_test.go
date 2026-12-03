@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/big"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -894,6 +895,39 @@ func TestLatestSpanRefreshThrottlesFailedAttempts(t *testing.T) {
 
 	store.latestSpanFailureAt.Store(time.Now().Add(-2 * heimdallPollInterval).UnixNano())
 	require.Error(t, store.updateLatestSpanIfOlder(t.Context(), heimdallPollInterval))
+	require.Equal(t, int64(2), client.latestCalls.Load())
+}
+
+func TestSpanLookupDoesNotRefetchLatestWithinCooldown(t *testing.T) {
+	client := &pollingCountClient{dynamicHeimdallClient: newDynamicHeimdallClient()}
+	span0 := makeTestSpan(0, 0, 100, "97538585a02A3f1B1297EB9979cE1b34ff953f1E")
+	span1 := makeTestSpan(1, 101, 200, "97538585a02A3f1B1297EB9979cE1b34ff953f1E")
+	client.setSpans(map[uint64]*types.Span{0: span0, 1: span1}, span1)
+	store := NewSpanStore(nil, nil, "1337", big.NewInt(0))
+	defer store.Close()
+	store.heimdallClient = client
+	require.NoError(t, store.updateHeimdallStatus(t.Context()))
+	require.NoError(t, store.updateLatestSpan(t.Context()))
+	_, err := store.spanById(t.Context(), span0.Id)
+	require.NoError(t, err)
+	_, err = store.spanById(t.Context(), span1.Id)
+	require.NoError(t, err)
+	client.latestCalls.Store(0)
+	client.setError(errors.New("latest span unavailable"))
+	store.latestSpanAt.Store(time.Now().Add(-2 * heimdallPollInterval).UnixNano())
+
+	_, err = store.refreshSpanByBlockNumber(t.Context(), 300)
+	require.ErrorIs(t, err, errSpanNotFound)
+	require.Equal(t, int64(1), client.latestCalls.Load())
+
+	span2 := makeTestSpan(2, 201, 400, "97538585a02A3f1B1297EB9979cE1b34ff953f1E")
+	client.setError(nil)
+	client.setSpans(map[uint64]*types.Span{0: span0, 1: span1, 2: span2}, span2)
+	store.latestSpanAt.Store(time.Now().Add(-2 * heimdallPollInterval).UnixNano())
+	store.latestSpanFailureAt.Store(time.Now().Add(-2 * heimdallPollInterval).UnixNano())
+	got, err := store.refreshSpanByBlockNumber(t.Context(), 300)
+	require.NoError(t, err)
+	require.Equal(t, span2.Id, got.Id)
 	require.Equal(t, int64(2), client.latestCalls.Load())
 }
 

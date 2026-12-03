@@ -357,6 +357,10 @@ func (s *SpanStore) spanByBlockNumber(ctx context.Context, blockNumber uint64) (
 // latest span it walked down from was fetched within latestSpanFreshness. If not, Heimdall may
 // hold a newer span containing the block that this node hasn't seen.
 func (s *SpanStore) settledSpanByBlockNumber(ctx context.Context, blockNumber uint64) (*borTypes.Span, bool, error) {
+	return s.lookupSpanByBlockNumber(ctx, blockNumber, true)
+}
+
+func (s *SpanStore) lookupSpanByBlockNumber(ctx context.Context, blockNumber uint64, refreshLaggingLatest bool) (*borTypes.Span, bool, error) {
 	s.waitUntilHeimdallIsSynced(ctx)
 
 	latestSpan, err := s.getLatestSpan(ctx)
@@ -365,7 +369,12 @@ func (s *SpanStore) settledSpanByBlockNumber(ctx context.Context, blockNumber ui
 	}
 	settled := time.Since(time.Unix(0, s.latestSpanAt.Load())) < latestSpanFreshness
 
-	id, err := s.spanIdContainingRefreshed(ctx, blockNumber, latestSpan)
+	var id uint64
+	if refreshLaggingLatest {
+		id, err = s.spanIdContainingRefreshed(ctx, blockNumber, latestSpan)
+	} else {
+		id, err = s.spanIdContaining(ctx, blockNumber, latestSpan)
+	}
 	if err != nil {
 		return nil, false, err
 	}
@@ -480,5 +489,6 @@ func (s *SpanStore) refreshSpanByBlockNumber(ctx context.Context, blockNumber ui
 	if err := s.updateLatestSpanIfOlder(ctx, heimdallPollInterval); err != nil {
 		log.Debug("Failed to refresh latest span during rotation wait", "err", err)
 	}
-	return s.spanByBlockNumber(ctx, blockNumber)
+	span, _, err := s.lookupSpanByBlockNumber(ctx, blockNumber, false)
+	return span, err
 }
