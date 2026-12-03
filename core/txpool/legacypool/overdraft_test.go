@@ -429,6 +429,8 @@ func TestUnminedPendingCostDoesNotAllocatePerTransaction(t *testing.T) {
 			t.Fatalf("tx %d not inserted", nonce)
 		}
 	}
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
 	pool.pending[addr] = list
 
 	allocs := testing.AllocsPerRun(100, func() {
@@ -448,6 +450,8 @@ func BenchmarkUnminedPendingCost(b *testing.B) {
 	for nonce := uint64(0); nonce < 4096; nonce++ {
 		list.Add(pricedTransaction(nonce, 100000, big.NewInt(1), key), 0)
 	}
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
 	pool.pending[addr] = list
 	b.ReportAllocs()
 	b.ResetTimer()
