@@ -7122,6 +7122,37 @@ func TestWitnessCacheBoundedToInFlightWindow(t *testing.T) {
 	require.False(t, chain.witnessCache.Contains(common.Hash{}), "oldest witness should be evicted")
 }
 
+func TestWitnessCacheReadsDoNotChangeEvictionOrder(t *testing.T) {
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), &Genesis{Config: params.TestChainConfig}, ethash.NewFaker(), DefaultConfig())
+	if err != nil {
+		t.Fatalf("failed to create blockchain: %v", err)
+	}
+	defer chain.Stop()
+
+	for i := int64(1); i <= witnessCacheLimit; i++ {
+		chain.CacheWitness(common.BigToHash(big.NewInt(i)), []byte{byte(i)})
+	}
+	first := common.BigToHash(big.NewInt(1))
+	require.NotNil(t, chain.GetWitness(first))
+	chain.CacheWitness(common.BigToHash(big.NewInt(witnessCacheLimit+1)), []byte("new"))
+	require.False(t, chain.witnessCache.Contains(first), "oldest height should be evicted despite a recent read")
+	require.True(t, chain.witnessCache.Contains(common.BigToHash(big.NewInt(2))), "read promotion evicted a newer height")
+}
+
+func TestWriteWitnessUncachedInvalidatesExistingEntry(t *testing.T) {
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), &Genesis{Config: params.TestChainConfig}, ethash.NewFaker(), DefaultConfig())
+	if err != nil {
+		t.Fatalf("failed to create blockchain: %v", err)
+	}
+	defer chain.Stop()
+
+	hash := common.HexToHash("0x1234")
+	chain.CacheWitness(hash, []byte("stale"))
+	chain.WriteWitnessUncached(hash, []byte("fresh"))
+	require.False(t, chain.witnessCache.Contains(hash), "external overwrite should invalidate cached value")
+	require.Equal(t, []byte("fresh"), chain.GetWitness(hash))
+}
+
 func TestWitnessCacheOldReadDoesNotEvictRecentWindow(t *testing.T) {
 	engine := ethash.NewFaker()
 	gspec := &Genesis{Config: params.TestChainConfig}
