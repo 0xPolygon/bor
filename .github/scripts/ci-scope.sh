@@ -15,13 +15,14 @@
 # request's merge_commit_sha), its base side is on that base, and it merges the
 # head the event was for (PR_HEAD), so a run approved for one head never builds
 # a head pushed later. Otherwise it's the event's own merge commit (GITHUB_SHA)
-# on a first attempt. On a re-run that commit may predate a retarget, so it
-# prints none and fails instead: the jobs then fail on checkout rather than pass
-# on the old base. Empty outside pull requests.
+# on a first attempt, or on a re-run whose base is still the event's
+# (GITHUB_BASE_REF). On a re-run after a retarget that commit is on the old
+# base, so it prints none and fails instead: the jobs then fail on checkout
+# rather than pass on the old base. Empty outside pull requests.
 # BASE_REF is the live base it read, empty if it couldn't.
 # Only name=value lines go to stdout, which callers append to GITHUB_OUTPUT.
 # Env: PR (the pull request number, empty outside pull requests), PR_HEAD,
-# GH_TOKEN, GITHUB_RUN_ATTEMPT.
+# GH_TOKEN, GITHUB_RUN_ATTEMPT, GITHUB_BASE_REF.
 set -euo pipefail
 
 # verify_live sets live to refs/pull/$PR/merge and succeeds only if it can be
@@ -54,17 +55,30 @@ verify_live() {
 	fi
 }
 
-scope=full
-merge=
-base=
-rc=0
-if [ -n "${PR:-}" ]; then
-	pr=
+read_pr() {
+	local pr
 	if ! pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '[.base.ref, (.mergeable | tostring), (.merge_commit_sha // "")] | join(" ")'); then
 		echo "ci-scope: can't read #$PR, running the full suite" >&2
 		pr=
 	fi
 	read -r base mergeable expected _ <<<"$pr"
+}
+
+scope=full
+merge=
+base=
+rc=0
+if [ -n "${PR:-}" ]; then
+	read_pr
+	# GitHub computes mergeability lazily and reports null until it's done, often
+	# right after the base moves; a first attempt doesn't need it.
+	if [ "${GITHUB_RUN_ATTEMPT:-1}" != 1 ]; then
+		for _ in $(seq 30); do
+			[ "$mergeable" = null ] || break
+			sleep 10
+			read_pr
+		done
+	fi
 	if [ "${base:-}" = develop ]; then
 		scope=fast
 	fi
@@ -72,6 +86,11 @@ if [ -n "${PR:-}" ]; then
 		merge=$live
 	elif [ "${GITHUB_RUN_ATTEMPT:-1}" = 1 ]; then
 		echo "ci-scope: checking out the event's merge commit" >&2
+		merge=$GITHUB_SHA
+	elif [ -n "${base:-}" ] && [ "$base" = "${GITHUB_BASE_REF:-}" ]; then
+		# The base hasn't changed since the event, so its merge commit is still
+		# on the right branch, as on any re-run before retargets were handled.
+		echo "ci-scope: the base is still $base, checking out the event's merge commit" >&2
 		merge=$GITHUB_SHA
 	else
 		echo "::error::no verified merge commit for #$PR on this re-run, so it would test the event's old merge; push a commit or re-run once refs/pull/$PR/merge is up to date" >&2
