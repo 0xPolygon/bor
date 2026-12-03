@@ -100,6 +100,33 @@ func TestHealthRegistry_SetActive_NoCallOnSameIndex(t *testing.T) {
 	assert.False(t, called, "onSwitch should not be called when active doesn't change")
 }
 
+func TestHealthRegistry_CompareAndSetActive(t *testing.T) {
+	tests := []struct {
+		name         string
+		active       int
+		from, to     int
+		wantSwitched bool
+		wantActive   int
+		wantCalls    int32
+	}{
+		{"still on from", 0, 0, 1, true, 1, 1},
+		{"moved on since", 2, 0, 1, false, 2, 0},
+		{"same index", 1, 1, 1, true, 1, 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls atomic.Int32
+			r := NewHealthRegistry(3, func(i int) error { return nil }, func(_, _ int) { calls.Add(1) }, RegistryMetrics{})
+			r.active = tt.active
+
+			assert.Equal(t, tt.wantSwitched, r.CompareAndSetActive(tt.from, tt.to))
+			assert.Equal(t, tt.wantActive, r.Active())
+			assert.Equal(t, tt.wantCalls, calls.Load())
+		})
+	}
+}
+
 func TestHealthRegistry_SetHealth(t *testing.T) {
 	r := NewHealthRegistry(2, func(i int) error { return nil }, nil, RegistryMetrics{})
 
