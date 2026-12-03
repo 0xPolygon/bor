@@ -599,13 +599,16 @@ type pollingCountClient struct {
 	statusCalls atomic.Int64
 }
 
-type spanPollLogCapture struct{ messages chan string }
+type spanPollLogCapture struct {
+	message  string
+	messages chan string
+}
 
 func (c *spanPollLogCapture) Enabled(context.Context, slog.Level) bool { return true }
 func (c *spanPollLogCapture) WithAttrs([]slog.Attr) slog.Handler       { return c }
 func (c *spanPollLogCapture) WithGroup(string) slog.Handler            { return c }
 func (c *spanPollLogCapture) Handle(_ context.Context, record slog.Record) error {
-	if record.Message != "Failed to update latest span" {
+	if record.Message != c.message {
 		return nil
 	}
 	select {
@@ -643,7 +646,7 @@ func TestSpanStorePollsLatestSpanLessOftenThanStatus(t *testing.T) {
 }
 
 func TestSpanStoreLogsLatestSpanPollError(t *testing.T) {
-	capture := &spanPollLogCapture{messages: make(chan string, 1)}
+	capture := &spanPollLogCapture{message: "Failed to update latest span", messages: make(chan string, 1)}
 	previous := log.Root()
 	log.SetDefault(log.NewLogger(capture))
 	t.Cleanup(func() { log.SetDefault(previous) })
@@ -663,7 +666,23 @@ func TestSpanStoreLogsLatestSpanPollError(t *testing.T) {
 	}, time.Second, 10*time.Millisecond)
 }
 
-func TestRefreshSpanByBlockNumberFailsWhenLatestSpanRefreshFails(t *testing.T) {
+func TestSpanStoreRetriesLatestSpanPollErrorAtStatusInterval(t *testing.T) {
+	client := &pollingCountClient{dynamicHeimdallClient: newDynamicHeimdallClient()}
+	client.setError(fmt.Errorf("latest span unavailable"))
+	store := NewSpanStore(client, nil, "1337", nil)
+	defer store.Close()
+
+	require.Eventually(t, func() bool {
+		return client.latestCalls.Load() >= 2
+	}, 2*heimdallPollInterval, 10*time.Millisecond)
+}
+
+func TestRefreshSpanByBlockNumberUsesCachedSpanWhenRefreshFails(t *testing.T) {
+	capture := &spanPollLogCapture{message: "Failed to refresh latest span during rotation wait", messages: make(chan string, 1)}
+	previous := log.Root()
+	log.SetDefault(log.NewLogger(capture))
+	t.Cleanup(func() { log.SetDefault(previous) })
+
 	client := newDynamicHeimdallClient()
 	span := makeTestSpan(1, 100, 200, "97538585a02A3f1B1297EB9979cE1b34ff953f1E")
 	client.setSpans(map[uint64]*types.Span{1: span}, span)
@@ -677,8 +696,46 @@ func TestRefreshSpanByBlockNumberFailsWhenLatestSpanRefreshFails(t *testing.T) {
 
 	want := fmt.Errorf("latest span unavailable")
 	client.setError(want)
-	_, err = store.refreshSpanByBlockNumber(t.Context(), 150)
-	require.ErrorIs(t, err, want)
+	store.latestSpanAt.Store(time.Now().Add(-heimdallPollInterval).UnixNano())
+	got, err := store.refreshSpanByBlockNumber(t.Context(), 150)
+	require.NoError(t, err)
+	require.Equal(t, span.Id, got.Id)
+	require.Eventually(t, func() bool {
+		select {
+		case message := <-capture.messages:
+			return message == capture.message
+		default:
+			return false
+		}
+	}, time.Second, 10*time.Millisecond)
+}
+
+func TestConcurrentRotationRefreshesShareLatestSpanFetch(t *testing.T) {
+	client := &pollingCountClient{dynamicHeimdallClient: newDynamicHeimdallClient()}
+	span := makeTestSpan(1, 100, 200, "97538585a02A3f1B1297EB9979cE1b34ff953f1E")
+	client.setSpans(map[uint64]*types.Span{1: span}, span)
+	store := NewSpanStore(client, nil, "1337", nil)
+	defer store.Close()
+	store.stopPollLoop()
+	client.latestCalls.Store(0)
+	store.latestSpanAt.Store(0)
+
+	const waiters = 8
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(waiters)
+	for range waiters {
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := store.refreshSpanByBlockNumber(t.Context(), 150)
+			require.NoError(t, err)
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	require.Equal(t, int64(1), client.latestCalls.Load())
 }
 
 func newDynamicHeimdallClient() *dynamicHeimdallClient {

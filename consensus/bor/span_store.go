@@ -82,17 +82,12 @@ func NewSpanStore(heimdallClient IHeimdallClient, spanner Spanner, chainId strin
 }
 
 const (
-	// latestSpanFreshness is how old the latest span may be for a lookup to rule out a
-	// newer span. Older means Heimdall stopped answering.
-	latestSpanFreshness = 2 * time.Second
-	// latestSpanPollInterval keeps one refresh inside the freshness window while avoiding a
-	// request on every status poll. Rotation waits refresh explicitly at the faster cadence.
+	latestSpanFreshness    = 2 * time.Second
 	latestSpanPollInterval = time.Second
 	heimdallPollInterval   = 200 * time.Millisecond
 )
 
-// startPollLoop spawns the background goroutine that periodically refreshes
-// latestSpanCache and heimdallStatus. No-op when heimdallClient is nil.
+// startPollLoop periodically refreshes latestSpanCache and heimdallStatus when Heimdall is configured.
 func (s *SpanStore) startPollLoop() {
 	if s.heimdallClient == nil {
 		return
@@ -102,7 +97,6 @@ func (s *SpanStore) startPollLoop() {
 	s.pollWg.Add(1)
 	go s.runPollLoop(ctx)
 }
-
 func (s *SpanStore) runPollLoop(ctx context.Context) {
 	defer s.pollWg.Done()
 	const errorLogInterval = 10 * time.Second
@@ -110,12 +104,7 @@ func (s *SpanStore) runPollLoop(ctx context.Context) {
 	var nextSpanPoll time.Time
 
 	for {
-		if now := time.Now(); !now.Before(nextSpanPoll) {
-			if err := s.updateLatestSpan(ctx); err != nil {
-				logErrRateLimited(&lastSpanErr, errorLogInterval, "Failed to update latest span", err)
-			}
-			nextSpanPoll = now.Add(latestSpanPollInterval)
-		}
+		nextSpanPoll = s.pollLatestSpan(ctx, nextSpanPoll, &lastSpanErr, errorLogInterval)
 		if err := s.updateHeimdallStatus(ctx); err != nil {
 			logErrRateLimited(&lastHeimdallErr, errorLogInterval, "Failed to update heimdall status", err)
 		}
@@ -125,6 +114,18 @@ func (s *SpanStore) runPollLoop(ctx context.Context) {
 		case <-time.After(heimdallPollInterval):
 		}
 	}
+}
+
+func (s *SpanStore) pollLatestSpan(ctx context.Context, next time.Time, lastErr *time.Time, errorLogInterval time.Duration) time.Time {
+	now := time.Now()
+	if now.Before(next) {
+		return next
+	}
+	if err := s.updateLatestSpan(ctx); err != nil {
+		logErrRateLimited(lastErr, errorLogInterval, "Failed to update latest span", err)
+		return next
+	}
+	return now.Add(latestSpanPollInterval)
 }
 
 // logErrRateLimited logs err at most once per interval, updating lastLog when it does.
@@ -207,14 +208,36 @@ func (s *SpanStore) updateLatestSpan(ctx context.Context) error {
 	if s.heimdallClient == nil {
 		return nil
 	}
-
 	select {
 	case s.latestSpanFetch <- struct{}{}:
 		defer func() { <-s.latestSpanFetch }()
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	return s.fetchLatestSpan(ctx)
+}
 
+func (s *SpanStore) updateLatestSpanIfOlder(ctx context.Context, maxAge time.Duration) error {
+	if s.heimdallClient == nil || s.latestSpanIsRecent(maxAge) {
+		return nil
+	}
+	select {
+	case s.latestSpanFetch <- struct{}{}:
+		defer func() { <-s.latestSpanFetch }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if s.latestSpanIsRecent(maxAge) {
+		return nil
+	}
+	return s.fetchLatestSpan(ctx)
+}
+
+func (s *SpanStore) latestSpanIsRecent(maxAge time.Duration) bool {
+	lastUpdate := time.Unix(0, s.latestSpanAt.Load())
+	return lastUpdate.Add(maxAge).After(time.Now())
+}
+func (s *SpanStore) fetchLatestSpan(ctx context.Context) error {
 	latestSpan, err := s.heimdallClient.GetLatestSpan(ctx)
 	if err != nil {
 		return err
@@ -470,8 +493,8 @@ func (s *SpanStore) waitForNewSpan(targetBlockNumber uint64, currentHeaderAuthor
 }
 
 func (s *SpanStore) refreshSpanByBlockNumber(ctx context.Context, blockNumber uint64) (*borTypes.Span, error) {
-	if err := s.updateLatestSpan(ctx); err != nil {
-		return nil, err
+	if err := s.updateLatestSpanIfOlder(ctx, heimdallPollInterval); err != nil {
+		log.Debug("Failed to refresh latest span during rotation wait", "err", err)
 	}
 	return s.spanByBlockNumber(ctx, blockNumber)
 }
