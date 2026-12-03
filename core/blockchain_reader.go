@@ -363,8 +363,6 @@ func (bc *BlockChain) GetBlock(hash common.Hash, number uint64) *types.Block {
 		return block
 	}
 
-	rewinds := bc.rewinds.Load()
-
 	block := rawdb.ReadBlock(bc.db, hash, number)
 	if block == nil {
 		return nil
@@ -372,10 +370,11 @@ func (bc *BlockChain) GetBlock(hash common.Hash, number uint64) *types.Block {
 	// Cache the found block for next time and return
 	bc.blockCache.Add(block.Hash(), block)
 
-	// HasBlock and the import's known-block check trust this cache without
-	// asking the database, so a block a rewind deleted since the read must not
-	// stay in it.
-	if bc.rewinds.Load() != rewinds {
+	// A rewind deletes blocks and then purges this cache, so a block read just
+	// before the delete can be added just after the purge. HasBlock and the
+	// import's known-block check trust the cache without asking the database:
+	// confirm the block is still stored, and drop the entry if it is not.
+	if !rawdb.HasBody(bc.db, hash, number) {
 		bc.blockCache.Remove(block.Hash())
 	}
 
