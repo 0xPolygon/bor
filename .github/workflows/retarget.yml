@@ -36,33 +36,61 @@ jobs:
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
           PR: ${{ github.event.pull_request.number }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: |
-          # The head SHA alone can match another pull request's run. Match the
-          # pull request number; fork runs list no pull requests, so match their
-          # head repository and branch instead.
-          pick='[.workflow_runs[] | select(
-              (.pull_requests | length > 0 and any(.number == ($ENV.PR | tonumber)))
-              or (.pull_requests | length == 0) and .head_repository.full_name == $ENV.HEAD_REPO and .head_branch == $ENV.HEAD_REF
-            )][0].id // empty'
+          # Wait for GitHub to rebuild the merge ref on the new base: mergeable
+          # reads null until it has. Skip if the head moved (that push started
+          # fresh runs, and re-running this SHA's could cancel them) or the base
+          # changed again (that edit gets its own run).
+          for i in $(seq 1 30); do
+            pr=$(gh api "repos/$GH_REPO/pulls/$PR") || exit 1
+            head=$(jq -r .head.sha <<<"$pr")
+            base=$(jq -r .base.ref <<<"$pr")
+            mergeable=$(jq -r .mergeable <<<"$pr")
+            if [ "$head" != "$HEAD_SHA" ] || [ "$base" != "$BASE_REF" ]; then
+              echo "#$PR moved on (head $head, base $base): nothing to re-run"
+              exit 0
+            fi
+            [ "$mergeable" != null ] && break
+            sleep 10
+          done
+          if [ "$mergeable" = false ]; then
+            echo "::error::#$PR conflicts with $BASE_REF, so it has no merge ref; resolve the conflicts and push"
+            exit 1
+          fi
+          if [ "$mergeable" != true ]; then
+            echo "::error::GitHub hasn't rebuilt #$PR's merge ref on $BASE_REF after 5 minutes; push a commit to start a full-suite run"
+            exit 1
+          fi
+          # The head SHA alone can match another pull request's run: take the
+          # latest run for this pull request number. Fork runs list no pull
+          # requests, so fall back to every run of the head repository and
+          # branch at this SHA; each re-run reads its own pull request's base.
+          own='[.workflow_runs[] | select(.pull_requests | any(.number == ($ENV.PR | tonumber)))][0].id // empty'
+          fork='.workflow_runs[] | select((.pull_requests | length == 0) and .head_repository.full_name == $ENV.HEAD_REPO and .head_branch == $ENV.HEAD_REF) | .id'
           rc=0
           for wf in ci.yml codeql.yml kurtosis-e2e.yml; do
             # One workflow failing must not stop the others from being re-run.
             # bash ignores set -e inside a tested subshell, so every command
             # that must succeed exits explicitly.
             if ! (
-              id=$(gh api "repos/$GH_REPO/actions/workflows/$wf/runs?event=pull_request&head_sha=$HEAD_SHA&per_page=100" --jq "$pick") || exit 1
-              if [ -z "$id" ]; then
+              runs=$(gh api "repos/$GH_REPO/actions/workflows/$wf/runs?event=pull_request&head_sha=$HEAD_SHA&per_page=100") || exit 1
+              ids=$(jq -r "$own" <<<"$runs") || exit 1
+              [ -n "$ids" ] || ids=$(jq -r "$fork" <<<"$runs") || exit 1
+              if [ -z "$ids" ]; then
                 echo "$wf: no pull_request run for #$PR at $HEAD_SHA"
                 exit 1
               fi
-              # A run still in progress may have read the old base: stop it first.
-              status=$(gh run view "$id" --json status --jq .status) || exit 1
-              if [ "$status" != completed ]; then
-                gh run cancel "$id" || true
-                gh run watch "$id" >/dev/null 2>&1 || true
-              fi
-              gh run rerun "$id" || exit 1
-              echo "$wf: re-ran run $id"
+              for id in $ids; do
+                # A run still in progress may have read the old base: stop it first.
+                status=$(gh run view "$id" --json status --jq .status) || exit 1
+                if [ "$status" != completed ]; then
+                  gh run cancel "$id" || true
+                  gh run watch "$id" >/dev/null 2>&1 || true
+                fi
+                gh run rerun "$id" || exit 1
+                echo "$wf: re-ran run $id"
+              done
             ); then
               echo "::error::$wf: re-run failed; push a commit to #$PR to start a full-suite run"
               rc=1

@@ -114,6 +114,8 @@ jobs:
     needs:
       - build-bor
       - build-heimdall-v2
+    # Explicit, so a failed scope job (both builds then run) doesn't skip the legs.
+    if: ${{ !cancelled() && needs.build-bor.result == 'success' && needs.build-heimdall-v2.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # GitHub withholds OIDC and repository secrets from fork pull_request runs.
@@ -261,6 +263,8 @@ jobs:
     needs:
       - build-bor
       - build-heimdall-v2
+    # Explicit, so a failed scope job (both builds then run) doesn't skip the legs.
+    if: ${{ !cancelled() && needs.build-bor.result == 'success' && needs.build-heimdall-v2.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     # GitHub withholds OIDC and repository secrets from fork pull_request runs.
@@ -399,6 +403,8 @@ jobs:
     needs:
       - build-bor
       - build-heimdall-v2
+    # Explicit, so a failed scope job (both builds then run) doesn't skip the legs.
+    if: ${{ !cancelled() && needs.build-bor.result == 'success' && needs.build-heimdall-v2.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     # GitHub withholds OIDC and repository secrets from fork pull_request runs.
@@ -558,7 +564,7 @@ jobs:
     # The sequence-store image is a private ghcr package. Fork pull_request
     # runs get neither repository secrets nor a token that can read it, so
     # the suite would only fail at the pull; run it for trusted refs only.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: ${{ !cancelled() && needs.build-bor.result == 'success' && needs.build-heimdall-v2.result == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ubuntu-latest
     # Three suites share one enclave: functional, rpc (~5m), chaos (~10m).
     timeout-minutes: 75

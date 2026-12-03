@@ -69,12 +69,14 @@ jobs:
       # Every run: compile all non-test code with make all's tags, and
       # type-check every test file without linking, the integration-tagged ones
       # under tests/ included (integration-tests only runs on the full suite).
-      # copylocks and stdmethods
-      # are off because develop already has findings for them.
+      # copylocks and stdmethods are off because develop already has findings
+      # for them. build/ci.go is behind a `none` build tag, so ./... skips it:
+      # it gets its own vet.
       - name: Compile
         run: |
           go build -tags urfave_cli_no_docs,ckzg ./...
           go vet -tags urfave_cli_no_docs,ckzg,integration -copylocks=false -stdmethods=false ./...
+          go vet -tags urfave_cli_no_docs,ckzg build/ci.go
 
       # Full suite only: every cmd binary, as make all builds them for release.
       - name: Build release binaries
@@ -253,8 +255,10 @@ jobs:
     # Develop pull requests upload the affected packages' coverage under the
     # affected flag, so Codecov still posts patch coverage on them; only the
     # full flag counts toward project coverage (codecov.yml).
-    # integration-tests skips on develop pull requests.
-    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    # integration-tests skips on develop pull requests. Only the test jobs'
+    # results count: a failed scope job falls back to the full suite, so it
+    # must not drop the upload.
+    if: ${{ !cancelled() && !contains(fromJSON('["failure","cancelled"]'), needs.unit-tests.result) && !contains(fromJSON('["failure","cancelled"]'), needs.integration-tests.result) }}
     runs-on: ubuntu-22.04
     needs: [scope, unit-tests, integration-tests]
     steps:
