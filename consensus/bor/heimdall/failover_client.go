@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync/atomic"
 	"time"
 
 	"github.com/0xPolygon/heimdall-v2/x/bor/types"
@@ -51,6 +52,10 @@ type MultiHeimdallClient struct {
 	probeTimeout   time.Duration
 	probeCtx       context.Context // cancelled on Close to abort in-flight probes
 	probeCancel    context.CancelFunc
+
+	// latestSeen is the newest block time, in unix seconds, that any endpoint
+	// has reported for a state-sync check.
+	latestSeen atomic.Int64
 }
 
 func NewMultiHeimdallClient(clients ...Endpoint) (*MultiHeimdallClient, error) {
@@ -126,32 +131,45 @@ func (f *MultiHeimdallClient) StateSyncEvents(ctx context.Context, fromID uint64
 
 	threshold := to + int64(stateSyncCutoffMargin/time.Second)
 
-	var confirmed, behind bool
+	behind := false
 	events, err := callWithFailover(f, ctx, func(ctx context.Context, c Endpoint) ([]*clerk.EventRecordWithTime, error) {
 		latest, err := latestBlockTime(ctx, c)
 		if err != nil {
 			return nil, fmt.Errorf("%w: status: %w", errStateSyncUnconfirmed, err)
 		}
 
+		f.noteLatestSeen(latest.Unix())
+
 		if latest.Unix() <= threshold {
 			behind = true
 			return nil, fmt.Errorf("%w: latest block time %d, cutoff %d", errStateSyncUnconfirmed, latest.Unix(), to)
 		}
 
-		confirmed = true
-
 		return query(ctx, c)
 	})
 
-	// Every endpoint that answered was behind the cutoff, so none can give more
-	// than an empty list. Query without the check instead of failing the block.
-	// When an endpoint did confirm, or none answered at all, its error stands.
-	if err != nil && behind && !confirmed && ctx.Err() == nil {
+	// Every endpoint that answered was behind the cutoff, and none has ever
+	// reported a block past it, so none can give more than an empty list. Query
+	// without the check instead of failing the block. Once an endpoint has been
+	// past the cutoff, for this page or an earlier one of the same block, a
+	// lagging endpoint's empty list would cut the block's state syncs short, so
+	// the error stands, as it does when no endpoint answered at all.
+	if err != nil && behind && f.latestSeen.Load() <= threshold && ctx.Err() == nil {
 		log.Warn("Heimdall failover: no endpoint past the state-sync cutoff, querying unchecked", "fromID", fromID, "to", to, "err", err)
 		return callWithFailover(f, ctx, query)
 	}
 
 	return events, err
+}
+
+// noteLatestSeen raises latestSeen to t if t is newer.
+func (f *MultiHeimdallClient) noteLatestSeen(t int64) {
+	for {
+		seen := f.latestSeen.Load()
+		if t <= seen || f.latestSeen.CompareAndSwap(seen, t) {
+			return
+		}
+	}
 }
 
 // LatestBlockTimer is implemented by endpoints whose FetchStatus can come from

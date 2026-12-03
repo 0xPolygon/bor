@@ -575,6 +575,51 @@ func TestFailover_StateSyncEventsRequireBlockPastCutoff(t *testing.T) {
 	}
 }
 
+func TestFailover_StateSyncEventsKeepCutoffAcrossPages(t *testing.T) {
+	const cutoff = int64(1_700_000_000)
+
+	var secondaryDown atomic.Bool
+
+	primary := &mockHeimdallClient{
+		fetchStatusFn: func(_ context.Context) (*ctypes.SyncInfo, error) {
+			return &ctypes.SyncInfo{LatestBlockTime: time.Unix(cutoff, 0)}, nil
+		},
+	}
+	secondary := &mockHeimdallClient{
+		fetchStatusFn: func(_ context.Context) (*ctypes.SyncInfo, error) {
+			if secondaryDown.Load() {
+				return nil, testConnErr
+			}
+			return &ctypes.SyncInfo{LatestBlockTime: time.Unix(cutoff, 0).Add(time.Hour)}, nil
+		},
+		stateSyncEventsFn: func(_ context.Context, fromID uint64, _ int64) ([]*clerk.EventRecordWithTime, error) {
+			if secondaryDown.Load() {
+				return nil, testConnErr
+			}
+			return []*clerk.EventRecordWithTime{{EventRecord: clerk.EventRecord{ID: fromID}}}, nil
+		},
+	}
+
+	fc, err := NewMultiHeimdallClient(primary, secondary)
+	require.NoError(t, err)
+	// Stopping before the first call keeps background probes out of the test.
+	fc.registry.Stop()
+	defer fc.Close()
+
+	fc.registry.SetHealth(1, EndpointHealth{Healthy: true})
+
+	page, err := fc.StateSyncEvents(context.Background(), 1, cutoff)
+	require.NoError(t, err)
+	require.Len(t, page, 1)
+
+	// The current endpoint drops before the next page. The lagging primary's
+	// empty list would end the block's state syncs early.
+	secondaryDown.Store(true)
+
+	_, err = fc.StateSyncEvents(context.Background(), 2, cutoff)
+	require.Error(t, err)
+}
+
 func TestFailover_GetLatestSpan(t *testing.T) {
 	primary := &mockHeimdallClient{
 		getLatestSpanFn: func(_ context.Context) (*types.Span, error) {
