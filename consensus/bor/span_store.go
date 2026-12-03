@@ -31,7 +31,9 @@ type SpanStore struct {
 	latestSpanAt    atomic.Int64 // unix nanos of the last latest-span fetch that succeeded
 	// latestSpanFetch serializes latest-span fetches, so a slow response can't
 	// overwrite a newer one fetched after it began.
-	latestSpanFetch chan struct{}
+	latestSpanFetch      chan struct{}
+	latestSpanGen        atomic.Uint64
+	latestSpanSuccessGen atomic.Uint64
 
 	heimdallClient IHeimdallClient
 	spanner        Spanner
@@ -214,7 +216,7 @@ func (s *SpanStore) updateLatestSpan(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	return s.fetchLatestSpan(ctx)
+	return s.fetchLatestSpanTracked(ctx)
 }
 
 func (s *SpanStore) updateLatestSpanIfOlder(ctx context.Context, maxAge time.Duration) error {
@@ -230,13 +232,9 @@ func (s *SpanStore) updateLatestSpanIfOlder(ctx context.Context, maxAge time.Dur
 	default:
 		return nil
 	}
-	return s.fetchLatestSpan(ctx)
+	return s.fetchLatestSpanTracked(ctx)
 }
 
-func (s *SpanStore) latestSpanIsRecent(maxAge time.Duration) bool {
-	lastUpdate := time.Unix(0, s.latestSpanAt.Load())
-	return lastUpdate.Add(maxAge).After(time.Now())
-}
 func (s *SpanStore) fetchLatestSpan(ctx context.Context) error {
 	latestSpan, err := s.heimdallClient.GetLatestSpan(ctx)
 	if err != nil {

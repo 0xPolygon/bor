@@ -847,14 +847,17 @@ func (c *Bor) snapshot(chain consensus.ChainHeaderReader, targetHeader *types.He
 }
 
 func (c *Bor) getVeBlopSnapshot(chain consensus.ChainHeaderReader, targetHeader *types.Header, parents []*types.Header, checkNewSpan bool) (*Snapshot, error) {
-	number := targetHeader.Number.Uint64()
-
 	if checkNewSpan {
 		err := c.performSpanCheck(chain, targetHeader, parents)
 		if err != nil {
 			return nil, err
 		}
 	}
+	return c.getVeBlopSnapshotFromCache(targetHeader)
+}
+
+func (c *Bor) getVeBlopSnapshotFromCache(targetHeader *types.Header) (*Snapshot, error) {
+	number := targetHeader.Number.Uint64()
 
 	span, settled, err := c.spanStore.settledSpanByBlockNumber(c.ctx, number)
 	if err != nil {
@@ -1056,15 +1059,16 @@ func (c *Bor) refreshUnauthorizedSnapshot(chain consensus.ChainHeaderReader, hea
 	if snap.spanUnsettled || !c.config.IsRio(header.Number) {
 		return snap, nil
 	}
-	ctx, cancel := context.WithTimeout(c.ctx, heimdallPollInterval)
+	observedGeneration := c.spanStore.latestSpanGen.Load()
+	ctx, cancel := context.WithTimeout(c.ctx, authorizationRefreshTimeout)
 	defer cancel()
-	if err := c.spanStore.updateLatestSpanShared(ctx); err != nil {
+	if err := c.spanStore.updateLatestSpanShared(ctx, observedGeneration); err != nil {
 		log.Debug("Failed to refresh latest span after unauthorized signer", "err", err)
 		unsettled := *snap
 		unsettled.spanUnsettled = true
 		return &unsettled, nil
 	}
-	return c.getVeBlopSnapshot(chain, header, parents, false)
+	return c.getVeBlopSnapshotFromCache(header)
 }
 
 // IsBlockEarly returns true if the header time is earlier than expected (according to consensus rules). This

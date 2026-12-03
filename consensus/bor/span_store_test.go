@@ -2,6 +2,7 @@ package bor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -705,6 +706,17 @@ func TestSpanStoreRetriesLatestSpanPollErrorAtStatusInterval(t *testing.T) {
 	}, latestSpanPollInterval-heimdallPollInterval, 10*time.Millisecond)
 }
 
+func TestLatestSpanPollErrorKeepsRetryDeadline(t *testing.T) {
+	client := newDynamicHeimdallClient()
+	client.setError(errors.New("latest span unavailable"))
+	store := NewSpanStore(nil, nil, "1337", nil)
+	store.heimdallClient = client
+	next := time.Now().Add(-time.Second)
+
+	retry := store.pollLatestSpan(t.Context(), next, new(time.Time), time.Hour)
+	require.Equal(t, next, retry)
+}
+
 func TestRefreshSpanByBlockNumberUsesCachedSpanWhenRefreshFails(t *testing.T) {
 	capture := &spanPollLogCapture{message: "Failed to refresh latest span during rotation wait", messages: make(chan string, 1)}
 	previous := log.Root()
@@ -802,13 +814,13 @@ func TestLatestSpanIsRecent(t *testing.T) {
 func TestLatestSpanSharedHandlesNilClientAndCanceledWait(t *testing.T) {
 	store := NewSpanStore(nil, nil, "1337", nil)
 	defer store.Close()
-	require.NoError(t, store.updateLatestSpanShared(t.Context()))
+	require.NoError(t, store.updateLatestSpanShared(t.Context(), 0))
 
 	store.heimdallClient = newDynamicHeimdallClient()
 	store.latestSpanFetch <- struct{}{}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	require.ErrorIs(t, store.updateLatestSpanShared(ctx), context.Canceled)
+	require.ErrorIs(t, store.updateLatestSpanShared(ctx, 0), context.Canceled)
 	<-store.latestSpanFetch
 }
 
@@ -821,19 +833,34 @@ func TestLatestSpanSharedReusesInFlightFetch(t *testing.T) {
 	store.heimdallClient = client
 	require.NoError(t, store.updateLatestSpan(t.Context()))
 	client.latestCalls.Store(0)
-	client.latestEnter = make(chan struct{}, 1)
-	block := make(chan struct{})
-	client.latestBlock = block
+	observedGeneration := store.latestSpanGen.Load()
+	generation := store.latestSpanGen.Add(1) // A fetch completed after the caller observed the generation.
+	store.latestSpanSuccessGen.Store(generation)
+	require.NoError(t, store.updateLatestSpanShared(t.Context(), observedGeneration))
+	require.Zero(t, client.latestCalls.Load())
 
-	backgroundDone := make(chan error, 1)
-	go func() { backgroundDone <- store.updateLatestSpan(t.Context()) }()
-	<-client.latestEnter
-	sharedDone := make(chan error, 1)
-	go func() { sharedDone <- store.updateLatestSpanShared(t.Context()) }()
-	time.Sleep(10 * time.Millisecond)
-	close(block)
-	require.NoError(t, <-backgroundDone)
-	require.NoError(t, <-sharedDone)
+	observedGeneration = store.latestSpanGen.Load()
+	require.NoError(t, store.updateLatestSpanShared(t.Context(), observedGeneration))
+	require.Equal(t, int64(1), client.latestCalls.Load())
+}
+
+func TestLatestSpanSharedRetriesFailedFetch(t *testing.T) {
+	client := &pollingCountClient{dynamicHeimdallClient: newDynamicHeimdallClient()}
+	span := makeTestSpan(1, 100, 200, "97538585a02A3f1B1297EB9979cE1b34ff953f1E")
+	client.setSpans(map[uint64]*types.Span{1: span}, span)
+	store := NewSpanStore(client, nil, "1337", nil)
+	defer store.Close()
+	store.stopPollLoop()
+	require.NoError(t, store.updateLatestSpan(t.Context()))
+	observedGeneration := store.latestSpanGen.Load()
+	require.Equal(t, observedGeneration, store.latestSpanSuccessGen.Load())
+
+	client.setError(errors.New("fetch failed"))
+	require.Error(t, store.updateLatestSpan(t.Context()))
+	require.Equal(t, observedGeneration, store.latestSpanSuccessGen.Load())
+	client.setError(nil)
+	client.latestCalls.Store(0)
+	require.NoError(t, store.updateLatestSpanShared(t.Context(), observedGeneration))
 	require.Equal(t, int64(1), client.latestCalls.Load())
 }
 

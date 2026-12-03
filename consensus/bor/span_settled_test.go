@@ -210,6 +210,25 @@ func TestRefreshUnauthorizedSnapshotAfterRotation(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestUnauthorizedSnapshotPropagatesRebuildError(t *testing.T) {
+	newSigner := common.HexToAddress("0x0000000000000000000000000000000000000002")
+	spans := rotatedSpans()
+	spans[4] = makeTestSpan(4, 7000, 13399, "0x0000000000000000000000000000000000000004")
+	client := newDynamicHeimdallClient()
+	client.setSpans(map[uint64]*borTypes.Span{0: spans[0], 1: spans[1]}, spans[1])
+
+	borCfg := &params.BorConfig{Sprint: map[string]uint64{"0": 64}, Period: map[string]uint64{"0": 2}, RioBlock: big.NewInt(0)}
+	chain, b := newChainAndBorForTest(t, &fakeSpanner{}, borCfg, false, common.Address{}, uint64(time.Now().Unix()))
+	b.spanStore = newSettledTestStore(t, client, time.Millisecond)
+	header := &types.Header{Number: big.NewInt(400)}
+	stale, err := b.getVeBlopSnapshotFromCache(header)
+	require.NoError(t, err)
+
+	client.setSpans(map[uint64]*borTypes.Span{0: spans[0], 1: spans[1], 2: spans[2], 4: spans[4]}, spans[4])
+	_, err = b.authorizedSnapshot(chain.HeaderChain(), header, nil, stale, newSigner)
+	require.Error(t, err)
+}
+
 func TestUnauthorizedSnapshotDoesNotUseVeBlopBeforeRio(t *testing.T) {
 	oldSigner := common.HexToAddress("0x0000000000000000000000000000000000000001")
 	newSigner := common.HexToAddress("0x0000000000000000000000000000000000000002")
@@ -250,7 +269,7 @@ func TestUnauthorizedSnapshotRefreshTimeoutIsUnsettled(t *testing.T) {
 	started := time.Now()
 	refreshed, err := b.refreshUnauthorizedSnapshot(chain.HeaderChain(), header, nil, stale)
 	require.NoError(t, err)
-	require.Less(t, time.Since(started), time.Second)
+	require.Less(t, time.Since(started), authorizationRefreshTimeout+time.Second)
 	require.True(t, refreshed.spanUnsettled)
 	_, err = b.authorizedSnapshot(chain.HeaderChain(), header, nil, refreshed, newSigner)
 	require.Error(t, err)
