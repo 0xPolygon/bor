@@ -311,6 +311,9 @@ type environment struct {
 	makeHeaderDuration time.Duration // primarily includes call to bor.Prepare
 	// Track time taken to fetch pending transactions during block building
 	pendingDuration time.Duration
+
+	// fill accumulates the builder's busy time across fill passes (see fill_stats.go).
+	fill fillStats
 }
 
 type buildInterruptState struct {
@@ -360,6 +363,7 @@ func (env *environment) copy() *environment {
 		makeEnvDuration:    env.makeEnvDuration,
 		makeHeaderDuration: env.makeHeaderDuration,
 		pendingDuration:    env.pendingDuration,
+		fill:               env.fill.clone(),
 	}
 
 	if env.gasPool != nil {
@@ -395,6 +399,8 @@ type task struct {
 	announceStart        time.Time     // when the producer was first allowed to build this block (see buildToAnnounceStart); worker/build_to_announce runs from here to mux.Post
 	productionElapsed    time.Duration // elapsed from after prepareWork to task submission (excludes sealing wait); used for workerMgaspsTimer and workerBlockExecutionTimer
 	intermediateRootTime time.Duration // time spent in IntermediateRoot inside FinalizeAndAssemble; subtracted when computing workerBlockExecutionTimer
+	finalizeElapsed      time.Duration // FinalizeAndAssemble wall time; part of the busy time for worker/chain/mgasps_active
+	fill                 fillStats     // builder busy time across fill passes, from the environment copy
 	pipelined            bool          // If true, state was already committed by SRC goroutine — skip CommitWithUpdate in writeBlockWithState
 	witnessBytes         []byte        // RLP-encoded witness from SRC goroutine (for pipelined blocks)
 }
@@ -1633,6 +1639,7 @@ func emitCommitMetrics(task *task, block *types.Block, writeElapsed time.Duratio
 	}
 	workerGasUsedPerBlockHistogram.Update(int64(block.GasUsed()))
 	workerTxsPerBlockHistogram.Update(int64(block.Transactions().Len()))
+	emitFillMetrics(task, block, writeElapsed)
 }
 
 // announceTaskBlock broadcasts the sealed block to peers and updates the
@@ -2392,6 +2399,15 @@ func scanOverflow(
 //
 //nolint:gocognit
 func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, genParams *generateParams) error {
+	passStart, gasBefore, txsBefore := time.Now(), env.header.GasUsed, env.tcount
+	defer func() {
+		env.fill.recordPass(fillPass{
+			active: time.Since(passStart),
+			gas:    env.header.GasUsed - gasBefore,
+			txs:    env.tcount - txsBefore,
+		})
+	}()
+
 	if w.interruptBlockBuilding.Load() {
 		return nil
 	}
@@ -2420,6 +2436,7 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, gen
 	pendingBlobTxs := w.eth.TxPool().Pending(filter, timeoutInterrupt)
 
 	env.pendingDuration = time.Since(pendingStart)
+	env.fill.pending += env.pendingDuration
 	pendingTimer.Update(env.pendingDuration)
 
 	// Split the pending transactions into locals and remotes.
@@ -3540,7 +3557,7 @@ func (w *worker) commit(env *environment, interval func(), update bool, start ti
 		announceStart := w.buildToAnnounceStart(block.Header(), firstNonZeroTime(buildStartFrom(genParams), productionStart))
 
 		select {
-		case w.taskCh <- &task{receipts: env.receipts, state: env.state, block: block, createdAt: time.Now(), announceStart: announceStart, productionElapsed: time.Since(productionStart), intermediateRootTime: commitTime}:
+		case w.taskCh <- &task{receipts: env.receipts, state: env.state, block: block, createdAt: time.Now(), announceStart: announceStart, productionElapsed: time.Since(productionStart), intermediateRootTime: commitTime, finalizeElapsed: finalizeDuration, fill: env.fill}:
 			fees := totalFees(block, env.receipts)
 			feesInEther := new(big.Float).Quo(new(big.Float).SetInt(fees), big.NewFloat(params.Ether))
 			log.Info("Commit new sealing work",
