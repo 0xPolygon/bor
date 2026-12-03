@@ -529,6 +529,7 @@ func (pool *LegacyPool) loop() {
 
 			if len(stuckTxs) > 0 {
 				pool.publishRebroadcastTransactions(stuckTxs)
+				discardBufferedRebroadcastTick(rebroadcastC)
 				log.Debug("Identified stuck transactions for rebroadcast", "count", len(stuckTxs))
 			}
 

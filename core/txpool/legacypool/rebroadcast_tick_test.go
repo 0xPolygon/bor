@@ -61,6 +61,8 @@ func testRebroadcastTick(t *testing.T, mode string, delay time.Duration) {
 		batch := <-ch
 		require.Len(t, batch.Txs, 1)
 		require.Same(t, tx, batch.Txs[0])
+		// Let the publisher handle any tick buffered while delivery blocked.
+		synctest.Wait()
 		if mode != "legacy" && mode != "acknowledgement only" {
 			pool.RebroadcastAttempt(batch.Txs)([]common.Hash{tx.Hash()})
 		}

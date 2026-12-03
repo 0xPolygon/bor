@@ -24,6 +24,15 @@ func (pool *LegacyPool) setRebroadcastTick(tick time.Time) {
 	pool.rebroadcastTick = tick
 }
 
+// A blocked subscriber can leave a missed tick buffered while it reports the
+// batch. Discard that tick instead of retrying the current attempt at once.
+func discardBufferedRebroadcastTick(ticks <-chan time.Time) {
+	select {
+	case <-ticks:
+	default:
+	}
+}
+
 // Call with pool.mu held. Queue reports use the ticker's cadence so work after
 // selection cannot postpone retries by a whole interval. Advance past missed
 // ticks as well, since a slow subscriber can block the pool's publishing loop.
