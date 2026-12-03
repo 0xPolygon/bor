@@ -25,19 +25,34 @@ type shadowApplyStats struct {
 	NotReadyAcctMiss int64   `json:"notReadyAcctMiss"`
 	NotReadySlotMiss int64   `json:"notReadySlotMiss"`
 	Failed           int     `json:"failed"` // applies that returned an error (not included)
-	readyDur         time.Duration
-	notReadyDur      time.Duration
+	// Per tx class (synthetic / real Polymarket / other), included txs only.
+	Synth  shadowClassStats `json:"synth"`
+	RealPM shadowClassStats `json:"realPM"`
+	Other  shadowClassStats `json:"other"`
+
+	readyDur    time.Duration
+	notReadyDur time.Duration
+}
+
+// shadowClassStats is the apply cost of one tx class in one build.
+type shadowClassStats struct {
+	Txs      int     `json:"txs"`
+	Ready    int     `json:"ready"` // prefetch done before apply
+	AcctMiss int64   `json:"acctMiss"`
+	SlotMiss int64   `json:"slotMiss"`
+	Ms       float64 `json:"ms"`
 }
 
 // shadowTxProbe is taken right before one commitTransaction.
 type shadowTxProbe struct {
+	class int
 	ready bool
 	start time.Time
 	stats state.ReaderStats
 }
 
-func shadowProbe(env *environment, tx *types.Transaction) shadowTxProbe {
-	p := shadowTxProbe{start: time.Now()}
+func shadowProbe(env *environment, tx *types.Transaction, class int) shadowTxProbe {
+	p := shadowTxProbe{start: time.Now(), class: class}
 	if env.prefetchedTxHashes != nil {
 		_, p.ready = env.prefetchedTxHashes.Load(tx.Hash())
 	}
@@ -60,6 +75,21 @@ func (a *shadowApplyStats) record(env *environment, p shadowTxProbe, err error) 
 	if env.processReader != nil {
 		now := env.processReader.GetStats()
 		acct, slot = now.AccountMiss-p.stats.AccountMiss, now.StorageMiss-p.stats.StorageMiss
+	}
+
+	cs := &a.Other
+	switch p.class {
+	case shadowClassSynth:
+		cs = &a.Synth
+	case shadowClassRealPM:
+		cs = &a.RealPM
+	}
+	cs.Txs++
+	cs.AcctMiss += acct
+	cs.SlotMiss += slot
+	cs.Ms += ms(d)
+	if p.ready {
+		cs.Ready++
 	}
 
 	if p.ready {

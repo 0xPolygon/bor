@@ -869,6 +869,12 @@ type ShadowConfig struct {
 
 	// MulmodMemoOff runs MULMOD without the reciprocal memo in shadow work (A/B off arm)
 	MulmodMemoOff bool `hcl:"mulmodmemo-off,optional" toml:"mulmodmemo-off,optional"`
+
+	// PMExchanges are the Polymarket exchange addresses (per-tx class measurements)
+	PMExchanges []string `hcl:"pmexchanges,optional" toml:"pmexchanges,optional"`
+
+	// DropRealPM leaves real txs to PMExchanges out of shadow blocks (exact load multiplier)
+	DropRealPM bool `hcl:"dropreal,optional" toml:"dropreal,optional"`
 }
 
 type WitnessConfig struct {
@@ -1975,6 +1981,8 @@ func (c *Config) buildEth(stack *node.Node, accountManager *accounts.Manager) (*
 			GasLimit:      c.Shadow.GasLimit,
 			FillPoll:      c.Shadow.FillPoll,
 			MulmodMemoOff: c.Shadow.MulmodMemoOff,
+			PMExchanges:   c.Shadow.PMExchanges,
+			DropRealPM:    c.Shadow.DropRealPM,
 		}
 	}
 	n.SyncAndProduceWitnesses = c.Witness.ProduceWitnesses

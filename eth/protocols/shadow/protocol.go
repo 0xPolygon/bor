@@ -10,6 +10,8 @@ package shadow
 
 import (
 	"fmt"
+
+	"github.com/ethereum/go-ethereum/common"
 	"maps"
 	"sync"
 	"time"
@@ -24,9 +26,10 @@ import (
 const (
 	ProtocolName    = "shadow"
 	ProtocolVersion = 1
-	protocolLength  = 1
+	protocolLength  = 2
 
-	BlockMsg = 0x00
+	BlockMsg   = 0x00
+	SignersMsg = 0x01 // ecrecover remap entries; sent before the blocks that use them
 
 	// MaxMessageSize caps one shadow block message. Bor's MaxBlockSize is
 	// 8 MiB - 1 MiB, so 10 MiB leaves room for RLP overhead.
@@ -44,7 +47,13 @@ var (
 	oversizedMeter = metrics.NewRegisteredMeter("shadow/p2p/oversized", nil)
 )
 
-// BlockPacket is the only shadow/1 message.
+// Signer is one ecrecover remap entry (digest -> address).
+type Signer struct {
+	Digest  common.Hash
+	Address common.Address
+}
+
+// BlockPacket carries one shadow block.
 type BlockPacket struct {
 	Block  *types.Block
 	SentAt uint64 // sender wall clock, unix nanoseconds
@@ -62,8 +71,9 @@ type Received struct {
 // Hub tracks allowlisted shadow peers, sends blocks to them and passes
 // received blocks to OnBlock.
 type Hub struct {
-	allow   map[enode.ID]struct{}
-	onBlock func(Received) // nil on a pure producer
+	allow     map[enode.ID]struct{}
+	onBlock   func(Received) // nil on a pure producer
+	onSigners func([]Signer) // nil on a pure producer
 
 	mu    sync.Mutex
 	peers map[enode.ID]p2p.MsgReadWriter
@@ -81,6 +91,30 @@ func NewHub(allow []enode.ID, onBlock func(Received)) *Hub {
 	}
 
 	return h
+}
+
+// OnSigners sets the handler for remap entries (importer). Call before start.
+func (h *Hub) OnSigners(fn func([]Signer)) { h.onSigners = fn }
+
+// BroadcastSigners sends remap entries to every connected allowlisted peer.
+// A message on the same connection is delivered before any block sent after
+// it, so the importer has the entries before the block that needs them.
+func (h *Hub) BroadcastSigners(entries []Signer) int {
+	h.mu.Lock()
+	targets := maps.Clone(h.peers)
+	h.mu.Unlock()
+
+	sent := 0
+	for id, rw := range targets {
+		if err := p2p.Send(rw, SignersMsg, entries); err != nil {
+			sendFailMeter.Mark(1)
+			log.Warn("Shadow signers send failed", "peer", id, "entries", len(entries), "err", err)
+			continue
+		}
+		sent++
+	}
+
+	return sent
 }
 
 // Allowed reports whether id is on the allowlist.
@@ -170,6 +204,21 @@ func (h *Hub) run(p *p2p.Peer, rw p2p.MsgReadWriter) error {
 func (h *Hub) handle(id enode.ID, msg p2p.Msg) error {
 	defer msg.Discard()
 
+	if msg.Code == SignersMsg {
+		if msg.Size > MaxMessageSize {
+			oversizedMeter.Mark(1)
+			return fmt.Errorf("signers message too large: %d bytes", msg.Size)
+		}
+		var entries []Signer
+		if err := msg.Decode(&entries); err != nil {
+			droppedMeter.Mark(1)
+			return fmt.Errorf("decode signers: %w", err)
+		}
+		if h.onSigners != nil {
+			h.onSigners(entries)
+		}
+		return nil
+	}
 	if msg.Code != BlockMsg {
 		droppedMeter.Mark(1)
 		return fmt.Errorf("unknown code %d", msg.Code)

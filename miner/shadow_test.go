@@ -224,6 +224,50 @@ func TestShadowGate_LateBuildImmediate(t *testing.T) {
 	}
 }
 
+func TestShadowSource_DropRealPMAndClassify(t *testing.T) {
+	signer := types.LatestSignerForChainID(big.NewInt(137))
+	opKey, _ := crypto.GenerateKey()
+	op := crypto.PubkeyToAddress(opKey.PublicKey)
+	pmKey, _ := crypto.GenerateKey()
+	pmFrom := crypto.PubkeyToAddress(pmKey.PublicKey)
+	userKey, _ := crypto.GenerateKey()
+	user := crypto.PubkeyToAddress(userKey.PublicKey)
+
+	exchange := common.Address{0xe3} // shadowTestTx sends to 0xe3
+	s := NewShadowSource(ShadowConfig{Signer: signer, Operators: []common.Address{op}, PMExchanges: []common.Address{exchange}, DropRealPM: true})
+
+	realPM := shadowTestTx(t, pmKey, signer, 5, 1000e9)
+	other, err := types.SignNewTx(userKey, signer, &types.DynamicFeeTx{ChainID: big.NewInt(137), Nonce: 1, GasTipCap: big.NewInt(30e9), GasFeeCap: big.NewInt(1000e9), Gas: 21000, To: &common.Address{0x01}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	synth := shadowTestTx(t, opKey, signer, 0, 1000e9)
+	s.Submit([]*types.Transaction{synth})
+
+	pending := map[common.Address][]*txpool.LazyTransaction{
+		pmFrom: {{Hash: realPM.Hash(), Tx: realPM}},
+		user:   {{Hash: other.Hash(), Tx: other}},
+	}
+	s.mergePending(pending, nil)
+
+	if _, ok := pending[pmFrom]; ok {
+		t.Fatal("real PM sender not dropped")
+	}
+	if _, ok := pending[user]; !ok {
+		t.Fatal("other sender dropped")
+	}
+	if len(pending[op]) != 1 {
+		t.Fatal("synthetic tx not merged")
+	}
+
+	if s.classify(synth, op) != shadowClassSynth || s.classify(realPM, pmFrom) != shadowClassRealPM || s.classify(other, user) != shadowClassOther {
+		t.Fatal("bad classes")
+	}
+	if (*ShadowSource)(nil).classify(synth, op) != shadowClassOther {
+		t.Fatal("nil source must classify as other")
+	}
+}
+
 // With shadow off (nil source) every hook must be a no-op.
 func TestShadowSource_NilSafe(t *testing.T) {
 	var s *ShadowSource

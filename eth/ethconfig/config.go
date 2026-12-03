@@ -497,4 +497,6 @@ type ShadowConfig struct {
 	GasLimit      uint64        // producer: shadow header gas limit (0 = normal)
 	FillPoll      time.Duration // producer: refill cadence until announce (0 = fill once)
 	MulmodMemoOff bool          // A/B: run MULMOD without the reciprocal memo (both roles)
+	PMExchanges   []string      // producer: Polymarket exchange addresses (tx classes)
+	DropRealPM    bool          // producer: leave real PM exchange txs out of shadow blocks
 }

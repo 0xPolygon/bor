@@ -31,23 +31,25 @@ import (
 )
 
 var (
-	shadowSubmittedMeter   = metrics.NewRegisteredMeter("shadow/txs/submitted", nil)
-	shadowRejectedMeter    = metrics.NewRegisteredMeter("shadow/txs/rejected", nil)
-	shadowIncludedMeter    = metrics.NewRegisteredMeter("shadow/txs/included", nil)
-	shadowExpiredMeter     = metrics.NewRegisteredMeter("shadow/txs/expired", nil)
-	shadowQueuedGauge      = metrics.NewRegisteredGauge("shadow/txs/queued", nil)
-	shadowBlocksMeter      = metrics.NewRegisteredMeter("shadow/blocks/built", nil)
-	shadowNewHeadCutMeter  = metrics.NewRegisteredMeter("shadow/blocks/newhead_cut", nil)
-	shadowHandoffDropMeter = metrics.NewRegisteredMeter("shadow/blocks/handoff_dropped", nil)
-	shadowReplacedMeter    = metrics.NewRegisteredMeter("shadow/blocks/replaced", nil)
-	shadowStaleMeter       = metrics.NewRegisteredMeter("shadow/blocks/stale", nil)
-	shadowLateMeter        = metrics.NewRegisteredMeter("shadow/blocks/late", nil)
-	shadowBlockGasHist     = metrics.NewRegisteredHistogram("shadow/block/gas", nil, metrics.NewExpDecaySample(1028, 0.015))
-	shadowBlockBytesHist   = metrics.NewRegisteredHistogram("shadow/block/rlp_bytes", nil, metrics.NewExpDecaySample(1028, 0.015))
-	shadowWitnessBytesHist = metrics.NewRegisteredHistogram("shadow/block/witness_bytes", nil, metrics.NewExpDecaySample(1028, 0.015))
-	shadowCommitBytesHist  = metrics.NewRegisteredHistogram("shadow/block/commit_bytes", nil, metrics.NewExpDecaySample(1028, 0.015))
-	shadowDryCommitTimer   = metrics.NewRegisteredTimer("shadow/block/dry_commit", nil)
-	shadowWitnessEncTimer  = metrics.NewRegisteredTimer("shadow/block/witness_encode", nil)
+	shadowDroppedRealMeter   = metrics.NewRegisteredMeter("shadow/txs/dropped_real", nil)
+	shadowSynthRevertedMeter = metrics.NewRegisteredMeter("shadow/txs/synthetic_reverted", nil)
+	shadowSubmittedMeter     = metrics.NewRegisteredMeter("shadow/txs/submitted", nil)
+	shadowRejectedMeter      = metrics.NewRegisteredMeter("shadow/txs/rejected", nil)
+	shadowIncludedMeter      = metrics.NewRegisteredMeter("shadow/txs/included", nil)
+	shadowExpiredMeter       = metrics.NewRegisteredMeter("shadow/txs/expired", nil)
+	shadowQueuedGauge        = metrics.NewRegisteredGauge("shadow/txs/queued", nil)
+	shadowBlocksMeter        = metrics.NewRegisteredMeter("shadow/blocks/built", nil)
+	shadowNewHeadCutMeter    = metrics.NewRegisteredMeter("shadow/blocks/newhead_cut", nil)
+	shadowHandoffDropMeter   = metrics.NewRegisteredMeter("shadow/blocks/handoff_dropped", nil)
+	shadowReplacedMeter      = metrics.NewRegisteredMeter("shadow/blocks/replaced", nil)
+	shadowStaleMeter         = metrics.NewRegisteredMeter("shadow/blocks/stale", nil)
+	shadowLateMeter          = metrics.NewRegisteredMeter("shadow/blocks/late", nil)
+	shadowBlockGasHist       = metrics.NewRegisteredHistogram("shadow/block/gas", nil, metrics.NewExpDecaySample(1028, 0.015))
+	shadowBlockBytesHist     = metrics.NewRegisteredHistogram("shadow/block/rlp_bytes", nil, metrics.NewExpDecaySample(1028, 0.015))
+	shadowWitnessBytesHist   = metrics.NewRegisteredHistogram("shadow/block/witness_bytes", nil, metrics.NewExpDecaySample(1028, 0.015))
+	shadowCommitBytesHist    = metrics.NewRegisteredHistogram("shadow/block/commit_bytes", nil, metrics.NewExpDecaySample(1028, 0.015))
+	shadowDryCommitTimer     = metrics.NewRegisteredTimer("shadow/block/dry_commit", nil)
+	shadowWitnessEncTimer    = metrics.NewRegisteredTimer("shadow/block/witness_encode", nil)
 )
 
 var errShadowNotOperator = errors.New("shadow: sender is not a configured operator")
@@ -71,6 +73,8 @@ type ShadowBuild struct {
 	FillPending          time.Duration
 	FillPasses           int
 	NewHeadCut           bool
+	SyntheticReverted    int                 // synthetic txs included with receipt status 0
+	SyntheticGas         uint64              // gas used by included synthetic txs
 	Measure              *ShadowBuildMeasure // block-owned reader/prefetch/VM numbers (nil if not collected)
 
 	SyntheticIncluded int
@@ -91,7 +95,9 @@ type ShadowSource struct {
 	maxAge        time.Duration
 	signer        types.Signer
 
-	operators map[common.Address]struct{}
+	operators  map[common.Address]struct{}
+	pm         map[common.Address]struct{}
+	dropRealPM bool
 
 	mu     sync.Mutex
 	queues map[common.Address][]shadowQueued
@@ -118,9 +124,11 @@ type ShadowConfig struct {
 	Overlay       *state.ShadowOverlay
 	Table         *vm.ShadowEcrecoverTable
 	GasLimit      uint64
-	FillPoll      time.Duration // >0: refill from the txpool every FillPoll until announce (active-BP style)
-	MulmodMemoOff bool          // A/B: MULMOD without the reciprocal memo
-	MaxAge        time.Duration // synthetic txs older than this are dropped (0 = 2 minutes)
+	FillPoll      time.Duration    // >0: refill from the txpool every FillPoll until announce (active-BP style)
+	MulmodMemoOff bool             // A/B: MULMOD without the reciprocal memo
+	PMExchanges   []common.Address // Polymarket exchange addresses (tx classification)
+	DropRealPM    bool             // leave real txs to PMExchanges out of shadow blocks (exact load multiplier)
+	MaxAge        time.Duration    // synthetic txs older than this are dropped (0 = 2 minutes)
 	Signer        types.Signer
 	Operators     []common.Address
 	Send          func(*ShadowBuild) // called from one background goroutine, in build order
@@ -134,6 +142,8 @@ func NewShadowSource(cfg ShadowConfig) *ShadowSource {
 		gasLimit:      cfg.GasLimit,
 		fillPoll:      cfg.FillPoll,
 		mulmodMemoOff: cfg.MulmodMemoOff,
+		pm:            make(map[common.Address]struct{}, len(cfg.PMExchanges)),
+		dropRealPM:    cfg.DropRealPM,
 		maxAge:        cfg.MaxAge,
 		signer:        cfg.Signer,
 		operators:     make(map[common.Address]struct{}, len(cfg.Operators)),
@@ -147,6 +157,10 @@ func NewShadowSource(cfg ShadowConfig) *ShadowSource {
 
 	for _, op := range cfg.Operators {
 		s.operators[op] = struct{}{}
+	}
+
+	for _, a := range cfg.PMExchanges {
+		s.pm[a] = struct{}{}
 	}
 
 	go s.handoffLoop()
@@ -208,6 +222,24 @@ func (s *ShadowSource) queuedLocked() int {
 func (s *ShadowSource) mergePending(pending map[common.Address][]*txpool.LazyTransaction, baseFee *uint256.Int) {
 	if s == nil || pending == nil {
 		return
+	}
+
+	if s.dropRealPM && len(s.pm) > 0 {
+		dropped := 0
+		for from, txs := range pending {
+			if len(txs) == 0 {
+				continue
+			}
+			if tx := txs[0].Resolve(); tx != nil && tx.To() != nil {
+				if _, ok := s.pm[*tx.To()]; ok {
+					delete(pending, from)
+					dropped += len(txs)
+				}
+			}
+		}
+		if dropped > 0 {
+			shadowDroppedRealMeter.Mark(int64(dropped))
+		}
 	}
 
 	cutoff := time.Now().Add(-s.maxAge)
@@ -455,6 +487,7 @@ func (s *ShadowSource) handoffLoop() {
 		b := job.b
 
 		b.SyntheticIncluded = s.consume(b.Block)
+		s.syntheticOutcome(b)
 		b.BlockRLPBytes = int(b.Block.Size())
 
 		shadowBlocksMeter.Mark(1)
@@ -528,4 +561,52 @@ func (s *ShadowSource) fillPollInterval() time.Duration {
 	}
 
 	return s.fillPoll
+}
+
+// Tx classes for per-tx measurements.
+const (
+	shadowClassOther = iota
+	shadowClassSynth
+	shadowClassRealPM
+)
+
+// classify returns the tx class: synthetic (operator sender), real Polymarket
+// (to a PM exchange) or other. Nil-safe.
+func (s *ShadowSource) classify(tx *types.Transaction, from common.Address) int {
+	if s == nil {
+		return shadowClassOther
+	}
+	if _, ok := s.operators[from]; ok {
+		return shadowClassSynth
+	}
+	if to := tx.To(); to != nil {
+		if _, ok := s.pm[*to]; ok {
+			return shadowClassRealPM
+		}
+	}
+
+	return shadowClassOther
+}
+
+// syntheticOutcome counts reverted synthetic txs and their gas.
+func (s *ShadowSource) syntheticOutcome(b *ShadowBuild) {
+	txs := b.Block.Transactions()
+	if len(b.Receipts) != len(txs) {
+		return
+	}
+
+	for i, tx := range txs {
+		from, err := types.Sender(s.signer, tx)
+		if err != nil {
+			continue
+		}
+		if _, ok := s.operators[from]; !ok {
+			continue
+		}
+		b.SyntheticGas += b.Receipts[i].GasUsed
+		if b.Receipts[i].Status == types.ReceiptStatusFailed {
+			b.SyntheticReverted++
+		}
+	}
+	shadowSynthRevertedMeter.Mark(int64(b.SyntheticReverted))
 }

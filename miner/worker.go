@@ -1974,7 +1974,7 @@ mainloop:
 		gasPoolBefore := env.gasPool.Gas()
 		var probe shadowTxProbe
 		if env.shadowApply != nil {
-			probe = shadowProbe(env, tx)
+			probe = shadowProbe(env, tx, w.shadow.classify(tx, from))
 		}
 		logs, err := w.commitTransaction(env, tx)
 		txDuration := time.Since(lastCommitStart)

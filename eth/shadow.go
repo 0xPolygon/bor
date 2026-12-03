@@ -21,6 +21,7 @@ import (
 	"github.com/ethereum/go-ethereum/eth/ethconfig"
 	"github.com/ethereum/go-ethereum/eth/protocols/shadow"
 	"github.com/ethereum/go-ethereum/log"
+	"github.com/ethereum/go-ethereum/metrics"
 	"github.com/ethereum/go-ethereum/miner"
 	"github.com/ethereum/go-ethereum/p2p/enode"
 )
@@ -33,6 +34,8 @@ const (
 	shadowParentWait   = 3 * time.Second  // importer: wait for the real parent
 	shadowSignerMaxAge = 10 * time.Minute // ecrecover remap entries older than this are pruned
 )
+
+var shadowSignersRecvMeter = metrics.NewRegisteredMeter("shadow/signers/received", nil)
 
 // ShadowRecord is one producer build or importer import, for shadow_stats.
 type ShadowRecord struct {
@@ -53,6 +56,8 @@ type ShadowRecord struct {
 	FillPasses       int     `json:"fillPasses,omitempty"`
 	NewHeadCut       bool    `json:"newHeadCut,omitempty"`
 	Synthetic        int     `json:"synthetic,omitempty"`
+	SynthReverted    int     `json:"synthReverted,omitempty"`
+	SynthGas         uint64  `json:"synthGas,omitempty"`
 	SentTo           int     `json:"sentTo,omitempty"`
 	SendMs           float64 `json:"sendMs,omitempty"`
 	HandoffToSendMs  float64 `json:"handoffToSendMs,omitempty"`
@@ -161,12 +166,24 @@ func setupShadow(eth *Ethereum, cfg ethconfig.ShadowConfig) (*shadowNode, error)
 			return nil, err
 		}
 		n.hub = shadow.NewHub(allow, nil)
+		pmx := make([]common.Address, 0, len(cfg.PMExchanges))
+		for _, a := range cfg.PMExchanges {
+			if !common.IsHexAddress(a) {
+				return nil, fmt.Errorf("shadow: bad pmexchanges address %q", a)
+			}
+			pmx = append(pmx, common.HexToAddress(a))
+		}
+		if cfg.DropRealPM && len(pmx) == 0 {
+			return nil, errors.New("shadow: dropreal needs pmexchanges")
+		}
 		n.source = miner.NewShadowSource(miner.ShadowConfig{
 			Overlay:       overlay,
 			Table:         n.table,
 			GasLimit:      cfg.GasLimit,
 			FillPoll:      cfg.FillPoll,
 			MulmodMemoOff: cfg.MulmodMemoOff,
+			PMExchanges:   pmx,
+			DropRealPM:    cfg.DropRealPM,
 			Signer:        types.LatestSigner(eth.blockchain.Config()),
 			Operators:     ops,
 			Send:          n.send,
@@ -175,10 +192,16 @@ func setupShadow(eth *Ethereum, cfg ethconfig.ShadowConfig) (*shadowNode, error)
 
 	case shadowRoleImporter:
 		n.hub = shadow.NewHub(allow, n.receive)
+		n.hub.OnSigners(func(entries []shadow.Signer) {
+			for _, e := range entries {
+				n.table.Register(e.Digest, e.Address)
+			}
+			shadowSignersRecvMeter.Mark(int64(len(entries)))
+		})
 	}
 
 	log.Warn("LIVE SHADOW ENABLED (lab only)", "role", cfg.Role, "peers", len(allow),
-		"overlayAccounts", overlay.Len(), "overlayHash", overlay.Hash(), "gasLimit", cfg.GasLimit, "fillPoll", cfg.FillPoll, "mulmodMemoOff", cfg.MulmodMemoOff)
+		"overlayAccounts", overlay.Len(), "overlayHash", overlay.Hash(), "gasLimit", cfg.GasLimit, "fillPoll", cfg.FillPoll, "mulmodMemoOff", cfg.MulmodMemoOff, "pmExchanges", len(cfg.PMExchanges), "dropRealPM", cfg.DropRealPM)
 
 	return n, nil
 }
@@ -258,7 +281,7 @@ func (n *shadowNode) send(b *miner.ShadowBuild) {
 		Txs: len(b.Block.Transactions()), Gas: b.Block.GasUsed(), GasLimit: b.Block.GasLimit(), Bytes: b.BlockRLPBytes,
 		BuildMs: ms(b.ProductionElapsed), IntRootMs: ms(b.IntermediateRootTime), FinalizeMs: ms(b.FinalizeElapsed),
 		FillActiveMs: ms(b.FillActive), FillPasses: b.FillPasses, NewHeadCut: b.NewHeadCut,
-		Synthetic: b.SyntheticIncluded, SentTo: sent, SendMs: ms(time.Since(start)),
+		Synthetic: b.SyntheticIncluded, SynthReverted: b.SyntheticReverted, SynthGas: b.SyntheticGas, SentTo: sent, SendMs: ms(time.Since(start)),
 		HandoffToSendMs: ms(start.Sub(b.HandoffAt)),
 		SlackMs:         ms(b.Slack), Replaced: b.Replaced, ReleasedEarly: b.ReleasedEarly,
 		DeadlineToSendMs: ms(start.Sub(b.Deadline)),
@@ -271,7 +294,7 @@ func (n *shadowNode) send(b *miner.ShadowBuild) {
 	}
 	n.record(r)
 
-	log.Info("Shadow block built", "number", r.Number, "txs", r.Txs, "synthetic", r.Synthetic, "gas", r.Gas, "gasLimit", r.GasLimit,
+	log.Info("Shadow block built", "number", r.Number, "txs", r.Txs, "synthetic", r.Synthetic, "synthReverted", r.SynthReverted, "gas", r.Gas, "gasLimit", r.GasLimit,
 		"bytes", r.Bytes, "buildMs", r.BuildMs, "witnessBytes", r.WitnessBytes,
 		"commitBytes", r.Commit.TotalWriteBytes, "sentTo", sent, "sendMs", r.SendMs,
 		"slackMs", r.SlackMs, "replaced", r.Replaced, "early", r.ReleasedEarly, "deadlineToSendMs", r.DeadlineToSendMs)
@@ -362,11 +385,20 @@ type ShadowSigner struct {
 	Address common.Address `json:"address"`
 }
 
-// RegisterSigners adds ecrecover remap entries. Call it with the same
-// entries on the producer and the importer before submitting the txs.
+// RegisterSigners adds ecrecover remap entries. On the producer they are
+// also forwarded to the importer over shadow/1, ahead of any later block, so
+// the load generator registers on the producer only.
 func (api *ShadowAPI) RegisterSigners(entries []ShadowSigner) int {
+	fwd := make([]shadow.Signer, 0, len(entries))
 	for _, e := range entries {
 		api.n.table.Register(e.Digest, e.Address)
+		fwd = append(fwd, shadow.Signer{Digest: e.Digest, Address: e.Address})
+	}
+
+	if api.n.source != nil && len(fwd) > 0 {
+		if sent := api.n.hub.BroadcastSigners(fwd); sent == 0 {
+			log.Warn("Shadow signers not forwarded: no importer connected", "entries", len(fwd))
+		}
 	}
 
 	return len(entries)
