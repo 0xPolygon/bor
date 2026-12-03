@@ -78,10 +78,12 @@ jobs:
           # A run's pull_requests lists every open pull request with this head
           # branch, so another pull request's run can list this one too:
           # re-run all of them. Each re-run reads its own pull request's base,
-          # so this pull request's run is among them. Fork runs list no pull
-          # requests, so fall back to every run of the head repository and
-          # branch at this SHA.
-          own='.workflow_runs[] | select(.pull_requests | any(.number == ($ENV.PR | tonumber))) | .id'
+          # so this pull request's run is among them. When every run lists only
+          # this pull request (several runs at one SHA, after a close and
+          # reopen), re-run just the newest: the others share its concurrency
+          # group and would cancel it. Fork runs list no pull requests, so fall
+          # back to every run of the head repository and branch at this SHA.
+          own='[.workflow_runs[] | select(.pull_requests | any(.number == ($ENV.PR | tonumber)))] | if all(.pull_requests | length == 1) then .[:1] else . end | .[].id'
           fork='.workflow_runs[] | select((.pull_requests | length == 0) and .head_repository.full_name == $ENV.HEAD_REPO and .head_branch == $ENV.HEAD_REF) | .id'
           rc=0
           for wf in ci.yml codeql.yml kurtosis-e2e.yml; do
@@ -97,15 +99,26 @@ jobs:
                 exit 1
               fi
               for id in $ids; do
+                # A push or base edit since the first check started its own
+                # handling: stop before touching this run.
+                moved && exit 3
                 # A run still in progress may have read the old base: stop it first.
                 status=$(gh run view "$id" --json status --jq .status) || exit 1
                 if [ "$status" != completed ]; then
                   gh run cancel "$id" || true
                   gh run watch "$id" >/dev/null 2>&1 || true
+                  # Moved while it was stopping. A push started its own runs,
+                  # which a re-run of this SHA's would cancel; a base change
+                  # alone (such as back to develop) starts none, so put back
+                  # the run that was just cancelled before stopping.
+                  if moved; then
+                    if [ "$head" = "$HEAD_SHA" ]; then
+                      gh run rerun "$id" || exit 1
+                      echo "$wf: re-ran cancelled run $id"
+                    fi
+                    exit 3
+                  fi
                 fi
-                # A push or base edit since the first check started its own
-                # runs, which re-running this SHA's would cancel: stop here.
-                moved && exit 3
                 gh run rerun "$id" || exit 1
                 echo "$wf: re-ran run $id"
               done
