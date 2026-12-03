@@ -207,11 +207,13 @@ func TestSelectSharedEmbed(t *testing.T) {
 // as a test variant; changing m/a must still select m/b.
 func TestDecodeTestVariants(t *testing.T) {
 	out := []byte(`{"ImportPath":"m/a","Dir":"/repo/a"}
-{"ImportPath":"m/b","Dir":"/repo/b","TestImports":["ext/helper"]}
+{"ImportPath":"m/b","Dir":"/repo/b","Imports":["fmt"],"TestImports":["ext/helper","m/t"]}
 {"ImportPath":"ext/helper [m/b.test]","Dir":"/mod/ext/helper","DepOnly":true,"ForTest":"m/b","Imports":["m/a"]}
-{"ImportPath":"m/b [m/b.test]","Dir":"/repo/b","ForTest":"m/b","Imports":["fmt"]}
+{"ImportPath":"m/b [m/b.test]","Dir":"/repo/b","ForTest":"m/b","Imports":["fmt","m/t"]}
+{"ImportPath":"m/c [m/b.test]","Dir":"/repo/c","ForTest":"m/b","Imports":["m/b [m/b.test]"]}
 {"ImportPath":"m/b_test [m/b.test]","Dir":"/repo/b","ForTest":"m/b","Imports":["m/b [m/b.test]"]}
-{"ImportPath":"m/b.test","Dir":"/cache/b"}`)
+{"ImportPath":"m/b.test","Dir":"/cache/b"}
+{"ImportPath":"m/t","Dir":"/repo/t"}`)
 	pkgs, err := decodePackages("/repo", out)
 	if err != nil {
 		t.Fatal(err)
@@ -220,14 +222,24 @@ func TestDecodeTestVariants(t *testing.T) {
 	for _, p := range pkgs {
 		paths = append(paths, p.ImportPath)
 	}
-	if want := []string{"m/a", "m/b", "ext/helper"}; !reflect.DeepEqual(paths, want) {
+	if want := []string{"m/a", "m/b", "ext/helper", "m/c", "m/t"}; !reflect.DeepEqual(paths, want) {
 		t.Fatalf("packages = %v, want %v", paths, want)
 	}
+	// m/b's own test variant isn't folded in: m/t is a test-only import.
 	if got := pkgs[1].Imports; !reflect.DeepEqual(got, []string{"fmt"}) {
-		t.Errorf("m/b imports = %v, want the variant's imports folded in", got)
+		t.Errorf("m/b imports = %v, want [fmt]", got)
 	}
+	if got := pkgs[3].Imports; !reflect.DeepEqual(got, []string{"m/b"}) {
+		t.Errorf("m/c imports = %v, want the variant's [m/b]", got)
+	}
+	// m/b reaches m/a only through a test import, so m/b's importers don't.
 	got := Select(pkgs, nil, []Change{{Path: "a/a.go"}})
 	if want := []string{"m/a", "m/b"}; got.All || !reflect.DeepEqual(got.Packages, want) {
+		t.Errorf("Select = %+v, want %v", got, want)
+	}
+	// m/t is only a test import of m/b: m/b's importers aren't affected.
+	got = Select(pkgs, nil, []Change{{Path: "t/t.go"}})
+	if want := []string{"m/b", "m/t"}; got.All || !reflect.DeepEqual(got.Packages, want) {
 		t.Errorf("Select = %+v, want %v", got, want)
 	}
 }

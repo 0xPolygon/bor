@@ -118,11 +118,17 @@ func decodePackages(root string, out []byte) ([]*Package, error) {
 }
 
 // normalize strips test-variant suffixes from p's paths, and reports whether
-// p is a real package rather than a generated test main or external test.
+// to keep p: not a generated test main, an external test or p's own test
+// variant.
 func normalize(p *Package) bool {
 	p.ImportPath = basePath(p.ImportPath)
 	p.Imports = basePaths(p.Imports)
-	if strings.HasSuffix(p.ImportPath, ".test") {
+	switch {
+	case strings.HasSuffix(p.ImportPath, ".test"):
+		return false
+	case p.ForTest != "" && p.ImportPath == p.ForTest:
+		// p's own test variant: its Imports add p's test imports, which must
+		// not propagate. TestImports already carries them.
 		return false
 	}
 	return p.ForTest == "" || !strings.HasSuffix(p.ImportPath, "_test")
