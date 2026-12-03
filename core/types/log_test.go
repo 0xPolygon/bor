@@ -17,9 +17,12 @@
 package types
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"math/rand"
 	"reflect"
+	"strconv"
 	"testing"
 
 	"github.com/davecgh/go-spew/spew"
@@ -27,6 +30,8 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 )
+
+var marshalLogSink []byte
 
 var unmarshalLogTests = map[string]struct {
 	input     string
@@ -116,6 +121,116 @@ func TestUnmarshalLog(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestMarshalLogAllocationBound(t *testing.T) {
+	log := benchmarkLogs(1)[0]
+	var err error
+	allocs := testing.AllocsPerRun(100, func() {
+		marshalLogSink, err = log.MarshalJSON()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if allocs > 1 {
+		t.Fatalf("MarshalJSON allocated %.0f times, want at most 1", allocs)
+	}
+}
+
+func TestMarshalLogMatchesGeneratedEncoding(t *testing.T) {
+	tests := []Log{
+		{},
+		{Topics: []common.Hash{}, Data: []byte{}},
+		{Topics: make([]common.Hash, 4), Data: bytes.Repeat([]byte{0xff}, 256)},
+	}
+	random := rand.New(rand.NewSource(0))
+	for range 1_000 {
+		var log Log
+		fillRandom(t, random, log.Address[:])
+		log.Topics = make([]common.Hash, random.Intn(5))
+		for i := range log.Topics {
+			fillRandom(t, random, log.Topics[i][:])
+		}
+		log.Data = make([]byte, random.Intn(1_025))
+		fillRandom(t, random, log.Data)
+		log.BlockNumber = random.Uint64()
+		fillRandom(t, random, log.TxHash[:])
+		log.TxIndex = uint(random.Uint64())
+		fillRandom(t, random, log.BlockHash[:])
+		log.BlockTimestamp = random.Uint64()
+		log.Index = uint(random.Uint64())
+		log.Removed = random.Intn(2) == 0
+		tests = append(tests, log)
+	}
+	for i := range tests {
+		got, err := tests[i].MarshalJSON()
+		if err != nil {
+			t.Fatalf("case %d: %v", i, err)
+		}
+		want, err := logJSON(tests[i]).MarshalJSON()
+		if err != nil {
+			t.Fatalf("case %d reference: %v", i, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("case %d:\ngot  %s\nwant %s", i, got, want)
+		}
+		if len(got) != cap(got) {
+			t.Fatalf("case %d: encoded length %d, capacity %d", i, len(got), cap(got))
+		}
+	}
+}
+
+func fillRandom(t *testing.T, random *rand.Rand, output []byte) {
+	t.Helper()
+	if _, err := random.Read(output); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUnmarshalLogPreservesDecoderErrors(t *testing.T) {
+	input := []byte(`{"address"`)
+	var got Log
+	gotErr := got.UnmarshalJSON(input)
+	var reference logJSON
+	wantErr := reference.UnmarshalJSON(input)
+	if gotErr == nil || wantErr == nil || gotErr.Error() != wantErr.Error() {
+		t.Fatalf("got %v, want %v", gotErr, wantErr)
+	}
+}
+
+func BenchmarkMarshalLogs(b *testing.B) {
+	for _, count := range []int{1_000, 10_000} {
+		logs := benchmarkLogs(count)
+		b.Run(strconv.Itoa(count), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				var err error
+				marshalLogSink, err = json.Marshal(logs)
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func benchmarkLogs(count int) []*Log {
+	logs := make([]*Log, count)
+	for i := range logs {
+		logs[i] = &Log{
+			Address:        common.Address{byte(i), byte(i >> 8)},
+			Topics:         []common.Hash{{byte(i)}, {byte(i >> 8)}, {byte(i >> 16)}, {byte(i >> 24)}},
+			Data:           make([]byte, 128),
+			BlockNumber:    uint64(i + 1),
+			TxHash:         common.Hash{byte(i + 1)},
+			TxIndex:        uint(i % 256),
+			BlockHash:      common.Hash{byte(i + 2)},
+			BlockTimestamp: uint64(i + 3),
+			Index:          uint(i % 1024),
+			Removed:        i%2 == 0,
+		}
+	}
+	return logs
 }
 
 func checkError(t *testing.T, testname string, got, want error) bool {
