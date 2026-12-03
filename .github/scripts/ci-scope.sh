@@ -3,8 +3,10 @@
 # CI_SCOPE=full otherwise. The base is read live rather than from the event
 # payload, so re-running a pull request's run after it moves off develop
 # (retarget.yml) runs the full suite under the same check names. If the base
-# can't be read, it runs the full suite rather than fail the scope job, which
-# would skip every full-suite job as passed.
+# can't be read, a first attempt runs the full suite rather than fail the scope
+# job, which would skip every full-suite job as passed; a re-run retries the
+# read for up to 5 minutes, then fails, since it can't tell whether it was
+# retargeted (see MERGE_SHA below).
 #
 # It also prints MERGE_SHA, the commit every job of the run checks out: the
 # commit refs/pull/<PR>/merge points to now, so a re-run after a retarget tests
@@ -71,10 +73,11 @@ rc=0
 if [ -n "${PR:-}" ]; then
 	read_pr
 	# GitHub computes mergeability lazily and reports null until it's done, often
-	# right after the base moves; a first attempt doesn't need it.
+	# right after the base moves, and a re-run can't fall back without the base,
+	# so a re-run retries both; a first attempt needs neither.
 	if [ "${GITHUB_RUN_ATTEMPT:-1}" != 1 ]; then
 		for _ in $(seq 30); do
-			[ "$mergeable" = null ] || break
+			[ -z "${base:-}" ] || [ "$mergeable" = null ] || break
 			sleep 10
 			read_pr
 		done

@@ -47,7 +47,7 @@ func TestSelect(t *testing.T) {
 		{"deleted file of an embedding package propagates", []Change{{Path: "f/old.js", Deleted: true}}, []string{"m/f", "m/g"}},
 		{"deleted file of a package without embeds stays local", []Change{{Path: "b/old.txt", Deleted: true}}, []string{"m/b"}},
 		{"deleted Go file propagates", []Change{{Path: "b/old.go", Deleted: true}}, []string{"m/b", "m/c", "m/d", "m/e", "m/i"}},
-		{"deleted test file stays local", []Change{{Path: "f/f_test.go", Deleted: true}}, []string{"m/f"}},
+		{"deleted test file of a package without embeds stays local", []Change{{Path: "b/b_test.go", Deleted: true}}, []string{"m/b"}},
 		{"deleted testdata file stays local", []Change{{Path: "b/testdata/case.json", Deleted: true}}, []string{"m/b"}},
 		{"test-embedded file stays local", []Change{{Path: "f/golden/y.json"}}, []string{"m/f"}},
 		{"external-test-embedded file stays local", []Change{{Path: "h/cases/z.json"}}, []string{"m/h"}},
@@ -233,7 +233,7 @@ func TestSelectDeletedSharedEmbed(t *testing.T) {
 		{"deleted package below an embedding package", Change{Path: "f/gone/gone.go", Deleted: true}, nil},
 		{"embedded Go file in testdata", Change{Path: "f/testdata/tmpl.go", Deleted: true}, []string{"m/f", "m/g"}},
 		{"Go source of a package below an embedding package", Change{Path: "f/sub/x.go", Deleted: true}, []string{"m/f", "m/g", "m/q"}},
-		{"own test file of an embedding package", Change{Path: "f/f_test.go", Deleted: true}, []string{"m/f"}},
+		{"own test file of an embedding package", Change{Path: "f/f_test.go", Deleted: true}, []string{"m/f", "m/g"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
