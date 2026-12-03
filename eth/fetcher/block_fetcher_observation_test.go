@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/ethereum/go-ethereum/p2p"
 	"github.com/ethereum/go-ethereum/p2p/enode"
 	"github.com/ethereum/go-ethereum/p2p/peerpolicy"
+	"github.com/stretchr/testify/require"
 )
 
 type observedImport struct {
@@ -225,7 +227,9 @@ func TestBlockFetcherInvalidHeaderObserverOptional(t *testing.T) {
 	f.SetInvalidHeaderObserver(nil)
 	f.dropPeer = func(peer string) { dropped = peer }
 
-	f.runBlockImport(&blockOrHeaderInject{origin: "supplier", block: types.NewBlockWithHeader(&types.Header{Number: big.NewInt(2), ParentHash: common.Hash{1}})})
+	if f.runBlockImport(&blockOrHeaderInject{origin: "supplier", block: types.NewBlockWithHeader(&types.Header{Number: big.NewInt(2), ParentHash: common.Hash{1}})}) {
+		t.Fatal("invalid header requested witness retry")
+	}
 
 	if dropped != "supplier" {
 		t.Fatalf("existing drop changed: %q", dropped)
@@ -244,8 +248,9 @@ func TestBlockFetcherPendingAuthorizationDoesNotDropPeer(t *testing.T) {
 			header := &types.Header{Number: big.NewInt(2), ParentHash: common.Hash{1}}
 
 			if mode == "header" {
-				f.importHeaders("supplier", header)
-				<-f.done
+				if !f.importHeader("supplier", header, 0) {
+					t.Fatal("pending authorization did not request a header retry")
+				}
 			} else {
 				if f.runBlockImport(&blockOrHeaderInject{origin: "supplier", block: types.NewBlockWithHeader(header)}) {
 					t.Fatal("pending authorization requested witness retry")
@@ -259,6 +264,119 @@ func TestBlockFetcherPendingAuthorizationDoesNotDropPeer(t *testing.T) {
 	}
 }
 
+func TestBlockFetcherRetriesPendingAuthorization(t *testing.T) {
+	for _, mode := range []string{"header", "block"} {
+		t.Run(mode, func(t *testing.T) {
+			calls := 0
+			f, _ := invalidHeaderFetcher(func(*types.Header) error {
+				calls++
+				if calls <= 2 {
+					return consensus.ErrAuthorizationPending
+				}
+				return nil
+			}, nil)
+			inserted := make(chan struct{}, 1)
+			imported := make(chan struct{}, 1)
+			f.insertHeaders = func([]*types.Header) (int, error) { inserted <- struct{}{}; return 0, nil }
+			f.insertChain = func(types.Blocks, []*stateless.Witness) (int, error) { inserted <- struct{}{}; return 0, nil }
+			f.importedHook = func(*types.Header, *types.Block) { imported <- struct{}{} }
+			header := &types.Header{Number: big.NewInt(2), ParentHash: common.Hash{1}}
+
+			if mode == "header" {
+				f.importHeaders("supplier", header)
+			} else {
+				f.importBlocks(&blockOrHeaderInject{origin: "supplier", block: types.NewBlockWithHeader(header)})
+			}
+			select {
+			case <-inserted:
+			case <-time.After(time.Second):
+				t.Fatal("pending authorization import was not retried")
+			}
+			select {
+			case <-imported:
+			case <-time.After(time.Second):
+				t.Fatal("retried authorization import did not invoke imported hook")
+			}
+			if calls != 3 {
+				t.Fatalf("verification calls=%d, want 3", calls)
+			}
+		})
+	}
+}
+
+func TestAuthorizationRetryStopsAtShutdown(t *testing.T) {
+	f := &BlockFetcher{quit: make(chan struct{})}
+	close(f.quit)
+	if f.waitAuthorizationRetry() {
+		t.Fatal("authorization retry continued after shutdown")
+	}
+}
+
+func TestPendingHeaderRetryStopsAtShutdown(t *testing.T) {
+	var calls atomic.Int32
+	f, _ := invalidHeaderFetcher(func(*types.Header) error {
+		calls.Add(1)
+		return consensus.ErrAuthorizationPending
+	}, nil)
+	f.quit = make(chan struct{})
+	close(f.quit)
+	f.importHeaders("supplier", &types.Header{Number: big.NewInt(2), ParentHash: common.Hash{1}})
+	require.Eventually(t, func() bool { return calls.Load() == 1 }, time.Second, 10*time.Millisecond)
+	time.Sleep(authorizationRetryInterval * 2)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("verification calls=%d after shutdown, want 1", got)
+	}
+}
+
+func TestPendingAuthorizationRetryBounds(t *testing.T) {
+	dropped := false
+	f := &BlockFetcher{
+		dropPeer: func(string) { dropped = true },
+		pendingAuthorization: map[string]pendingAuthorizationState{
+			"supplier": {count: maxPendingAuthorizations - 1, last: time.Now()},
+		},
+	}
+	if f.retryPendingAuthorization("supplier", 0) || !dropped {
+		t.Fatalf("capped retry returned true or did not drop peer: dropped=%v", dropped)
+	}
+	if !f.retryPendingAuthorization("supplier", maxAuthorizationRetries-1) {
+		t.Fatal("last bounded retry was rejected")
+	}
+	if f.retryPendingAuthorization("supplier", maxAuthorizationRetries) {
+		t.Fatal("retry beyond bound was accepted")
+	}
+}
+
+func TestPendingBlockRetryBounds(t *testing.T) {
+	f := &BlockFetcher{}
+	op := &blockOrHeaderInject{authorizationPending: true, authorizationRetries: maxAuthorizationRetries - 1}
+	start := time.Now()
+	if !f.retryPendingBlock(op) {
+		t.Fatal("last bounded block retry was rejected")
+	}
+	if op.authorizationRetries != maxAuthorizationRetries {
+		t.Fatalf("authorization retries=%d, want %d", op.authorizationRetries, maxAuthorizationRetries)
+	}
+	if elapsed := time.Since(start); elapsed < authorizationRetryInterval/2 {
+		t.Fatalf("authorization retry waited %s, want at least %s", elapsed, authorizationRetryInterval/2)
+	}
+	if f.retryPendingBlock(op) {
+		t.Fatal("block retry beyond bound was accepted")
+	}
+}
+
+func TestHeaderInsertionFailureDoesNotImport(t *testing.T) {
+	f, _ := invalidHeaderFetcher(func(*types.Header) error { return nil }, errors.New("insert failed"))
+	imported := false
+	f.importedHook = func(*types.Header, *types.Block) { imported = true }
+
+	f.importHeader("supplier", &types.Header{Number: big.NewInt(2), ParentHash: common.Hash{1}}, 0)
+
+	if imported {
+		t.Fatal("failed header insertion invoked imported hook")
+	}
+}
+
 func TestBlockFetcherDropsPeerAtPendingAuthorizationLimit(t *testing.T) {
 	for _, mode := range []string{"header", "block"} {
 		t.Run(mode, func(t *testing.T) {
@@ -269,8 +387,7 @@ func TestBlockFetcherDropsPeerAtPendingAuthorizationLimit(t *testing.T) {
 
 			for range maxPendingAuthorizations {
 				if mode == "header" {
-					f.importHeaders("supplier", header)
-					<-f.done
+					f.importHeader("supplier", header, 0)
 				} else {
 					if f.runBlockImport(&blockOrHeaderInject{origin: "supplier", block: types.NewBlockWithHeader(header)}) {
 						t.Fatal("pending authorization requested witness retry")
@@ -291,6 +408,7 @@ func TestBlockFetcherDropsPeerAtPendingAuthorizationLimit(t *testing.T) {
 func TestPendingAuthorizationLimitExpires(t *testing.T) {
 	f := &BlockFetcher{pendingAuthorization: map[string]pendingAuthorizationState{
 		"supplier": {count: maxPendingAuthorizations - 1, last: time.Now().Add(-pendingAuthorizationWindow - time.Second)},
+		"stale":    {count: 1, last: time.Now().Add(-pendingAuthorizationWindow - time.Second)},
 	}}
 
 	if !f.deferPendingAuthorization("supplier") {
@@ -299,9 +417,34 @@ func TestPendingAuthorizationLimitExpires(t *testing.T) {
 	if got := f.pendingAuthorization["supplier"].count; got != 1 {
 		t.Fatalf("pending count=%d, want 1", got)
 	}
+	if _, ok := f.pendingAuthorization["stale"]; ok {
+		t.Fatal("expired pending peer was retained")
+	}
 	now := time.Now()
 	if !pendingAuthorizationExpired(now.Add(-pendingAuthorizationWindow), now) {
 		t.Fatal("pending authorization window did not expire at its boundary")
+	}
+}
+
+func TestPendingAuthorizationPeersAreBounded(t *testing.T) {
+	now := time.Now()
+	f := &BlockFetcher{pendingAuthorization: make(map[string]pendingAuthorizationState)}
+	for i := range maxPendingAuthorizationPeers {
+		peer := fmt.Sprintf("peer-%03d", i)
+		f.pendingAuthorization[peer] = pendingAuthorizationState{count: 1, last: now.Add(time.Duration(i) * time.Millisecond)}
+	}
+
+	if !f.deferPendingAuthorization("new-peer") {
+		t.Fatal("new peer was rejected below its per-peer limit")
+	}
+	if len(f.pendingAuthorization) != maxPendingAuthorizationPeers {
+		t.Fatalf("pending peer count=%d, want %d", len(f.pendingAuthorization), maxPendingAuthorizationPeers)
+	}
+	if _, ok := f.pendingAuthorization["peer-000"]; ok {
+		t.Fatal("oldest pending peer was retained")
+	}
+	if _, ok := f.pendingAuthorization["new-peer"]; !ok {
+		t.Fatal("new pending peer was not retained")
 	}
 }
 
@@ -309,13 +452,13 @@ func TestVerifyPropagatedHeaderOutcomes(t *testing.T) {
 	cases := []struct {
 		name      string
 		err       error
-		want      bool
+		want      propagatedVerification
 		wantFault bool
 	}{
-		{name: "valid", want: true},
-		{name: "future", err: consensus.ErrFutureBlock, want: true},
-		{name: "pending", err: consensus.ErrAuthorizationPending},
-		{name: "invalid", err: consensus.ErrInvalidNumber, wantFault: true},
+		{name: "valid", want: propagatedReady},
+		{name: "future", err: consensus.ErrFutureBlock, want: propagatedReady},
+		{name: "pending", err: consensus.ErrAuthorizationPending, want: propagatedPending},
+		{name: "invalid", err: consensus.ErrInvalidNumber, want: propagatedRejected, wantFault: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -336,12 +479,12 @@ func TestVerifyPropagatedBlockOutcomes(t *testing.T) {
 	cases := []struct {
 		name      string
 		err       error
-		want      bool
+		want      propagatedVerification
 		wantFault bool
 	}{
-		{name: "future", err: consensus.ErrFutureBlock, want: true},
-		{name: "pending", err: consensus.ErrAuthorizationPending},
-		{name: "invalid", err: consensus.ErrInvalidNumber, wantFault: true},
+		{name: "future", err: consensus.ErrFutureBlock, want: propagatedReady},
+		{name: "pending", err: consensus.ErrAuthorizationPending, want: propagatedPending},
+		{name: "invalid", err: consensus.ErrInvalidNumber, want: propagatedRejected, wantFault: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -372,7 +515,7 @@ func TestVerifyPropagatedBlockBroadcastsValidBlock(t *testing.T) {
 	block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(2)})
 	before := blockBroadcastOutTimer.Snapshot().Count()
 
-	if !f.verifyPropagatedBlock("supplier", block, nil) {
+	if f.verifyPropagatedBlock("supplier", block, nil) != propagatedReady {
 		t.Fatal("valid propagated block rejected")
 	}
 	select {

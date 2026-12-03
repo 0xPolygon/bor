@@ -20,8 +20,9 @@ type authorizationRefreshResult struct {
 }
 
 type authorizationRefreshRequest struct {
-	header *types.Header
-	signer common.Address
+	header             *types.Header
+	signer             common.Address
+	observedGeneration uint64
 }
 
 func newAuthorizationResults() *ttlcache.Cache[common.Hash, *authorizationRefreshResult] {
@@ -68,7 +69,11 @@ func (c *Bor) refreshAuthorizationAsync(header *types.Header, signer common.Addr
 	hash := header.Hash()
 	c.authorizationQueueMu.Lock()
 	if _, queued := c.authorizationQueued[hash]; !queued && len(c.authorizationQueued) < authorizationResultLimit {
-		c.authorizationQueue = append(c.authorizationQueue, authorizationRefreshRequest{header: types.CopyHeader(header), signer: signer})
+		c.authorizationQueue = append(c.authorizationQueue, authorizationRefreshRequest{
+			header:             types.CopyHeader(header),
+			signer:             signer,
+			observedGeneration: c.spanStore.latestSpanSuccessGen.Load(),
+		})
 		c.authorizationQueued[hash] = struct{}{}
 	}
 	start := c.authorizationRefresh.CompareAndSwap(false, true)
@@ -85,7 +90,7 @@ func (c *Bor) runAuthorizationRefreshes() {
 			return
 		}
 		ctx, cancel := context.WithTimeout(c.ctx, authorizationRefreshTimeout)
-		c.refreshAuthorization(ctx, request.header, request.signer)
+		c.refreshAuthorization(ctx, request.header, request.signer, request.observedGeneration)
 		cancel()
 		c.authorizationQueueMu.Lock()
 		delete(c.authorizationQueued, request.header.Hash())
@@ -105,8 +110,7 @@ func (c *Bor) nextAuthorizationRefresh() (authorizationRefreshRequest, bool) {
 	return request, true
 }
 
-func (c *Bor) refreshAuthorization(ctx context.Context, target *types.Header, signer common.Address) {
-	observedGeneration := c.spanStore.latestSpanGen.Load()
+func (c *Bor) refreshAuthorization(ctx context.Context, target *types.Header, signer common.Address, observedGeneration uint64) {
 	if err := c.spanStore.updateLatestSpanShared(ctx, observedGeneration); err != nil {
 		log.Debug("Failed to refresh latest span after unauthorized signer", "err", err)
 		return

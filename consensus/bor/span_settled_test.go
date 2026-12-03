@@ -303,8 +303,8 @@ func TestAuthorizationRefreshKeepsResultsForMultipleHeaders(t *testing.T) {
 	header2 := &types.Header{Number: big.NewInt(401), Extra: []byte{2}}
 	snap := newSnapshot(b.chainConfig, b.signatures, 400, header1.Hash(), []*valset.Validator{validator})
 
-	b.refreshAuthorization(t.Context(), header1, newSigner)
-	b.refreshAuthorization(t.Context(), header2, newSigner)
+	b.refreshAuthorization(t.Context(), header1, newSigner, b.spanStore.latestSpanSuccessGen.Load())
+	b.refreshAuthorization(t.Context(), header2, newSigner, b.spanStore.latestSpanSuccessGen.Load())
 
 	_, err := b.authorizedSnapshot(header1, snap, newSigner)
 	require.ErrorIs(t, err, consensus.ErrUnauthorizedSigner)
@@ -320,6 +320,7 @@ func TestAuthorizationRefreshQueuesConcurrentHeaders(t *testing.T) {
 	_, b := newChainAndBorForTest(t, &fakeSpanner{}, borCfg, false, common.Address{}, uint64(time.Now().Unix()))
 	b.spanStore = newSettledTestStore(t, client.dynamicHeimdallClient, time.Millisecond)
 	b.spanStore.heimdallClient = client
+	client.latestCalls.Store(0)
 	validator := valset.NewValidator(oldSigner, 100)
 	header1 := &types.Header{Number: big.NewInt(400), Extra: []byte{1}}
 	header2 := &types.Header{Number: big.NewInt(401), Extra: []byte{2}}
@@ -337,6 +338,7 @@ func TestAuthorizationRefreshQueuesConcurrentHeaders(t *testing.T) {
 	require.Eventually(t, func() bool { return !b.authorizationRefresh.Load() }, time.Second, 10*time.Millisecond)
 	require.NotNil(t, b.authorizationResults.Get(header1.Hash()))
 	require.NotNil(t, b.authorizationResults.Get(header2.Hash()))
+	require.Equal(t, int64(1), client.latestCalls.Load())
 }
 
 func TestAuthorizationRefreshDoesNotQueueAfterClose(t *testing.T) {
@@ -428,7 +430,7 @@ func TestAuthorizationRefreshDoesNotConfirmAcrossGenerationChange(t *testing.T) 
 	_, b := newChainAndBorForTest(t, &fakeSpanner{}, borCfg, false, common.Address{}, uint64(time.Now().Unix()))
 	b.spanStore = store
 	header := &types.Header{Number: big.NewInt(400)}
-	b.refreshAuthorization(t.Context(), header, common.HexToAddress("0x0000000000000000000000000000000000000009"))
+	b.refreshAuthorization(t.Context(), header, common.HexToAddress("0x0000000000000000000000000000000000000009"), b.spanStore.latestSpanSuccessGen.Load())
 	require.Nil(t, b.authorizationResults.Get(header.Hash()))
 }
 
@@ -444,7 +446,7 @@ func TestAuthorizationRefreshRequiresLatestSpan(t *testing.T) {
 	require.False(t, snap.ValidatorSet.HasAddress(newSigner))
 	require.Nil(t, b.spanStore.latestSpanCache.Load())
 
-	b.refreshAuthorization(t.Context(), header, newSigner)
+	b.refreshAuthorization(t.Context(), header, newSigner, b.spanStore.latestSpanSuccessGen.Load())
 
 	require.Nil(t, b.authorizationResults.Get(header.Hash()))
 }
