@@ -269,12 +269,16 @@ func (n *shadowNode) stop() { close(n.quit) }
 // headReader returns a state reader of the current head, reused while the
 // head does not change. Lab calldata warm-up only.
 type headReader struct {
+	mu    sync.Mutex
 	chain *core.BlockChain
 	root  common.Hash
 	r     state.Reader
 }
 
 func (h *headReader) get() state.Reader {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
 	head := h.chain.CurrentBlock()
 	if head == nil {
 		return nil
@@ -302,7 +306,7 @@ func (n *shadowNode) warmPoolLoop(eth *Ethereum) {
 	for {
 		select {
 		case ev := <-ch:
-			if core.CalldataWarm.Stats().Warm {
+			if core.CalldataWarm.Enabled() {
 				core.CalldataWarm.Warm(ev.Txs, signer, hr.get())
 			}
 		case <-sub.Err():
@@ -425,6 +429,11 @@ func (api *ShadowAPI) SubmitTransactions(raw []hexutil.Bytes) (SubmitResult, err
 			continue
 		}
 		txs = append(txs, tx)
+	}
+
+	// Lab: synthetic txs bypass the txpool, so warm them at submission.
+	if core.CalldataWarm.Enabled() {
+		core.CalldataWarm.Warm(txs, types.LatestSigner(api.n.chain.Config()), api.n.warmReader.get())
 	}
 
 	accepted, errs := api.n.source.Submit(txs)

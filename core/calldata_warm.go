@@ -145,6 +145,9 @@ type CalldataWarmer struct {
 // CalldataWarm is the lab warmer, switched by shadow_setCalldataWarm.
 var CalldataWarm = &CalldataWarmer{shapes: make(map[cwShape]*cwEntry)}
 
+// Enabled reports whether warming is on.
+func (w *CalldataWarmer) Enabled() bool { return w.warm.Load() }
+
 // SetMode switches learning and warming.
 func (w *CalldataWarmer) SetMode(learn, warm bool) {
 	w.learn.Store(learn)
