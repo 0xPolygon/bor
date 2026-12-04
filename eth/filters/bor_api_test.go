@@ -292,3 +292,93 @@ func TestNewBorRangeFilterResolvedBounds(t *testing.T) {
 		})
 	}
 }
+
+// TestNewBorRangeFilterDefaultRangeCap covers range queries on a node without
+// a configured range limit: they are capped, counting only the blocks before
+// Madhugiri, which are the ones the scan reads.
+func TestNewBorRangeFilterDefaultRangeCap(t *testing.T) {
+	t.Parallel()
+
+	const head = 5_000_000
+
+	num := func(n int64) *big.Int { return big.NewInt(n) }
+
+	tests := []struct {
+		name      string
+		madhugiri *big.Int
+		limit     uint64
+		crit      FilterCriteria
+		wantErr   bool
+	}{
+		{"span at the cap", nil, 0, FilterCriteria{FromBlock: num(1_000_000), ToBlock: num(1_000_000 + defaultBorRangeLimit)}, false},
+		{"span over the cap", nil, 0, FilterCriteria{FromBlock: num(1_000_000), ToBlock: num(1_000_001 + defaultBorRangeLimit)}, true},
+		{"open range over the cap", nil, 0, FilterCriteria{FromBlock: num(1_000_000)}, true},
+		{"open range near the head", nil, 0, FilterCriteria{FromBlock: num(head - 10)}, false},
+		{"configured limit replaces the cap", nil, 2_000_000, FilterCriteria{FromBlock: num(1_000_000), ToBlock: num(2_500_000)}, false},
+		{"configured limit still applies", nil, 50, FilterCriteria{FromBlock: num(100), ToBlock: num(200)}, true},
+		{"configured limit ignores the fork", num(150), 50, FilterCriteria{FromBlock: num(100), ToBlock: num(200)}, true},
+		{"open range clipped by the fork", num(1_050_000), 0, FilterCriteria{FromBlock: num(1_000_000)}, false},
+		{"pre-fork part at the cap", num(1_000_001 + defaultBorRangeLimit), 0, FilterCriteria{FromBlock: num(1_000_000)}, false},
+		{"pre-fork part over the cap", num(1_000_002 + defaultBorRangeLimit), 0, FilterCriteria{FromBlock: num(1_000_000)}, true},
+		{"range past the fork", num(1_050_000), 0, FilterCriteria{FromBlock: num(2_000_000)}, false},
+		{"fork at genesis", num(0), 0, FilterCriteria{FromBlock: num(0)}, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			borConfig := *params.BorUnittestChainConfig.Bor
+			borConfig.MadhugiriBlock = tt.madhugiri
+
+			backend, _ := newTestFilterSystem(rawdb.NewMemoryDatabase(), Config{})
+			sys := NewFilterSystem(&prunedBorTestBackend{testBackend: backend, tip: head, full: head, final: 10}, Config{RangeLimit: tt.limit})
+			api := NewFilterAPI(sys, true)
+
+			filter, err := api.newBorRangeFilter(t.Context(), &borConfig, tt.crit)
+			if tt.wantErr {
+				if !errors.Is(err, errExceedBlockRangeLimit) {
+					t.Fatalf("got %v, want %v", err, errExceedBlockRangeLimit)
+				}
+				return
+			}
+			if err != nil || filter == nil {
+				t.Fatalf("got filter %v, err %v, want a filter", filter, err)
+			}
+		})
+	}
+}
+
+func TestBorBlockLogsFilterLastScanned(t *testing.T) {
+	t.Parallel()
+
+	fork := *params.BorUnittestChainConfig.Bor
+	fork.MadhugiriBlock = big.NewInt(1000)
+
+	noFork := *params.BorUnittestChainConfig.Bor
+	noFork.MadhugiriBlock = nil
+
+	tests := []struct {
+		name   string
+		config *params.BorConfig
+		end    int64
+		want   int64
+	}{
+		{"before the fork", &fork, 999, 999},
+		{"on the fork", &fork, 1000, 999},
+		{"after the fork", &fork, 5000, 999},
+		{"fork not scheduled", &noFork, 5000, 5000},
+		{"no bor config", nil, 5000, 5000},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			f := &BorBlockLogsFilter{borConfig: tt.config}
+			if got := f.lastScanned(tt.end); got != tt.want {
+				t.Fatalf("lastScanned(%d) = %d, want %d", tt.end, got, tt.want)
+			}
+		})
+	}
+}
