@@ -304,3 +304,76 @@ func TestHandleMilestoneSetsFinalized(t *testing.T) {
 	require.Equal(t, blocks[5].Hash(), chain.CurrentFinalBlock().Hash())
 	require.Nil(t, chain.CurrentSafeBlock())
 }
+
+func TestHandleWhitelistIgnoresOlderEntries(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	gspec := &core.Genesis{Config: params.TestChainConfig}
+	_, blocks, _ := core.GenerateChainWithGenesis(gspec, ethash.NewFaker(), 10, nil)
+
+	chain, err := core.NewBlockChain(db, gspec, ethash.NewFaker(), core.DefaultConfig())
+	require.NoError(t, err)
+	defer chain.Stop()
+
+	_, err = chain.InsertChain(blocks, false)
+	require.NoError(t, err)
+
+	handler := &ethHandler{
+		chain:      chain,
+		downloader: downloader.New(db, new(event.TypeMux), chain, nil, func(string) {}, func() {}, whitelist.NewService(db, false, 0), 0, false),
+	}
+
+	var verified []uint64
+	verifier := newBorVerifier()
+	verifier.setVerify(func(_ context.Context, _ *Ethereum, _ *ethHandler, _ uint64, end uint64, _ string, _ bool) (string, error) {
+		verified = append(verified, end)
+		return blocks[end-1].Hash().Hex(), nil
+	})
+
+	eth := &Ethereum{blockchain: chain}
+
+	t.Run("milestone", func(t *testing.T) {
+		verified = nil
+		milestoneAt := func(end uint64) *milestone.Milestone {
+			return &milestone.Milestone{StartBlock: end - 2, EndBlock: end, Hash: blocks[end-1].Hash()}
+		}
+		whitelisted := func() uint64 {
+			_, num, _ := handler.downloader.GetWhitelistedMilestone()
+			return num
+		}
+
+		require.NoError(t, handler.handleMilestone(t.Context(), eth, milestoneAt(6), verifier))
+		require.Equal(t, uint64(6), whitelisted())
+
+		require.NoError(t, handler.handleMilestone(t.Context(), eth, milestoneAt(4), verifier))
+		require.Equal(t, uint64(6), whitelisted())
+
+		require.NoError(t, handler.handleMilestone(t.Context(), eth, milestoneAt(6), verifier))
+		require.NoError(t, handler.handleMilestone(t.Context(), eth, milestoneAt(8), verifier))
+		require.Equal(t, uint64(8), whitelisted())
+
+		// The older milestone is dropped before verification; the same one is handled again.
+		require.Equal(t, []uint64{6, 6, 8}, verified)
+	})
+
+	t.Run("checkpoint", func(t *testing.T) {
+		checkpointAt := func(end uint64) *checkpoint.Checkpoint {
+			return &checkpoint.Checkpoint{StartBlock: end - 2, EndBlock: end}
+		}
+		whitelisted := func() uint64 {
+			_, num, _ := handler.downloader.GetWhitelistedCheckpoint()
+			return num
+		}
+
+		_, err := handler.handleWhitelistCheckpoint(t.Context(), checkpointAt(6), eth, verifier, true)
+		require.NoError(t, err)
+		require.Equal(t, uint64(6), whitelisted())
+
+		_, err = handler.handleWhitelistCheckpoint(t.Context(), checkpointAt(4), eth, verifier, true)
+		require.NoError(t, err)
+		require.Equal(t, uint64(6), whitelisted())
+
+		_, err = handler.handleWhitelistCheckpoint(t.Context(), checkpointAt(8), eth, verifier, true)
+		require.NoError(t, err)
+		require.Equal(t, uint64(8), whitelisted())
+	})
+}
