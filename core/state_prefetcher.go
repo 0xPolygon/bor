@@ -19,7 +19,6 @@ package core
 import (
 	"bytes"
 	"errors"
-	"runtime"
 	"sync"
 	"sync/atomic"
 
@@ -116,7 +115,7 @@ func (p *StatePrefetcher) PrefetchStream(
 		onSuccess:                onSuccess,
 	}
 
-	workers := max(1, 4*runtime.NumCPU()/5)
+	workers := prefetchWorkers() // lab override, default 4/5 of the CPUs
 	var pool sync.WaitGroup
 	pool.Add(workers)
 	for i := 0; i < workers; i++ {

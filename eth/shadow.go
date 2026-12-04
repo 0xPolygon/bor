@@ -498,6 +498,15 @@ func (api *ShadowAPI) SetCalldataWarm(learn, warm bool) core.CalldataWarmStats {
 	return core.CalldataWarm.Stats()
 }
 
+// SetPrefetchWorkers sets the prefetch worker pool size for new streams
+// (0 = default). Lab A/B only.
+func (api *ShadowAPI) SetPrefetchWorkers(n int) int {
+	w := core.SetPrefetchWorkers(n)
+	log.Warn("Shadow prefetch workers switch", "requested", n, "workers", w)
+
+	return w
+}
+
 // CalldataWarm returns the calldata warm-up counters.
 func (api *ShadowAPI) CalldataWarm() core.CalldataWarmStats { return core.CalldataWarm.Stats() }
 
