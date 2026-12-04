@@ -258,6 +258,7 @@ func run(argv []string) {
 	tipMul := fs.Float64("tipmul", 1, "multiply the real tip")
 	spread := fs.Duration("spread", 1200*time.Millisecond, "send each batch spread over this time (real txs arrive during the block)")
 	nChunks := fs.Int("chunks", 8, "number of chunks per batch")
+	useBag := fs.Bool("bag", true, "sign all txs before the clock starts (send only during the run)")
 	skip := fs.Int("skip", 0, "start at this source-block index (so ramp steps replay fresh users, not the same warm ones)")
 	must(fs.Parse(argv))
 
@@ -311,9 +312,115 @@ func run(argv []string) {
 	if pos >= len(blocks) {
 		must(fmt.Errorf("skip %d beyond corpus (%d blocks)", pos, len(blocks)))
 	}
+	// prepared is one signed synthetic tx and the remap entries it needs.
+	type prepared struct {
+		raw  hexutil.Bytes
+		sigs []Signer
+	}
+
+	// prep rewrites and signs one real match. ok=false means skipped.
+	prep := func(l corpusLine) (prepared, bool) {
+		mt, err := decodeMatch(l.Exchange, l.Input)
+		if err != nil {
+			st.reasons["decode"]++
+			return prepared{}, false
+		}
+		if err := mt.roundTrip(); err != nil {
+			st.reasons["roundtrip"]++
+			return prepared{}, false
+		}
+
+		var entries []Signer
+		all := append([]*Order{&mt.Taker}, nil...)
+		for i := range mt.Makers {
+			all = append(all, &mt.Makers[i])
+		}
+		for _, o := range all {
+			e, err := replayOrder(o, l.Exchange, orderKey)
+			if err != nil {
+				st.reasons["order:"+err.Error()]++
+				st.skipped++
+				return prepared{}, false
+			}
+			entries = append(entries, e)
+		}
+
+		data, err := mt.repack()
+		if err != nil {
+			st.reasons["repack"]++
+			st.skipped++
+			return prepared{}, false
+		}
+		gas := l.GasLimit
+		if *shape == "batch" && l.Exchange == exV3 {
+			var gl uint64
+			data, gl, err = batchItem(data, len(mt.Makers))
+			if err != nil {
+				st.reasons["batch"]++
+				st.skipped++
+				return prepared{}, false
+			}
+			gas = gl + 100_000
+		}
+
+		tip, cap := big.NewInt(30e9), big.NewInt(5000e9)
+		if l.Tip != nil {
+			tip = new(big.Int).Set(l.Tip.ToInt())
+			if *tipMul != 1 {
+				f, _ := new(big.Float).Mul(new(big.Float).SetInt(tip), big.NewFloat(*tipMul)).Int(nil)
+				tip = f
+			}
+		}
+		if l.FeeCap != nil && l.FeeCap.ToInt().Cmp(cap) > 0 {
+			cap = new(big.Int).Set(l.FeeCap.ToInt())
+		}
+		if tip.Cmp(cap) > 0 {
+			cap = new(big.Int).Set(tip)
+		}
+
+		to := l.Exchange
+		pool := pools[l.Exchange]
+		if len(pool) == 0 {
+			st.reasons["no operator pool for "+exchangeName[l.Exchange]]++
+			st.skipped++
+			return prepared{}, false
+		}
+		tx, err := types.SignNewTx(pool[nextOp[l.Exchange]%len(pool)], txSigner, &types.DynamicFeeTx{
+			ChainID: chainID, Nonce: 0, GasTipCap: tip, GasFeeCap: cap, Gas: gas, To: &to, Data: data,
+		})
+		nextOp[l.Exchange]++
+		must(err)
+		raw, _ := tx.MarshalBinary()
+		st.matches++
+		st.origGas += l.GasUsed
+		st.orders += len(entries)
+
+		return prepared{raw: raw, sigs: entries}, true
+	}
+
+	// The bag: every source block from -skip to the corpus end, signed before
+	// the clock starts, so the send loop does no signing (no CPU taken from
+	// the producer during the measured window, no falling behind at high m).
+	var bag [][]prepared
+	if *useBag {
+		t0 := time.Now()
+		bag = make([][]prepared, len(blocks))
+		n := 0
+		for i := pos; i < len(blocks); i++ {
+			for _, l := range blocks[i].lines {
+				if pr, ok := prep(l); ok {
+					bag[i] = append(bag[i], pr)
+					n++
+				}
+			}
+		}
+		fmt.Printf("bag: %d txs from %d source blocks signed in %s\n", n, len(blocks)-pos, time.Since(t0).Round(time.Second))
+	}
+
 	credit := 0.0
 	var lastHead uint64
 	end := time.Now().Add(*duration)
+	fmt.Printf("clock start %s\n", time.Now().UTC().Format("2006-01-02T15:04:05"))
 
 	for time.Now().Before(end) && (*maxTxs == 0 || st.txs < *maxTxs) {
 		var headHex hexutil.Uint64
@@ -330,107 +437,33 @@ func run(argv []string) {
 		st.ticks++
 
 		credit += *m
-		var batch []corpusLine
+		var batch []prepared
 		for credit >= 1 {
-			batch = append(batch, blocks[pos%len(blocks)].lines...)
+			i := pos % len(blocks)
+			if *useBag && bag[i] != nil {
+				batch = append(batch, bag[i]...)
+			} else {
+				for _, l := range blocks[i].lines {
+					if pr, ok := prep(l); ok {
+						batch = append(batch, pr)
+					}
+				}
+			}
 			pos++
 			credit--
 			st.srcBlocks++
+		}
+		if *maxTxs > 0 && len(batch) > *maxTxs-st.txs {
+			batch = batch[:*maxTxs-st.txs]
 		}
 
 		var signers []Signer
 		var raws []hexutil.Bytes
 		var nsig []int // signer entries per tx
-		for _, l := range batch {
-			if *maxTxs > 0 && st.txs+len(raws) >= *maxTxs {
-				break
-			}
-			mt, err := decodeMatch(l.Exchange, l.Input)
-			if err != nil {
-				st.reasons["decode"]++
-				continue
-			}
-			if err := mt.roundTrip(); err != nil {
-				st.reasons["roundtrip"]++
-				continue
-			}
-
-			var entries []Signer
-			bad := false
-			if e, err := replayOrder(&mt.Taker, l.Exchange, orderKey); err != nil {
-				st.reasons["order:"+err.Error()]++
-				bad = true
-			} else {
-				entries = append(entries, e)
-			}
-			for i := range mt.Makers {
-				if bad {
-					break
-				}
-				if e, err := replayOrder(&mt.Makers[i], l.Exchange, orderKey); err != nil {
-					st.reasons["order:"+err.Error()]++
-					bad = true
-				} else {
-					entries = append(entries, e)
-				}
-			}
-			if bad {
-				st.skipped++
-				continue
-			}
-
-			data, err := mt.repack()
-			if err != nil {
-				st.reasons["repack"]++
-				st.skipped++
-				continue
-			}
-			gas := l.GasLimit
-			if *shape == "batch" && l.Exchange == exV3 {
-				var gl uint64
-				data, gl, err = batchItem(data, len(mt.Makers))
-				if err != nil {
-					st.reasons["batch"]++
-					st.skipped++
-					continue
-				}
-				gas = gl + 100_000
-			}
-
-			tip, cap := big.NewInt(30e9), big.NewInt(5000e9)
-			if l.Tip != nil {
-				tip = new(big.Int).Set(l.Tip.ToInt())
-				if *tipMul != 1 {
-					f, _ := new(big.Float).Mul(new(big.Float).SetInt(tip), big.NewFloat(*tipMul)).Int(nil)
-					tip = f
-				}
-			}
-			if l.FeeCap != nil && l.FeeCap.ToInt().Cmp(cap) > 0 {
-				cap = new(big.Int).Set(l.FeeCap.ToInt())
-			}
-			if tip.Cmp(cap) > 0 {
-				cap = new(big.Int).Set(tip)
-			}
-
-			to := l.Exchange
-			pool := pools[l.Exchange]
-			if len(pool) == 0 {
-				st.reasons["no operator pool for "+exchangeName[l.Exchange]]++
-				st.skipped++
-				continue
-			}
-			tx, err := types.SignNewTx(pool[nextOp[l.Exchange]%len(pool)], txSigner, &types.DynamicFeeTx{
-				ChainID: chainID, Nonce: 0, GasTipCap: tip, GasFeeCap: cap, Gas: gas, To: &to, Data: data,
-			})
-			nextOp[l.Exchange]++
-			must(err)
-			raw, _ := tx.MarshalBinary()
-			raws = append(raws, raw)
-			signers = append(signers, entries...)
-			nsig = append(nsig, len(entries))
-			st.matches++
-			st.origGas += l.GasUsed
-			st.orders += len(entries)
+		for _, pr := range batch {
+			raws = append(raws, pr.raw)
+			signers = append(signers, pr.sigs...)
+			nsig = append(nsig, len(pr.sigs))
 		}
 
 		if len(raws) == 0 {
