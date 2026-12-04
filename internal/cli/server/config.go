@@ -777,7 +777,7 @@ type CacheConfig struct {
 	AddressCacheSizesRaw string            `hcl:"addresscachesizes,optional" toml:"addresscachesizes,optional"`
 	AddressCacheSizes    map[string]string `hcl:"-,optional" toml:"-"`
 
-	// PreloadRateLimit limits cache preload I/O in bytes per second per address.
+	// PreloadRateLimit limits aggregate cache preload I/O in bytes per second.
 	// This prevents preloading from overwhelming the disk during sync.
 	// Accepts values like "500KB", "1MB", "0" (for unlimited). Default: 1MB/s
 	PreloadRateLimit string `hcl:"preloadratelimit,optional" toml:"preloadratelimit,optional"`
@@ -1815,11 +1815,11 @@ func (c *Config) buildEth(stack *node.Node, accountManager *accounts.Manager) (*
 			}
 		}
 
-		// Parse preload rate limit (default: 1MB/s per address)
+		// Parse preload rate limit (default: 1MB/s aggregate)
 		if c.Cache.PreloadRateLimit != "" {
 			rateLimitBytes, err := parseByteSize(c.Cache.PreloadRateLimit)
 			if err != nil {
-				log.Warn("Failed to parse preload rate limit, using default 1MB/s per address", "error", err)
+				log.Warn("Failed to parse preload rate limit, using default 1MB/s aggregate", "error", err)
 				n.PreloadRateLimit = 1024 * 1024
 			} else {
 				n.PreloadRateLimit = rateLimitBytes
