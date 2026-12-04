@@ -8,39 +8,87 @@ on:
   pull_request:
     branches:
       - '**'
-    types: [opened, synchronize]
+    types: [opened, synchronize, reopened]
+  schedule:
+    - cron: '0 2 * * *' # nightly full suite on develop
+  workflow_dispatch:
 
 concurrency:
-  group: build-${{ github.event.pull_request.number || github.ref }}
+  group: build-${{ github.event.pull_request.number || format('{0}-{1}', github.ref, github.event_name) }}
   cancel-in-progress: true
 
+# Pull requests to develop get the fast gate: lint, a compile of
+# every package and test file, and unit tests for the packages the change
+# affects (build/ci/affectedpkgs). Pushes, the nightly run, manual runs and pull
+# requests to any other branch run the full suite: every unit test, integration tests,
+# make all and coverage.
+#
 # Caches: pull request jobs only restore. Pushes to develop/master save the
 # module cache (shard 0), one build cache per job (per shard for unit tests,
 # Go's test-result cache included) and the golangci-lint cache. Saving from every PR filled the 10 GB
 # repository cache limit and evicted the develop caches.
 jobs:
-  build:
-    name: Build
+  # Fast gate or full suite, from the pull request's live base (see
+  # .github/scripts/ci-scope.sh).
+  scope:
+    name: scope
+    runs-on: ubuntu-latest
+    outputs:
+      scope: ${{ steps.scope.outputs.CI_SCOPE }}
+      merge: ${{ steps.scope.outputs.MERGE_SHA }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/scripts
+      - id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: bash .github/scripts/ci-scope.sh >> "$GITHUB_OUTPUT"
 
-    if: (github.event.action != 'closed' || github.event.pull_request.merged == true)
-    strategy:
-      matrix:
-        os: [ubuntu-22.04] # List of OS: https://github.com/actions/virtual-environments
-    runs-on: ${{ matrix.os }}
+  build:
+    # Same check name as before the fast gate, so required checks don't change.
+    name: Build (ubuntu-22.04)
+    if: ${{ !cancelled() && (github.event.action != 'closed' || github.event.pull_request.merged == true) }}
+    # The scope job's decision, so the tests run and the coverage flag agree.
+    needs: scope
+    env:
+      CI_SCOPE: ${{ needs.scope.outputs.scope || 'full' }}
+    runs-on: ubuntu-22.04
 
     steps:
       - uses: actions/checkout@v7
-      - run: |
-          git submodule update --init --recursive --force
-          git fetch --no-tags --prune --depth=1 origin +refs/heads/master:refs/remotes/origin/master
+        with:
+          ref: ${{ needs.scope.outputs.merge || ((github.event_name != 'pull_request' || github.run_attempt == '1') && github.sha) || 'refs/heads/no-verified-merge-commit-on-rerun' }}
+      - run: git submodule update --init --recursive --force
 
       - id: go
         uses: ./.github/actions/setup-go
         with:
           build-cache: build
 
-      - name: Build
-        run: make all
+      # Every run: compile all non-test code with make all's tags, and
+      # type-check every test file without linking, the integration-tagged ones
+      # under tests/ included (integration-tests only runs on the full suite).
+      # copylocks and stdmethods are off because develop already has findings
+      # for them. build/ci.go is behind a `none` build tag, so ./... skips it:
+      # it gets its own vet.
+      - name: Compile
+        run: |
+          go build -tags urfave_cli_no_docs,ckzg ./...
+          go vet -tags urfave_cli_no_docs,ckzg,integration -copylocks=false -stdmethods=false ./...
+          go vet -tags urfave_cli_no_docs,ckzg build/ci.go
+
+      # Full suite only: every cmd binary, as make all builds them for release.
+      - name: Build release binaries
+        if: env.CI_SCOPE == 'full'
+        run: |
+          git fetch --no-tags --prune --depth=1 origin +refs/heads/master:refs/remotes/origin/master
+          # ci.go stamps the binaries with GITHUB_SHA's commit and date, but the
+          # checkout is the scope job's merge commit, which can differ: GitHub's
+          # one isn't fetched.
+          GITHUB_SHA=$(git rev-parse HEAD) make all
 
       - if: github.event_name == 'push'
         run: find ~/.cache/go-build -type f ! -newer "$RUNNER_TEMP/gobuild-used-since" -delete
@@ -52,13 +100,17 @@ jobs:
           key: ${{ steps.go.outputs.build-cache-key }}
 
   lint:
-    if: (github.event.action != 'closed' || github.event.pull_request.merged == true)
+    # Runs even if scope failed; scope only supplies the commit to check out.
+    if: ${{ !cancelled() && (github.event.action != 'closed' || github.event.pull_request.merged == true) }}
+    needs: scope
     strategy:
       matrix:
         os: [ubuntu-22.04] # List of OS: https://github.com/actions/virtual-environments
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.scope.outputs.merge || ((github.event_name != 'pull_request' || github.run_attempt == '1') && github.sha) || 'refs/heads/no-verified-merge-commit-on-rerun' }}
       - run: |
           git submodule update --init --recursive --force
           git fetch --no-tags --prune --depth=1 origin +refs/heads/master:refs/remotes/origin/master
@@ -98,7 +150,11 @@ jobs:
 
   unit-tests-shard:
     name: unit-tests (shard ${{ matrix.shard }})
-    if: (github.event.action != 'closed' || github.event.pull_request.merged == true)
+    if: ${{ !cancelled() && (github.event.action != 'closed' || github.event.pull_request.merged == true) }}
+    # The scope job's decision, so the tests run and the coverage flag agree.
+    needs: scope
+    env:
+      CI_SCOPE: ${{ needs.scope.outputs.scope || 'full' }}
     strategy:
       fail-fast: false
       matrix:
@@ -107,6 +163,10 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.scope.outputs.merge || ((github.event_name != 'pull_request' || github.run_attempt == '1') && github.sha) || 'refs/heads/no-verified-merge-commit-on-rerun' }}
+          # A pull request checks out its merge commit; the first parent is the base.
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
       - run: |
           git submodule update --init --recursive --force
           git fetch --no-tags --prune --depth=1 origin +refs/heads/master:refs/remotes/origin/master
@@ -116,13 +176,23 @@ jobs:
         with:
           build-cache: unit-${{ matrix.shard }}
 
+      # The full suite on develop pushes and nightly catches anything this
+      # selection misses within a day.
+      - name: Select affected packages
+        if: env.CI_SCOPE == 'fast'
+        run: |
+          go run ./build/ci/affectedpkgs -base HEAD^1 > "$RUNNER_TEMP/affected-pkgs.txt"
+          echo "TEST_PKGS=$RUNNER_TEMP/affected-pkgs.txt" >> "$GITHUB_ENV"
+
       - name: Test
-        run: make test TEST_SHARDS=${{ matrix.shards }} TEST_SHARD=${{ matrix.shard }}
+        run: make test TEST_SHARDS=${{ matrix.shards }} TEST_SHARD=${{ matrix.shard }} ${TEST_PKGS:+TEST_PKGS=$TEST_PKGS}
 
       - uses: PaloAltoNetworks/upload-secure-artifact@adc32ae37ec2b85e75fd45de1e889af803102e4b # v2.0.0
         with:
           name: unitTest-coverage-${{ matrix.shard }}
           path: cover.out
+          # With TEST_PKGS a shard can have nothing to test, and no profile.
+          if-no-files-found: ignore
 
       - if: github.event_name == 'push' && matrix.shard == 0 && steps.go.outputs.gomod-hit != 'true'
         uses: actions/cache/save@v5
@@ -151,13 +221,16 @@ jobs:
       - run: test "${{ needs.unit-tests-shard.result }}" = success
 
   integration-tests:
-    if: (github.event.action != 'closed' || github.event.pull_request.merged == true)
-    strategy:
-      matrix:
-        os: [ubuntu-22.04] # List of OS: https://github.com/actions/virtual-environments
-    runs-on: ${{ matrix.os }}
+    name: integration-tests (ubuntu-22.04)
+    needs: scope
+    # Not 'fast': a scope job that fails outright runs the full suite rather
+    # than skip it, since a skipped check counts as passed.
+    if: ${{ !cancelled() && needs.scope.outputs.scope != 'fast' }}
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.scope.outputs.merge || ((github.event_name != 'pull_request' || github.run_attempt == '1') && github.sha) || 'refs/heads/no-verified-merge-commit-on-rerun' }}
       - run: |
           git submodule update --init --recursive --force
           git fetch --no-tags --prune --depth=1 origin +refs/heads/master:refs/remotes/origin/master
@@ -185,20 +258,46 @@ jobs:
           key: ${{ steps.go.outputs.build-cache-key }}
 
   codecov:
-    if: (github.event.action != 'closed' || github.event.pull_request.merged == true)
-    strategy:
-      matrix:
-        os: [ubuntu-22.04] # List of OS: https://github.com/actions/virtual-environments
-    runs-on: ${{ matrix.os }}
-    needs: [unit-tests, integration-tests]
+    name: codecov (ubuntu-22.04)
+    # Develop pull requests upload the affected packages' coverage under the
+    # affected flag, so Codecov still posts patch coverage on them; only the
+    # full flag counts toward project coverage (codecov.yml).
+    # integration-tests skips on develop pull requests. Only the test jobs'
+    # results count: a failed scope job falls back to the full suite, so it
+    # must not drop the upload.
+    if: ${{ !cancelled() && !contains(fromJSON('["failure","cancelled"]'), needs.unit-tests.result) && !contains(fromJSON('["failure","cancelled"]'), needs.integration-tests.result) }}
+    runs-on: ubuntu-22.04
+    needs: [scope, unit-tests, integration-tests]
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.scope.outputs.merge || ((github.event_name != 'pull_request' || github.run_attempt == '1') && github.sha) || 'refs/heads/no-verified-merge-commit-on-rerun' }}
       - name: Download artifacts
         uses: actions/download-artifact@v8.0.2
+      # Develop pull requests skip integration-tests (TESTE2E = ./tests/...).
+      # The tests package itself and tests/bor/... are tested only there (every
+      # test file is integration-tagged), so their unit profile reads zero and
+      # the patch status would count it as uncovered. Their lines go; the
+      # tests/fuzzers/... packages have untagged tests and stay gated.
+      - name: Drop integration-only ./tests/... packages from a develop pull request's profile
+        if: needs.scope.outputs.scope == 'fast'
+        run: find . -name cover.out -exec sed -E -i '\#^github\.com/ethereum/go-ethereum/tests/([^/]*:|bor/)#d' {} +
+      # A develop pull request whose selected packages all fall outside the
+      # coverage run (bor's cmd/ packages, say) produces no profile at all, and
+      # one whose packages have no statements a profile with only its mode line.
+      # Either gives Codecov nothing to report.
+      - name: Check for coverage
+        id: coverage
+        run: |
+          if find . -name cover.out -exec grep -qv '^mode:' {} \; -print | grep -q .; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: Upload coverage to Codecov
+        if: steps.coverage.outputs.found == 'true'
         uses: codecov/codecov-action@v3
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
+          flags: ${{ needs.scope.outputs.scope == 'fast' && 'affected' || 'full' }}
           fail_ci_if_error: true
           verbose: true

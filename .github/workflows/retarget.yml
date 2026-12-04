@@ -1,0 +1,136 @@
+name: Full suite on retarget
+
+# Pull requests to develop get the fast gate and every other base the full
+# suite. Changing a pull request's base doesn't re-run anything, so when one
+# moves to any base but develop (master, a release candidate or a hotfix branch)
+# this re-runs its latest CI, CodeQL and Kurtosis runs. That includes moves
+# between non-develop bases: when edits come in quick succession, only the
+# last one re-runs, and it may not start from develop. Their scope job reads the
+# live base (.github/scripts/ci-scope.sh) and their checkouts take the pull
+# request's live merge ref, so the re-runs test the merge with the new base
+# under the same check names.
+#
+# pull_request_target runs this file from the new base branch, so it only fires
+# once that branch has it: master gets it with the next release, and branches
+# cut from master after that. Until then, or when a re-run fails (GitHub refuses
+# re-runs 30 days after a run), push a commit after retargeting: that starts
+# fresh runs, which read the new base.
+#
+# pull_request_target, for a token that may re-run workflows on fork pull
+# requests too. It checks out nothing from the pull request.
+on:
+  pull_request_target:
+    types: [edited]
+
+permissions:
+  actions: write
+
+jobs:
+  rerun:
+    if: github.event.changes.base.ref.from && github.event.pull_request.base.ref != 'develop'
+    # One handler per pull request at a time, so an older one can't cancel the
+    # runs a newer one re-ran. A queued handler waits instead of cancelling the
+    # active one; the older one stops at its next head/base check. At job level,
+    # so skipped title and body edits don't take the queued slot.
+    concurrency:
+      group: retarget-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Re-run the full suite
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR: ${{ github.event.pull_request.number }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          # Wait for GitHub to rebuild the merge ref on the new base: mergeable
+          # reads null until it has. Skip if the head moved (that push started
+          # fresh runs, and re-running this SHA's could cancel them) or the base
+          # changed again (that edit gets its own run).
+          moved() {
+            pr=$(gh api "repos/$GH_REPO/pulls/$PR") || exit 1
+            head=$(jq -r .head.sha <<<"$pr")
+            base=$(jq -r .base.ref <<<"$pr")
+            mergeable=$(jq -r .mergeable <<<"$pr")
+            if [ "$head" != "$HEAD_SHA" ] || [ "$base" != "$BASE_REF" ]; then
+              echo "#$PR moved on (head $head, base $base): nothing more to re-run"
+              return 0
+            fi
+            return 1
+          }
+          for i in $(seq 1 30); do
+            moved && exit 0
+            [ "$mergeable" != null ] && break
+            sleep 10
+          done
+          if [ "$mergeable" = false ]; then
+            echo "::error::#$PR conflicts with $BASE_REF, so it has no merge ref; resolve the conflicts and push"
+            exit 1
+          fi
+          if [ "$mergeable" != true ]; then
+            echo "::error::GitHub hasn't rebuilt #$PR's merge ref on $BASE_REF after 5 minutes; push a commit to start a full-suite run"
+            exit 1
+          fi
+          # A run's pull_requests lists every open pull request with this head
+          # branch, so another pull request's run can list this one too:
+          # re-run all of them. Each re-run reads its own pull request's base,
+          # so this pull request's run is among them. When every run lists only
+          # this pull request (several runs at one SHA, after a close and
+          # reopen), re-run just the newest: the others share its concurrency
+          # group and would cancel it. Fork runs list no pull requests, so fall
+          # back to every run of the head repository and branch at this SHA.
+          own='[.workflow_runs[] | select(.pull_requests | any(.number == ($ENV.PR | tonumber)))] | if all(.pull_requests | length == 1) then .[:1] else . end | .[].id'
+          fork='.workflow_runs[] | select((.pull_requests | length == 0) and .head_repository.full_name == $ENV.HEAD_REPO and .head_branch == $ENV.HEAD_REF) | .id'
+          rc=0
+          # codeql.yml's re-run fails by design after a base change: code scanning
+          # compares with the base in the event payload, so it asks for a push
+          # rather than report against the old base (see its "Check the base").
+          for wf in ci.yml codeql.yml kurtosis-e2e.yml; do
+            # One workflow failing must not stop the others from being re-run.
+            # bash ignores set -e inside a tested subshell, so every command
+            # that must succeed exits explicitly.
+            if (
+              runs=$(gh api "repos/$GH_REPO/actions/workflows/$wf/runs?event=pull_request&head_sha=$HEAD_SHA&per_page=100") || exit 1
+              ids=$(jq -r "$own" <<<"$runs") || exit 1
+              [ -n "$ids" ] || ids=$(jq -r "$fork" <<<"$runs") || exit 1
+              if [ -z "$ids" ]; then
+                echo "$wf: no pull_request run for #$PR at $HEAD_SHA"
+                exit 1
+              fi
+              for id in $ids; do
+                # A push or base edit since the first check started its own
+                # handling: stop before touching this run.
+                moved && exit 3
+                # A run still in progress may have read the old base: stop it first.
+                status=$(gh run view "$id" --json status --jq .status) || exit 1
+                if [ "$status" != completed ]; then
+                  gh run cancel "$id" || true
+                  gh run watch "$id" >/dev/null 2>&1 || true
+                  # Moved while it was stopping. A push started its own runs,
+                  # which a re-run of this SHA's would cancel; a base change
+                  # alone (such as back to develop) starts none, so put back
+                  # the run that was just cancelled before stopping.
+                  if moved; then
+                    if [ "$head" = "$HEAD_SHA" ]; then
+                      gh run rerun "$id" || exit 1
+                      echo "$wf: re-ran cancelled run $id"
+                    fi
+                    exit 3
+                  fi
+                fi
+                gh run rerun "$id" || exit 1
+                echo "$wf: re-ran run $id"
+              done
+            ); then
+              :
+            else
+              [ $? = 3 ] && exit 0
+              echo "::error::$wf: re-run failed; push a commit to #$PR to start a full-suite run"
+              rc=1
+            fi
+          done
+          exit $rc

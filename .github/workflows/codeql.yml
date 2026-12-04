@@ -3,29 +3,75 @@ name: 'CodeQL'
 on:
   push:
     branches: ['master', 'develop']
+  # Every base: the scope job skips the analysis on develop pull requests
+  # and runs it on any other (release candidates and hotfix branches included).
   pull_request:
-    branches: ['master', 'develop']
   schedule:
     - cron: '0 0 * * *'
+  # Full analysis of a branch by hand, e.g. before a risky develop pull request.
+  workflow_dispatch:
 
 jobs:
+  # Fast gate or full suite, from the pull request's live base (see
+  # .github/scripts/ci-scope.sh).
+  scope:
+    name: scope
+    runs-on: ubuntu-latest
+    outputs:
+      scope: ${{ steps.scope.outputs.CI_SCOPE }}
+      merge: ${{ steps.scope.outputs.MERGE_SHA }}
+      base: ${{ steps.scope.outputs.BASE_REF }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/scripts
+      - id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: bash .github/scripts/ci-scope.sh >> "$GITHUB_OUTPUT"
+
   analyze:
-    name: Analyze
-    runs-on: ${{ (matrix.language == 'swift' && 'macos-latest') || 'ubuntu24.04-16core-64GB-600SSD-bor' }}
-    timeout-minutes: ${{ (matrix.language == 'swift' && 120) || 360 }}
+    # Fixed name rather than a matrix: a skipped matrix job reports under its
+    # unexpanded name, and this check must report the same name either way.
+    name: Analyze (go)
+    # Full suite only. Pull requests to develop report this check as skipped;
+    # pushes to develop and the daily run cover develop.
+    needs: scope
+    # Not 'fast': a scope job that fails outright runs the full suite rather
+    # than skip it, since a skipped check counts as passed.
+    if: ${{ !cancelled() && needs.scope.outputs.scope != 'fast' }}
+    runs-on: ubuntu24.04-16core-64GB-600SSD-bor
+    timeout-minutes: 360
     permissions:
       actions: read
       contents: read
       security-events: write
 
-    strategy:
-      fail-fast: false
-      matrix:
-        language: ['go']
-
     steps:
+      # Code scanning compares a pull request's results with the base in the
+      # event payload, which a re-run keeps. After a retarget that is the old
+      # base, so alerts new to the current one would go unreported: fail and
+      # ask for a push, whose run carries the current base.
+      - name: Check the base
+        if: github.event_name == 'pull_request'
+        env:
+          LIVE_BASE: ${{ needs.scope.outputs.base }}
+          EVENT_BASE: ${{ github.event.pull_request.base.ref }}
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          if [ -z "$LIVE_BASE" ] && [ "$ATTEMPT" = 1 ]; then
+            exit 0
+          fi
+          if [ "$LIVE_BASE" != "$EVENT_BASE" ]; then
+            echo "::error::this run compares with $EVENT_BASE, but the base is now ${LIVE_BASE:-unknown}; push a commit to analyze against it"
+            exit 1
+          fi
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.scope.outputs.merge || ((github.event_name != 'pull_request' || github.run_attempt == '1') && github.sha) || 'refs/heads/no-verified-merge-commit-on-rerun' }}
 
       - name: Install Go
         uses: actions/setup-go@v7
@@ -35,7 +81,7 @@ jobs:
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
         with:
-          languages: ${{ matrix.language }}
+          languages: go
 
       - name: Autobuild
         uses: github/codeql-action/autobuild@v4
@@ -43,4 +89,8 @@ jobs:
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v4
         with:
-          category: '/language:${{matrix.language}}'
+          category: '/language:go'
+          # The checkout is a bare SHA, so name the merge ref: otherwise a re-run
+          # whose merge commit moved files its results under refs/pull/N/head.
+          ref: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
+          sha: ${{ github.event_name == 'pull_request' && (needs.scope.outputs.merge || github.sha) || '' }}
