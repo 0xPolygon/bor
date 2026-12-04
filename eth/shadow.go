@@ -98,6 +98,8 @@ type shadowNode struct {
 	mu      sync.Mutex
 	records []ShadowRecord
 
+	warmReader *headReader // importer calldata warm-up (receive loop only)
+
 	quit chan struct{}
 }
 
@@ -142,6 +144,7 @@ func setupShadow(eth *Ethereum, cfg ethconfig.ShadowConfig) (*shadowNode, error)
 		mulmodOff: cfg.MulmodMemoOff,
 		quit:      make(chan struct{}),
 	}
+	n.warmReader = &headReader{chain: n.chain}
 
 	allow := make([]enode.ID, 0, len(cfg.Peers))
 	for _, url := range cfg.Peers {
@@ -242,6 +245,10 @@ func (n *shadowNode) start(eth *Ethereum) {
 		eth.p2pServer.AddPeer(p)
 	}
 
+	if n.source != nil {
+		go n.warmPoolLoop(eth)
+	}
+
 	go func() {
 		t := time.NewTicker(time.Minute)
 		defer t.Stop()
@@ -258,6 +265,53 @@ func (n *shadowNode) start(eth *Ethereum) {
 }
 
 func (n *shadowNode) stop() { close(n.quit) }
+
+// headReader returns a state reader of the current head, reused while the
+// head does not change. Lab calldata warm-up only.
+type headReader struct {
+	chain *core.BlockChain
+	root  common.Hash
+	r     state.Reader
+}
+
+func (h *headReader) get() state.Reader {
+	head := h.chain.CurrentBlock()
+	if head == nil {
+		return nil
+	}
+	if h.r != nil && head.Root == h.root {
+		return h.r
+	}
+	st, err := h.chain.StateAt(head.Root)
+	if err != nil {
+		return nil
+	}
+	h.root, h.r = head.Root, st.Reader()
+	return h.r
+}
+
+// warmPoolLoop warms the calldata-derived keys of txs at pool admission
+// (producer only; a no-op unless the warm switch is on).
+func (n *shadowNode) warmPoolLoop(eth *Ethereum) {
+	ch := make(chan core.NewTxsEvent, 256)
+	sub := eth.txPool.SubscribeTransactions(ch, false)
+	defer sub.Unsubscribe()
+
+	hr := &headReader{chain: n.chain}
+	signer := types.LatestSigner(n.chain.Config())
+	for {
+		select {
+		case ev := <-ch:
+			if core.CalldataWarm.Stats().Warm {
+				core.CalldataWarm.Warm(ev.Txs, signer, hr.get())
+			}
+		case <-sub.Err():
+			return
+		case <-n.quit:
+			return
+		}
+	}
+}
 
 func (n *shadowNode) record(r ShadowRecord) {
 	r.At = time.Now()
@@ -309,6 +363,9 @@ func (n *shadowNode) receive(rcv shadow.Received) {
 		Txs: len(b.Transactions()), Gas: b.GasUsed(), GasLimit: b.GasLimit(), Bytes: int(rcv.Size),
 		TransitMs: ms(rcv.RecvAt.Sub(rcv.SentAt)),
 	}
+
+	// Lab: warm calldata-derived keys before the parent wait and processing.
+	core.CalldataWarm.Warm(b.Transactions(), types.LatestSigner(n.chain.Config()), n.warmReader.get())
 
 	// The producer builds as soon as it has the real parent; this node may
 	// still be importing it.
@@ -421,6 +478,19 @@ func (api *ShadowAPI) SetPrefetchGate(on bool, graceMs, tailMs int) map[string]i
 
 	return map[string]interface{}{"on": o, "graceMs": g.Milliseconds(), "tailMs": t.Milliseconds()}
 }
+
+// SetCalldataWarm switches the lab calldata warm-up: learn recipes from
+// traced prefetch runs, and warm derived keys (pool admission on the
+// producer, block arrival on the importer).
+func (api *ShadowAPI) SetCalldataWarm(learn, warm bool) core.CalldataWarmStats {
+	core.CalldataWarm.SetMode(learn, warm)
+	log.Warn("Shadow calldata warm switch", "learn", learn, "warm", warm)
+
+	return core.CalldataWarm.Stats()
+}
+
+// CalldataWarm returns the calldata warm-up counters.
+func (api *ShadowAPI) CalldataWarm() core.CalldataWarmStats { return core.CalldataWarm.Stats() }
 
 // ShadowSigner maps an EIP-712 digest to the signer ecrecover must return.
 type ShadowSigner struct {

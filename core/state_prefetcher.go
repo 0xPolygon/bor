@@ -236,7 +236,11 @@ func (p *StatePrefetcher) prefetchOneTx(
 		fails.Add(1)
 		return 0, false
 	}
-	_ = sender // sender is pre-cached via reader.Account
+	// Lab: learn calldata->storage-key recipes from a few traced runs.
+	cwTrace := CalldataWarm.startLearn(tx, sender)
+	if cwTrace != nil {
+		cfg.Tracer = cwTrace.hooks()
+	}
 
 	stateCpy := statedb.Copy()
 	msg, err := TransactionToMessage(tx, signer, header.BaseFee)
@@ -251,6 +255,9 @@ func (p *StatePrefetcher) prefetchOneTx(
 	evm.SetInterrupt(interrupt)
 
 	result, err := ApplyMessage(evm, msg, new(GasPool).AddGas(header.GasLimit))
+	if cwTrace != nil {
+		CalldataWarm.finishLearn(tx, cwTrace, err == nil && result.Err == nil)
+	}
 	if c := cfg.ShadowCounters; c != nil {
 		switch {
 		case err != nil:
