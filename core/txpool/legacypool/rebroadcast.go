@@ -17,6 +17,8 @@
 package legacypool
 
 import (
+	"time"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -49,6 +51,17 @@ func (pool *LegacyPool) publishRebroadcastTransactions(txs []*types.Transaction)
 			hashes[i] = tx.Hash()
 		}
 		pool.rebroadcastAcknowledgement(txs, false)(hashes)
+	}
+}
+
+func recordRebroadcastPending(pending map[common.Hash]time.Time, txs []*types.Transaction, published time.Time, interval time.Duration) {
+	for hash, published := range pending {
+		if time.Since(published) >= interval {
+			delete(pending, hash)
+		}
+	}
+	for _, tx := range txs {
+		pending[tx.Hash()] = published
 	}
 }
 

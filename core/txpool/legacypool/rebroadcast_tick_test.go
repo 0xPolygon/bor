@@ -40,6 +40,68 @@ func TestRebroadcastRetriesOnNextTick(t *testing.T) {
 	}
 }
 
+func TestRebroadcastMissedTickPublishesOverflow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		interval := 30 * time.Second
+		pool, key, from, first := setupRebroadcastTest(t, interval, 10*time.Minute, 1)
+		defer pool.Close()
+		second := pricedTransaction(1, 100000, first.GasPrice(), key)
+		require.NoError(t, pool.addRemoteSync(second))
+
+		ch := make(chan core.StuckTxsEvent)
+		sub := pool.SubscribeRebroadcastTransactionsWithAcknowledgement(ch)
+		defer sub.Unsubscribe()
+		pool.mu.Lock()
+		setTxAge(pool, from, time.Minute)
+		pool.mu.Unlock()
+
+		time.Sleep(2*interval + 5*time.Millisecond)
+		pool.mu.RLock()
+		firstTick := pool.rebroadcastTick
+		pool.mu.RUnlock()
+		firstBatch := <-ch
+		require.Equal(t, []*types.Transaction{first}, firstBatch.Txs)
+		synctest.Wait()
+		pool.mu.RLock()
+		require.Equal(t, firstTick.Add(interval), pool.rebroadcastTick)
+		pool.mu.RUnlock()
+
+		time.Sleep(interval + 5*time.Millisecond)
+		secondBatch := <-ch
+		require.Equal(t, []*types.Transaction{second}, secondBatch.Txs)
+		synctest.Wait()
+		pool.mu.RLock()
+		require.Equal(t, firstTick.Add(2*interval), pool.rebroadcastTick)
+		pool.mu.RUnlock()
+		select {
+		case thirdBatch := <-ch:
+			require.Equal(t, []*types.Transaction{first}, thirdBatch.Txs)
+		default:
+			t.Fatal("earlier batch did not retry on the next due tick")
+		}
+	})
+}
+
+func TestRecordRebroadcastPendingPrunesDueEntries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		interval := 30 * time.Second
+		now := time.Now()
+		due := types.NewTx(&types.LegacyTx{Nonce: 1})
+		fresh := types.NewTx(&types.LegacyTx{Nonce: 2})
+		current := types.NewTx(&types.LegacyTx{Nonce: 3})
+		pending := map[common.Hash]time.Time{
+			due.Hash():   now.Add(-interval),
+			fresh.Hash(): now.Add(-interval + time.Nanosecond),
+		}
+
+		recordRebroadcastPending(pending, []*types.Transaction{current}, now, interval)
+
+		require.NotContains(t, pending, due.Hash())
+		require.Equal(t, now.Add(-interval+time.Nanosecond), pending[fresh.Hash()])
+		require.Equal(t, now, pending[current.Hash()])
+	})
+}
+
 func testRebroadcastTick(t *testing.T, mode string, delay time.Duration) {
 	t.Helper()
 	interval := 30 * time.Second
@@ -61,6 +123,8 @@ func testRebroadcastTick(t *testing.T, mode string, delay time.Duration) {
 		batch := <-ch
 		require.Len(t, batch.Txs, 1)
 		require.Same(t, tx, batch.Txs[0])
+		// Let the publisher handle any tick buffered while delivery blocked.
+		synctest.Wait()
 		if mode != "legacy" && mode != "acknowledgement only" {
 			pool.RebroadcastAttempt(batch.Txs)([]common.Hash{tx.Hash()})
 		}
