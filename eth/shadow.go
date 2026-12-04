@@ -515,6 +515,15 @@ func (api *ShadowAPI) SetPlanGasMul(k int) int {
 	return v
 }
 
+// SetPlanAdaptive switches the adaptive prefetch plan budget (declared/used
+// ratio of the current build, × 1.25). It wins over SetPlanGasMul.
+func (api *ShadowAPI) SetPlanAdaptive(on bool) bool {
+	miner.SetPlanAdaptive(on)
+	log.Warn("Shadow adaptive plan budget switch", "on", on)
+
+	return on
+}
+
 // CalldataWarm returns the calldata warm-up counters.
 func (api *ShadowAPI) CalldataWarm() core.CalldataWarmStats { return core.CalldataWarm.Stats() }
 

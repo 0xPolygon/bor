@@ -310,6 +310,10 @@ type environment struct {
 	// measure: not-ready txs split into sent-not-done vs never-sent). May be nil.
 	prefetchSent *sync.Map
 
+	// planDecl / planUsed sum the declared gas limit and the gas used of the
+	// txs committed so far in this build (adaptive prefetch plan budget).
+	planDecl, planUsed uint64
+
 	// shadowNewHeadCut marks a live-shadow build that a new head cut short and
 	// that was committed anyway (lab-only).
 	shadowNewHeadCut bool
@@ -2034,6 +2038,11 @@ mainloop:
 
 			txs.Shift()
 
+			if ltx.Gas > 0 {
+				env.planDecl += ltx.Gas
+				env.planUsed += gasPoolBefore - env.gasPool.Gas()
+			}
+
 			// Report freed gas to the prefetcher so it can predict overflow txs.
 			// freed = declared gas limit − actual gas used; non-zero means the block
 			// has more capacity than the plan assumed, enabling extra txs to fit.
@@ -2372,7 +2381,7 @@ func sendPlan(builderPlanCh chan<- *types.Transaction, genParams *generateParams
 				prefetchPanicMeter.Mark(1)
 			}
 		}()
-		for _, tx := range buildTxPlan(clone, planBudget(gasLimit), prefetchedHashes) { // lab: planBudget scales by planGasMul (stock = 1)
+		for _, tx := range buildTxPlan(clone, gasLimit, prefetchedHashes) { // gasLimit is already scaled by planBudgetFor (lab)
 			select {
 			case builderPlanCh <- tx:
 			default:
@@ -2522,7 +2531,7 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, gen
 	if len(prioPlainTxs) > 0 || len(prioBlobTxs) > 0 {
 		plainTxs := newTransactionsByPriceAndNonce(env.signer, prioPlainTxs, filter.BaseFee, timeoutInterrupt)
 		blobTxs := newTransactionsByPriceAndNonce(env.signer, prioBlobTxs, filter.BaseFee, timeoutInterrupt)
-		sendPlan(builderPlanCh, genParams, plainTxs, remainingGas())
+		sendPlan(builderPlanCh, genParams, plainTxs, planBudgetFor(env, remainingGas()))
 		if err := w.commitTransactions(env, plainTxs, blobTxs, interrupt, builderGasFreedCh); err != nil {
 			return err
 		}
@@ -2532,7 +2541,7 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, gen
 		plainTxs := newTransactionsByPriceAndNonce(env.signer, normalPlainTxs, filter.BaseFee, timeoutInterrupt)
 		blobTxs := newTransactionsByPriceAndNonce(env.signer, normalBlobTxs, filter.BaseFee, timeoutInterrupt)
 		txHeapInitTimer.Update(time.Since(heapInitTime))
-		sendPlan(builderPlanCh, genParams, plainTxs, remainingGas())
+		sendPlan(builderPlanCh, genParams, plainTxs, planBudgetFor(env, remainingGas()))
 		if err := w.commitTransactions(env, plainTxs, blobTxs, interrupt, builderGasFreedCh); err != nil {
 			return err
 		}
