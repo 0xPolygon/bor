@@ -14,7 +14,8 @@ import (
 )
 
 const (
-	privateTxTTL         = 10 * time.Minute // hard TTL: remove tx from store after this duration regardless
+	privateTxTTL         = 10 * time.Minute // hard TTL for relayed transactions and those the pool and tracker no longer hold
+	privateTxMaxAge      = 3 * time.Hour    // remove tx from store after this duration regardless
 	privateTxGracePeriod = 2 * time.Minute  // min age before txpool presence check applies
 	sweepInterval        = 1 * time.Minute  // how often the sweep goroutine runs
 )
@@ -34,11 +35,16 @@ type PrivateTxSetter interface {
 type TxPoolChecker func(hash common.Hash) bool
 
 type PrivateTxStore struct {
-	txs map[common.Hash]time.Time // tx hash to last updated time
-	mu  sync.RWMutex
+	txs       map[common.Hash]time.Time // tx hash to last updated time
+	firstSeen map[common.Hash]time.Time // tx hash to first added time, for privateTxMaxAge
+	mu        sync.RWMutex
 
 	chainEventSubFn func(ch chan<- core.ChainEvent) event.Subscription
 	txPoolChecker   TxPoolChecker
+	// releaseAtTTL drops markers past privateTxTTL even while the transaction
+	// is held. Relays set it: once a block producer drops a relayed
+	// transaction, nothing resends it, so public gossip is its way in.
+	releaseAtTTL bool
 
 	// metrics
 	txsAdded   atomic.Uint64
@@ -51,8 +57,9 @@ type PrivateTxStore struct {
 
 func NewPrivateTxStore() *PrivateTxStore {
 	store := &PrivateTxStore{
-		txs:     make(map[common.Hash]time.Time),
-		closeCh: make(chan struct{}),
+		txs:       make(map[common.Hash]time.Time),
+		firstSeen: make(map[common.Hash]time.Time),
+		closeCh:   make(chan struct{}),
 	}
 	go store.report()
 	go store.sweep()
@@ -63,7 +70,11 @@ func (s *PrivateTxStore) Add(hash common.Hash) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.txs[hash] = time.Now()
+	now := time.Now()
+	s.txs[hash] = now
+	if _, ok := s.firstSeen[hash]; !ok {
+		s.firstSeen[hash] = now
+	}
 	s.txsAdded.Add(1)
 }
 
@@ -72,6 +83,7 @@ func (s *PrivateTxStore) Purge(hash common.Hash) {
 	defer s.mu.Unlock()
 
 	delete(s.txs, hash)
+	delete(s.firstSeen, hash)
 	s.txsPurged.Add(1)
 }
 
@@ -118,6 +130,7 @@ func (s *PrivateTxStore) cleanup() error {
 				if _, exists := s.txs[tx.Hash()]; exists {
 					deleted++
 					delete(s.txs, tx.Hash())
+					delete(s.firstSeen, tx.Hash())
 				}
 			}
 			s.txsDeleted.Add(deleted)
@@ -145,10 +158,20 @@ func (s *PrivateTxStore) SetTxPoolChecker(checker TxPoolChecker) {
 	s.txPoolChecker = checker
 }
 
+// ReleaseAtTTL makes the sweep remove markers past privateTxTTL even while the
+// local txpool or tracker holds the transaction, as relays need.
+func (s *PrivateTxStore) ReleaseAtTTL() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.releaseAtTTL = true
+}
+
 // sweep periodically removes stale entries from the store. An entry is removed
-// either when it exceeds the hard TTL (10 minutes by default), regardless of
-// txpool state, or when it is older than privateTxGracePeriod and is no longer
-// retained by either the local txpool or the local transaction tracker.
+// when it is older than privateTxGracePeriod and is no longer retained by either
+// the local txpool or the local transaction tracker, or when it exceeds the hard
+// TTL and is not retained or the store releases markers at the TTL, or
+// unconditionally once it exceeds privateTxMaxAge.
 func (s *PrivateTxStore) sweep() {
 	ticker := time.NewTicker(sweepInterval)
 	defer ticker.Stop()
@@ -167,29 +190,72 @@ func (s *PrivateTxStore) sweep() {
 // can invoke the real eviction logic deterministically without waiting on a ticker.
 // The work is performed in three phases to minimise lock contention.
 func (s *PrivateTxStore) sweepOnce() {
+	s.sweepAt(time.Now())
+}
+
+// shouldSweep reports whether the marker for hash, last added at addedAt and
+// first added at firstSeen, should be removed as of now. holdPastTTL reports
+// whether a held marker may outlive privateTxTTL.
+func shouldSweep(checker TxPoolChecker, hash common.Hash, addedAt, firstSeen, now time.Time, holdPastTTL bool) bool {
+	age := now.Sub(addedAt)
+	switch {
+	case now.Sub(firstSeen) > privateTxMaxAge:
+		// Resubmissions refresh addedAt, so the cap uses the first-added time.
+		return true
+	case age > privateTxTTL:
+		// Past the hard TTL, keep the marker only while the pool or local
+		// tracker still holds the transaction, unless the store releases
+		// markers at the TTL.
+		return !holdPastTTL || checker == nil || !checker(hash)
+	default:
+		// Within the TTL, remove it once the pool and tracker have dropped the
+		// transaction and the grace period has elapsed.
+		return age > privateTxGracePeriod && checker != nil && !checker(hash)
+	}
+}
+
+// stillExpired reports, with s.mu held, whether a marker chosen from a snapshot
+// taken at addedAt should still be removed. A marker refreshed since then is
+// kept unless its first add is past privateTxMaxAge; one purged and re-added has
+// a new first-added time.
+func (s *PrivateTxStore) stillExpired(hash common.Hash, addedAt, now time.Time) bool {
+	cur, ok := s.txs[hash]
+	if !ok {
+		return false
+	}
+	return cur.Equal(addedAt) || now.Sub(s.firstAdded(hash, cur)) > privateTxMaxAge
+}
+
+// firstAdded returns when hash was first added, with s.mu held, falling back to
+// updated for an entry without a recorded first-added time.
+func (s *PrivateTxStore) firstAdded(hash common.Hash, updated time.Time) time.Time {
+	if first, ok := s.firstSeen[hash]; ok {
+		return first
+	}
+	return updated
+}
+
+// sweepAt runs one sweep pass as of now.
+func (s *PrivateTxStore) sweepAt(now time.Time) {
 	type entry struct {
-		hash    common.Hash
-		addedAt time.Time
+		hash      common.Hash
+		addedAt   time.Time
+		firstSeen time.Time
 	}
 
 	// Snapshot under the read lock.
 	s.mu.RLock()
+	checker, holdPastTTL := s.txPoolChecker, !s.releaseAtTTL
 	entries := make([]entry, 0, len(s.txs))
 	for h, t := range s.txs {
-		entries = append(entries, entry{h, t})
+		entries = append(entries, entry{h, t, s.firstAdded(h, t)})
 	}
 	s.mu.RUnlock()
 
-	// Filter transactions without holding lock. An entry is removed only if the
-	// txpool no longer holds it and the grace period has elapsed.
-	now := time.Now()
+	// Filter transactions without holding lock.
 	toDelete := make([]entry, 0)
 	for _, entry := range entries {
-		age := now.Sub(entry.addedAt)
-		if age > privateTxTTL {
-			// Hard TTL: remove regardless of txpool status
-			toDelete = append(toDelete, entry)
-		} else if age > privateTxGracePeriod && s.txPoolChecker != nil && !s.txPoolChecker(entry.hash) {
+		if shouldSweep(checker, entry.hash, entry.addedAt, entry.firstSeen, now, holdPastTTL) {
 			toDelete = append(toDelete, entry)
 		}
 	}
@@ -197,14 +263,13 @@ func (s *PrivateTxStore) sweepOnce() {
 		return
 	}
 
-	// Delete the entries under write lock. Only delete those whose `addedAt` time
-	// hasn't changed as it's possible that the tx was re-added to the pool after
-	// snapshot was taken.
+	// Delete the entries under write lock, re-checking them since the snapshot.
 	expired := uint64(0)
 	s.mu.Lock()
 	for _, entry := range toDelete {
-		if cur, ok := s.txs[entry.hash]; ok && cur.Equal(entry.addedAt) {
+		if s.stillExpired(entry.hash, entry.addedAt, now) {
 			delete(s.txs, entry.hash)
+			delete(s.firstSeen, entry.hash)
 			expired++
 		}
 	}
