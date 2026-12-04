@@ -507,6 +507,14 @@ func (api *ShadowAPI) SetPrefetchWorkers(n int) int {
 	return w
 }
 
+// SetPlanGasMul scales the builder prefetch plan's gas budget (0/1 = stock).
+func (api *ShadowAPI) SetPlanGasMul(k int) int {
+	v := miner.SetPlanGasMul(k)
+	log.Warn("Shadow plan gas multiplier switch", "k", v)
+
+	return v
+}
+
 // CalldataWarm returns the calldata warm-up counters.
 func (api *ShadowAPI) CalldataWarm() core.CalldataWarmStats { return core.CalldataWarm.Stats() }
 

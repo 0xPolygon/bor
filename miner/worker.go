@@ -2372,7 +2372,7 @@ func sendPlan(builderPlanCh chan<- *types.Transaction, genParams *generateParams
 				prefetchPanicMeter.Mark(1)
 			}
 		}()
-		for _, tx := range buildTxPlan(clone, gasLimit, prefetchedHashes) {
+		for _, tx := range buildTxPlan(clone, planBudget(gasLimit), prefetchedHashes) { // lab: planBudget scales by planGasMul (stock = 1)
 			select {
 			case builderPlanCh <- tx:
 			default:
