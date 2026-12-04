@@ -91,6 +91,8 @@ type V2ExecutionResult struct {
 	// Non-nil if runValidationLoop recovered from a panic; caller should
 	// discard this result and fall back to serial.
 	ValidationPanic any
+
+	Shadow *ShadowV2Stats // lab-only, nil unless ShadowStats is on
 }
 
 // ExecuteV2BlockSTM runs transactions with pipelined parallel execution.
@@ -171,6 +173,8 @@ type v2ExecCtx struct {
 	valReexDur  time.Duration
 
 	validationPanic any // non-nil if runValidationLoop recovered from a panic
+
+	shadow *shadowExec // lab-only stats, nil unless ShadowStats is on
 }
 
 func newV2ExecCtx(tasks []V2Task, env V2Env, coinbase common.Address,
@@ -197,6 +201,7 @@ func newV2ExecCtx(tasks []V2Task, env V2Env, coinbase common.Address,
 		x.execDone[i] = make(chan struct{})
 	}
 	x.taskSenderNonces = computeSenderNonces(tasks, env)
+	x.shadow = newShadowExec()
 	x.toPrev = computeToPrev(tasks, conflictAddrs)
 	return x
 }
@@ -304,7 +309,14 @@ func assignSenderNonces(out []map[common.Address]uint64, sender common.Address, 
 //     a recent block) — catches indirect conflicts via shared state like a
 //     hot USDC slot all DEX routers touch.
 func computeToPrev(tasks []V2Task, conflictAddrs map[common.Address]bool) []int {
-	const minChainSize = 3
+	minChainSize := 3
+	switch ShadowToChain.Load() { // lab-only override
+	case 1:
+		minChainSize = len(tasks) + 1
+	case 2:
+		minChainSize = len(tasks) + 1
+		conflictAddrs = nil
+	}
 	toCount := countToAddrs(tasks)
 	out := make([]int, len(tasks))
 	chains := chainState{
@@ -424,6 +436,10 @@ func (x *v2ExecCtx) waitForFinal(writerIdx int) {
 // forever — completionCh[k-1] is closed only by finishReexec/finalizePass,
 // both of which the loop deliberately skips on cancellation.
 func (x *v2ExecCtx) execute(taskIdx, workerID int) {
+	var waitStart time.Time
+	if x.shadow != nil {
+		waitStart = time.Now()
+	}
 	// If the immediately preceding tx failed validation AND shares the same
 	// To address, wait for it. Independent txs (different contract) can
 	// proceed speculatively — the toPrev chain handles same-contract deps.
@@ -443,8 +459,16 @@ func (x *v2ExecCtx) execute(taskIdx, workerID int) {
 			return
 		}
 	}
+	var execStart time.Time
+	if x.shadow != nil {
+		execStart = time.Now()
+		x.shadow.chainWaitNanos.Add(int64(execStart.Sub(waitStart)))
+	}
 	st := x.env.Execute(x.tasks[taskIdx], workerID, x.incarnations[taskIdx],
 		x.taskSenderNonces[taskIdx], x.coinbase, x.waitForTx, x.waitForFinal, true)
+	if x.shadow != nil {
+		x.shadow.execNanos.Add(int64(time.Since(execStart)))
+	}
 	if st != nil {
 		st.FlushToMVStore()
 	}
@@ -577,6 +601,7 @@ func (x *v2ExecCtx) dispatchReexec(i int) chan struct{} {
 			x.vfailCats[cat]++
 			x.vfailCatsMu.Unlock()
 		}
+		x.shadow.noteConflicts(x.states[i])
 	}
 	var oldWriteKeys []Key
 	var oldBalAddrs []common.Address
@@ -720,7 +745,7 @@ func (x *v2ExecCtx) buildResult(startTime time.Time, settleStart, settleEnd *tim
 	if !settleEnd.IsZero() {
 		sd = settleEnd.Sub(*settleStart)
 	}
-	return &V2ExecutionResult{
+	r := &V2ExecutionResult{
 		States:          x.states,
 		ExecCount:       int(x.execCount.Load()),
 		VFailCount:      int(x.vfailCount.Load()),
@@ -733,4 +758,7 @@ func (x *v2ExecCtx) buildResult(startTime time.Time, settleStart, settleEnd *tim
 		ValReexDur:      x.valReexDur,
 		ValidationPanic: x.validationPanic,
 	}
+	r.Shadow = x.shadow.result(x, r)
+
+	return r
 }

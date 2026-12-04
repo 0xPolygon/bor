@@ -15,6 +15,7 @@ import (
 
 // shadowDeepClass is one miss class in one build.
 type shadowDeepClass struct {
+	Txs  int     `json:"txs"` // txs in this class (part 2 classes only)
 	Acct int     `json:"acct"`
 	Slot int     `json:"slot"`
 	Ms   float64 `json:"ms"` // backing read time of these misses
@@ -49,12 +50,15 @@ type shadowDeepStats struct {
 	NoSentTime int     `json:"noSentTime"`
 
 	sentAge, latency, lead []float64
+
+	D2 shadowDeep2Stats `json:"d2"` // part 2: never-sent reasons, pipeline, prefetch precision
 }
 
 // shadowDeepProbe is the per-tx state the deep stats need.
 type shadowDeepProbe struct {
 	on             bool
 	sentAt, doneAt int64
+	d2             shadowDeep2Probe
 }
 
 func drainDeep(r state.ReaderWithStats) []state.DeepMiss {
@@ -87,16 +91,18 @@ func (a *shadowApplyStats) deepProbe(env *environment, h common.Hash) shadowDeep
 	a.Deep.On = true
 	a.Deep.Outside += len(drainDeep(env.processReader))
 
-	return shadowDeepProbe{on: true, sentAt: loadNanos(env.prefetchSent, h), doneAt: loadNanos(env.prefetchDoneAt, h)}
+	return shadowDeepProbe{on: true, sentAt: loadNanos(env.prefetchSent, h), doneAt: loadNanos(env.prefetchDoneAt, h), d2: env.deepMaps.probe(h)}
 }
 
 // deepRecord classifies the misses of one tx (included or not).
-func (a *shadowApplyStats) deepRecord(env *environment, p shadowTxProbe) {
+func (a *shadowApplyStats) deepRecord(env *environment, p shadowTxProbe, err error) {
 	if !p.deep.on {
 		return
 	}
 
 	d := &a.Deep
+	sub := d.D2.sub(p, appliedOK(env, err))
+	sub.Txs++
 	for _, m := range drainDeep(env.processReader) {
 		var c *shadowDeepClass
 		switch {
@@ -114,10 +120,13 @@ func (a *shadowApplyStats) deepRecord(env *environment, p shadowTxProbe) {
 
 		if m.Storage {
 			c.Slot++
+			sub.Slot++
 		} else {
 			c.Acct++
+			sub.Acct++
 		}
 		c.Ms += ms(m.Dur)
+		sub.Ms += ms(m.Dur)
 
 		if m.OtherCache {
 			d.OtherCacheAny++
@@ -169,4 +178,5 @@ func (d *shadowDeepStats) finish() {
 	d.SentAgeP50, d.SentAgeP90 = pct(d.sentAge, .5), pct(d.sentAge, .9)
 	d.LatencyP50, d.LatencyP90 = pct(d.latency, .5), pct(d.latency, .9)
 	d.LeadP50 = pct(d.lead, .5)
+	d.D2.finish()
 }

@@ -821,6 +821,7 @@ func ExecuteV2BlockSTM(
 	}
 
 	raw := blockstm.ExecuteV2BlockSTM(ctx, itasks, env, blockCtx.Coinbase, numWorkers, conflictAddrs, settleFn)
+	shadowV2Put(blockHash, raw.Shadow) // lab-only, no-op unless blockstm.ShadowStats is on
 	// Reads by the settle/finalize path go directly through base; its error
 	// is unconditionally fatal. Per-worker base read failures are judged per
 	// settled incarnation below — a speculative incarnation chasing stale

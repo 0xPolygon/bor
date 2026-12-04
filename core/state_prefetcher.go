@@ -21,6 +21,7 @@ import (
 	"errors"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/state"
@@ -230,9 +231,13 @@ func (p *StatePrefetcher) prefetchOneTx(
 		return 0, false
 	}
 
+	if c := cfg.ShadowCounters; c != nil && c.TxStart != nil {
+		c.TxStart.LoadOrStore(tx.Hash(), time.Now().UnixNano())
+	}
 	sender, err := preloadReaderForTx(reader, tx, signer)
 	if err != nil {
 		fails.Add(1)
+		shadowOutcome(cfg, tx, vm.PrefetchOutcomeFailed)
 		return 0, false
 	}
 	// Lab: learn calldata->storage-key recipes from a few traced runs.
@@ -245,6 +250,7 @@ func (p *StatePrefetcher) prefetchOneTx(
 	msg, err := TransactionToMessage(tx, signer, header.BaseFee)
 	if err != nil {
 		fails.Add(1)
+		shadowOutcome(cfg, tx, vm.PrefetchOutcomeFailed)
 		return 0, false
 	}
 	msg.SkipNonceChecks = true // stream order may diverge from nonce order
@@ -261,14 +267,18 @@ func (p *StatePrefetcher) prefetchOneTx(
 		switch {
 		case err != nil:
 			c.PrefetchFailed.Add(1)
+			shadowOutcome(cfg, tx, vm.PrefetchOutcomeFailed)
 		case errors.Is(result.Err, vm.ErrInterrupt):
 			c.PrefetchTxs.Add(1)
 			c.PrefetchInterrupted.Add(1)
+			shadowOutcome(cfg, tx, vm.PrefetchOutcomeInterrupted)
 		case result.Err != nil:
 			c.PrefetchTxs.Add(1)
 			c.PrefetchReverted.Add(1)
+			shadowOutcome(cfg, tx, vm.PrefetchOutcomeReverted)
 		default:
 			c.PrefetchTxs.Add(1)
+			shadowOutcome(cfg, tx, vm.PrefetchOutcomeOK)
 		}
 	}
 	if err != nil {
@@ -279,6 +289,13 @@ func (p *StatePrefetcher) prefetchOneTx(
 		stateCpy.IntermediateRoot(true)
 	}
 	return result.UsedGas, true
+}
+
+// shadowOutcome records a prefetch run outcome for the lab deep stats.
+func shadowOutcome(cfg vm.Config, tx *types.Transaction, o uint8) {
+	if c := cfg.ShadowCounters; c != nil && c.TxOutcome != nil {
+		c.TxOutcome.Store(tx.Hash(), o)
+	}
 }
 
 // resolveEvmInterrupt picks the atomic flag wired into the EVM interrupt for the

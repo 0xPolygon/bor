@@ -15,6 +15,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/core/blockstm"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
@@ -523,6 +524,27 @@ func (api *ShadowAPI) SetDeepStats(on bool) bool {
 	log.Warn("Shadow deep stats switch", "on", on)
 
 	return on
+}
+
+// SetImportStats switches the parallel executor stats (exec CPU, chain waits,
+// re-execution conflict keys) reported in shadow import records.
+func (api *ShadowAPI) SetImportStats(on bool) bool {
+	blockstm.ShadowStats.Store(on)
+	log.Warn("Shadow import stats switch", "on", on)
+
+	return on
+}
+
+// SetToChain overrides the parallel executor's dependency prediction:
+// 0 = stock, 1 = no same-To chaining, 2 = no prediction chains at all.
+func (api *ShadowAPI) SetToChain(mode int) int {
+	if mode < 0 || mode > 2 {
+		mode = 0
+	}
+	blockstm.ShadowToChain.Store(int32(mode))
+	log.Warn("Shadow to-chain switch", "mode", mode)
+
+	return mode
 }
 
 // SetOverlayFlat switches how the lab overlay reaches prefetch-only states:

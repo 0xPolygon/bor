@@ -87,7 +87,7 @@ func shadowProbe(env *environment, tx *types.Transaction, class int) shadowTxPro
 }
 
 func (a *shadowApplyStats) record(env *environment, p shadowTxProbe, err error) {
-	a.deepRecord(env, p)
+	a.deepRecord(env, p, err)
 	if err != nil {
 		a.Failed++
 		return
@@ -195,6 +195,7 @@ func shadowMeasureBuild(env *environment, genParams *generateParams) *ShadowBuil
 	if a := env.shadowApply; a != nil {
 		m.Apply = *a
 		m.Apply.ReadyMs, m.Apply.NotReadyMs = ms(a.readyDur), ms(a.notReadyDur)
+		m.Apply.Deep.D2.planFrom(env.deepMaps)
 		m.Apply.Deep.finish()
 	}
 

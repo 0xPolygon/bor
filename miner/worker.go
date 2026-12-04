@@ -315,6 +315,9 @@ type environment struct {
 	// under lab deep stats. May be nil.
 	prefetchDoneAt *sync.Map
 
+	// deepMaps holds the lab deep stats per-tx plan / prefetch records. May be nil.
+	deepMaps *shadowDeepMaps
+
 	// planDecl / planUsed sum the declared gas limit and the gas used of the
 	// txs committed so far in this build (adaptive prefetch plan budget).
 	planDecl, planUsed uint64
@@ -380,6 +383,7 @@ func (env *environment) copy() *environment {
 		prefetchedTxHashes: env.prefetchedTxHashes,
 		prefetchSent:       env.prefetchSent,
 		prefetchDoneAt:     env.prefetchDoneAt,
+		deepMaps:           env.deepMaps,
 		makeEnvDuration:    env.makeEnvDuration,
 		makeHeaderDuration: env.makeHeaderDuration,
 		pendingDuration:    env.pendingDuration,
@@ -1742,6 +1746,7 @@ func (w *worker) makeEnv(header *types.Header, coinbase common.Address, witness 
 		prefetchedTxHashes: genParams.prefetchedTxHashes,
 		prefetchSent:       genParams.prefetchSent,
 		prefetchDoneAt:     genParams.prefetchDoneAt,
+		deepMaps:           genParams.deepMaps,
 	}
 	timeoutInterrupt, _ := w.interruptStateForEnv(env)
 	env.evm.SetInterrupt(timeoutInterrupt)
@@ -2122,6 +2127,7 @@ type generateParams struct {
 	prefetchedTxHashes        *sync.Map               // Map of successfully prefetched transaction hashes
 	prefetchSent              *sync.Map               // lab-only: txs handed to the prefetch stream (first send, unix ns)
 	prefetchDoneAt            *sync.Map               // lab-only deep stats: prefetch finish time (unix ns)
+	deepMaps                  *shadowDeepMaps         // lab-only deep stats: plan / prefetch run records
 	planDropped               atomic.Int64            // lab-only: plan txs dropped (plan channel full)
 	forwardDropped            atomic.Int64            // lab-only: builder-phase txs dropped (prefetch channel full)
 	builderPrefetchedTxHashes *sync.Map               // Subset of prefetchedTxHashes populated only during the builder phase; used to measure builder-phase contribution
@@ -2331,14 +2337,21 @@ func pendingTxSets(signer types.Signer, txs map[common.Address][]*txpool.LazyTra
 // bonus txs may fit that are absent from the plan; those are covered by the per-tx
 // channel sends inside commitTransactions.
 func buildTxPlan(h *transactionsByPriceAndNonce, gasLimit uint64, prefetchedHashes *sync.Map) []*types.Transaction {
+	return buildTxPlanRec(h, gasLimit, prefetchedHashes, nil)
+}
+
+// buildTxPlanRec is buildTxPlan with an optional lab deep-stats recorder.
+func buildTxPlanRec(h *transactionsByPriceAndNonce, gasLimit uint64, prefetchedHashes *sync.Map, rec *shadowPlanRec) []*types.Transaction {
 	var plan []*types.Transaction
 	remaining := gasLimit
+	defer rec.finish(gasLimit)
 	for {
 		ltx, _ := h.Peek()
 		if ltx == nil {
 			break
 		}
 		if ltx.Gas > remaining {
+			rec.cut(ltx.Hash)
 			h.Pop() // Too large for remaining space; abandon account (mirrors commitTransactions)
 			continue
 		}
@@ -2346,6 +2359,7 @@ func buildTxPlan(h *transactionsByPriceAndNonce, gasLimit uint64, prefetchedHash
 		// Deliberate: the tx is still bound for the block, so its gas is consumed here.
 		if prefetchedHashes != nil {
 			if _, done := prefetchedHashes.Load(ltx.Hash); done {
+				rec.skip(ltx.Gas)
 				remaining -= ltx.Gas
 				h.Shift()
 				continue
@@ -2358,6 +2372,7 @@ func buildTxPlan(h *transactionsByPriceAndNonce, gasLimit uint64, prefetchedHash
 			h.Pop()
 			continue
 		}
+		rec.plan(ltx.Hash, ltx.Gas)
 		remaining -= ltx.Gas
 		plan = append(plan, tx)
 		h.Shift()
@@ -2380,6 +2395,7 @@ func sendPlan(builderPlanCh chan<- *types.Transaction, genParams *generateParams
 	// Clone is O(N) pointer copies — done synchronously before the heap is consumed.
 	clone := plainTxs.clone()
 	prefetchedHashes := genParams.prefetchedTxHashes
+	rec := genParams.deepMaps.recorder()
 	genParams.planWg.Add(1)
 	go func() {
 		defer genParams.planWg.Done()
@@ -2389,7 +2405,7 @@ func sendPlan(builderPlanCh chan<- *types.Transaction, genParams *generateParams
 				prefetchPanicMeter.Mark(1)
 			}
 		}()
-		for _, tx := range buildTxPlan(clone, gasLimit, prefetchedHashes) { // gasLimit is already scaled by planBudgetFor (lab)
+		for _, tx := range buildTxPlanRec(clone, gasLimit, prefetchedHashes, rec) { // gasLimit is already scaled by planBudgetFor (lab)
 			select {
 			case builderPlanCh <- tx:
 			default:
@@ -2732,6 +2748,7 @@ func (w *worker) buildAttempt(interrupt *atomic.Int32, noempty bool, timestamp i
 		prefetchedTxHashes: &sync.Map{},
 		prefetchSent:       &sync.Map{},
 		prefetchDoneAt:     &sync.Map{},
+		deepMaps:           newShadowDeepMaps(),
 		buildStart:         buildStart,
 		preBuildDuration:   time.Since(buildStart),
 		production:         true,
@@ -2747,6 +2764,7 @@ func (w *worker) buildAttempt(interrupt *atomic.Int32, noempty bool, timestamp i
 		mmOff := vm.ShadowMulmodMemoOff(w.shadow.mulmodMemoOff)
 		genParams.shadowSeal = vm.NewShadowCounters(mmOff)
 		genParams.shadowPrefetch = vm.NewShadowCounters(mmOff)
+		genParams.deepMaps.attach(genParams.shadowPrefetch)
 	}
 
 	var interruptPrefetch atomic.Bool

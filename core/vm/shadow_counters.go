@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -30,7 +31,20 @@ type ShadowCounters struct {
 	PrefetchFailed      atomic.Int64 // prefetch executions that returned a consensus error or were skipped
 
 	lastRevert atomic.Pointer[shadowRevert]
+
+	// Deep stats (set by the miner only when they are on): per-tx prefetch
+	// run start (unix ns, first run) and outcome of the last run.
+	TxStart   *sync.Map // common.Hash -> int64
+	TxOutcome *sync.Map // common.Hash -> uint8 (PrefetchOutcome*)
 }
+
+// Prefetch run outcomes recorded in ShadowCounters.TxOutcome.
+const (
+	PrefetchOutcomeOK          uint8 = 1
+	PrefetchOutcomeReverted    uint8 = 2
+	PrefetchOutcomeInterrupted uint8 = 3
+	PrefetchOutcomeFailed      uint8 = 4 // consensus error or skipped: never marked done
+)
 
 // NewShadowCounters returns a fresh counter set.
 func NewShadowCounters(mulmodMemoOff bool) *ShadowCounters {

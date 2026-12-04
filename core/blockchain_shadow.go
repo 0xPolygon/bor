@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/blockstm"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/stateless"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -84,6 +85,8 @@ type ShadowProcStats struct {
 	PrefetchInserts state.PrefetchStats `json:"prefetchInserts"`
 	SerialAttrib    state.PrefetchStats `json:"serialAttrib"`
 	ParallelAttrib  state.PrefetchStats `json:"parallelAttrib"`
+
+	V2 *blockstm.ShadowV2Stats `json:"v2,omitempty"` // parallel executor stats (blockstm.ShadowStats on)
 }
 
 func (s *ShadowProcStats) fill(r *processorResult, execStart time.Time, prefetch, process, parallel state.ReaderWithStats) {
@@ -163,6 +166,7 @@ func (bc *BlockChain) ProcessShadowBlock(block *types.Block, opts ShadowImportOp
 	_, _, usedGas, statedb, _, err := bc.processBlockWithConfig(block, parent, witness, &followupInterrupt, nil, baseCfg, opts.Overlay, &stats.Proc)
 	followupInterrupt.Store(true)
 	stats.Process = time.Since(procStart)
+	stats.Proc.V2 = shadowV2Take(block.Hash())
 	stats.VM = counters.Snapshot()
 	if statedb != nil {
 		defer statedb.StopPrefetcher()
