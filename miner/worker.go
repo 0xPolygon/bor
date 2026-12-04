@@ -306,6 +306,10 @@ type environment struct {
 	// split the apply-duration histogram by prefetch status. May be nil.
 	prefetchedTxHashes *sync.Map
 
+	// prefetchSent is the set of txs handed to the prefetch stream (lab-only
+	// measure: not-ready txs split into sent-not-done vs never-sent). May be nil.
+	prefetchSent *sync.Map
+
 	// shadowNewHeadCut marks a live-shadow build that a new head cut short and
 	// that was committed anyway (lab-only).
 	shadowNewHeadCut bool
@@ -365,6 +369,7 @@ func (env *environment) copy() *environment {
 		prefetchReader:     env.prefetchReader,
 		processReader:      env.processReader,
 		prefetchedTxHashes: env.prefetchedTxHashes,
+		prefetchSent:       env.prefetchSent,
 		makeEnvDuration:    env.makeEnvDuration,
 		makeHeaderDuration: env.makeHeaderDuration,
 		pendingDuration:    env.pendingDuration,
@@ -1725,6 +1730,7 @@ func (w *worker) makeEnv(header *types.Header, coinbase common.Address, witness 
 		prefetchReader:     genParams.prefetchReader,
 		processReader:      genParams.processReader,
 		prefetchedTxHashes: genParams.prefetchedTxHashes,
+		prefetchSent:       genParams.prefetchSent,
 	}
 	timeoutInterrupt, _ := w.interruptStateForEnv(env)
 	env.evm.SetInterrupt(timeoutInterrupt)
@@ -2098,6 +2104,9 @@ type generateParams struct {
 	prefetchReader            state.ReaderWithStats   // The prefetch reader to use for statistics
 	processReader             state.ReaderWithStats   // The process reader to use for statistics
 	prefetchedTxHashes        *sync.Map               // Map of successfully prefetched transaction hashes
+	prefetchSent              *sync.Map               // lab-only: txs handed to the prefetch stream
+	planDropped               atomic.Int64            // lab-only: plan txs dropped (plan channel full)
+	forwardDropped            atomic.Int64            // lab-only: builder-phase txs dropped (prefetch channel full)
 	builderPrefetchedTxHashes *sync.Map               // Subset of prefetchedTxHashes populated only during the builder phase; used to measure builder-phase contribution
 	productionStart           time.Time               // Start of full-block building (after optional empty pre-seal); used for productionElapsed
 	buildStart                time.Time               // Entry to commitWork, before state acquisition and prepareWork; used for worker/build_to_announce
@@ -2367,6 +2376,7 @@ func sendPlan(builderPlanCh chan<- *types.Transaction, genParams *generateParams
 			select {
 			case builderPlanCh <- tx:
 			default:
+				genParams.planDropped.Add(1)
 			}
 		}
 	}()
@@ -2703,6 +2713,7 @@ func (w *worker) buildAttempt(interrupt *atomic.Int32, noempty bool, timestamp i
 		prefetchReader:     prefetchReader,
 		processReader:      processReader,
 		prefetchedTxHashes: &sync.Map{},
+		prefetchSent:       &sync.Map{},
 		buildStart:         buildStart,
 		preBuildDuration:   time.Since(buildStart),
 		production:         true,
@@ -3233,6 +3244,11 @@ func (w *worker) runIdleTxProvider(txsCh chan<- *types.Transaction, header *type
 		w.shadow.mergePending(pendingTxs, filter.BaseFee) // lab-only live shadow, nil-safe
 		txs := newTransactionsByPriceAndNonce(signer, pendingTxs, filter.BaseFee, interrupt)
 		w.streamIdleBatch(txsCh, txs, totalGasPool, localPrefetched, header.GasLimit)
+		if genParams.prefetchSent != nil {
+			for h := range localPrefetched {
+				genParams.prefetchSent.Store(h, struct{}{})
+			}
+		}
 
 		waitUntilNextLoop(loopStart, prefetchIdleLoopInterval, shouldExit)
 	}
@@ -3388,6 +3404,15 @@ func (w *worker) runBuilderTxProvider(txsCh chan<- *types.Transaction, header *t
 		}
 
 		forwardTxs(txsCh, batch, inFlightHashes)
+		if genParams.prefetchSent != nil {
+			for _, tx := range batch {
+				if _, ok := inFlightHashes[tx.Hash()]; ok {
+					genParams.prefetchSent.Store(tx.Hash(), struct{}{})
+				} else {
+					genParams.forwardDropped.Add(1)
+				}
+			}
+		}
 
 		if builderDone || interrupt.Load() {
 			return

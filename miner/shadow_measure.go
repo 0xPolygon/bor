@@ -30,6 +30,10 @@ type shadowApplyStats struct {
 	NotReadySlotMiss int64   `json:"notReadySlotMiss"`
 	Failed           int     `json:"failed"`                 // applies that returned an error (not included)
 	GateDeferred     int     `json:"gateDeferred,omitempty"` // txs the prefetch gate left for a later pass
+	NotReadySent     int     `json:"notReadySent"`           // not ready: handed to the prefetcher, not done in time
+	NotReadyNever    int     `json:"notReadyNever"`          // not ready: never handed to the prefetcher
+	PlanDropped      int64   `json:"planDropped"`            // plan txs dropped, plan channel full
+	ForwardDropped   int64   `json:"forwardDropped"`         // builder-phase txs dropped, prefetch channel full
 	// Per tx class (synthetic / real Polymarket / other), included txs only.
 	Synth  shadowClassStats `json:"synth"`
 	RealPM shadowClassStats `json:"realPM"`
@@ -56,6 +60,7 @@ type shadowClassStats struct {
 type shadowTxProbe struct {
 	class int
 	ready bool
+	sent  bool
 	start time.Time
 	stats state.ReaderStats
 }
@@ -64,6 +69,9 @@ func shadowProbe(env *environment, tx *types.Transaction, class int) shadowTxPro
 	p := shadowTxProbe{start: time.Now(), class: class}
 	if env.prefetchedTxHashes != nil {
 		_, p.ready = env.prefetchedTxHashes.Load(tx.Hash())
+	}
+	if !p.ready && env.prefetchSent != nil {
+		_, p.sent = env.prefetchSent.Load(tx.Hash())
 	}
 	if env.processReader != nil {
 		p.stats = env.processReader.GetStats()
@@ -108,6 +116,11 @@ func (a *shadowApplyStats) record(env *environment, p shadowTxProbe, err error) 
 		a.ReadySlotMiss += slot
 	} else {
 		a.NotReadyTxs++
+		if p.sent {
+			a.NotReadySent++
+		} else {
+			a.NotReadyNever++
+		}
 		a.notReadyDur += d
 		a.NotReadyAcctMiss += acct
 		a.NotReadySlotMiss += slot
@@ -168,6 +181,7 @@ func shadowMeasureBuild(env *environment, genParams *generateParams) *ShadowBuil
 
 	if genParams != nil {
 		m.SealVM = genParams.shadowSeal.Snapshot()
+		m.Apply.PlanDropped, m.Apply.ForwardDropped = genParams.planDropped.Load(), genParams.forwardDropped.Load()
 		m.PrefetchVM = genParams.shadowPrefetch.Snapshot()
 
 		for _, tx := range env.txs {
