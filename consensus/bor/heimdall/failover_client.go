@@ -185,7 +185,15 @@ func (f *MultiHeimdallClient) StateSyncEvents(ctx context.Context, fromID uint64
 	// retried.
 	if behind && f.latestSeen.Load() <= to {
 		log.Warn("Heimdall failover: no endpoint past the state-sync cutoff, querying unchecked", "fromID", fromID, "to", to, "err", err)
-		return callWithFailover(f, ctx, query)
+
+		events, err = callWithFailover(f, ctx, query)
+		// Heimdall only returns records for a cutoff it has a block past, so the
+		// endpoint that answered is past it even if its status call failed.
+		if len(events) > 0 {
+			f.noteLatestSeen(to + 1)
+		}
+
+		return events, err
 	}
 
 	return events, err
