@@ -23,6 +23,7 @@ import (
 	"math/big"
 	"os"
 	"sort"
+	"sync"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -99,6 +100,7 @@ func extract(argv []string) {
 	from := fs.Uint64("from", 0, "first block")
 	to := fs.Uint64("to", 0, "last block (inclusive)")
 	out := fs.String("out", "corpus.jsonl", "output file")
+	workers := fs.Int("workers", 8, "parallel block fetchers")
 	must(fs.Parse(argv))
 
 	c, err := rpc.Dial(*url)
@@ -114,7 +116,10 @@ func extract(argv []string) {
 	ctx := context.Background()
 	counts := map[string]int{}
 
-	for n := *from; n <= *to; n++ {
+	// fetch returns the corpus lines of one block and its per-class counts.
+	fetch := func(n uint64) ([][]byte, map[string]int) {
+		cnt := map[string]int{}
+
 		var b rpcBlock
 		must(c.CallContext(ctx, &b, "eth_getBlockByNumber", hexutil.EncodeUint64(n), true))
 
@@ -125,7 +130,7 @@ func extract(argv []string) {
 			}
 		}
 		if len(wanted) == 0 {
-			continue
+			return nil, cnt
 		}
 
 		var rcpts []rpcReceipt
@@ -135,23 +140,63 @@ func extract(argv []string) {
 			status[r.TxHash] = r
 		}
 
+		var lines [][]byte
 		for _, tx := range wanted {
 			r, ok := status[tx.Hash]
 			if !ok || r.Status != 1 {
-				counts["failed"]++
+				cnt["failed"]++
 				continue
 			}
 			if _, err := decodeMatch(*tx.To, tx.Input); err != nil {
-				counts["other:"+exchangeName[*tx.To]]++
+				cnt["other:"+exchangeName[*tx.To]]++
 				continue
 			}
-			counts[exchangeName[*tx.To]]++
+			cnt[exchangeName[*tx.To]]++
 			line, _ := json.Marshal(corpusLine{Exchange: *tx.To, Block: n, Tx: tx.Hash, GasUsed: uint64(r.GasUsed), GasLimit: uint64(tx.Gas), Input: tx.Input, Tip: firstBig(tx.Tip, tx.Price), FeeCap: firstBig(tx.Cap, tx.Price)})
-			w.Write(append(line, '\n'))
+			lines = append(lines, append(line, '\n'))
 		}
 
-		if (n-*from)%2000 == 0 {
-			fmt.Fprintln(os.Stderr, "block", n, counts)
+		return lines, cnt
+	}
+
+	// Windows of blocks: fetched in parallel, written in block order.
+	const window = 500
+	for start := *from; start <= *to; start += window {
+		end := start + window - 1
+		if end > *to {
+			end = *to
+		}
+
+		res := make([][][]byte, end-start+1)
+		cnts := make([]map[string]int, end-start+1)
+		next := make(chan uint64)
+		var wg sync.WaitGroup
+		for i := 0; i < max(*workers, 1); i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for n := range next {
+					res[n-start], cnts[n-start] = fetch(n)
+				}
+			}()
+		}
+		for n := start; n <= end; n++ {
+			next <- n
+		}
+		close(next)
+		wg.Wait()
+
+		for i := range res {
+			for _, l := range res[i] {
+				w.Write(l)
+			}
+			for k, v := range cnts[i] {
+				counts[k] += v
+			}
+		}
+
+		if (start-*from)%2000 == 0 {
+			fmt.Fprintln(os.Stderr, "block", start, counts)
 		}
 	}
 
