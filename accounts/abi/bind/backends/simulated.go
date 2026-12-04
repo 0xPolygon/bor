@@ -1012,6 +1012,8 @@ func (fb *filterBackend) HistoryPruningCutoff() uint64 {
 	return 0
 }
 
+func (fb *filterBackend) IsTxPrivate(common.Hash) bool { return false }
+
 func nullSubscription() event.Subscription {
 	return event.NewSubscription(func(quit <-chan struct{}) error {
 		<-quit

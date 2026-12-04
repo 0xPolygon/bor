@@ -43,6 +43,9 @@ func Init(enablePreconf, enablePrivateTx, acceptPreconfTx, acceptPrivateTx bool,
 	var privateTxStore *PrivateTxStore
 	if enablePrivateTx || acceptPrivateTx {
 		privateTxStore = NewPrivateTxStore()
+		if enablePrivateTx {
+			privateTxStore.ReleaseAtTTL()
+		}
 	}
 	var txRelay *Service
 	if enablePreconf || enablePrivateTx {
