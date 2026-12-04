@@ -321,6 +321,14 @@ func (s *ShadowSource) applyOverlay(st *state.StateDB) {
 	}
 }
 
+// applyOverlayPrefetch writes the overlay into a prefetch-only state
+// (FlatDiff form when state.ShadowOverlayFlat is on).
+func (s *ShadowSource) applyOverlayPrefetch(st *state.StateDB) {
+	if s != nil {
+		s.overlay.ApplyPrefetch(st)
+	}
+}
+
 // headerGasLimit returns the gas limit for a shadow header.
 func (s *ShadowSource) headerGasLimit(normal uint64) uint64 {
 	if s == nil || s.gasLimit == 0 {

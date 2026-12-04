@@ -2719,7 +2719,7 @@ func (w *worker) buildAttempt(interrupt *atomic.Int32, noempty bool, timestamp i
 	// the prefetch state (no-op when shadow is off). The shadow importer applies
 	// the identical overlay, so state roots match.
 	w.shadow.applyOverlay(state)
-	w.shadow.applyOverlay(throwaway)
+	w.shadow.applyOverlayPrefetch(throwaway)
 
 	genParams := generateParams{
 		timestamp:          uint64(timestamp),

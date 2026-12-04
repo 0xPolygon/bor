@@ -1336,7 +1336,7 @@ func (bc *BlockChain) processBlockWithConfig(block *types.Block, parent *types.H
 	defer reportReaderStats(prefetch, process, parallel)
 
 	if overlay != nil {
-		overlay.Apply(throwaway)
+		overlay.ApplyPrefetch(throwaway) // prefetch-only state: FlatDiff form when switched on
 		overlay.Apply(statedb)
 		overlay.Apply(parallelStatedb)
 	}

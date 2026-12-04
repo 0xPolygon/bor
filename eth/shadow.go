@@ -525,6 +525,16 @@ func (api *ShadowAPI) SetDeepStats(on bool) bool {
 	return on
 }
 
+// SetOverlayFlat switches how the lab overlay reaches prefetch-only states:
+// true = shared read-only FlatDiff (cheap per-tx copies, like a real node),
+// false = dirty objects (every prefetch copy deep-copies the overlay).
+func (api *ShadowAPI) SetOverlayFlat(on bool) bool {
+	state.ShadowOverlayFlat.Store(on)
+	log.Warn("Shadow overlay flat switch", "on", on)
+
+	return on
+}
+
 // SetPlanAdaptive switches the adaptive prefetch plan budget (declared/used
 // ratio of the current build, × 1.25). It wins over SetPlanGasMul.
 func (api *ShadowAPI) SetPlanAdaptive(on bool) bool {
