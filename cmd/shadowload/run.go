@@ -40,49 +40,63 @@ func roleSlotV2(a common.Address) common.Hash {
 }
 
 type keyFile struct {
-	Operators []string `json:"operators"` // hex private keys
-	OrderKey  string   `json:"orderKey"`
+	// Pools maps an exchange name (V3, CTFV2, NegRiskV2) to hex private keys.
+	// Each operator has the role slot of its own exchange only, so the overlay
+	// stays small (it is written into every shadow block's state).
+	Pools    map[string][]string `json:"pools"`
+	OrderKey string              `json:"orderKey"`
 }
 
 func operators(argv []string) {
 	fs := flag.NewFlagSet("operators", flag.ExitOnError)
-	n := fs.Int("n", 2000, "operator count (mainnet uses exactly 2,000 operator EOAs)")
+	nV3 := fs.Int("v3", 250, "operators for ExV3")
+	nCTF := fs.Int("ctf", 80, "operators for CTFExchangeV2")
+	nNR := fs.Int("negrisk", 50, "operators for NegRiskV2")
 	out := fs.String("out", "shadowload-ops", "output directory")
 	must(fs.Parse(argv))
 	must(os.MkdirAll(*out, 0o700))
 
-	kf := keyFile{}
+	kf := keyFile{Pools: map[string][]string{}}
 	accounts := map[string]map[string]any{}
-	v3Store, v2aStore, v2bStore := map[string]string{}, map[string]string{}, map[string]string{}
+	stores := map[common.Address]map[string]string{exV3: {}, ctfV2: {}, negRiskV2: {}}
 	bal := hexutil.EncodeBig(new(big.Int).Mul(big.NewInt(1000), big.NewInt(1e18)))
 
 	var lines []string
-	for i := 0; i < *n; i++ {
-		k, err := crypto.GenerateKey()
-		must(err)
-		a := crypto.PubkeyToAddress(k.PublicKey)
-		kf.Operators = append(kf.Operators, hexutil.Encode(crypto.FromECDSA(k)))
-		lines = append(lines, a.Hex())
-		accounts[a.Hex()] = map[string]any{"balance": bal}
-		v3Store[roleSlotV3(a).Hex()] = "0x2"
-		v2aStore[roleSlotV2(a).Hex()] = "0x1"
-		v2bStore[roleSlotV2(a).Hex()] = "0x1"
+	for _, p := range []struct {
+		ex common.Address
+		n  int
+	}{{exV3, *nV3}, {ctfV2, *nCTF}, {negRiskV2, *nNR}} {
+		for i := 0; i < p.n; i++ {
+			k, err := crypto.GenerateKey()
+			must(err)
+			a := crypto.PubkeyToAddress(k.PublicKey)
+			kf.Pools[exchangeName[p.ex]] = append(kf.Pools[exchangeName[p.ex]], hexutil.Encode(crypto.FromECDSA(k)))
+			lines = append(lines, a.Hex())
+			accounts[a.Hex()] = map[string]any{"balance": bal}
+			if p.ex == exV3 {
+				stores[p.ex][roleSlotV3(a).Hex()] = "0x2"
+			} else {
+				stores[p.ex][roleSlotV2(a).Hex()] = "0x1"
+			}
+		}
 	}
 
 	ok, err := crypto.GenerateKey()
 	must(err)
 	kf.OrderKey = hexutil.Encode(crypto.FromECDSA(ok))
 
-	accounts[exV3.Hex()] = map[string]any{"storage": v3Store}
-	accounts[ctfV2.Hex()] = map[string]any{"storage": v2aStore}
-	accounts[negRiskV2.Hex()] = map[string]any{"storage": v2bStore}
+	for ex, st := range stores {
+		if len(st) > 0 {
+			accounts[ex.Hex()] = map[string]any{"storage": st}
+		}
+	}
 
 	ob, _ := json.Marshal(map[string]any{"accounts": accounts})
 	must(os.WriteFile(filepath.Join(*out, "overlay.json"), append(ob, '\n'), 0o644))
 	must(os.WriteFile(filepath.Join(*out, "operators.txt"), []byte(strings.Join(lines, "\n")+"\n"), 0o644))
 	kb, _ := json.Marshal(kf)
 	must(os.WriteFile(filepath.Join(*out, "keys.json"), kb, 0o600))
-	fmt.Println("operators", *n, "overlay accounts", len(accounts), "->", *out)
+	fmt.Println("operators", len(lines), "overlay accounts", len(accounts), "->", *out)
 }
 
 // ---------------------------------------------------------------- replay
@@ -257,11 +271,15 @@ func run(argv []string) {
 	must(json.Unmarshal(kb, &kf))
 	orderKey, err := crypto.ToECDSA(hexutil.MustDecode(kf.OrderKey))
 	must(err)
-	ops := make([]*ecdsa.PrivateKey, len(kf.Operators))
-	for i, h := range kf.Operators {
-		ops[i], err = crypto.ToECDSA(hexutil.MustDecode(h))
-		must(err)
+	pools := map[common.Address][]*ecdsa.PrivateKey{}
+	for _, ex := range []common.Address{exV3, ctfV2, negRiskV2} {
+		for _, h := range kf.Pools[exchangeName[ex]] {
+			k, err := crypto.ToECDSA(hexutil.MustDecode(h))
+			must(err)
+			pools[ex] = append(pools[ex], k)
+		}
 	}
+	nextOp := map[common.Address]int{}
 
 	// Corpus grouped by source block, in chain order.
 	type srcBlock struct {
@@ -289,7 +307,7 @@ func run(argv []string) {
 	txSigner := types.LatestSignerForChainID(chainID)
 
 	st := runStats{reasons: map[string]int{}}
-	nextOp, pos := 0, *skip
+	pos := *skip
 	if pos >= len(blocks) {
 		must(fmt.Errorf("skip %d beyond corpus (%d blocks)", pos, len(blocks)))
 	}
@@ -395,10 +413,16 @@ func run(argv []string) {
 			}
 
 			to := l.Exchange
-			tx, err := types.SignNewTx(ops[nextOp%len(ops)], txSigner, &types.DynamicFeeTx{
+			pool := pools[l.Exchange]
+			if len(pool) == 0 {
+				st.reasons["no operator pool for "+exchangeName[l.Exchange]]++
+				st.skipped++
+				continue
+			}
+			tx, err := types.SignNewTx(pool[nextOp[l.Exchange]%len(pool)], txSigner, &types.DynamicFeeTx{
 				ChainID: chainID, Nonce: 0, GasTipCap: tip, GasFeeCap: cap, Gas: gas, To: &to, Data: data,
 			})
-			nextOp++
+			nextOp[l.Exchange]++
 			must(err)
 			raw, _ := tx.MarshalBinary()
 			raws = append(raws, raw)
