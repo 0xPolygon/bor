@@ -465,6 +465,251 @@ func TestFailover_StateSyncEvents(t *testing.T) {
 	assert.Equal(t, uint64(42), events[0].ID)
 }
 
+// blockTimeMock reports a latest block time that differs from what its
+// FetchStatus says, like a gRPC endpoint whose HTTP status is another node.
+type blockTimeMock struct {
+	*mockHeimdallClient
+	latest time.Time
+}
+
+func (m *blockTimeMock) LatestBlockTime(_ context.Context) (time.Time, error) {
+	return m.latest, nil
+}
+
+func TestFailover_StateSyncEventsRequireBlockPastCutoff(t *testing.T) {
+	const cutoff = int64(1_700_000_000)
+
+	// stateSyncCutoffMargin, written out so a change to it shows up here.
+	const margin = 10
+
+	behind := func(_ context.Context) (*ctypes.SyncInfo, error) {
+		return &ctypes.SyncInfo{LatestBlockTime: time.Unix(cutoff, 0)}, nil
+	}
+	// Past the cutoff, but its block may not be committed yet.
+	withinMargin := func(_ context.Context) (*ctypes.SyncInfo, error) {
+		return &ctypes.SyncInfo{LatestBlockTime: time.Unix(cutoff+margin, 0)}, nil
+	}
+	// A current Heimdall on a network whose state-sync delay is shorter than the margin.
+	shortDelay := func(_ context.Context) (*ctypes.SyncInfo, error) {
+		return &ctypes.SyncInfo{LatestBlockTime: time.Unix(cutoff+3, 0)}, nil
+	}
+	current := func(_ context.Context) (*ctypes.SyncInfo, error) {
+		return &ctypes.SyncInfo{LatestBlockTime: time.Unix(cutoff+margin+1, 0)}, nil
+	}
+	statusDown := func(_ context.Context) (*ctypes.SyncInfo, error) {
+		return nil, testConnErr
+	}
+
+	tests := []struct {
+		name             string
+		primaryStatus    func(context.Context) (*ctypes.SyncInfo, error)
+		primaryID        uint64 // 0 answers with an empty list
+		secondaryStatus  func(context.Context) (*ctypes.SyncInfo, error)
+		secondaryErr     error
+		secondaryOwnTime int64 // when set, the block time of the secondary's own node, unlike its FetchStatus
+		wantIDs          []uint64
+		wantErr          bool
+		wantActive       int
+		wantQueries      int32
+	}{
+		// The primary's empty answer is what a lagging Heimdall returns.
+		{name: "behind primary, current secondary", primaryStatus: behind, secondaryStatus: current, wantIDs: []uint64{2}, wantActive: 1, wantQueries: 1},
+		{name: "current primary", primaryStatus: current, primaryID: 1, secondaryStatus: current, wantIDs: []uint64{1}, wantQueries: 1},
+		{name: "primary within the margin, current secondary", primaryStatus: withinMargin, secondaryStatus: current, wantIDs: []uint64{2}, wantActive: 1, wantQueries: 1},
+		{name: "primary status down, current secondary", primaryStatus: statusDown, primaryID: 1, secondaryStatus: current, wantIDs: []uint64{2}, wantActive: 1, wantQueries: 1},
+		// Nobody can do better than the active endpoint's answer.
+		{name: "every endpoint behind", primaryStatus: behind, secondaryStatus: behind, wantIDs: []uint64{}, wantQueries: 1},
+		// The secondary may already serve records, so it's asked instead of the primary.
+		{name: "behind primary, secondary within the margin", primaryStatus: behind, secondaryStatus: withinMargin, wantIDs: []uint64{2}, wantQueries: 1},
+		// With a short state-sync delay no endpoint clears the margin; the freshest is asked.
+		{name: "short delay, fresher secondary", primaryStatus: shortDelay, primaryID: 1, secondaryStatus: withinMargin, wantIDs: []uint64{2}, wantQueries: 1},
+		{name: "short delay, fresher primary", primaryStatus: withinMargin, primaryID: 1, secondaryStatus: shortDelay, wantIDs: []uint64{1}, wantQueries: 1},
+		{name: "short delay, freshest query fails", primaryStatus: shortDelay, primaryID: 1, secondaryStatus: withinMargin, secondaryErr: testConnErr, wantErr: true, wantQueries: 1},
+		{name: "short delay, equally fresh", primaryStatus: shortDelay, primaryID: 1, secondaryStatus: shortDelay, wantIDs: []uint64{1}, wantQueries: 1},
+		// A current endpoint answered the check, so its failure stands over a less fresh one.
+		{name: "primary within the margin, current secondary query fails", primaryStatus: withinMargin, primaryID: 1, secondaryStatus: current, secondaryErr: testConnErr, wantErr: true, wantQueries: 1},
+		{name: "behind primary, current secondary down", primaryStatus: behind, secondaryStatus: statusDown, wantIDs: []uint64{}, wantQueries: 1},
+		// A current endpoint exists, so the lagging one's empty list must not be used.
+		{name: "behind primary, current secondary query fails", primaryStatus: behind, secondaryStatus: current, secondaryErr: testConnErr, wantErr: true, wantQueries: 1},
+		// Nothing answered, so there is nothing to fall back to.
+		{name: "every status down", primaryStatus: statusDown, secondaryStatus: statusDown, wantErr: true},
+		{name: "same-node block time overrides status", primaryStatus: behind, secondaryStatus: behind, secondaryOwnTime: cutoff + margin + 1, wantIDs: []uint64{2}, wantActive: 1, wantQueries: 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var queries atomic.Int32
+
+			answer := func(id uint64, err error) func(context.Context, uint64, int64) ([]*clerk.EventRecordWithTime, error) {
+				return func(_ context.Context, _ uint64, _ int64) ([]*clerk.EventRecordWithTime, error) {
+					queries.Add(1)
+					if err != nil {
+						return nil, err
+					}
+					if id == 0 {
+						return []*clerk.EventRecordWithTime{}, nil
+					}
+					return []*clerk.EventRecordWithTime{{EventRecord: clerk.EventRecord{ID: id}}}, nil
+				}
+			}
+
+			primary := &mockHeimdallClient{fetchStatusFn: tt.primaryStatus, stateSyncEventsFn: answer(tt.primaryID, nil)}
+			secondaryMock := &mockHeimdallClient{fetchStatusFn: tt.secondaryStatus, stateSyncEventsFn: answer(2, tt.secondaryErr)}
+
+			var secondary Endpoint = secondaryMock
+			if tt.secondaryOwnTime != 0 {
+				secondary = &blockTimeMock{mockHeimdallClient: secondaryMock, latest: time.Unix(tt.secondaryOwnTime, 0)}
+			}
+
+			fc, err := NewMultiHeimdallClient(primary, secondary)
+			require.NoError(t, err)
+			// Stopping before the first call keeps background probes out of the test.
+			fc.registry.Stop()
+			defer fc.Close()
+
+			fc.registry.SetHealth(1, EndpointHealth{Healthy: true})
+
+			events, err := fc.StateSyncEvents(context.Background(), 1, cutoff)
+			assert.Equal(t, tt.wantQueries, queries.Load())
+			assert.Equal(t, tt.wantActive, fc.registry.Active())
+
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+
+			ids := make([]uint64, 0, len(events))
+			for _, e := range events {
+				ids = append(ids, e.ID)
+			}
+
+			assert.Equal(t, tt.wantIDs, ids)
+		})
+	}
+}
+
+func TestFailover_StateSyncEventsKeepCutoffAcrossPages(t *testing.T) {
+	const cutoff = int64(1_700_000_000)
+
+	var secondaryDown atomic.Bool
+
+	primary := &mockHeimdallClient{
+		fetchStatusFn: func(_ context.Context) (*ctypes.SyncInfo, error) {
+			return &ctypes.SyncInfo{LatestBlockTime: time.Unix(cutoff, 0)}, nil
+		},
+	}
+	secondary := &mockHeimdallClient{
+		fetchStatusFn: func(_ context.Context) (*ctypes.SyncInfo, error) {
+			if secondaryDown.Load() {
+				return nil, testConnErr
+			}
+			return &ctypes.SyncInfo{LatestBlockTime: time.Unix(cutoff, 0).Add(time.Hour)}, nil
+		},
+		stateSyncEventsFn: func(_ context.Context, fromID uint64, _ int64) ([]*clerk.EventRecordWithTime, error) {
+			if secondaryDown.Load() {
+				return nil, testConnErr
+			}
+			return []*clerk.EventRecordWithTime{{EventRecord: clerk.EventRecord{ID: fromID}}}, nil
+		},
+	}
+
+	fc, err := NewMultiHeimdallClient(primary, secondary)
+	require.NoError(t, err)
+	// Stopping before the first call keeps background probes out of the test.
+	fc.registry.Stop()
+	defer fc.Close()
+
+	fc.registry.SetHealth(1, EndpointHealth{Healthy: true})
+
+	page, err := fc.StateSyncEvents(context.Background(), 1, cutoff)
+	require.NoError(t, err)
+	require.Len(t, page, 1)
+
+	// The current endpoint drops before the next page. The lagging primary's
+	// empty list would end the block's state syncs early.
+	secondaryDown.Store(true)
+
+	_, err = fc.StateSyncEvents(context.Background(), 2, cutoff)
+	require.Error(t, err)
+}
+
+func TestFailover_StateSyncEventsUncheckedRecordsKeepCutoff(t *testing.T) {
+	const cutoff = int64(1_700_000_000)
+
+	var (
+		primaryQueries atomic.Int32
+		secondaryDown  atomic.Bool
+	)
+
+	// Behind the cutoff; its first query fails, later ones answer with an empty list.
+	primary := &mockHeimdallClient{
+		fetchStatusFn: func(_ context.Context) (*ctypes.SyncInfo, error) {
+			return &ctypes.SyncInfo{LatestBlockTime: time.Unix(cutoff, 0)}, nil
+		},
+		stateSyncEventsFn: func(_ context.Context, _ uint64, _ int64) ([]*clerk.EventRecordWithTime, error) {
+			if primaryQueries.Add(1) == 1 {
+				return nil, testConnErr
+			}
+			return []*clerk.EventRecordWithTime{}, nil
+		},
+	}
+	// Its status call fails, but its query answers until it goes down.
+	secondary := &mockHeimdallClient{
+		fetchStatusFn: func(_ context.Context) (*ctypes.SyncInfo, error) {
+			return nil, testConnErr
+		},
+		stateSyncEventsFn: func(_ context.Context, fromID uint64, _ int64) ([]*clerk.EventRecordWithTime, error) {
+			if secondaryDown.Load() {
+				return nil, testConnErr
+			}
+			return []*clerk.EventRecordWithTime{{EventRecord: clerk.EventRecord{ID: fromID}}}, nil
+		},
+	}
+
+	fc, err := NewMultiHeimdallClient(primary, secondary)
+	require.NoError(t, err)
+	// Stopping before the first call keeps background probes out of the test.
+	fc.registry.Stop()
+	defer fc.Close()
+
+	fc.registry.SetHealth(1, EndpointHealth{Healthy: true})
+
+	page, err := fc.StateSyncEvents(context.Background(), 1, cutoff)
+	require.NoError(t, err)
+	require.Len(t, page, 1)
+
+	// The secondary answered records, so it was past the cutoff; once it drops,
+	// the lagging primary's empty list would end the block's state syncs early.
+	secondaryDown.Store(true)
+
+	_, err = fc.StateSyncEvents(context.Background(), 2, cutoff)
+	require.Error(t, err)
+}
+
+func TestFailover_StateSyncEventsUncheckedEmptyKeepsFallback(t *testing.T) {
+	const cutoff = int64(1_700_000_000)
+
+	behind := func(_ context.Context) (*ctypes.SyncInfo, error) {
+		return &ctypes.SyncInfo{LatestBlockTime: time.Unix(cutoff, 0)}, nil
+	}
+
+	fc, err := NewMultiHeimdallClient(&mockHeimdallClient{fetchStatusFn: behind}, &mockHeimdallClient{fetchStatusFn: behind})
+	require.NoError(t, err)
+	// Stopping before the first call keeps background probes out of the test.
+	fc.registry.Stop()
+	defer fc.Close()
+
+	fc.registry.SetHealth(1, EndpointHealth{Healthy: true})
+
+	// While all of Heimdall is behind, every page falls back unchecked, not just the first.
+	for fromID := uint64(1); fromID <= 2; fromID++ {
+		page, err := fc.StateSyncEvents(context.Background(), fromID, cutoff)
+		require.NoError(t, err)
+		require.Empty(t, page)
+	}
+}
+
 func TestFailover_GetLatestSpan(t *testing.T) {
 	primary := &mockHeimdallClient{
 		getLatestSpanFn: func(_ context.Context) (*types.Span, error) {
@@ -631,6 +876,9 @@ func TestIsFailoverError(t *testing.T) {
 
 	// ErrServiceUnavailable should NOT trigger failover
 	assert.False(t, isFailoverError(ErrServiceUnavailable, ctx), "ErrServiceUnavailable should not trigger failover")
+
+	// An endpoint that can't show a block past the state-sync cutoff should trigger failover
+	assert.True(t, isFailoverError(fmt.Errorf("%w: behind", errStateSyncUnconfirmed), ctx), "errStateSyncUnconfirmed should trigger failover")
 
 	// Caller context cancelled should NOT trigger failover
 	cancelledCtx, cancel := context.WithCancel(ctx)
