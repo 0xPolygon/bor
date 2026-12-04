@@ -2602,7 +2602,7 @@ func (w *worker) generateWork(params *generateParams, witness bool) *newPayloadR
 // and Bor state-sync / system processing are not wired: they are not on the
 // hot path and may run under different rules.
 func (w *worker) newBuildVMCaches() *vm.SharedResultCaches {
-	if !w.chain.GetVMConfig().EnablePrecompileCache {
+	if !vm.ShadowPrecompileCache(w.chain.GetVMConfig().EnablePrecompileCache) { // live A/B switch (lab)
 		return nil
 	}
 	return vm.NewSharedResultCaches(true, vm.CacheScopeBuild)
@@ -2706,8 +2706,9 @@ func (w *worker) buildAttempt(interrupt *atomic.Int32, noempty bool, timestamp i
 	// goroutine launches below (see newBuildVMCaches for why the ordering matters).
 	genParams.vmCaches = w.newBuildVMCaches()
 	if w.shadow != nil {
-		genParams.shadowSeal = vm.NewShadowCounters(w.shadow.mulmodMemoOff)
-		genParams.shadowPrefetch = vm.NewShadowCounters(w.shadow.mulmodMemoOff)
+		mmOff := vm.ShadowMulmodMemoOff(w.shadow.mulmodMemoOff)
+		genParams.shadowSeal = vm.NewShadowCounters(mmOff)
+		genParams.shadowPrefetch = vm.NewShadowCounters(mmOff)
 	}
 
 	var interruptPrefetch atomic.Bool

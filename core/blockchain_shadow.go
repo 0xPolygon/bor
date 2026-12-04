@@ -152,7 +152,8 @@ func (bc *BlockChain) ProcessShadowBlock(block *types.Block, opts ShadowImportOp
 
 	baseCfg := bc.cfg.VmConfig
 	baseCfg.ShadowEcrecover = opts.Table
-	counters := vm.NewShadowCounters(opts.MulmodMemoOff)
+	baseCfg.EnablePrecompileCache = vm.ShadowPrecompileCache(baseCfg.EnablePrecompileCache) // live A/B switch
+	counters := vm.NewShadowCounters(vm.ShadowMulmodMemoOff(opts.MulmodMemoOff))
 	baseCfg.ShadowCounters = counters
 
 	var followupInterrupt atomic.Bool

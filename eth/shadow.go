@@ -379,6 +379,40 @@ func (api *ShadowAPI) SubmitTransactions(raw []hexutil.Bytes) (SubmitResult, err
 	return res, nil
 }
 
+// SetAB switches the live A/B knobs on this node (lab-only). Each value is
+// "on", "off", "config" or "" (unchanged). Takes effect from the next block.
+func (api *ShadowAPI) SetAB(precompileCache, mulmodMemo string) (map[string]string, error) {
+	mode := func(s string) (int32, error) {
+		switch s {
+		case "":
+			return -1, nil
+		case "config":
+			return vm.ShadowModeConfig, nil
+		case "on":
+			return vm.ShadowModeOn, nil
+		case "off":
+			return vm.ShadowModeOff, nil
+		}
+		return 0, fmt.Errorf("bad mode %q (on|off|config)", s)
+	}
+
+	pc, err := mode(precompileCache)
+	if err != nil {
+		return nil, err
+	}
+	mm, err := mode(mulmodMemo)
+	if err != nil {
+		return nil, err
+	}
+	vm.ShadowSetAB(pc, mm)
+
+	name := map[int32]string{vm.ShadowModeConfig: "config", vm.ShadowModeOn: "on", vm.ShadowModeOff: "off"}
+	p, m := vm.ShadowABModes()
+	log.Warn("Shadow A/B switch", "precompileCache", name[p], "mulmodMemo", name[m])
+
+	return map[string]string{"precompileCache": name[p], "mulmodMemo": name[m]}, nil
+}
+
 // ShadowSigner maps an EIP-712 digest to the signer ecrecover must return.
 type ShadowSigner struct {
 	Digest  common.Hash    `json:"digest"`

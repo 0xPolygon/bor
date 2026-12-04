@@ -1279,7 +1279,7 @@ func reportReaderStats(prefetch, process, parallel state.ReaderWithStats) {
 // The legacy caches are always on. The widened keccak store exists only when
 // EnablePrecompileCache is set in the chain's VM config.
 func (bc *BlockChain) newSharedBlockCaches() *vm.SharedResultCaches {
-	caches := vm.NewSharedResultCaches(bc.cfg.VmConfig.EnablePrecompileCache, vm.CacheScopeImport)
+	caches := vm.NewSharedResultCaches(vm.ShadowPrecompileCache(bc.cfg.VmConfig.EnablePrecompileCache), vm.CacheScopeImport)
 	if bc.resultCachesHook != nil {
 		bc.resultCachesHook(caches)
 	}
