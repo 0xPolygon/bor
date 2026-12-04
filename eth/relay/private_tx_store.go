@@ -30,7 +30,7 @@ type PrivateTxSetter interface {
 	Purge(hash common.Hash)
 }
 
-// TxPoolChecker returns true if the given tx hash is currently in the txpool.
+// TxPoolChecker reports whether the pool or local tracker retains a transaction.
 type TxPoolChecker func(hash common.Hash) bool
 
 type PrivateTxStore struct {
@@ -148,8 +148,7 @@ func (s *PrivateTxStore) SetTxPoolChecker(checker TxPoolChecker) {
 // sweep periodically removes stale entries from the store. An entry is removed
 // either when it exceeds the hard TTL (10 minutes by default), regardless of
 // txpool state, or when it is older than privateTxGracePeriod and is no longer
-// present in the local txpool, which is treated as the source of truth for
-// eviction.
+// retained by either the local txpool or the local transaction tracker.
 func (s *PrivateTxStore) sweep() {
 	ticker := time.NewTicker(sweepInterval)
 	defer ticker.Stop()
