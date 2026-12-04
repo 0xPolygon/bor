@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"math/big"
+	mrand "math/rand"
 	"os"
 	"path/filepath"
 	"strings"
@@ -260,6 +261,8 @@ func run(argv []string) {
 	nChunks := fs.Int("chunks", 8, "number of chunks per batch")
 	useBag := fs.Bool("bag", true, "sign all txs before the clock starts (send only during the run)")
 	skip := fs.Int("skip", 0, "start at this source-block index (so ramp steps replay fresh users, not the same warm ones)")
+	shuffle := fs.Int("shuffle", 0, "shuffle the corpus in groups of this many source blocks (0 = chain order); makes the load stationary for A/B arms")
+	seed := fs.Int64("seed", 1, "shuffle seed")
 	must(fs.Parse(argv))
 
 	if *shape != "direct" && *shape != "batch" {
@@ -301,6 +304,23 @@ func run(argv []string) {
 		must(errors.New("empty corpus"))
 	}
 	fmt.Printf("corpus: %d source blocks %d..%d\n", len(blocks), blocks[0].n, blocks[len(blocks)-1].n)
+	if g := *shuffle; g > 0 {
+		// Mainnet PM traffic changes a lot over the hours a corpus spans, so
+		// chain order makes the load drift during a run. Shuffle groups of g
+		// consecutive blocks (keeps the user mix inside a group).
+		var groups [][]srcBlock
+		for i := 0; i < len(blocks); i += g {
+			groups = append(groups, blocks[i:min(i+g, len(blocks))])
+		}
+		rng := mrand.New(mrand.NewSource(*seed))
+		rng.Shuffle(len(groups), func(i, j int) { groups[i], groups[j] = groups[j], groups[i] })
+		shuffled := make([]srcBlock, 0, len(blocks))
+		for _, gr := range groups {
+			shuffled = append(shuffled, gr...)
+		}
+		blocks = shuffled
+		fmt.Printf("corpus shuffled in %d groups of %d blocks (seed %d)\n", len(groups), g, *seed)
+	}
 
 	c, err := rpc.Dial(*url)
 	must(err)
