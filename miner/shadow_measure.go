@@ -40,6 +40,8 @@ type shadowApplyStats struct {
 	Other  shadowClassStats `json:"other"`
 	// Reverted synthetic txs by the first 4 bytes of their revert data.
 	SynthRevertSel map[string]int `json:"synthRevertSel,omitempty"`
+	// Lab deep stats: why the builder missed its cache (only when switched on).
+	Deep shadowDeepStats `json:"deep"`
 
 	revertLogs int
 
@@ -63,6 +65,7 @@ type shadowTxProbe struct {
 	sent  bool
 	start time.Time
 	stats state.ReaderStats
+	deep  shadowDeepProbe
 }
 
 func shadowProbe(env *environment, tx *types.Transaction, class int) shadowTxProbe {
@@ -73,6 +76,9 @@ func shadowProbe(env *environment, tx *types.Transaction, class int) shadowTxPro
 	if !p.ready && env.prefetchSent != nil {
 		_, p.sent = env.prefetchSent.Load(tx.Hash())
 	}
+	if env.shadowApply != nil {
+		p.deep = env.shadowApply.deepProbe(env, tx.Hash())
+	}
 	if env.processReader != nil {
 		p.stats = env.processReader.GetStats()
 	}
@@ -81,6 +87,7 @@ func shadowProbe(env *environment, tx *types.Transaction, class int) shadowTxPro
 }
 
 func (a *shadowApplyStats) record(env *environment, p shadowTxProbe, err error) {
+	a.deepRecord(env, p)
 	if err != nil {
 		a.Failed++
 		return
@@ -154,6 +161,17 @@ type ShadowBuildMeasure struct {
 
 func ms(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
 
+// shadowEnableDeep turns on the builder miss log of one build (lab deep stats).
+func shadowEnableDeep(r state.ReaderWithStats) {
+	if !state.DeepStats.Load() {
+		return
+	}
+
+	if d, ok := r.(state.DeepReader); ok {
+		d.EnableDeep()
+	}
+}
+
 // shadowMeasureBuild collects the build's numbers before the task is sent.
 func shadowMeasureBuild(env *environment, genParams *generateParams) *ShadowBuildMeasure {
 	m := &ShadowBuildMeasure{
@@ -177,6 +195,7 @@ func shadowMeasureBuild(env *environment, genParams *generateParams) *ShadowBuil
 	if a := env.shadowApply; a != nil {
 		m.Apply = *a
 		m.Apply.ReadyMs, m.Apply.NotReadyMs = ms(a.readyDur), ms(a.notReadyDur)
+		m.Apply.Deep.finish()
 	}
 
 	if genParams != nil {

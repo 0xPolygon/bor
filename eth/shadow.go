@@ -515,6 +515,16 @@ func (api *ShadowAPI) SetPlanGasMul(k int) int {
 	return v
 }
 
+// SetDeepStats switches lab deep read attribution (builder miss classes,
+// backing read times, prefetch pipeline timing). It slows reads: use it for
+// attribution runs only, never for timing A/Bs.
+func (api *ShadowAPI) SetDeepStats(on bool) bool {
+	state.DeepStats.Store(on)
+	log.Warn("Shadow deep stats switch", "on", on)
+
+	return on
+}
+
 // SetPlanAdaptive switches the adaptive prefetch plan budget (declared/used
 // ratio of the current build, × 1.25). It wins over SetPlanGasMul.
 func (api *ShadowAPI) SetPlanAdaptive(on bool) bool {

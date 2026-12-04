@@ -20,6 +20,7 @@ import (
 	"errors"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/lru"
@@ -102,6 +103,8 @@ type PrefetchStats struct {
 	StorageInsert int64
 	// Unique prefetched account keys that PROCESS actually used.
 	AccountHitFromPrefetchUnique int64
+	// Unique prefetched storage keys that PROCESS actually used (lab deep stats only).
+	StorageHitFromPrefetchUnique int64
 }
 
 // ReaderWithStats wraps the additional method to retrieve the reader statistics from.
@@ -605,6 +608,8 @@ type accountCacheEntry struct {
 type storageCacheEntry struct {
 	value  common.Hash
 	origin readerRole
+	// usedByProcess is flipped once by a PROCESS hit, only under lab deep stats.
+	usedByProcess atomic.Uint32
 	// walked is set once the key's trie path has been resolved into the trie
 	// reader's tracers for witness recording.
 	walked atomic.Bool
@@ -760,6 +765,10 @@ type readerWithCacheStats struct {
 
 	// count unique prefetched keys that PROCESS actually used (precision) for accounts only.
 	accountHitFromPrefetchUnique atomic.Int64
+
+	// lab deep stats: unique used storage keys and the miss log.
+	storageHitFromPrefetchUnique atomic.Int64
+	deep                         deepLog
 }
 
 // newReaderWithCacheStats constructs the reader with additional statistics tracked.
@@ -775,9 +784,21 @@ func newReaderWithCacheStats(reader *readerWithCache, role readerRole) *readerWi
 //
 // An error will be returned if the state is corrupted in the underlying reader.
 func (r *readerWithCacheStats) Account(addr common.Address) (*types.StateAccount, error) {
+	deep := DeepStats.Load()
+	var t0 time.Time
+	if deep {
+		t0 = time.Now()
+	}
 	account, incache, ent, inserted, err := r.readerWithCache.account(addr, r.role)
 	if err != nil {
 		return nil, err
+	}
+	if deep {
+		var origin readerRole
+		if ent != nil {
+			origin = ent.origin
+		}
+		r.deepNote(deepKey{addr: addr, acct: true}, incache, inserted, origin, time.Since(t0))
 	}
 	if incache {
 		r.accountHit.Add(1)
@@ -805,9 +826,25 @@ func (r *readerWithCacheStats) Account(addr common.Address) (*types.StateAccount
 //
 // An error will be returned if the state is corrupted in the underlying reader.
 func (r *readerWithCacheStats) Storage(addr common.Address, slot common.Hash) (common.Hash, error) {
+	deep := DeepStats.Load()
+	var t0 time.Time
+	if deep {
+		t0 = time.Now()
+	}
 	value, incache, entCopy, inserted, err := r.readerWithCache.storage(addr, slot, r.role)
 	if err != nil {
 		return common.Hash{}, err
+	}
+	if deep {
+		var origin readerRole
+		if entCopy != nil {
+			origin = entCopy.origin
+		}
+		r.deepNote(deepKey{addr: addr, slot: slot}, incache, inserted, origin, time.Since(t0))
+		if incache && r.role == roleProcess && entCopy != nil && entCopy.origin == rolePrefetch &&
+			entCopy.usedByProcess.CompareAndSwap(0, 1) {
+			r.storageHitFromPrefetchUnique.Add(1)
+		}
 	}
 	if incache {
 		r.storageHit.Add(1)
@@ -845,5 +882,6 @@ func (r *readerWithCacheStats) GetPrefetchStats() PrefetchStats {
 		AccountInsert:                r.accountInsert.Load(),
 		StorageInsert:                r.storageInsert.Load(),
 		AccountHitFromPrefetchUnique: r.accountHitFromPrefetchUnique.Load(),
+		StorageHitFromPrefetchUnique: r.storageHitFromPrefetchUnique.Load(),
 	}
 }

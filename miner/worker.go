@@ -308,7 +308,12 @@ type environment struct {
 
 	// prefetchSent is the set of txs handed to the prefetch stream (lab-only
 	// measure: not-ready txs split into sent-not-done vs never-sent). May be nil.
+	// Values are the first send time (unix ns).
 	prefetchSent *sync.Map
+
+	// prefetchDoneAt is the prefetch finish time (unix ns) per tx, filled only
+	// under lab deep stats. May be nil.
+	prefetchDoneAt *sync.Map
 
 	// planDecl / planUsed sum the declared gas limit and the gas used of the
 	// txs committed so far in this build (adaptive prefetch plan budget).
@@ -374,6 +379,7 @@ func (env *environment) copy() *environment {
 		processReader:      env.processReader,
 		prefetchedTxHashes: env.prefetchedTxHashes,
 		prefetchSent:       env.prefetchSent,
+		prefetchDoneAt:     env.prefetchDoneAt,
 		makeEnvDuration:    env.makeEnvDuration,
 		makeHeaderDuration: env.makeHeaderDuration,
 		pendingDuration:    env.pendingDuration,
@@ -1735,6 +1741,7 @@ func (w *worker) makeEnv(header *types.Header, coinbase common.Address, witness 
 		processReader:      genParams.processReader,
 		prefetchedTxHashes: genParams.prefetchedTxHashes,
 		prefetchSent:       genParams.prefetchSent,
+		prefetchDoneAt:     genParams.prefetchDoneAt,
 	}
 	timeoutInterrupt, _ := w.interruptStateForEnv(env)
 	env.evm.SetInterrupt(timeoutInterrupt)
@@ -2113,7 +2120,8 @@ type generateParams struct {
 	prefetchReader            state.ReaderWithStats   // The prefetch reader to use for statistics
 	processReader             state.ReaderWithStats   // The process reader to use for statistics
 	prefetchedTxHashes        *sync.Map               // Map of successfully prefetched transaction hashes
-	prefetchSent              *sync.Map               // lab-only: txs handed to the prefetch stream
+	prefetchSent              *sync.Map               // lab-only: txs handed to the prefetch stream (first send, unix ns)
+	prefetchDoneAt            *sync.Map               // lab-only deep stats: prefetch finish time (unix ns)
 	planDropped               atomic.Int64            // lab-only: plan txs dropped (plan channel full)
 	forwardDropped            atomic.Int64            // lab-only: builder-phase txs dropped (prefetch channel full)
 	builderPrefetchedTxHashes *sync.Map               // Subset of prefetchedTxHashes populated only during the builder phase; used to measure builder-phase contribution
@@ -2723,10 +2731,14 @@ func (w *worker) buildAttempt(interrupt *atomic.Int32, noempty bool, timestamp i
 		processReader:      processReader,
 		prefetchedTxHashes: &sync.Map{},
 		prefetchSent:       &sync.Map{},
+		prefetchDoneAt:     &sync.Map{},
 		buildStart:         buildStart,
 		preBuildDuration:   time.Since(buildStart),
 		production:         true,
 	}
+
+	// Lab deep stats: log this build's builder cache misses for attribution.
+	shadowEnableDeep(processReader)
 
 	// Attach the per-building-cycle shared VM result caches before the prefetch
 	// goroutine launches below (see newBuildVMCaches for why the ordering matters).
@@ -3140,6 +3152,9 @@ func (w *worker) runPrefetcher(parent *types.Header, throwaway *state.StateDB, g
 		if genParams.prefetchedTxHashes != nil {
 			genParams.prefetchedTxHashes.Store(hash, struct{}{})
 		}
+		if genParams.prefetchDoneAt != nil && state.DeepStats.Load() {
+			genParams.prefetchDoneAt.LoadOrStore(hash, time.Now().UnixNano())
+		}
 		if inBuilderPhase.Load() && genParams.builderPrefetchedTxHashes != nil {
 			genParams.builderPrefetchedTxHashes.Store(hash, struct{}{})
 		}
@@ -3254,8 +3269,9 @@ func (w *worker) runIdleTxProvider(txsCh chan<- *types.Transaction, header *type
 		txs := newTransactionsByPriceAndNonce(signer, pendingTxs, filter.BaseFee, interrupt)
 		w.streamIdleBatch(txsCh, txs, totalGasPool, localPrefetched, header.GasLimit)
 		if genParams.prefetchSent != nil {
+			now := time.Now().UnixNano()
 			for h := range localPrefetched {
-				genParams.prefetchSent.Store(h, struct{}{})
+				genParams.prefetchSent.LoadOrStore(h, now)
 			}
 		}
 
@@ -3416,7 +3432,7 @@ func (w *worker) runBuilderTxProvider(txsCh chan<- *types.Transaction, header *t
 		if genParams.prefetchSent != nil {
 			for _, tx := range batch {
 				if _, ok := inFlightHashes[tx.Hash()]; ok {
-					genParams.prefetchSent.Store(tx.Hash(), struct{}{})
+					genParams.prefetchSent.LoadOrStore(tx.Hash(), time.Now().UnixNano())
 				} else {
 					genParams.forwardDropped.Add(1)
 				}
