@@ -413,6 +413,15 @@ func (api *ShadowAPI) SetAB(precompileCache, mulmodMemo string) (map[string]stri
 	return map[string]string{"precompileCache": name[p], "mulmodMemo": name[m]}, nil
 }
 
+// SetPrefetchGate switches the experimental builder prefetch gate (lab A/B).
+func (api *ShadowAPI) SetPrefetchGate(on bool, graceMs, tailMs int) map[string]interface{} {
+	miner.SetPrefetchGate(on, time.Duration(graceMs)*time.Millisecond, time.Duration(tailMs)*time.Millisecond)
+	o, g, t := miner.PrefetchGateConfig()
+	log.Warn("Shadow prefetch gate switch", "on", o, "grace", g, "tail", t)
+
+	return map[string]interface{}{"on": o, "graceMs": g.Milliseconds(), "tailMs": t.Milliseconds()}
+}
+
 // ShadowSigner maps an EIP-712 digest to the signer ecrecover must return.
 type ShadowSigner struct {
 	Digest  common.Hash    `json:"digest"`

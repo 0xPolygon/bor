@@ -28,7 +28,8 @@ type shadowApplyStats struct {
 	ReadySlotMiss    int64   `json:"readySlotMiss"`
 	NotReadyAcctMiss int64   `json:"notReadyAcctMiss"`
 	NotReadySlotMiss int64   `json:"notReadySlotMiss"`
-	Failed           int     `json:"failed"` // applies that returned an error (not included)
+	Failed           int     `json:"failed"`                 // applies that returned an error (not included)
+	GateDeferred     int     `json:"gateDeferred,omitempty"` // txs the prefetch gate left for a later pass
 	// Per tx class (synthetic / real Polymarket / other), included txs only.
 	Synth  shadowClassStats `json:"synth"`
 	RealPM shadowClassStats `json:"realPM"`

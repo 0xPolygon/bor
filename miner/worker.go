@@ -1963,6 +1963,12 @@ mainloop:
 			txs.Pop()
 			continue
 		}
+		// Experimental prefetch gate (off unless switched on): leave a tx whose
+		// prefetch is not done to a later fill pass.
+		if env.prefetchGateDefer(ltx, tx.Hash()) {
+			txs.Pop()
+			continue
+		}
 		// Start executing the transaction
 		lastCommitStart = time.Now()
 		lastTxHash = tx.Hash()
