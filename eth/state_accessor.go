@@ -281,9 +281,9 @@ func (eth *Ethereum) stateAtTransaction(ctx context.Context, block *types.Block,
 		// Not yet the searched for transaction, execute on top of the current state
 		statedb.SetTxContext(tx.Hash(), idx)
 		// nolint : contextcheck
-		if _, err := core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(tx.Gas())); err != nil {
+		if err := applyMessageForReplay(statedb, evm, msg, tx); err != nil {
 			release()
-			return nil, vm.BlockContext{}, nil, nil, fmt.Errorf("transaction %#x failed: %v", tx.Hash(), err)
+			return nil, vm.BlockContext{}, nil, nil, err
 		}
 		// Ensure any modifications are committed to the state
 		// Only delete empty objects if EIP158/161 (a.k.a Spurious Dragon) is in effect
@@ -292,4 +292,18 @@ func (eth *Ethereum) stateAtTransaction(ctx context.Context, block *types.Block,
 
 	release()
 	return nil, vm.BlockContext{}, nil, nil, fmt.Errorf("transaction index %d out of range for block %#x", txIndex, block.Hash())
+}
+
+// applyMessageForReplay applies a historical transaction while preparing state
+// for a later transaction in the same block. A state read error is recorded as
+// a missing account, so nonce or balance checks can fail with a misleading
+// error. Prefer the recorded read error when it is set.
+func applyMessageForReplay(statedb *state.StateDB, evm *vm.EVM, msg *core.Message, tx *types.Transaction) error {
+	if _, err := core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(tx.Gas())); err != nil {
+		if dbErr := statedb.Error(); dbErr != nil {
+			return fmt.Errorf("transaction %#x failed: %v", tx.Hash(), dbErr)
+		}
+		return fmt.Errorf("transaction %#x failed: %v", tx.Hash(), err)
+	}
+	return nil
 }
