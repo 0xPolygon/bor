@@ -1355,7 +1355,7 @@ func (bc *BlockChain) processBlockWithConfig(block *types.Block, parent *types.H
 	processorCount := 0
 	execStart := time.Now()
 
-	if bc.parallelProcessor != nil {
+	if bc.parallelProcessor != nil && !shadowSerialOnly(bc) {
 		processorCount++
 
 		go func() {

@@ -547,6 +547,15 @@ func (api *ShadowAPI) SetToChain(mode int) int {
 	return mode
 }
 
+// SetImportSerial switches import to the serial processor only (true) or back
+// to the stock serial/parallel race (false).
+func (api *ShadowAPI) SetImportSerial(on bool) bool {
+	core.ShadowImportSerialOnly.Store(on)
+	log.Warn("Shadow import serial-only switch", "on", on)
+
+	return on
+}
+
 // SetOverlayFlat switches how the lab overlay reaches prefetch-only states:
 // true = shared read-only FlatDiff (cheap per-tx copies, like a real node),
 // false = dirty objects (every prefetch copy deep-copies the overlay).
