@@ -129,6 +129,11 @@ type ParallelStateDB struct {
 	WriteBudget      *blockstm.WriteBudget
 	unchargedEntries int64
 
+	// ShadowSkipKeys (lab-only) lists MVStore keys whose reads are never
+	// validated. Set only on discarded "hot-dry" upper-bound runs; nil on
+	// every real execution.
+	ShadowSkipKeys map[blockstm.Key]struct{}
+
 	// Read/write tracking for BlockSTM validation
 	trackReads  bool
 	StoreReads  []StoreReadDesc
@@ -280,6 +285,7 @@ func (s *ParallelStateDB) Reset(txIndex int, base *SafeBase, store *blockstm.MVS
 	s.logSize = 0
 	s.journalEntries = s.journalEntries[:0]
 	s.WriteBudget = nil
+	s.ShadowSkipKeys = nil
 	s.unchargedEntries = 0
 	s.validRevisions = s.validRevisions[:0]
 	s.nextRevisionId = 0

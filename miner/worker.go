@@ -2130,6 +2130,7 @@ type generateParams struct {
 	deepMaps                  *shadowDeepMaps         // lab-only deep stats: plan / prefetch run records
 	planDropped               atomic.Int64            // lab-only: plan txs dropped (plan channel full)
 	forwardDropped            atomic.Int64            // lab-only: builder-phase txs dropped (prefetch channel full)
+	planAcked                 *sync.Map               // lab-only planAll: builder-phase txs accepted by the prefetch channel
 	builderPrefetchedTxHashes *sync.Map               // Subset of prefetchedTxHashes populated only during the builder phase; used to measure builder-phase contribution
 	productionStart           time.Time               // Start of full-block building (after optional empty pre-seal); used for productionElapsed
 	buildStart                time.Time               // Entry to commitWork, before state acquisition and prepareWork; used for worker/build_to_announce
@@ -2380,6 +2381,43 @@ func buildTxPlanRec(h *transactionsByPriceAndNonce, gasLimit uint64, prefetchedH
 	return plan
 }
 
+// buildTxPlanAll is the lab planAll plan: every tx in h not yet prefetched
+// (prefetchedHashes) or sent to the prefetcher in this build (sentHashes) is
+// listed in heap order, with no gas budget, up to maxNew txs. Skipped txs cost
+// nothing. h is consumed (pass a clone).
+func buildTxPlanAll(h *transactionsByPriceAndNonce, prefetchedHashes, sentHashes *sync.Map, maxNew int, rec *shadowPlanRec) []*types.Transaction {
+	var plan []*types.Transaction
+	defer rec.finish(0)
+	for len(plan) < maxNew {
+		ltx, _ := h.Peek()
+		if ltx == nil {
+			break
+		}
+		if seen(prefetchedHashes, ltx.Hash) || seen(sentHashes, ltx.Hash) {
+			rec.skip(ltx.Gas)
+			h.Shift()
+			continue
+		}
+		tx := ltx.Resolve()
+		if tx == nil {
+			h.Pop()
+			continue
+		}
+		rec.plan(ltx.Hash, ltx.Gas)
+		plan = append(plan, tx)
+		h.Shift()
+	}
+	return plan
+}
+
+func seen(m *sync.Map, h common.Hash) bool {
+	if m == nil {
+		return false
+	}
+	_, ok := m.Load(h)
+	return ok
+}
+
 // sendPlan forwards the residual (not-yet-prefetched) transactions to the prefetcher
 // plan channel before execution begins. The heap clone is made synchronously — it
 // must happen before commitTransactions consumes the heap. The scan and channel sends
@@ -2405,7 +2443,13 @@ func sendPlan(builderPlanCh chan<- *types.Transaction, genParams *generateParams
 				prefetchPanicMeter.Mark(1)
 			}
 		}()
-		for _, tx := range buildTxPlanRec(clone, gasLimit, prefetchedHashes, rec) { // gasLimit is already scaled by planBudgetFor (lab)
+		var plan []*types.Transaction
+		if planAll.Load() && genParams.planAcked != nil { // lab: send every tx once
+			plan = buildTxPlanAll(clone, prefetchedHashes, genParams.planAcked, int(planAllCap.Load()), rec)
+		} else {
+			plan = buildTxPlanRec(clone, gasLimit, prefetchedHashes, rec) // gasLimit is already scaled by planBudgetFor (lab)
+		}
+		for _, tx := range plan {
 			select {
 			case builderPlanCh <- tx:
 			default:
@@ -2747,6 +2791,7 @@ func (w *worker) buildAttempt(interrupt *atomic.Int32, noempty bool, timestamp i
 		processReader:      processReader,
 		prefetchedTxHashes: &sync.Map{},
 		prefetchSent:       &sync.Map{},
+		planAcked:          &sync.Map{},
 		prefetchDoneAt:     &sync.Map{},
 		deepMaps:           newShadowDeepMaps(),
 		buildStart:         buildStart,
@@ -2871,7 +2916,7 @@ func (w *worker) buildAndCommitBlock(interrupt *atomic.Int32, noempty bool, genP
 	// of transactions with room to spare; the builder never blocks on a full buffer because
 	// all sends are non-blocking.
 	if genParams.builderStarted != nil {
-		genParams.builderPlanCh = make(chan *types.Transaction, prefetchChanBufSize)
+		genParams.builderPlanCh = make(chan *types.Transaction, prefetchChanSize())
 		genParams.builderGasFreedCh = make(chan uint64, 256)
 		genParams.builderStarted.Store(true) // immediately interrupts idle Prefetch() + mode switch
 	}
@@ -3147,7 +3192,7 @@ func (w *worker) runPrefetcher(parent *types.Header, throwaway *state.StateDB, g
 	}
 
 	prefetcher := core.NewStatePrefetcher(w.chainConfig, w.chain.HeaderChain())
-	txsCh := make(chan *types.Transaction, prefetchChanBufSize)
+	txsCh := make(chan *types.Transaction, prefetchChanSize())
 	evmAbort := new(atomic.Bool)
 	// inBuilderPhase gates builder-phase attribution. Flipped to true only
 	// after the idle→builder handoff completes (evmAbort drain + reset), so
@@ -3410,10 +3455,17 @@ func (w *worker) runBuilderTxProvider(txsCh chan<- *types.Transaction, header *t
 		return
 	}
 
-	overflowHeap, err := w.buildOverflowHeap(header, interrupt)
-	if err != nil {
-		log.Error("Skipping builder prefetch", "err", err)
-		return
+	// Lab planAll: the plan already lists every pending tx, so the freed-gas
+	// overflow heap (a full Pending() + heap build here) is not needed.
+	all := planAll.Load() && genParams.planAcked != nil
+	var overflowHeap *transactionsByPriceAndNonce
+	if !all {
+		var err error
+		overflowHeap, err = w.buildOverflowHeap(header, interrupt)
+		if err != nil {
+			log.Error("Skipping builder prefetch", "err", err)
+			return
+		}
 	}
 
 	var extendedBudget uint64
@@ -3434,6 +3486,9 @@ func (w *worker) runBuilderTxProvider(txsCh chan<- *types.Transaction, header *t
 		gasFreedCh = newGasFreedCh
 		extendedBudget += delta
 
+		if all {
+			extendedBudget = 0 // no overflow scan under planAll
+		}
 		if extendedBudget > 0 {
 			// Mark the plan batch as in-flight before the overflow scan so
 			// scanOverflow won't re-emit the same tx within this iteration
@@ -3447,6 +3502,13 @@ func (w *worker) runBuilderTxProvider(txsCh chan<- *types.Transaction, header *t
 		}
 
 		forwardTxs(txsCh, batch, inFlightHashes)
+		if all { // no pre-marking under planAll, so inFlightHashes == accepted sends
+			for _, tx := range batch {
+				if _, ok := inFlightHashes[tx.Hash()]; ok {
+					genParams.planAcked.LoadOrStore(tx.Hash(), struct{}{})
+				}
+			}
+		}
 		if genParams.prefetchSent != nil {
 			for _, tx := range batch {
 				if _, ok := inFlightHashes[tx.Hash()]; ok {

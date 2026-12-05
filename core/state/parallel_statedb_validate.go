@@ -79,6 +79,11 @@ func (s *ParallelStateDB) validateStoreRead(rd *StoreReadDesc) string {
 	if s.skipNonceForSenderChain(rd.Key) {
 		return ""
 	}
+	if s.ShadowSkipKeys != nil { // lab-only hot-dry upper bound; nil on real runs
+		if _, ok := s.ShadowSkipKeys[rd.Key]; ok {
+			return ""
+		}
+	}
 	curVal, writer, inc, found, isEst := s.readForValidate(rd.Key)
 	if storeReadMatches(rd, curVal, writer, inc, found, isEst) {
 		return ""

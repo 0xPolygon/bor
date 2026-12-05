@@ -615,3 +615,31 @@ func (api *ShadowAPI) Info() map[string]interface{} {
 		"peers":       api.n.hub.Peers(),
 	}
 }
+
+// SetHotDry enables the lab-only import "hot-dry" upper bound: every `every`
+// imported block (0 = off) is re-executed three times from its pre-state and
+// discarded (stock / no chains / no chains + listed hot keys never validated).
+// keys: "0xADDR 0xSLOT" storage keys.
+func (api *ShadowAPI) SetHotDry(every int, keys []string) error {
+	if err := core.SetShadowHotDry(every, keys); err != nil {
+		return err
+	}
+	log.Warn("Shadow hot-dry switch", "every", every, "keys", len(keys))
+
+	return nil
+}
+
+// HotDry returns the last n hot-dry results (n <= 0: all buffered).
+func (api *ShadowAPI) HotDry(n int) []core.ShadowHotDryResult {
+	return core.ShadowHotDryResults(n)
+}
+
+// SetPlanAll switches the lab "send every tx once" plan: no gas budget, every
+// pending tx not yet prefetched or sent in this build is listed (capPerPass
+// per pass, <= 0 = default 4096). Channels grow to 16384 from the next build.
+func (api *ShadowAPI) SetPlanAll(on bool, capPerPass int) map[string]any {
+	on, c := miner.SetPlanAll(on, capPerPass)
+	log.Warn("Shadow planAll switch", "on", on, "cap", c)
+
+	return map[string]any{"on": on, "cap": c}
+}

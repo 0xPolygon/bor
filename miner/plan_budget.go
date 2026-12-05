@@ -71,3 +71,35 @@ func planBudget(gasLimit uint64) uint64 {
 
 	return gasLimit * k
 }
+
+// planAll (lab A/B, "send every tx once"): the builder plan lists every pending
+// tx not yet prefetched or sent in this build, with no gas budget (only a
+// per-pass count cap). Already prefetched / sent txs are skipped for free.
+var (
+	planAll    atomic.Bool
+	planAllCap atomic.Int32
+)
+
+const (
+	planAllDefaultCap = 4096
+	planAllChanSize   = 16384 // builder plan and prefetch stream channels under planAll
+)
+
+// SetPlanAll switches planAll; capPerPass <= 0 keeps the default cap.
+func SetPlanAll(on bool, capPerPass int) (bool, int) {
+	if capPerPass <= 0 {
+		capPerPass = planAllDefaultCap
+	}
+	planAllCap.Store(int32(capPerPass))
+	planAll.Store(on)
+
+	return on, capPerPass
+}
+
+func prefetchChanSize() int {
+	if planAll.Load() {
+		return planAllChanSize
+	}
+
+	return prefetchChanBufSize
+}

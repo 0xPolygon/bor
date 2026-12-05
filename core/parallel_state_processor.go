@@ -592,6 +592,7 @@ type v2Env struct {
 	// cancellation between transactions.
 	interrupt   atomic.Bool
 	writeBudget *blockstm.WriteBudget // nil means unbounded
+	shadowSkip  map[blockstm.Key]struct{} // lab-only: hot-dry runs only, nil on real runs
 }
 
 func (e *v2Env) BaseNonce(addr common.Address) uint64 {
@@ -671,6 +672,7 @@ func (e *v2Env) preparePDB(t *v2Task, incarnation int, senderNonces map[common.A
 	}
 	pdb.DeferMVWrites = deferWrites
 	pdb.WriteBudget = e.writeBudget
+	pdb.ShadowSkipKeys = e.shadowSkip
 	pdb.EnableReadTracking()
 	return pdb
 }
@@ -1188,6 +1190,8 @@ func (p *V2StateProcessor) Process(block *types.Block, statedb *state.StateDB, c
 	readBase.SetWitness(prevWitness)
 	store := blockstm.NewMVStore()
 	bals := blockstm.NewMVBalanceStore()
+	dryPre := shadowHotDryPre(statedb) // lab-only, nil unless sampled
+	dryConflict := p.conflictAddrs
 
 	tCopy := time.Now()
 
@@ -1219,8 +1223,12 @@ func (p *V2StateProcessor) Process(block *types.Block, statedb *state.StateDB, c
 		return nil, fmt.Errorf("v2: tx %d apply message: %w", result.ExecErrIdx, result.ExecErr)
 	}
 
-	return p.finalizeV2Block(block, statedb, header, config, tasks, result,
+	pr, ferr := p.finalizeV2Block(block, statedb, header, config, tasks, result,
 		tProcess, tSetup, tCopy, tExec)
+	if dryPre != nil && ferr == nil {
+		p.shadowHotDryLaunch(block, tasks, dryPre, blockCtx, cfg, config, dryConflict)
+	}
+	return pr, ferr
 }
 
 // finalizeV2Block runs consensus-engine finalization, merges state-sync logs,
