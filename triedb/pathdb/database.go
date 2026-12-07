@@ -23,6 +23,7 @@ import (
 	"io"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-verkle"
@@ -137,6 +138,11 @@ type Database struct {
 
 	stateFreezer ethdb.ResettableAncientStore // Freezer for storing state histories, nil possible in tests
 	stateIndexer *historyIndexer              // History indexer historical state data, nil possible
+
+	// historyEpoch is bumped before the state histories are truncated from the
+	// head or reset, so that open historical readers can detect that their
+	// state ID may have been reused by another state.
+	historyEpoch atomic.Uint64
 
 	lock sync.RWMutex // Lock to prevent mutations from happening at the same time
 }
@@ -437,6 +443,9 @@ func (db *Database) Enable(root common.Hash) error {
 	// mappings can be huge and might take a while to clear
 	// them, just leave them in disk and wait for overwriting.
 	if db.stateFreezer != nil {
+		// Invalidate the open historical readers before the histories go.
+		db.historyEpoch.Add(1)
+
 		// Purge all state history indexing data first
 		batch.Reset()
 		rawdb.DeleteStateHistoryIndexMetadata(batch)
@@ -489,6 +498,9 @@ func (db *Database) Recover(root common.Hash) error {
 	if !db.Recoverable(root) {
 		return errStateUnrecoverable
 	}
+	// Invalidate the open historical readers before any history is reverted.
+	db.historyEpoch.Add(1)
+
 	// Apply the state histories upon the disk layer in order
 	var (
 		start = time.Now()
@@ -677,6 +689,12 @@ func (db *Database) StorageHistory(address common.Address, slot common.Hash, sta
 // state history in the local store.
 func (db *Database) HistoryRange() (uint64, uint64, error) {
 	return historyRange(db.stateFreezer)
+}
+
+// StateHistoryEnabled reports whether historical states can be served from the
+// indexed state history, i.e. whether HistoricReader can succeed at all.
+func (db *Database) StateHistoryEnabled() bool {
+	return db.stateIndexer != nil && db.stateFreezer != nil
 }
 
 // IndexProgress returns the indexing progress made so far. It provides the

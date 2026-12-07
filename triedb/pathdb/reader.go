@@ -193,8 +193,20 @@ func evictCachedNode(l layer, owner common.Hash, path []byte) {
 // walk, so retrying r.layer.node would deterministically hit the same stale
 // disk layer. Go straight to tree.bottom(), the current base disk layer,
 // which holds the flattened data and is guaranteed non-stale.
+//
+// The base is used only when it is the reader's state or an ancestor of it.
+// When the base has advanced past the reader's state (e.g. a long-running
+// trace holds a reader on the old disk layer while block import flattens
+// newer diffs into the base), the base holds nodes of a newer state: serving
+// them would only fail the hash check and log a spurious "Unexpected trie
+// node" error. Report staleness instead so callers can fall back to a
+// historical reader.
 func (r *reader) nodeFallback(owner common.Hash, path []byte) ([]byte, common.Hash, *nodeLoc, error) {
-	return r.db.tree.bottom().node(owner, path, 0)
+	base := r.db.tree.bottomIfAncestorOf(r.state)
+	if base == nil {
+		return nil, common.Hash{}, nil, fmt.Errorf("[%#x] %w", r.state, errSnapshotStale)
+	}
+	return base.node(owner, path, 0)
 }
 
 // AccountRLP directly retrieves the account associated with a particular hash.
@@ -353,10 +365,16 @@ type HistoricalStateReader struct {
 	db     *Database
 	reader *historyReader
 	id     uint64
+	root   common.Hash
+	epoch  uint64 // db.historyEpoch when the reader was opened
 }
 
 // HistoricReader constructs a reader for accessing the requested historic state.
 func (db *Database) HistoricReader(root common.Hash) (*HistoricalStateReader, error) {
+	// Load the epoch before the state ID is resolved, so a rewind racing with
+	// the open is detected by the first read.
+	epoch := db.historyEpoch.Load()
+
 	// Bail out if the state history hasn't been fully indexed
 	if db.stateIndexer == nil || db.stateFreezer == nil {
 		return nil, fmt.Errorf("historical state %x is not available", root)
@@ -386,7 +404,24 @@ func (db *Database) HistoricReader(root common.Hash) (*HistoricalStateReader, er
 		id:     *id,
 		db:     db,
 		reader: newHistoryReader(db.diskdb, db.stateFreezer),
+		root:   root,
+		epoch:  epoch,
 	}, nil
+}
+
+// checkRewound passes a read result through unless the state histories were
+// truncated or reset since the reader was opened. The reader's state ID may
+// then belong to another state (e.g. a reorg reusing the IDs), so the value
+// read can't be trusted, and errHistoryRewound takes precedence over any read
+// error. It is checked after the read to also catch a rewind racing with it.
+func (r *HistoricalStateReader) checkRewound(blob []byte, err error) ([]byte, error) {
+	if r.db.historyEpoch.Load() != r.epoch {
+		return nil, fmt.Errorf("historical state %#x: %w", r.root, errHistoryRewound)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return blob, nil
 }
 
 // AccountRLP directly retrieves the account RLP associated with a particular
@@ -401,22 +436,22 @@ func (r *HistoricalStateReader) AccountRLP(address common.Address) ([]byte, erro
 		historicalAccountReadTimer.UpdateSince(start)
 	}(time.Now())
 
-	// TODO(rjl493456442): Theoretically, the obtained disk layer could become stale
-	// within a very short time window.
-	//
-	// While reading the account data while holding `db.tree.lock` can resolve
-	// this issue, but it will introduce a heavy contention over the lock.
-	//
-	// Let's optimistically assume the situation is very unlikely to happen,
-	// and try to define a low granularity lock if the current approach doesn't
-	// work later.
-	dl := r.db.tree.bottom()
 	hash := crypto.Keccak256Hash(address.Bytes())
-	latest, err := dl.account(hash, 0)
-	if err != nil {
-		return nil, err
+	for {
+		dl := r.db.tree.bottom()
+		latest, err := dl.account(hash, 0)
+		if err == nil {
+			return r.checkRewound(r.reader.read(newAccountIdentQuery(address, hash), r.id, dl.stateID(), latest))
+		}
+		if !errors.Is(err, errSnapshotStale) {
+			return nil, err
+		}
+		// Layer was replaced by a commit -> retry. Same bottom layer still
+		// stale (e.g. database disabled) -> give up.
+		if r.db.tree.bottom() == dl {
+			return nil, err
+		}
 	}
-	return r.reader.read(newAccountIdentQuery(address, hash), r.id, dl.stateID(), latest)
 }
 
 // Account directly retrieves the account associated with a particular address in
@@ -451,21 +486,21 @@ func (r *HistoricalStateReader) Storage(address common.Address, key common.Hash)
 		historicalStorageReadTimer.UpdateSince(start)
 	}(time.Now())
 
-	// TODO(rjl493456442): Theoretically, the obtained disk layer could become stale
-	// within a very short time window.
-	//
-	// While reading the account data while holding `db.tree.lock` can resolve
-	// this issue, but it will introduce a heavy contention over the lock.
-	//
-	// Let's optimistically assume the situation is very unlikely to happen,
-	// and try to define a low granularity lock if the current approach doesn't
-	// work later.
-	dl := r.db.tree.bottom()
 	addrHash := crypto.Keccak256Hash(address.Bytes())
 	keyHash := crypto.Keccak256Hash(key.Bytes())
-	latest, err := dl.storage(addrHash, keyHash, 0)
-	if err != nil {
-		return nil, err
+	for {
+		dl := r.db.tree.bottom()
+		latest, err := dl.storage(addrHash, keyHash, 0)
+		if err == nil {
+			return r.checkRewound(r.reader.read(newStorageIdentQuery(address, addrHash, key, keyHash), r.id, dl.stateID(), latest))
+		}
+		if !errors.Is(err, errSnapshotStale) {
+			return nil, err
+		}
+		// Layer was replaced by a commit -> retry. Same bottom layer still
+		// stale (e.g. database disabled) -> give up.
+		if r.db.tree.bottom() == dl {
+			return nil, err
+		}
 	}
-	return r.reader.read(newStorageIdentQuery(address, addrHash, key, keyHash), r.id, dl.stateID(), latest)
 }

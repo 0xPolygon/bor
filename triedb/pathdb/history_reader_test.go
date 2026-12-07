@@ -18,7 +18,9 @@ package pathdb
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -213,5 +215,323 @@ func TestHistoricalStateReader(t *testing.T) {
 	_, err = env.db.HistoricReader(realRoot)
 	if err != nil {
 		t.Fatalf("Unexpected error: %v", err)
+	}
+}
+
+// TestHistoricalStateReaderStaleDiskLayerRetry ensures that when the bottom disk
+// layer is replaced (and marked stale) by concurrent block commits,
+// HistoricalStateReader transparently re-reads from the updated bottom layer
+// instead of failing with errSnapshotStale.
+func TestHistoricalStateReaderStaleDiskLayerRetry(t *testing.T) {
+	maxDiffLayers = 2
+	defer func() {
+		maxDiffLayers = 128
+	}()
+
+	env := newTester(t, &testerConfig{layers: 16, enableIndex: true})
+	defer env.release()
+	waitIndexing(env.db)
+
+	root := env.roots[5]
+
+	// Capture test accounts and storage slots in local slices so readers don't touch
+	// tester maps concurrently while the writer extends the chain.
+	type acctEntry struct {
+		addr common.Address
+		want []byte
+	}
+	type storageEntry struct {
+		addr common.Address
+		key  common.Hash
+		want []byte
+	}
+	var (
+		accounts []acctEntry
+		storages []storageEntry
+	)
+	for addrHash, want := range env.snapAccounts[root] {
+		addr := env.accountPreimage(addrHash)
+		accounts = append(accounts, acctEntry{addr: addr, want: want})
+	}
+	for addrHash, storageMap := range env.snapStorages[root] {
+		addr := env.accountPreimage(addrHash)
+		for storageHash, want := range storageMap {
+			slotKey := env.hashPreimage(storageHash)
+			storages = append(storages, storageEntry{addr: addr, key: slotKey, want: want})
+		}
+	}
+
+	var (
+		stop    = make(chan struct{})
+		errc    = make(chan error, 8)
+		wg      sync.WaitGroup
+		commits = 50
+	)
+
+	// Writer goroutine: repeatedly extends the chain past maxDiffLayers, forcing
+	// disk layer merges and marking the replaced bottom disk layer stale.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < commits; i++ {
+			env.extend(1)
+		}
+		close(stop)
+	}()
+
+	// Reader goroutines: continuously query historical accounts and storage slots
+	// while the writer is committing and invalidating disk layers.
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			reader, err := env.db.HistoricReader(root)
+			if err != nil {
+				select {
+				case errc <- fmt.Errorf("HistoricReader: %w", err):
+				default:
+				}
+				return
+			}
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				for _, entry := range accounts {
+					blob, err := reader.AccountRLP(entry.addr)
+					if err != nil {
+						select {
+						case errc <- fmt.Errorf("AccountRLP(%x): %w", entry.addr, err):
+						default:
+						}
+						return
+					}
+					if !bytes.Equal(blob, entry.want) {
+						select {
+						case errc <- fmt.Errorf("unexpected account data for %x", entry.addr):
+						default:
+						}
+						return
+					}
+				}
+				for _, entry := range storages {
+					blob, err := reader.Storage(entry.addr, entry.key)
+					if err != nil {
+						select {
+						case errc <- fmt.Errorf("Storage(%x, %x): %w", entry.addr, entry.key, err):
+						default:
+						}
+						return
+					}
+					if !bytes.Equal(blob, entry.want) {
+						select {
+						case errc <- fmt.Errorf("unexpected storage data for %x, %x", entry.addr, entry.key):
+						default:
+						}
+						return
+					}
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(errc)
+	for err := range errc {
+		t.Fatal(err)
+	}
+
+	// Ensure that if the database is disabled (bottom layer marked stale without
+	// replacement), the reader returns errSnapshotStale rather than spinning indefinitely.
+	if err := env.db.Disable(); err != nil {
+		t.Fatalf("Failed to disable database: %v", err)
+	}
+	disabledReader, err := env.db.HistoricReader(root)
+	if err != nil {
+		t.Fatalf("Failed to construct reader: %v", err)
+	}
+	if _, err := disabledReader.AccountRLP(accounts[0].addr); !errors.Is(err, errSnapshotStale) {
+		t.Fatalf("Expected errSnapshotStale on disabled database, got: %v", err)
+	}
+	if _, err := disabledReader.Storage(storages[0].addr, storages[0].key); !errors.Is(err, errSnapshotStale) {
+		t.Fatalf("Expected errSnapshotStale on disabled database, got: %v", err)
+	}
+}
+
+// TestHistoricalStateReaderBaseError checks that an error of the bottom disk
+// layer other than errSnapshotStale is returned as is, without a retry.
+func TestHistoricalStateReaderBaseError(t *testing.T) {
+	maxDiffLayers = 2
+	defer func() {
+		maxDiffLayers = 128
+	}()
+
+	env := newTester(t, &testerConfig{layers: 8, enableIndex: true})
+	defer env.release()
+	waitIndexing(env.db)
+
+	reader, err := env.db.HistoricReader(env.roots[1])
+	if err != nil {
+		t.Fatalf("open historic reader: %v", err)
+	}
+	// Pretend the bottom layer is still being generated: every key above the
+	// progress marker that is not in the buffer reports errNotCoveredYet.
+	dl := env.db.tree.bottom()
+	dl.setGenerator(newGenerator(env.db.diskdb, true, []byte{0x00}, nil))
+	defer dl.setGenerator(nil)
+
+	addr := common.HexToAddress("0x00000000000000000000000000000000000c0ffe") // never written
+	tests := []struct {
+		name string
+		read func() ([]byte, error)
+	}{
+		{name: "account", read: func() ([]byte, error) { return reader.AccountRLP(addr) }},
+		{name: "storage", read: func() ([]byte, error) { return reader.Storage(addr, common.Hash{0x01}) }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			blob, err := tt.read()
+			if !errors.Is(err, errNotCoveredYet) {
+				t.Fatalf("error = %v, want %v", err, errNotCoveredYet)
+			}
+			if blob != nil {
+				t.Fatalf("value %x returned with an error", blob)
+			}
+		})
+	}
+}
+
+// TestHistoricalStateReaderRewound ensures that a historical reader opened
+// before the state histories were truncated (rewind/reorg) refuses to serve
+// data, as its state ID may now refer to another state, while a reader opened
+// afterwards works.
+func TestHistoricalStateReaderRewound(t *testing.T) {
+	maxDiffLayers = 2
+	defer func() {
+		maxDiffLayers = 128
+	}()
+
+	env := newTester(t, &testerConfig{layers: 16, enableIndex: true})
+	defer env.release()
+	waitIndexing(env.db)
+
+	root := env.roots[5]
+	var addr common.Address
+	for addrHash := range env.snapAccounts[root] {
+		addr = env.accountPreimage(addrHash)
+		break
+	}
+	var (
+		slotAddr common.Address
+		slotKey  common.Hash
+	)
+	for addrHash, slots := range env.snapStorages[root] {
+		for slotHash := range slots {
+			slotAddr, slotKey = env.accountPreimage(addrHash), env.hashPreimage(slotHash)
+			break
+		}
+		break
+	}
+	opened, err := env.db.HistoricReader(root)
+	if err != nil {
+		t.Fatalf("open historic reader: %v", err)
+	}
+	if _, err := opened.AccountRLP(addr); err != nil {
+		t.Fatalf("read before rewind: %v", err)
+	}
+	// Rewind to a state above root: root stays canonical and readable.
+	if err := env.db.Recover(env.roots[8]); err != nil {
+		t.Fatalf("recover: %v", err)
+	}
+	waitIndexing(env.db)
+
+	tests := []struct {
+		name string
+		read func(*HistoricalStateReader) error
+	}{
+		{name: "account", read: func(r *HistoricalStateReader) error { _, err := r.AccountRLP(addr); return err }},
+		{name: "storage", read: func(r *HistoricalStateReader) error { _, err := r.Storage(slotAddr, slotKey); return err }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := tt.read(opened); !errors.Is(err, errHistoryRewound) {
+				t.Fatalf("read via reader opened before rewind: err = %v, want %v", err, errHistoryRewound)
+			}
+			reopened, err := env.db.HistoricReader(root)
+			if err != nil {
+				t.Fatalf("reopen historic reader: %v", err)
+			}
+			if err := tt.read(reopened); err != nil {
+				t.Fatalf("read via reader opened after rewind: %v", err)
+			}
+		})
+	}
+}
+
+// TestHistoricalStateReaderCheckRewound covers the result filtering of a
+// historical read: results pass through until the state histories are rewound,
+// after which the rewind takes precedence over any read result.
+func TestHistoricalStateReaderCheckRewound(t *testing.T) {
+	t.Parallel()
+
+	var (
+		db      = &Database{}
+		errRead = errors.New("read failed")
+		blob    = []byte{0x01}
+	)
+	r := &HistoricalStateReader{db: db, epoch: db.historyEpoch.Load()}
+
+	tests := []struct {
+		name     string
+		rewind   bool
+		blob     []byte
+		err      error
+		wantBlob []byte
+		wantErr  error
+	}{
+		{name: "value passes through", blob: blob, wantBlob: blob},
+		{name: "read error passes through", err: errRead, wantErr: errRead},
+		{name: "rewind rejects value", rewind: true, blob: blob, wantErr: errHistoryRewound},
+		{name: "rewind precedes read error", rewind: true, err: errRead, wantErr: errHistoryRewound},
+	}
+	for _, tt := range tests {
+		// Sequential: the rewind cases bump the shared epoch for good.
+		if tt.rewind {
+			db.historyEpoch.Add(1)
+		}
+		got, err := r.checkRewound(tt.blob, tt.err)
+		if !errors.Is(err, tt.wantErr) {
+			t.Fatalf("%s: err = %v, want %v", tt.name, err, tt.wantErr)
+		}
+		if !bytes.Equal(got, tt.wantBlob) {
+			t.Fatalf("%s: blob = %x, want %x", tt.name, got, tt.wantBlob)
+		}
+	}
+}
+
+// TestStateHistoryEnabled checks that historical states are reported as
+// servable only with both a state freezer and a history indexer.
+func TestStateHistoryEnabled(t *testing.T) {
+	tests := []struct {
+		name  string
+		index bool
+		want  bool
+	}{
+		{name: "indexing enabled", index: true, want: true},
+		{name: "indexing disabled", index: false, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := newTester(t, &testerConfig{layers: 2, enableIndex: tt.index})
+			defer env.release()
+			if got := env.db.StateHistoryEnabled(); got != tt.want {
+				t.Fatalf("StateHistoryEnabled() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+	if (&Database{}).StateHistoryEnabled() {
+		t.Fatal("StateHistoryEnabled() = true without freezer and indexer")
 	}
 }
