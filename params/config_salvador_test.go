@@ -79,9 +79,9 @@ func TestSalvadorBannerAndPresets(t *testing.T) {
 	bor.SalvadorBlock = nil
 	require.NotContains(t, cfg.Description(), "Salvador")
 
-	require.Equal(t, big.NewInt(98803800), BorMainnetChainConfig.Bor.SalvadorBlock)
+	require.Equal(t, big.NewInt(99034200), BorMainnetChainConfig.Bor.SalvadorBlock)
 	require.Equal(t, big.NewInt(54483500), AmoyChainConfig.Bor.SalvadorBlock)
-	require.Contains(t, BorMainnetChainConfig.Description(), " - Salvador:                    #98803800")
+	require.Contains(t, BorMainnetChainConfig.Description(), " - Salvador:                    #99034200")
 
 	// Live tracers attribute BlockAlloc code changes at a sprint start to the state-sync tx.
 	for _, c := range []*BorConfig{BorMainnetChainConfig.Bor, AmoyChainConfig.Bor} {
