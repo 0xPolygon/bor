@@ -3,6 +3,7 @@ package legacypool
 import (
 	"fmt"
 	"math/big"
+	"slices"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -190,7 +191,7 @@ func (t *floorTracker) indexOf(h *types.Header) int {
 func (t *floorTracker) init(head *types.Header, getHeader headerFn, scanBack bool) {
 	start := time.Now()
 	t.update(head, getHeader)
-	if scanBack && t.floor == nil && len(t.recent) > 0 {
+	if scanBack && t.floor == nil {
 		t.floor, t.floorAt = scanFloor(getHeader, head, floorLookback)
 	}
 	log.Debug("Initialized base fee floor tracker", "floor", t.floor, "blocks", len(t.recent), "elapsed", time.Since(start))
@@ -323,6 +324,30 @@ func (pool *LegacyPool) checkBaseFeeFloor(tx *types.Transaction) error {
 		return nil
 	}
 	return fmt.Errorf("%w: fee cap %v below base fee floor %v plus minimum tip %v", ErrBelowBaseFeeFloor, tx.GasFeeCap(), threshold, pool.gasTip.Load())
+}
+
+// sweepFloorIfDue sweeps the pool when a floor was confirmed since the last
+// run, and removes the swept transactions from what the run announces: those
+// promoted in it, and those added since the last run and waiting in events.
+// It returns the promoted transactions left.
+//
+// Must be called with pool.mu held.
+func (pool *LegacyPool) sweepFloorIfDue(promoted []*types.Transaction, events map[common.Address]*SortedMap) []*types.Transaction {
+	if !pool.floorSweepDue {
+		return promoted
+	}
+	pool.floorSweepDue = false
+	if pool.sweepBelowFloor() == 0 {
+		return promoted
+	}
+	swept := func(tx *types.Transaction) bool { return pool.all.Get(tx.Hash()) == nil }
+	for addr, txs := range events {
+		txs.Filter(swept)
+		if txs.Len() == 0 {
+			delete(events, addr)
+		}
+	}
+	return slices.DeleteFunc(promoted, swept)
 }
 
 // sweepBelowFloor drops every transaction that cannot pay a newly confirmed

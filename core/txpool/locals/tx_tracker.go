@@ -249,8 +249,12 @@ func (tracker *TxTracker) resubmit(txs []*types.Transaction) {
 		tx := txs[i]
 		delete(tracker.all, tx.Hash())
 		addr, _ := types.Sender(tracker.signer, tx)
+		// A replacement with the same nonce may have been tracked while the
+		// pool was busy: only unlink the refused transaction itself.
 		if list := tracker.byAddr[addr]; list != nil {
-			list.Remove(tx.Nonce())
+			if cur := list.Get(tx.Nonce()); cur != nil && cur.Hash() == tx.Hash() {
+				list.Remove(tx.Nonce())
+			}
 			if list.Len() == 0 {
 				delete(tracker.byAddr, addr)
 			}

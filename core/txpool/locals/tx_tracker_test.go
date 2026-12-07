@@ -388,3 +388,31 @@ func TestResubmitDropsFloorRefused(t *testing.T) {
 		}
 	}
 }
+
+// TestResubmitKeepsSameNonceReplacement checks dropping a floor-refused tx does
+// not unlink a replacement with the same nonce tracked in the meantime.
+func TestResubmitKeepsSameNonceReplacement(t *testing.T) {
+	env := newTestEnv(t, 0, 0, "")
+	defer env.close()
+	refused := env.makeTxs(1)[0]
+	replacement, err := types.SignTx(types.NewTransaction(refused.Nonce(), common.Address{0x01}, big.NewInt(1), params.TxGas, new(big.Int).Mul(refused.GasPrice(), big.NewInt(2)), nil), signer, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracker := &TxTracker{
+		all:    make(map[common.Hash]*types.Transaction),
+		byAddr: make(map[common.Address]*legacypool.SortedMap),
+		pool:   &floorRefusingPool{err: legacypool.ErrBelowBaseFeeFloor},
+		signer: signer,
+	}
+	tracker.Track(refused)
+	tracker.Track(replacement)
+	tracker.resubmit([]*types.Transaction{refused})
+
+	if _, ok := tracker.all[refused.Hash()]; ok {
+		t.Fatal("refused tx still tracked")
+	}
+	if list := tracker.byAddr[address]; list == nil || list.Get(refused.Nonce()) == nil || list.Get(refused.Nonce()).Hash() != replacement.Hash() {
+		t.Fatal("replacement unlinked from its sender")
+	}
+}

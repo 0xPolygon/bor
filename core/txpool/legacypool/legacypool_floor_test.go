@@ -9,6 +9,7 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/txpool"
@@ -492,11 +493,11 @@ func countingHeaders(c *floorChain, reads *int) headerFn {
 func TestFloorTrackerWindowSlides(t *testing.T) {
 	t.Parallel()
 	c := newFloorChain()
-	c.extendDrift(floorWindow+25, 200)
+	c.extendDrift(floorWindow+3, 200)
 	var tr floorTracker
 	c.follow(&tr, 0)
-	if len(tr.recent) != floorWindow || tr.recent[0].number != 25 || tr.recent[floorWindow-1].hash != c.head().Hash() {
-		t.Fatalf("window holds %d blocks from %d, want %d from 25", len(tr.recent), tr.recent[0].number, floorWindow)
+	if len(tr.recent) != floorWindow || tr.recent[0].number != 3 || tr.recent[floorWindow-1].hash != c.head().Hash() {
+		t.Fatalf("window holds %d blocks from %d, want %d from 3", len(tr.recent), tr.recent[0].number, floorWindow)
 	}
 }
 
@@ -861,5 +862,140 @@ func TestBaseFeeFloorSweepQueuedEventNotAnnounced(t *testing.T) {
 	}
 	if pool.Get(replacement.Hash()) != nil {
 		t.Fatal("replacement below the floor was not swept")
+	}
+}
+
+// TestFloorTrackerIgnoresHeadWithoutBaseFee checks a head before London is not
+// tracked and confirms nothing.
+func TestFloorTrackerIgnoresHeadWithoutBaseFee(t *testing.T) {
+	t.Parallel()
+	c := newFloorChain()
+	c.extendN(floorRunLength+1, floorGwei(250))
+	var tr floorTracker
+	if tr.update(&types.Header{Number: big.NewInt(1), Difficulty: common.Big0}, c.header) || len(tr.recent) != 0 {
+		t.Fatalf("head without base fee tracked: %d blocks", len(tr.recent))
+	}
+}
+
+// TestScanFloorNeedsVaryingGas checks the startup scan, like the tracker, does
+// not take a flat run with constant gas used for a floor.
+func TestScanFloorNeedsVaryingGas(t *testing.T) {
+	t.Parallel()
+	c := newFloorChain()
+	c.extendDrift(3, 200)
+	for i := 0; i < floorRunLength+5; i++ {
+		c.extend(floorGwei(250), 80_000_000)
+	}
+	if floor, _ := scanFloor(c.header, c.head(), floorLookback); floor != nil {
+		t.Fatalf("startup scan found floor %v in a constant gas run", floor)
+	}
+}
+
+// TestBaseFeeFloorAdmissionFollowsFallingDip checks a pool below the floor
+// admits what the next block can include while the fee keeps falling.
+func TestBaseFeeFloorAdmissionFollowsFallingDip(t *testing.T) {
+	t.Parallel()
+	pool := setupFloorPool(t, true)
+	setStrandedBaseFee(pool, floorGwei(200))
+	next := eip1559.CalcBaseFee(pool.chainconfig, pool.currentHead.Load())
+	if next.Cmp(floorGwei(200)) >= 0 {
+		t.Fatalf("setup: next base fee %v not below the 200 gwei head", next)
+	}
+	key, _ := fundedKey(t, pool)
+	limit := new(big.Int).Add(next, floorGwei(25))
+
+	below := new(big.Int).Sub(limit, common.Big1)
+	if err := pool.addRemoteSync(dynamicFeeTx(0, 100_000, below, floorGwei(25), key)); !errors.Is(err, ErrBelowBaseFeeFloor) {
+		t.Fatalf("fee cap one wei below next fee + tip: err %v, want ErrBelowBaseFeeFloor", err)
+	}
+	if err := pool.addRemoteSync(dynamicFeeTx(0, 100_000, limit, floorGwei(25), key)); err != nil {
+		t.Fatalf("fee cap of next fee + tip refused during a falling dip: %v", err)
+	}
+}
+
+// TestBaseFeeFloorShadowCountsBelow checks shadow mode counts a transaction it
+// would refuse. It must not run in parallel: the meter is process-global.
+func TestBaseFeeFloorShadowCountsBelow(t *testing.T) {
+	pool := setupFloorPool(t, false)
+	key, _ := fundedKey(t, pool)
+	before := floorBelowMeter.Snapshot().Count()
+	if err := pool.addRemoteSync(dynamicFeeTx(0, 100_000, floorGwei(260), floorGwei(30), key)); err != nil {
+		t.Fatalf("shadow mode refused: %v", err)
+	}
+	if got := floorBelowMeter.Snapshot().Count() - before; got != 1 {
+		t.Fatalf("below meter moved by %d, want 1", got)
+	}
+}
+
+// TestBaseFeeFloorSweepWithoutThreshold checks a sweep with no known base fee
+// drops nothing.
+func TestBaseFeeFloorSweepWithoutThreshold(t *testing.T) {
+	t.Parallel()
+	pool, _ := setupPoolWithConfig(eip1559Config, func(pool *LegacyPool) { pool.config.BaseFeeFloor = true })
+	t.Cleanup(func() { pool.Close() })
+	key, _ := fundedKey(t, pool)
+	tx := dynamicFeeTx(0, 100_000, floorGwei(1), floorGwei(1), key)
+	if err := pool.addRemoteSync(tx); err != nil {
+		t.Fatalf("failed to add: %v", err)
+	}
+	pool.mu.Lock()
+	swept := pool.sweepBelowFloor()
+	pool.mu.Unlock()
+	if swept != 0 || pool.Get(tx.Hash()) == nil {
+		t.Fatalf("swept %d without a threshold", swept)
+	}
+}
+
+// TestBaseFeeFloorSweepKeepsLimit checks a transaction paying exactly the floor
+// plus the minimum tip is kept.
+func TestBaseFeeFloorSweepKeepsLimit(t *testing.T) {
+	t.Parallel()
+	pool := setupFloorPool(t, true)
+	key, _ := fundedKey(t, pool)
+	tx := dynamicFeeTx(0, 100_000, floorGwei(275), floorGwei(30), key)
+	if err := pool.addRemoteSync(tx); err != nil {
+		t.Fatalf("failed to add: %v", err)
+	}
+	pool.mu.Lock()
+	swept := pool.sweepBelowFloor()
+	pool.mu.Unlock()
+	if swept != 0 || pool.Get(tx.Hash()) == nil {
+		t.Fatalf("swept %d, want the 275 gwei tx kept", swept)
+	}
+}
+
+// TestBaseFeeFloorResetLearnsFloor checks a pool reset feeds the new head to
+// the floor tracker.
+func TestBaseFeeFloorResetLearnsFloor(t *testing.T) {
+	t.Parallel()
+	pool, _ := setupPoolWithConfig(eip1559Config)
+	t.Cleanup(func() { pool.Close() })
+	c := newFloorChain()
+	c.extendDrift(5, 240)
+	c.extendN(floorRunLength+1, floorGwei(250))
+
+	pool.mu.Lock()
+	pool.chain = &floorTestChain{testBlockChain: pool.chain.(*testBlockChain), headers: c}
+	pool.mu.Unlock()
+	<-pool.requestReset(nil, c.head())
+
+	pool.mu.RLock()
+	defer pool.mu.RUnlock()
+	if pool.floor.floor == nil || pool.floor.floor.Cmp(floorGwei(250)) != 0 {
+		t.Fatalf("floor %v after a reset to a flat head, want 250 gwei", pool.floor.floor)
+	}
+}
+
+// TestFloorTrackerConfirmsInsideBatch checks an update over several new blocks
+// reports a floor confirmed before its last block, as after a short gap.
+func TestFloorTrackerConfirmsInsideBatch(t *testing.T) {
+	t.Parallel()
+	c := newFloorChain()
+	c.extendDrift(3, 200)
+	var tr floorTracker
+	c.follow(&tr, 0)
+	c.extendN(floorRunLength+6, floorGwei(250))
+	if !tr.update(c.head(), c.header) || tr.floor == nil || tr.floor.Cmp(floorGwei(250)) != 0 {
+		t.Fatalf("batch update did not report the floor confirmed inside it: floor %v", tr.floor)
 	}
 }
