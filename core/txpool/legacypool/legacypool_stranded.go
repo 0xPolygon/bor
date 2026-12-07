@@ -71,7 +71,7 @@ func (pool *LegacyPool) strandedBaseFee() *big.Int {
 		return nil
 	}
 	if pool.config.BaseFeeFloor {
-		if threshold := pool.floor.threshold(head); threshold != nil {
+		if threshold := pool.floor.threshold(head, pool.nextBaseFee(head)); threshold != nil {
 			return threshold
 		}
 	}

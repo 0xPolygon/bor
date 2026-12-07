@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
 	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/log"
@@ -57,9 +58,10 @@ type headerFn func(hash common.Hash, number uint64) *types.Header
 
 // floorTracker learns the producers' base fee floor from canonical headers.
 type floorTracker struct {
-	recent []floorBlock // tracked canonical blocks, oldest first, at most floorWindow
-	floor  *big.Int     // last confirmed floor, nil when none was seen
-	lowest *big.Int     // lowest base fee in recent, the fallback without a floor
+	recent  []floorBlock // tracked canonical blocks, oldest first, at most floorWindow
+	floor   *big.Int     // last confirmed floor, nil when none was seen
+	floorAt uint64       // number of the block that confirmed floor
+	lowest  *big.Int     // lowest base fee in recent, the fallback without a floor
 
 	run          int    // equal base fees in a row ending at the newest block
 	runGasUsed   uint64 // gas used by the parent of the first block of the run
@@ -91,7 +93,7 @@ func (t *floorTracker) push(b floorBlock) bool {
 		return false
 	}
 	t.runConfirmed = true
-	t.floor = new(big.Int).Set(b.baseFee)
+	t.floor, t.floorAt = new(big.Int).Set(b.baseFee), b.number
 	return true
 }
 
@@ -132,9 +134,14 @@ func (t *floorTracker) collect(head *types.Header, getHeader headerFn) ([]*types
 }
 
 // rewind drops the tracked blocks after ancestor, after a reorg or a gap, and
-// recounts the run from the blocks kept.
+// recounts the run from the blocks kept. A floor confirmed by a dropped block
+// is forgotten, and comes back if the kept blocks still confirm it. After a gap
+// (no ancestor) the floor is kept: its blocks were not replaced, only skipped.
 func (t *floorTracker) rewind(ancestor int) {
 	kept := t.recent[:ancestor+1]
+	if ancestor >= 0 && t.floor != nil && t.floorAt > kept[ancestor].number {
+		t.floor = nil
+	}
 	t.recent, t.run = nil, 0
 	for _, b := range kept {
 		t.push(b)
@@ -169,20 +176,22 @@ func (t *floorTracker) indexOf(h *types.Header) int {
 }
 
 // init loads the recent window ending at head and, when it holds no floor,
-// scans further back for the latest one.
+// scans further back for the latest one. The scan starts at head, not at the
+// oldest tracked block, so it also finds a run that crosses the window edge.
 func (t *floorTracker) init(head *types.Header, getHeader headerFn) {
 	start := time.Now()
 	t.update(head, getHeader)
 	if t.floor == nil && len(t.recent) > 0 {
-		oldest := t.recent[0]
-		t.floor = scanFloor(getHeader, getHeader(oldest.hash, oldest.number), floorLookback)
+		t.floor, t.floorAt = scanFloor(getHeader, head, floorLookback)
 	}
 	log.Debug("Initialized base fee floor tracker", "floor", t.floor, "blocks", len(t.recent), "elapsed", time.Since(start))
 }
 
 // scanFloor walks back from h for at most limit blocks and returns the base
-// fee of the newest confirmed run, or nil when there is none.
-func scanFloor(getHeader headerFn, h *types.Header, limit int) *big.Int {
+// fee of the newest confirmed run and the number of its newest block, or nil
+// when there is none.
+func scanFloor(getHeader headerFn, h *types.Header, limit int) (*big.Int, uint64) {
+	var newest uint64
 	var (
 		run     int
 		gasUsed uint64
@@ -191,36 +200,61 @@ func scanFloor(getHeader headerFn, h *types.Header, limit int) *big.Int {
 	for i := 0; i < limit && h != nil && h.BaseFee != nil && h.Number.Sign() > 0; i++ {
 		parent := getHeader(h.ParentHash, h.Number.Uint64()-1)
 		if parent == nil || parent.BaseFee == nil {
-			return nil
+			return nil, 0
 		}
 		switch {
 		case h.BaseFee.Cmp(parent.BaseFee) != 0:
 			run = 0
 		case run == 0:
-			run, gasUsed, varied = 1, parent.GasUsed, false
+			run, gasUsed, varied, newest = 1, parent.GasUsed, false, h.Number.Uint64()
 		default:
 			run++
 			varied = varied || parent.GasUsed != gasUsed
 		}
 		if run >= floorRunLength && varied {
-			return new(big.Int).Set(h.BaseFee)
+			return new(big.Int).Set(h.BaseFee), newest
 		}
 		h = parent
 	}
-	return nil
+	return nil, 0
 }
 
 // threshold returns the lowest base fee a transaction must pay to be kept: the
-// floor, or the head base fee when a producer goes below it (that is the price
-// right now). Without a known floor it is the lowest base fee of the window.
-func (t *floorTracker) threshold(head *types.Header) *big.Int {
+// floor, or the price right now when a producer goes below it. Without a known
+// floor it is the lowest base fee of the window. next is the plain EIP-1559 fee
+// of the block after head, the lowest fee any producer can set there: below
+// the floor and without one, a fee that falls further next block must not
+// refuse transactions that block can include. At or above the floor next is
+// ignored, since producers hold the floor and the plain formula on a node that
+// does not produce predicts below it. next may be nil.
+func (t *floorTracker) threshold(head *types.Header, next *big.Int) *big.Int {
 	if t.floor != nil {
 		if head != nil && head.BaseFee != nil && head.BaseFee.Cmp(t.floor) < 0 {
-			return head.BaseFee
+			return minBig(head.BaseFee, next)
 		}
 		return t.floor
 	}
-	return t.lowest
+	if t.lowest == nil {
+		return nil
+	}
+	return minBig(t.lowest, next)
+}
+
+// minBig returns the smaller of a and b, ignoring b when it is nil.
+func minBig(a, b *big.Int) *big.Int {
+	if b != nil && b.Cmp(a) < 0 {
+		return b
+	}
+	return a
+}
+
+// nextBaseFee returns the plain EIP-1559 base fee of the block after head, or
+// nil before London.
+func (pool *LegacyPool) nextBaseFee(head *types.Header) *big.Int {
+	if head == nil || head.BaseFee == nil || !pool.chainconfig.IsLondon(head.Number) {
+		return nil
+	}
+	return eip1559.CalcBaseFee(pool.chainconfig, head)
 }
 
 // floorHeader reads a canonical header for the floor tracker.
@@ -258,7 +292,8 @@ func (pool *LegacyPool) updateFloor(head *types.Header) {
 //
 // Must be called with pool.mu held.
 func (pool *LegacyPool) floorLimit() (threshold, limit *big.Int) {
-	threshold = pool.floor.threshold(pool.currentHead.Load())
+	head := pool.currentHead.Load()
+	threshold = pool.floor.threshold(head, pool.nextBaseFee(head))
 	if threshold == nil {
 		return nil, nil
 	}

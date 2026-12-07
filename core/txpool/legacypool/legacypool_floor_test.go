@@ -123,7 +123,7 @@ func TestFloorTrackerMountain(t *testing.T) {
 	for _, fee := range []int64{252, 260, 280, 310, 290, 270, 255} {
 		c.extend(floorGwei(fee))
 		tr.update(c.head(), c.header)
-		if got := tr.threshold(c.head()); got.Cmp(floorGwei(250)) != 0 {
+		if got := tr.threshold(c.head(), nil); got.Cmp(floorGwei(250)) != 0 {
 			t.Fatalf("threshold %v during the rise, want the 250 gwei floor", got)
 		}
 	}
@@ -167,7 +167,7 @@ func TestFloorTrackerFollowsDip(t *testing.T) {
 
 	c.extend(floorGwei(238))
 	tr.update(c.head(), c.header)
-	if got := tr.threshold(c.head()); got.Cmp(floorGwei(238)) != 0 {
+	if got := tr.threshold(c.head(), nil); got.Cmp(floorGwei(238)) != 0 {
 		t.Fatalf("threshold %v, want the 238 gwei head: the producer sets the price", got)
 	}
 }
@@ -181,11 +181,11 @@ func TestFloorTrackerFallback(t *testing.T) {
 	if tr.floor != nil {
 		t.Fatalf("floor %v without any flat run", tr.floor)
 	}
-	if got := tr.threshold(c.head()); got.Cmp(floorGwei(100)) != 0 {
+	if got := tr.threshold(c.head(), nil); got.Cmp(floorGwei(100)) != 0 {
 		t.Fatalf("fallback %v, want the window low of 100 gwei", got)
 	}
 	var empty floorTracker
-	if got := empty.threshold(c.head()); got != nil {
+	if got := empty.threshold(c.head(), nil); got != nil {
 		t.Fatalf("empty tracker threshold %v, want nil", got)
 	}
 }
@@ -528,7 +528,7 @@ func TestScanFloorEdges(t *testing.T) {
 	c := newFloorChain()
 	c.extendDrift(10, 200)
 	reads := 0
-	if floor := scanFloor(countingHeaders(c, &reads), c.head(), floorLookback); floor != nil || reads != 9 {
+	if floor, _ := scanFloor(countingHeaders(c, &reads), c.head(), floorLookback); floor != nil || reads != 9 {
 		t.Fatalf("scan to genesis: floor %v after %d reads, want none after 9", floor, reads)
 	}
 
@@ -540,7 +540,7 @@ func TestScanFloorEdges(t *testing.T) {
 		}
 		return gap.header(hash, number)
 	}
-	if floor := scanFloor(missing, gap.head(), floorLookback); floor != nil {
+	if floor, _ := scanFloor(missing, gap.head(), floorLookback); floor != nil {
 		t.Fatalf("scan past a missing parent found floor %v", floor)
 	}
 }
@@ -612,5 +612,100 @@ func TestBaseFeeFloorStrandedBelowFloor(t *testing.T) {
 
 	if pending, _ := accountCounts(pool, addr); pending != 0 {
 		t.Fatalf("pending %d, want the 240 gwei head evicted below the 250 floor", pending)
+	}
+}
+
+// TestFloorTrackerThresholdUsesNextFee checks a fee that falls further next
+// block lowers the threshold below the floor and without one, but never at or
+// above the floor, where producers hold it and the plain formula on a node that
+// does not produce predicts below it.
+func TestFloorTrackerThresholdUsesNextFee(t *testing.T) {
+	t.Parallel()
+	c := newFloorChain()
+	c.extendN(floorRunLength+1, floorGwei(250))
+	var tr floorTracker
+	c.follow(&tr, 0)
+
+	if got := tr.threshold(c.head(), floorGwei(246)); got.Cmp(floorGwei(250)) != 0 {
+		t.Fatalf("threshold %v at the floor, want 250 gwei: the next fee must be ignored", got)
+	}
+	c.extend(floorGwei(238))
+	tr.update(c.head(), c.header)
+	if got := tr.threshold(c.head(), floorGwei(234)); got.Cmp(floorGwei(234)) != 0 {
+		t.Fatalf("threshold %v during a falling dip, want the 234 gwei next fee", got)
+	}
+	if got := tr.threshold(c.head(), floorGwei(240)); got.Cmp(floorGwei(238)) != 0 {
+		t.Fatalf("threshold %v during a dip that rises next, want the 238 gwei head", got)
+	}
+
+	drift := newFloorChain()
+	drift.extendDrift(50, 100)
+	var none floorTracker
+	drift.follow(&none, 0)
+	if got := none.threshold(drift.head(), floorGwei(98)); got.Cmp(floorGwei(98)) != 0 {
+		t.Fatalf("fallback %v with a falling fee, want the 98 gwei next fee", got)
+	}
+	if got := none.threshold(drift.head(), floorGwei(150)); got.Cmp(floorGwei(100)) != 0 {
+		t.Fatalf("fallback %v with a rising fee, want the window low of 100 gwei", got)
+	}
+}
+
+// TestFloorTrackerReorgDropsOrphanedFloor checks a floor whose confirming
+// block was reorged out is forgotten when the kept blocks do not confirm it.
+func TestFloorTrackerReorgDropsOrphanedFloor(t *testing.T) {
+	t.Parallel()
+	c := newFloorChain()
+	c.extendDrift(10, 200)
+	c.extendN(floorRunLength+1, floorGwei(300))
+	var tr floorTracker
+	if confirmed := c.follow(&tr, 0); len(confirmed) != 1 || tr.floor.Cmp(floorGwei(300)) != 0 {
+		t.Fatalf("setup: confirmed at %v floor %v, want one 300 gwei confirmation", confirmed, tr.floor)
+	}
+
+	fork := newFloorChain()
+	fork.salt = 1
+	for _, h := range c.headers[:len(c.headers)-2] {
+		fork.headers = append(fork.headers, h)
+		fork.byHash[h.Hash()] = h
+	}
+	fork.extend(floorGwei(301))
+	tr.update(fork.head(), fork.header)
+	if tr.floor != nil {
+		t.Fatalf("floor %v kept after its confirming block was reorged out", tr.floor)
+	}
+
+	// A reorg that keeps a full run confirms the floor again at once.
+	long := newFloorChain()
+	long.extendN(floorRunLength+5, floorGwei(250))
+	var kept floorTracker
+	long.follow(&kept, 0)
+	side := newFloorChain()
+	side.salt = 1
+	for _, h := range long.headers[:len(long.headers)-1] {
+		side.headers = append(side.headers, h)
+		side.byHash[h.Hash()] = h
+	}
+	side.extend(floorGwei(251))
+	kept.update(side.head(), side.header)
+	if kept.floor == nil || kept.floor.Cmp(floorGwei(250)) != 0 {
+		t.Fatalf("floor %v after a reorg that keeps the run, want 250 gwei", kept.floor)
+	}
+}
+
+// TestFloorTrackerInitFindsRunAcrossWindowEdge checks the startup scan finds a
+// run that starts before the window and ends inside it, instead of an older
+// floor further back.
+func TestFloorTrackerInitFindsRunAcrossWindowEdge(t *testing.T) {
+	t.Parallel()
+	c := newFloorChain()
+	c.extendN(floorRunLength+5, floorGwei(300))
+	c.extendDrift(20, 400)
+	c.extendN(floorRunLength+8, floorGwei(250))
+	c.extendDrift(floorWindow-10, 260) // the window holds only the last 10 blocks of the 250 run
+
+	var tr floorTracker
+	tr.init(c.head(), c.header)
+	if tr.floor == nil || tr.floor.Cmp(floorGwei(250)) != 0 {
+		t.Fatalf("startup floor %v, want the 250 gwei run across the window edge", tr.floor)
 	}
 }
