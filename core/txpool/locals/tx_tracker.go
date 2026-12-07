@@ -18,6 +18,7 @@
 package locals
 
 import (
+	"errors"
 	"slices"
 	"sync"
 	"time"
@@ -233,6 +234,31 @@ func (tracker *TxTracker) Stop() error {
 	return nil
 }
 
+// resubmit adds txs back to the pool and stops tracking those refused below the
+// producers' base fee floor: they were swept after a floor was confirmed, and
+// retrying cannot help while it holds. The next rejournal drops them from disk.
+func (tracker *TxTracker) resubmit(txs []*types.Transaction) {
+	errs := tracker.pool.Add(txs, false)
+
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	for i, err := range errs {
+		if !errors.Is(err, legacypool.ErrBelowBaseFeeFloor) {
+			continue
+		}
+		tx := txs[i]
+		delete(tracker.all, tx.Hash())
+		addr, _ := types.Sender(tracker.signer, tx)
+		if list := tracker.byAddr[addr]; list != nil {
+			list.Remove(tx.Nonce())
+			if list.Len() == 0 {
+				delete(tracker.byAddr, addr)
+			}
+		}
+		log.Debug("Dropped tracked transaction below the base fee floor", "hash", tx.Hash(), "err", err)
+	}
+}
+
 func (tracker *TxTracker) loop() {
 	defer tracker.wg.Done()
 
@@ -265,7 +291,7 @@ func (tracker *TxTracker) loop() {
 			}
 			resubmits := tracker.recheck(rejournal)
 			if len(resubmits) > 0 {
-				tracker.pool.Add(resubmits, false)
+				tracker.resubmit(resubmits)
 			}
 			timer.Reset(recheckInterval)
 		}

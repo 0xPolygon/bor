@@ -820,3 +820,46 @@ func TestBaseFeeFloorInitScanFollowsFlag(t *testing.T) {
 		}
 	}
 }
+
+// TestBaseFeeFloorSweepQueuedEventNotAnnounced checks a transaction added since
+// the last reorg run, waiting in the queued events, is not announced once the
+// run sweeps it.
+func TestBaseFeeFloorSweepQueuedEventNotAnnounced(t *testing.T) {
+	t.Parallel()
+	pool := setupFloorPool(t, true)
+	key, _ := fundedKey(t, pool)
+	tip := floorGwei(30)
+
+	pool.mu.Lock()
+	learned := pool.floor.floor
+	pool.floor.floor = nil
+	pool.mu.Unlock()
+	if err := pool.addRemoteSync(dynamicFeeTx(0, 100_000, floorGwei(200), tip, key)); err != nil {
+		t.Fatalf("failed to add nonce 0: %v", err)
+	}
+
+	// A pending replacement queues its event without a reorg run. The floor is
+	// confirmed before the next run.
+	events := make(chan core.NewTxsEvent, 4)
+	sub := pool.SubscribeTransactions(events, false)
+	defer sub.Unsubscribe()
+	replacement := dynamicFeeTx(0, 100_000, floorGwei(240), floorGwei(40), key)
+	pool.mu.Lock()
+	if replaced, err := pool.add(replacement, false); err != nil || !replaced {
+		pool.mu.Unlock()
+		t.Fatalf("replacement: replaced %v err %v", replaced, err)
+	}
+	pool.floor.floor = learned
+	pool.floorSweepDue = true
+	pool.mu.Unlock()
+	<-pool.requestReset(nil, nil)
+
+	select {
+	case ev := <-events:
+		t.Fatalf("announced %d swept txs", len(ev.Txs))
+	case <-time.After(200 * time.Millisecond):
+	}
+	if pool.Get(replacement.Hash()) != nil {
+		t.Fatal("replacement below the floor was not swept")
+	}
+}

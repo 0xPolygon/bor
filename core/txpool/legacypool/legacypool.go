@@ -1629,10 +1629,16 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 		if pool.floorSweepDue {
 			pool.floorSweepDue = false
 			if pool.sweepBelowFloor() > 0 {
-				// Do not announce transactions promoted above and swept just now.
-				promoted = slices.DeleteFunc(promoted, func(tx *types.Transaction) bool {
-					return pool.all.Get(tx.Hash()) == nil
-				})
+				// Do not announce swept transactions: those promoted above, and
+				// those added since the last run and waiting in events.
+				swept := func(tx *types.Transaction) bool { return pool.all.Get(tx.Hash()) == nil }
+				promoted = slices.DeleteFunc(promoted, swept)
+				for addr, txs := range events {
+					txs.Filter(swept)
+					if txs.Len() == 0 {
+						delete(events, addr)
+					}
+				}
 			}
 		}
 	}

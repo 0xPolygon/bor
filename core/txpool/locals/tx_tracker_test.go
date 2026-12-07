@@ -346,3 +346,45 @@ func TestBaseFeeFloorRejectIsFinal(t *testing.T) {
 		t.Fatal("plain underpriced no longer temporary")
 	}
 }
+
+// floorRefusingPool refuses every transaction below the base fee floor.
+type floorRefusingPool struct{ err error }
+
+func (pool *floorRefusingPool) Add(txs []*types.Transaction, _ bool) []error {
+	errs := make([]error, len(txs))
+	for i := range errs {
+		errs[i] = pool.err
+	}
+	return errs
+}
+func (pool *floorRefusingPool) Has(common.Hash) bool        { return false }
+func (pool *floorRefusingPool) Nonce(common.Address) uint64 { return 0 }
+
+// TestResubmitDropsFloorRefused checks a tracked transaction swept below the
+// floor and refused on resubmission stops being tracked, while a temporary
+// refusal keeps it.
+func TestResubmitDropsFloorRefused(t *testing.T) {
+	env := newTestEnv(t, 0, 0, "")
+	defer env.close()
+	txs := env.makeTxs(2)
+
+	for _, tc := range []struct {
+		err  error
+		kept int
+	}{
+		{fmt.Errorf("%w: fee cap 1 below base fee floor 2 plus minimum tip 3", legacypool.ErrBelowBaseFeeFloor), 0},
+		{txpool.ErrUnderpriced, 2},
+	} {
+		tracker := &TxTracker{
+			all:    make(map[common.Hash]*types.Transaction),
+			byAddr: make(map[common.Address]*legacypool.SortedMap),
+			pool:   &floorRefusingPool{err: tc.err},
+			signer: signer,
+		}
+		tracker.TrackAll(txs)
+		tracker.resubmit(txs)
+		if len(tracker.all) != tc.kept || (tc.kept == 0 && len(tracker.byAddr) != 0) {
+			t.Fatalf("err %v: %d tracked, %d senders, want %d tracked", tc.err, len(tracker.all), len(tracker.byAddr), tc.kept)
+		}
+	}
+}
