@@ -114,25 +114,42 @@ func TestPeerBurstAnnouncementSize(t *testing.T) {
 }
 
 func TestPeerBurstReplyCapacity(t *testing.T) {
-	for _, byteBurst := range []int{20 << 20, 128 << 20} {
-		bursts := peerpolicy.DefaultBurstLimits()
-		bursts.Requests, bursts.Bytes = 3, byteBurst
-		p := limitedTestPeer()
-		p.txReplies, p.blockReplies = newPeerReplies(bursts), newPeerReplies(bursts)
-		for _, q := range []*peerReplies{p.txReplies, p.blockReplies} {
-			require.Equal(t, 3, cap(q.queue))
-			require.Equal(t, byteBurst, q.limiter.Burst())
-			require.Equal(t, float64(byteBurst), q.limiter.Tokens())
-			require.NoError(t, p.replyCapacity(q, byteBurst/2))
-			require.ErrorIs(t, p.replyCapacity(q, byteBurst/2+1), errReplyQueueFull)
-			q.reserved = 3
-			require.ErrorIs(t, p.replyCapacity(q, 1), errReplyQueueFull)
-			q.reserved = 0
-		}
-		reservation, err := p.reservePooledReply()
-		require.NoError(t, err)
-		require.Equal(t, maxMessageSize, p.txReplies.bytes)
-		reservation.release()
-		require.Zero(t, p.txReplies.bytes)
+	for _, tc := range []struct {
+		name                                   string
+		requests, byteBurst, slots, queueBytes int
+	}{
+		{"minimum", 1, 20 << 20, 1, 10 << 20},
+		{"lower", 3, 32 << 20, 3, 16 << 20},
+		{"default", 128, 64 << 20, 128, 32 << 20},
+		{"above-default", 129, (64 << 20) + 2, 128, 32 << 20},
+		{"maximum-bytes", 128, 1 << 30, 128, 32 << 20},
+		{"maximum", 65536, 1 << 30, 128, 32 << 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bursts := peerpolicy.DefaultBurstLimits()
+			bursts.Requests, bursts.Bytes = tc.requests, tc.byteBurst
+			require.NoError(t, bursts.Validate())
+			p := limitedTestPeer()
+			p.txReplies, p.blockReplies = newPeerReplies(bursts), newPeerReplies(bursts)
+			for _, q := range []*peerReplies{p.txReplies, p.blockReplies} {
+				require.Equal(t, tc.slots, cap(q.queue))
+				require.Equal(t, tc.byteBurst, q.limiter.Burst())
+				require.Equal(t, float64(tc.byteBurst), q.limiter.Tokens())
+				q.bytes = tc.queueBytes - 1
+				require.NoError(t, p.replyCapacity(q, 1))
+				require.ErrorIs(t, p.replyCapacity(q, 2), errReplyQueueFull)
+				q.bytes = 0
+				q.reserved = tc.slots - 1
+				require.NoError(t, p.replyCapacity(q, 1))
+				q.reserved++
+				require.ErrorIs(t, p.replyCapacity(q, 1), errReplyQueueFull)
+				q.reserved = 0
+			}
+			reservation, err := p.reservePooledReply()
+			require.NoError(t, err)
+			require.Equal(t, maxMessageSize, p.txReplies.bytes)
+			reservation.release()
+			require.Zero(t, p.txReplies.bytes)
+		})
 	}
 }

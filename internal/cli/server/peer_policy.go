@@ -75,8 +75,8 @@ func (c *P2PConfig) peerBurstLimits() peerpolicy.BurstLimits {
 }
 
 func (c *Command) peerBurstFlags(f *flagset.Flagset) {
-	f.IntFlag(&flagset.IntFlag{Name: "peer-request-burst", Usage: "Per-peer block-data request burst (1-65536)", Value: &c.cliConfig.P2P.PeerRequestBurst, Default: c.cliConfig.P2P.PeerRequestBurst, Group: "P2P"})
+	f.IntFlag(&flagset.IntFlag{Name: "peer-request-burst", Usage: "Per-peer block-data request burst (1-65536; each reply queue is capped at 128 slots)", Value: &c.cliConfig.P2P.PeerRequestBurst, Default: c.cliConfig.P2P.PeerRequestBurst, Group: "P2P"})
 	f.IntFlag(&flagset.IntFlag{Name: "peer-gossip-burst", Usage: "Per-peer block gossip message burst (1-65536)", Value: &c.cliConfig.P2P.PeerGossipBurst, Default: c.cliConfig.P2P.PeerGossipBurst, Group: "P2P"})
 	f.IntFlag(&flagset.IntFlag{Name: "peer-hash-burst", Usage: "Per-peer block announcement hash burst (1-65536)", Value: &c.cliConfig.P2P.PeerHashBurst, Default: c.cliConfig.P2P.PeerHashBurst, Group: "P2P"})
-	f.IntFlag(&flagset.IntFlag{Name: "peer-byte-burst", Usage: "Per-peer gossip and reply byte burst (20971520-1073741824 bytes; each reply queue holds half)", Value: &c.cliConfig.P2P.PeerByteBurst, Default: c.cliConfig.P2P.PeerByteBurst, Group: "P2P"})
+	f.IntFlag(&flagset.IntFlag{Name: "peer-byte-burst", Usage: "Per-peer gossip and reply byte burst (20971520-1073741824 bytes; each reply queue holds up to half, capped at 32 MiB)", Value: &c.cliConfig.P2P.PeerByteBurst, Default: c.cliConfig.P2P.PeerByteBurst, Group: "P2P"})
 }

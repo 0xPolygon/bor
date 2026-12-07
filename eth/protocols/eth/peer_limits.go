@@ -20,6 +20,9 @@ var ErrPeerRateLimit = errors.New("peer traffic allowance exceeded")
 
 const (
 	maxReplyQueueWait = 250 * time.Millisecond
+	// Keep buffering bounded independently of configurable traffic bursts.
+	maxReplyQueueItems = 128
+	maxReplyQueueBytes = 32 << 20
 
 	peerRequestRate  = peerpolicy.RequestRate
 	peerRequestBurst = peerpolicy.DefaultRequestBurst
@@ -93,7 +96,7 @@ type peerReplies struct {
 }
 
 func newPeerReplies(bursts peerpolicy.BurstLimits) *peerReplies {
-	return &peerReplies{queue: make(chan queuedReply, bursts.Requests), limiter: rate.NewLimiter(peerByteRate, bursts.Bytes)}
+	return &peerReplies{queue: make(chan queuedReply, min(bursts.Requests, maxReplyQueueItems)), limiter: rate.NewLimiter(peerByteRate, bursts.Bytes)}
 }
 
 var errReplyQueueFull = errors.New("peer response queue full")
@@ -112,7 +115,7 @@ func (p *Peer) replyCapacity(replies *peerReplies, size int) error {
 	if replies.queue == nil {
 		return ErrDisconnected
 	}
-	if len(replies.queue)+replies.reserved >= cap(replies.queue) || replies.bytes+size > replies.limiter.Burst()/2 {
+	if len(replies.queue)+replies.reserved >= cap(replies.queue) || replies.bytes+size > min(replies.limiter.Burst()/2, maxReplyQueueBytes) {
 		return errReplyQueueFull
 	}
 	return nil

@@ -54,7 +54,7 @@ func (c BurstLimits) Validate() error {
 		{"peer-request-burst", c.Requests, 1, 65536},
 		{"peer-gossip-burst", c.Gossip, 1, 65536},
 		{"peer-hash-burst", c.Hashes, 1, 65536},
-		// Half the byte burst is reserved for queued replies, including a full 10 MiB response.
+		// Even the minimum half-burst queue must fit a full 10 MiB response.
 		{"peer-byte-burst", c.Bytes, 20 << 20, 1 << 30},
 	} {
 		if limit.value < limit.min || limit.value > limit.max {
