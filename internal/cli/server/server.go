@@ -653,9 +653,15 @@ func (s *Server) getBorInfo() map[string]any {
 
 	if s.backend != nil {
 		currentBlock := s.backend.BlockChain().CurrentBlock()
+		head := currentBlock.Number.Uint64()
+		// The downloader's highest block is the one eth_syncing reports.
+		highest := max(s.backend.Downloader().Progress().HighestBlock, head)
 		borInfo["latest_block_hash"] = currentBlock.Hash().Hex()
-		borInfo["latest_block_number"] = currentBlock.Number.Uint64()
+		borInfo["latest_block_number"] = head
 		borInfo["latest_block_timestamp"] = time.Unix(int64(currentBlock.Time), 0).UTC().Format(time.RFC3339Nano)
+		borInfo["latest_block_age_ms"] = headAgeMs(currentBlock.Time, time.Now())
+		borInfo["highest_known_block"] = highest
+		borInfo["blocks_behind"] = blocksBehind(head, highest)
 		borInfo["peer_count"] = s.backend.PeerCount()
 		borInfo["sync_mode"] = s.backend.SyncMode()
 
@@ -715,6 +721,11 @@ func (s *Server) performHealthChecks(healthResponse map[string]any) HealthStatus
 		}
 	}
 
+	if s.headTooOld(healthResponse) {
+		overallStatus = StatusCritical
+		statusMessages = append(statusMessages, "behind peers and latest block older than the maximum head age")
+	}
+
 	return HealthStatus{
 		Level:   overallStatus,
 		Code:    overallStatus.Code(),
@@ -755,7 +766,7 @@ func (s *Server) customHealthServiceHandler() http.Handler {
 		healthResponse["error_message"] = ""
 
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(recorder.statusCode)
+		w.WriteHeader(s.healthHTTPStatus(sts, recorder.statusCode))
 
 		if err := json.NewEncoder(w).Encode(healthResponse); err != nil {
 			log.Error("Failed to encode enhanced health response", "error", err)

@@ -733,3 +733,185 @@ func TestNewWitnessStrategy_DeletePerHashUsesStore(t *testing.T) {
 		t.Fatal("witness should be deleted via witness store")
 	}
 }
+
+// buildFrozenChain writes a canonical chain [0..n] whose blocks below frozen
+// live only in the freezer, the layout the chain freezer leaves behind.
+func buildFrozenChain(t *testing.T, n, frozen uint64) (ethdb.Database, []common.Hash) {
+	t.Helper()
+
+	db, err := Open(NewMemoryDatabase(), OpenOptions{Ancient: t.TempDir(), DisableFreeze: true})
+	if err != nil {
+		t.Fatalf("failed to open database with freezer: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+
+	var (
+		hashes  = make([]common.Hash, n+1)
+		ancient []*types.Block
+		parent  common.Hash
+	)
+	for i := uint64(0); i <= n; i++ {
+		block := types.NewBlockWithHeader(&types.Header{
+			Number:     new(big.Int).SetUint64(i),
+			ParentHash: parent,
+		})
+		hashes[i], parent = block.Hash(), block.Hash()
+
+		if i < frozen {
+			ancient = append(ancient, block)
+			WriteHeaderNumber(db, block.Hash(), i)
+			continue
+		}
+		WriteHeader(db, block.Header())
+		WriteCanonicalHash(db, block.Hash(), i)
+	}
+
+	receipts := types.EncodeBlockReceiptLists(make([]types.Receipts, len(ancient)))
+	if _, err := WriteAncientBlocks(db, ancient, receipts, receipts, big.NewInt(0)); err != nil {
+		t.Fatalf("failed to write ancient blocks: %v", err)
+	}
+	WriteHeadHeaderHash(db, hashes[n])
+
+	return db, hashes
+}
+
+func TestWitnessPruner_FrozenBlocks(t *testing.T) {
+	const (
+		head      uint64 = 20
+		retention uint64 = 5
+		cutoff           = head - retention
+	)
+	stores := map[string]func(*testing.T, ethdb.Database) WitnessStore{
+		"database":   func(_ *testing.T, db ethdb.Database) WitnessStore { return NewDBWitnessStore(db) },
+		"filesystem": func(t *testing.T, db ethdb.Database) WitnessStore { return NewFSWitnessStore(t.TempDir(), db) },
+	}
+	frozenCounts := map[string]uint64{
+		"frozen past cutoff":  18,
+		"frozen below cutoff": 10,
+		"nothing frozen":      0,
+	}
+
+	for storeName, newStore := range stores {
+		for frozenName, frozen := range frozenCounts {
+			t.Run(storeName+"/"+frozenName, func(t *testing.T) {
+				db, hashes := buildFrozenChain(t, head, frozen)
+				ws := newStore(t, db)
+				for i := uint64(1); i <= head; i++ {
+					ws.WriteWitness(hashes[i], []byte{0xAB, 0xCD})
+				}
+
+				NewPruner(db, &WitnessStrategy{retention: retention, witnessStore: ws}).prune()
+
+				for i := uint64(1); i <= head; i++ {
+					if got, want := ws.HasWitness(hashes[i]), i >= cutoff; got != want {
+						t.Errorf("block %d: witness present = %v, want %v", i, got, want)
+					}
+				}
+				if cur := ReadWitnessPruneCursor(db); cur == nil || *cur != cutoff {
+					t.Fatalf("cursor = %v, want %d", cur, cutoff)
+				}
+			})
+		}
+	}
+}
+
+func TestRewindWitnessCursor(t *testing.T) {
+	const head, frozen uint64 = 20, 18
+
+	u64 := func(v uint64) *uint64 { return &v }
+	tests := []struct {
+		name         string
+		firstWitness uint64
+		cursor       *uint64
+		want         *uint64
+	}{
+		{"witnesses left below cursor", 5, u64(15), u64(5)},
+		{"nothing below cursor", 15, u64(15), u64(15)},
+		{"witnesses start above cursor", 16, u64(15), u64(15)},
+		{"cursor at genesis", 5, u64(0), u64(0)},
+		{"no cursor", 5, nil, nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db, hashes := buildFrozenChain(t, head, frozen)
+			ws := NewDBWitnessStore(db)
+			for i := tt.firstWitness; i <= head; i++ {
+				ws.WriteWitness(hashes[i], []byte{0xAB, 0xCD})
+			}
+			if tt.cursor != nil {
+				WriteWitnessPruneCursor(db, *tt.cursor)
+			}
+
+			rewindWitnessCursor(db, ws)
+
+			got := ReadWitnessPruneCursor(db)
+			if (got == nil) != (tt.want == nil) || (got != nil && *got != *tt.want) {
+				t.Fatalf("cursor = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestWitnessPruner_ReclaimsAfterRewind(t *testing.T) {
+	const head, frozen, stale uint64 = 20, 18, 12
+
+	db, hashes := buildFrozenChain(t, head, frozen)
+	ws := NewDBWitnessStore(db)
+	for i := uint64(1); i <= head; i++ {
+		ws.WriteWitness(hashes[i], []byte{0xAB, 0xCD})
+	}
+	WriteWitnessPruneCursor(db, stale)
+
+	rewindWitnessCursor(db, ws)
+	NewPruner(db, &WitnessStrategy{retention: 5, witnessStore: ws}).prune()
+
+	for i := uint64(1); i <= head; i++ {
+		if got, want := ws.HasWitness(hashes[i]), i >= head-5; got != want {
+			t.Errorf("block %d: witness present = %v, want %v", i, got, want)
+		}
+	}
+}
+
+func TestWitnessStrategy_ReadNumberHashes_FrozenBoundary(t *testing.T) {
+	const head, frozen uint64 = 20, 10
+
+	db, hashes := buildFrozenChain(t, head, frozen)
+	ws := &WitnessStrategy{witnessStore: NewDBWitnessStore(db)}
+
+	seen := make(map[uint64]common.Hash)
+	for _, nh := range ws.ReadNumberHashes(db, 1, head) {
+		if _, dup := seen[nh.Number]; dup {
+			t.Errorf("block %d returned more than once", nh.Number)
+		}
+		seen[nh.Number] = nh.Hash
+	}
+	for i := uint64(1); i <= head; i++ {
+		if seen[i] != hashes[i] {
+			t.Errorf("block %d: hash = %x, want %x", i, seen[i], hashes[i])
+		}
+	}
+}
+
+func TestOpen_RewindsWitnessCursor(t *testing.T) {
+	const head, firstWitness, stale uint64 = 20, 5, 15
+
+	kv := NewMemoryDatabase()
+	hashes := buildCanonicalChain(t, kv, head)
+	for i := firstWitness; i <= head; i++ {
+		WriteWitness(kv, hashes[i], []byte{0xAB, 0xCD})
+	}
+	WriteWitnessPruneCursor(kv, stale)
+
+	db, err := Open(kv, OpenOptions{DisableFreeze: true, WitnessPruneEnabled: true})
+	if err != nil {
+		t.Fatalf("failed to open database: %v", err)
+	}
+	defer db.Close()
+
+	// The head is inside the retention window, so the pruner started by Open
+	// leaves the cursor where the rewind put it.
+	if cur := ReadWitnessPruneCursor(db); cur == nil || *cur != firstWitness {
+		t.Fatalf("cursor = %v, want %d", cur, firstWitness)
+	}
+}

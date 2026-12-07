@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -368,4 +369,204 @@ func TestWithGRPCListener(t *testing.T) {
 	// GracefulStop drains the in-flight serve goroutine and closes the
 	// listener so the test doesn't leak.
 	srv.grpcServer.GracefulStop()
+}
+
+func TestHeadAgeMs(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1_000_000, 500_000_000)
+	cases := []struct {
+		name     string
+		headTime uint64
+		want     int64
+	}{
+		{"same second", 1_000_000, 500},
+		{"behind", 999_990, 10_500},
+		{"ahead of local clock", 1_000_005, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.want, headAgeMs(tc.headTime, now))
+		})
+	}
+}
+
+func TestBlocksBehind(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name          string
+		head, highest uint64
+		want          uint64
+	}{
+		{"peers ahead", 100, 107, 7},
+		{"level with peers", 100, 100, 0},
+		{"ahead of the last sync target", 100, 90, 0},
+		{"no sync yet", 100, 0, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.want, blocksBehind(tc.head, tc.highest))
+		})
+	}
+}
+
+func TestPerformHealthChecks_HeadAge(t *testing.T) {
+	t.Parallel()
+
+	info := func(behind any, ageMs any) map[string]any {
+		return map[string]any{"blocks_behind": behind, "latest_block_age_ms": ageMs}
+	}
+	cases := []struct {
+		name     string
+		maxAge   time.Duration
+		nodeInfo map[string]any
+		wantLvl  HealthStatusLevel
+	}{
+		{"fresh head", 10 * time.Second, info(uint64(1), int64(2_000)), StatusOK},
+		{"at the limit", 10 * time.Second, info(uint64(5), int64(10_000)), StatusOK},
+		{"stale head behind peers", 10 * time.Second, info(uint64(1), int64(10_001)), StatusCritical},
+		{"stale head, no peer ahead", 10 * time.Second, info(uint64(0), int64(3_600_000)), StatusOK},
+		{"disabled by 0", 0, info(uint64(50), int64(3_600_000)), StatusOK},
+		{"age missing", 10 * time.Second, map[string]any{"blocks_behind": uint64(5)}, StatusOK},
+		{"age wrong type", 10 * time.Second, info(uint64(5), "60000"), StatusOK},
+		{"blocks behind missing", 10 * time.Second, map[string]any{"latest_block_age_ms": int64(60_000)}, StatusOK},
+		{"blocks behind wrong type", 10 * time.Second, info(5, int64(60_000)), StatusOK},
+		{"node_info missing", 10 * time.Second, nil, StatusOK},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := &Server{config: &Config{Health: &HealthConfig{MaxHeadAge: tc.maxAge}}}
+			resp := map[string]any{}
+			if tc.nodeInfo != nil {
+				resp["node_info"] = tc.nodeInfo
+			}
+			got := srv.performHealthChecks(resp)
+			require.Equal(t, tc.wantLvl, got.Level)
+			if tc.wantLvl == StatusCritical {
+				require.Contains(t, got.Message, "maximum head age")
+			} else {
+				require.Empty(t, got.Message)
+			}
+		})
+	}
+}
+
+// TestPerformHealthChecks_HeadAgeOverridesWarn checks that a stale head is
+// critical even when another check only warns.
+func TestPerformHealthChecks_HeadAgeOverridesWarn(t *testing.T) {
+	t.Parallel()
+
+	srv := &Server{config: &Config{Health: &HealthConfig{
+		WarnPeerThreshold: 10,
+		MaxHeadAge:        5 * time.Second,
+	}}}
+	got := srv.performHealthChecks(map[string]any{
+		"node_info": map[string]any{"peer_count": 5, "blocks_behind": uint64(12), "latest_block_age_ms": int64(30_000)},
+	})
+	require.Equal(t, StatusCritical, got.Level)
+	require.Contains(t, got.Message, "peers")
+	require.Contains(t, got.Message, "maximum head age")
+}
+
+func TestHealthHTTPStatus(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		config   *Config
+		level    HealthStatusLevel
+		upstream int
+		want     int
+	}{
+		{"critical with 503 enabled", &Config{Health: &HealthConfig{CriticalReturns503: true}}, StatusCritical, 200, 503},
+		{"warn with 503 enabled", &Config{Health: &HealthConfig{CriticalReturns503: true}}, StatusWarn, 200, 200},
+		{"ok with 503 enabled", &Config{Health: &HealthConfig{CriticalReturns503: true}}, StatusOK, 200, 200},
+		{"critical with 503 disabled", &Config{Health: &HealthConfig{}}, StatusCritical, 200, 200},
+		{"critical without health config", &Config{}, StatusCritical, 200, 200},
+		{"critical without config", nil, StatusCritical, 200, 200},
+		{"upstream status kept", &Config{Health: &HealthConfig{CriticalReturns503: true}}, StatusOK, 500, 500},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := &Server{config: tc.config}
+			require.Equal(t, tc.want, srv.healthHTTPStatus(HealthStatus{Level: tc.level}, tc.upstream))
+		})
+	}
+}
+
+// healthBody is the part of the /health response the endpoint tests read.
+type healthBody struct {
+	NodeInfo map[string]any `json:"node_info"`
+	Status   struct {
+		Level   string `json:"level"`
+		Message string `json:"message"`
+	} `json:"status"`
+}
+
+// serveHealth calls the real /health handler on a dev-mode node. Its head is
+// the genesis block and it has no peers.
+func serveHealth(t *testing.T, health func(*HealthConfig)) (int, healthBody) {
+	t.Helper()
+
+	cfg := DefaultConfig()
+	cfg.Developer.Enabled = true
+	cfg.Developer.Period = 0
+	health(cfg.Health)
+
+	srv, err := CreateMockServer(cfg)
+	require.NoError(t, err)
+	defer CloseMockServer(srv)
+
+	rec := httptest.NewRecorder()
+	srv.customHealthServiceHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+
+	var body healthBody
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	return rec.Code, body
+}
+
+// TestHealthEndpoint_StaleHeadNoPeerAhead covers a chain that stopped producing
+// blocks: the head is far older than the limit, but no peer holds a newer one.
+func TestHealthEndpoint_StaleHeadNoPeerAhead(t *testing.T) {
+	code, body := serveHealth(t, func(h *HealthConfig) {
+		h.MaxHeadAge = time.Second
+		h.CriticalReturns503 = true
+	})
+
+	require.Equal(t, http.StatusOK, code)
+	require.Equal(t, "OK", body.Status.Level)
+	require.Empty(t, body.Status.Message)
+	require.Greater(t, body.NodeInfo["latest_block_age_ms"], float64(time.Second.Milliseconds()))
+	require.Equal(t, float64(0), body.NodeInfo["blocks_behind"])
+	require.Equal(t, body.NodeInfo["latest_block_number"], body.NodeInfo["highest_known_block"])
+}
+
+// TestHealthEndpoint_CriticalStatus checks the HTTP status of a critical
+// response, using the peer threshold because the node has no peers.
+func TestHealthEndpoint_CriticalStatus(t *testing.T) {
+	cases := []struct {
+		name       string
+		return503  bool
+		wantStatus int
+	}{
+		{"critical returns 503", true, http.StatusServiceUnavailable},
+		{"critical keeps 200 by default", false, http.StatusOK},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, body := serveHealth(t, func(h *HealthConfig) {
+				h.MinPeerThreshold = 1
+				h.CriticalReturns503 = tc.return503
+			})
+
+			require.Equal(t, tc.wantStatus, code)
+			require.Equal(t, "CRITICAL", body.Status.Level)
+			require.Contains(t, body.Status.Message, "peers")
+		})
+	}
 }

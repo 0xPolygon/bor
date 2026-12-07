@@ -286,7 +286,7 @@ func (s *sliceStreamReceiver) Recv() (*pb.StreamResponse, error) {
 	return s.frames[s.index-1], nil
 }
 
-func TestPrepareStreamKeepsOneFrameOfLookahead(t *testing.T) {
+func TestPrepareStreamBlocksOnFullQueue(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	stream := &sliceStreamReceiver{
@@ -309,7 +309,7 @@ func TestPrepareStreamKeepsOneFrameOfLookahead(t *testing.T) {
 	}
 	select {
 	case call := <-stream.calls:
-		t.Fatalf("received frame %d while one prepared frame was still in flight", call)
+		t.Fatalf("received frame %d while the queue was full", call)
 	case <-time.After(50 * time.Millisecond):
 	}
 	cancel()
@@ -340,13 +340,13 @@ func TestPrepareStreamWaitsForOpenBeforePreparingFirstRecord(t *testing.T) {
 	go sess.consumer.prepareStream(ctx, stream, sess.preparationSnapshot(), out)
 
 	openFrame := <-out
-	if openFrame.openApplied == nil {
+	if openFrame.applied == nil {
 		t.Fatal("block open did not request an apply acknowledgement")
 	}
 	if err := sess.handlePrepared(openFrame); err != nil {
 		t.Fatalf("apply open: %v", err)
 	}
-	close(openFrame.openApplied)
+	close(openFrame.applied)
 	recordFrame := <-out
 	if len(recordFrame.transactions) != 1 || recordFrame.transactions[0].err != nil || recordFrame.transactions[0].tx == nil {
 		t.Fatalf("first record was not prepared after open: %+v", recordFrame.transactions)

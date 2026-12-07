@@ -24,6 +24,8 @@ var (
 	publishStaleCount      = metrics.NewRegisteredCounter("sequencer/publish/stale", nil)
 	publishMutedCount      = metrics.NewRegisteredCounter("sequencer/publish/muted", nil)
 	publishRecoverCount    = metrics.NewRegisteredCounter("sequencer/publish/recovered", nil)
+	publishRecoverInexact  = metrics.NewRegisteredCounter("sequencer/publish/recovered/inexact", nil)
+	publishBridgeCount     = metrics.NewRegisteredCounter("sequencer/publish/bridged", nil)
 	readHeadMismatch       = metrics.NewRegisteredCounter("sequencer/read/headmismatch", nil)
 	readUnexplained        = metrics.NewRegisteredCounter("sequencer/read/unexplained", nil)
 	barrierDivergedCount   = metrics.NewRegisteredCounter("sequencer/publish/barrierdiverged", nil)
@@ -32,6 +34,7 @@ var (
 	windowDisplacedRecords = metrics.NewRegisteredCounter("sequencer/reconcile/displacedrecords", nil)
 	publishBarrierTimeout  = metrics.NewRegisteredCounter("sequencer/publish/barriertimeout", nil)
 	publishMidDrainMirror  = metrics.NewRegisteredCounter("sequencer/publish/middrainmirror", nil)
+	publishLaggingRead     = metrics.NewRegisteredCounter("sequencer/publish/laggingread", nil)
 	publishRedialCount     = metrics.NewRegisteredCounter("sequencer/publish/redial", nil)
 
 	// The seal gate's verdicts: confirmed seals broadcast, refused ones are
@@ -50,6 +53,7 @@ var (
 	preconfSenderCacheHit     = metrics.NewRegisteredCounter("sequencer/preconf/sendercachehit", nil)
 	preconfSenderCacheMiss    = metrics.NewRegisteredCounter("sequencer/preconf/sendercachemiss", nil)
 	preconfServedMeter        = metrics.NewRegisteredMeter("sequencer/preconf/served", nil)
+	preconfStreamPrefetched   = metrics.NewRegisteredMeter("sequencer/preconf/streamprefetched", nil)
 	preconfPendingLogsDropped = metrics.NewRegisteredCounter("sequencer/preconf/pendinglogsdropped", nil)
 	preconfPendingEntries     = metrics.NewRegisteredGauge("sequencer/preconf/pendingentries", nil)
 
@@ -59,6 +63,8 @@ var (
 	reconcileForwardJump = metrics.NewRegisteredCounter("sequencer/reconcile/forwardjump", nil)
 	reconcileYield       = metrics.NewRegisteredCounter("sequencer/reconcile/yield", nil)
 	reconcileResync      = metrics.NewRegisteredCounter("sequencer/reconcile/resync", nil)
+	reconcileLaggingRead = metrics.NewRegisteredCounter("sequencer/reconcile/laggingread", nil)
+	reconcileStoreBehind = metrics.NewRegisteredCounter("sequencer/reconcile/storebehind", nil)
 	reconcileTimer       = metrics.NewRegisteredTimer("sequencer/reconcile/duration", nil)
 
 	// The store audit's verdicts, and the two ways a height gets past it

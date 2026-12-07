@@ -28,6 +28,9 @@ const (
 	pendingLogsQueueLimit               = 64
 	pendingEntryLimit                   = 256
 	maxPreconfPrefixCatchupTransactions = 512
+	// preparedFrameBacklog bounds the prepared frames waiting for the session.
+	// Within it the preparer reads ahead to the end of the open block.
+	preparedFrameBacklog = 1024
 )
 
 type PendingPhase uint8
