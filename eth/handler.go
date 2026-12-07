@@ -117,6 +117,7 @@ type txPool interface {
 // handlerConfig is the collection of initialization parameters to create a full
 // node network handler.
 type handlerConfig struct {
+	peerBurstLimits         peerpolicy.BurstLimits
 	peerReputation          bool
 	peerReputationMetrics   bool
 	NodeID                  enode.ID            // P2P node ID used for tx propagation topology
@@ -271,12 +272,17 @@ type handler struct {
 
 // newHandler returns a handler for all Ethereum chain management protocol.
 func newHandler(config *handlerConfig) (*handler, error) {
+	tracker, err := newHandlerPeerPolicy(config)
+	if err != nil {
+		return nil, err
+	}
 	// Create the protocol manager with the base fields
 	if config.EventMux == nil {
 		config.EventMux = new(event.TypeMux) // Nicety initialization for tests
 	}
 
 	h := &handler{
+		peerPolicy:              tracker,
 		nodeID:                  config.NodeID,
 		networkID:               config.Network,
 		forkFilter:              forkid.NewFilter(config.Chain),
@@ -414,7 +420,7 @@ func newHandler(config *handlerConfig) (*handler, error) {
 	}
 	h.txFetcher = fetcher.NewTxFetcher(h.txpool.Has, addTxs, fetchTx, h.dropFetcherPeer)
 	h.chainSync = newChainSyncer(h)
-	h.initPeerPolicy(config.peerReputation, config.peerReputationMetrics)
+	h.initPeerPolicy(config.peerReputationMetrics)
 
 	return h, nil
 }

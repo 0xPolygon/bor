@@ -328,6 +328,14 @@ The ```bor server``` command runs the Bor client.
 
 - ```p2p.nosnap```: Disable serving snap sync requests to peers (snap/1 protocol is not advertised) (default: false)
 
+- ```peer-byte-burst```: Per-peer gossip and reply byte burst (20971520-1073741824 bytes; each reply queue holds half) (default: 67108864)
+
+- ```peer-gossip-burst```: Per-peer block gossip message burst (1-65536) (default: 64)
+
+- ```peer-hash-burst```: Per-peer block announcement hash burst (1-65536) (default: 256)
+
+- ```peer-request-burst```: Per-peer block-data request burst (1-65536) (default: 128)
+
 - ```port```: Network listening port (default: 30303)
 
 - ```relay.bp-rpc-endpoints```: Comma separated rpc endpoints of all block producers

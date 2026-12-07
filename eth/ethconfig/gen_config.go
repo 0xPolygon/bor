@@ -15,11 +15,13 @@ import (
 	"github.com/ethereum/go-ethereum/eth/downloader"
 	"github.com/ethereum/go-ethereum/eth/gasprice"
 	"github.com/ethereum/go-ethereum/miner"
+	"github.com/ethereum/go-ethereum/p2p/peerpolicy"
 )
 
 // MarshalTOML marshals as TOML.
 func (c Config) MarshalTOML() (interface{}, error) {
 	type Config struct {
+		PeerBurstLimits                      peerpolicy.BurstLimits
 		PeerReputation                       bool
 		PeerReputationPerPeerMetrics         bool
 		Genesis                              *core.Genesis `toml:",omitempty"`
@@ -113,6 +115,7 @@ func (c Config) MarshalTOML() (interface{}, error) {
 		AcceptPrivateTx                      bool
 	}
 	var enc Config
+	enc.PeerBurstLimits = c.PeerBurstLimits
 	enc.PeerReputation = c.PeerReputation
 	enc.PeerReputationPerPeerMetrics = c.PeerReputationPerPeerMetrics
 	enc.Genesis = c.Genesis
@@ -210,6 +213,7 @@ func (c Config) MarshalTOML() (interface{}, error) {
 // UnmarshalTOML unmarshals from TOML.
 func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	type Config struct {
+		PeerBurstLimits                      *peerpolicy.BurstLimits
 		PeerReputation                       *bool
 		PeerReputationPerPeerMetrics         *bool
 		Genesis                              *core.Genesis `toml:",omitempty"`
@@ -305,6 +309,9 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	var dec Config
 	if err := unmarshal(&dec); err != nil {
 		return err
+	}
+	if dec.PeerBurstLimits != nil {
+		c.PeerBurstLimits = *dec.PeerBurstLimits
 	}
 	if dec.PeerReputation != nil {
 		c.PeerReputation = *dec.PeerReputation

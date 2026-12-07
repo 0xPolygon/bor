@@ -21,15 +21,15 @@ var ErrPeerRateLimit = errors.New("peer traffic allowance exceeded")
 const (
 	maxReplyQueueWait = 250 * time.Millisecond
 
-	peerRequestRate  = 64
-	peerRequestBurst = 128
-	peerGossipRate   = 16
-	peerGossipBurst  = 64
-	peerHashRate     = 64
-	peerHashBurst    = 256
+	peerRequestRate  = peerpolicy.RequestRate
+	peerRequestBurst = peerpolicy.DefaultRequestBurst
+	peerGossipRate   = peerpolicy.GossipRate
+	peerGossipBurst  = peerpolicy.DefaultGossipBurst
+	peerHashRate     = peerpolicy.HashRate
+	peerHashBurst    = peerpolicy.DefaultHashBurst
 
-	peerByteRate  = 16 * 1024 * 1024
-	peerByteBurst = 64 * 1024 * 1024
+	peerByteRate  = peerpolicy.ByteRate
+	peerByteBurst = peerpolicy.DefaultByteBurst
 )
 
 type peerLimits struct {
@@ -39,12 +39,12 @@ type peerLimits struct {
 	gossipBytes *rate.Limiter
 }
 
-func newPeerLimits() peerLimits {
+func newPeerLimits(bursts peerpolicy.BurstLimits) peerLimits {
 	return peerLimits{
-		requests:    rate.NewLimiter(peerRequestRate, peerRequestBurst),
-		gossip:      rate.NewLimiter(peerGossipRate, peerGossipBurst),
-		hashes:      rate.NewLimiter(peerHashRate, peerHashBurst),
-		gossipBytes: rate.NewLimiter(peerByteRate, peerByteBurst),
+		requests:    rate.NewLimiter(peerRequestRate, bursts.Requests),
+		gossip:      rate.NewLimiter(peerGossipRate, bursts.Gossip),
+		hashes:      rate.NewLimiter(peerHashRate, bursts.Hashes),
+		gossipBytes: rate.NewLimiter(peerByteRate, bursts.Bytes),
 	}
 }
 
@@ -58,7 +58,7 @@ func (p *Peer) checkMessageRate(code uint64, size uint32, now time.Time) error {
 			return fmt.Errorf("%w: data requests", ErrPeerRateLimit)
 		}
 	case NewBlockHashesMsg:
-		maxSize := rlp.ListSize(peerHashBurst * rlp.ListSize(common.HashLength+1+uint64(rlp.IntSize(math.MaxUint64))))
+		maxSize := rlp.ListSize(uint64(p.limits.hashes.Burst()) * rlp.ListSize(common.HashLength+1+uint64(rlp.IntSize(math.MaxUint64))))
 		if uint64(size) > maxSize {
 			return fmt.Errorf("%w: block announcements", ErrPeerRateLimit)
 		}
@@ -92,8 +92,8 @@ type peerReplies struct {
 	limiter  *rate.Limiter
 }
 
-func newPeerReplies() *peerReplies {
-	return &peerReplies{queue: make(chan queuedReply, peerRequestBurst), limiter: rate.NewLimiter(peerByteRate, peerByteBurst)}
+func newPeerReplies(bursts peerpolicy.BurstLimits) *peerReplies {
+	return &peerReplies{queue: make(chan queuedReply, bursts.Requests), limiter: rate.NewLimiter(peerByteRate, bursts.Bytes)}
 }
 
 var errReplyQueueFull = errors.New("peer response queue full")
@@ -112,7 +112,7 @@ func (p *Peer) replyCapacity(replies *peerReplies, size int) error {
 	if replies.queue == nil {
 		return ErrDisconnected
 	}
-	if len(replies.queue)+replies.reserved >= cap(replies.queue) || replies.bytes+size > peerByteBurst/2 {
+	if len(replies.queue)+replies.reserved >= cap(replies.queue) || replies.bytes+size > replies.limiter.Burst()/2 {
 		return errReplyQueueFull
 	}
 	return nil

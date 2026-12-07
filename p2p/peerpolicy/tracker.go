@@ -51,6 +51,7 @@ type peerRecord struct {
 }
 
 type Tracker struct {
+	allowances       [familyCount]allowance
 	mu               sync.Mutex
 	transitions      transitionBudget
 	clock            mclock.Clock
@@ -67,8 +68,10 @@ type Tracker struct {
 }
 
 func New(clock mclock.Clock) *Tracker {
-	return &Tracker{clock: clock, peers: lru.NewBasicLRU[string, *peerRecord](maxPeers), metrics: newObservationMetrics(),
-		idleGraceSeconds: uint64(IdleTimeout / time.Second)}
+	return &Tracker{
+		allowances: allowances, clock: clock, peers: lru.NewBasicLRU[string, *peerRecord](maxPeers), metrics: newObservationMetrics(),
+		idleGraceSeconds: uint64(IdleTimeout / time.Second),
+	}
 }
 
 // Observe retains no payloads and performs no I/O. Records survive reconnects
@@ -219,13 +222,13 @@ func (t *Tracker) canAdmit() bool {
 	return false
 }
 
-func (p *peerRecord) traffic(b *bucket, tick int64, event Evidence) uint32 {
+func (p *peerRecord) traffic(b *bucket, tick int64, event Evidence, profiles *[familyCount]allowance) uint32 {
 	// Completed replies already passed native serving admission. Their volume
 	// remains in traffic metrics, but only peer-specific refusals establish abuse.
 	if event.Family == Other || event.Family == BodyReplies {
 		return 0
 	}
-	a := allowances[event.Family]
+	a := profiles[event.Family]
 	u := &b.usage[event.Family]
 	u.items = saturatingAdd(u.items, event.Items, a.items+1)
 	if a.bytes != 0 {
@@ -319,7 +322,7 @@ func (t *Tracker) evidenceReasons(p *peerRecord, b *bucket, tick int64, event Ev
 		return 1 << event.Reason
 	}
 	if !event.Refused {
-		return p.traffic(b, tick, event)
+		return p.traffic(b, tick, event, &t.allowances)
 	}
 	reason := p.refused(b, tick, event)
 	if reason != ServingRefused {

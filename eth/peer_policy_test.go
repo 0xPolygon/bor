@@ -46,7 +46,7 @@ func TestPeerPolicyObservationDoesNotEnforce(t *testing.T) {
 
 func TestPeerPolicyDisabled(t *testing.T) {
 	h := &handler{}
-	h.initPeerPolicy(false, true)
+	h.initPeerPolicy(true)
 	h.observeProtocolPeer(nil)
 	h.observePeer("peer", peerpolicy.InvalidBlock)
 	if h.peerPolicy != nil {

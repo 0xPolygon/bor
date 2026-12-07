@@ -106,12 +106,16 @@ type Peer struct {
 // NewPeer create a wrapper for a network connection and negotiated  protocol
 // version.
 func NewPeer(version uint, p *p2p.Peer, rw p2p.MsgReadWriter, txpool TxPool) *Peer {
+	return newPeer(version, p, rw, txpool, peerpolicy.DefaultBurstLimits())
+}
+
+func newPeer(version uint, p *p2p.Peer, rw p2p.MsgReadWriter, txpool TxPool, bursts peerpolicy.BurstLimits) *Peer {
 	peer := &Peer{
 		id:              p.ID().String(),
 		Peer:            p,
 		rw:              rw,
 		version:         version,
-		limits:          newPeerLimits(),
+		limits:          newPeerLimits(bursts),
 		td:              new(big.Int),
 		knownTxs:        newKnownCache(maxKnownTxs),
 		knownBlocks:     newKnownCache(maxKnownBlocks),
@@ -122,8 +126,8 @@ func NewPeer(version uint, p *p2p.Peer, rw p2p.MsgReadWriter, txpool TxPool) *Pe
 		reqDispatch:     make(chan *request),
 		reqCancel:       make(chan *cancel),
 		resDispatch:     make(chan *response),
-		blockReplies:    newPeerReplies(),
-		txReplies:       newPeerReplies(),
+		blockReplies:    newPeerReplies(bursts),
+		txReplies:       newPeerReplies(bursts),
 		txpool:          txpool,
 		term:            make(chan struct{}),
 	}

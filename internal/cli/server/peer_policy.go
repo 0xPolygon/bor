@@ -6,9 +6,11 @@ import (
 
 	"github.com/ethereum/go-ethereum/internal/cli/flagset"
 	"github.com/ethereum/go-ethereum/p2p"
+	"github.com/ethereum/go-ethereum/p2p/peerpolicy"
 )
 
 func (c *Command) peerReputationFlag(f *flagset.Flagset) {
+	c.peerBurstFlags(f)
 	f.DurationFlag(&flagset.DurationFlag{
 		Name: "peer-idle-grace-period", Usage: "Grace period for peer rotation (minimum 2m; request-only peers require at least 10m)",
 		Value: &c.cliConfig.P2P.PeerIdleGracePeriod, Default: c.cliConfig.P2P.PeerIdleGracePeriod, Group: "P2P",
@@ -66,4 +68,15 @@ func (c *P2PConfig) applyPeerIdle(cfg *p2p.Config) error {
 	cfg.PeerIdleGracePeriod = c.PeerIdleGracePeriod
 	cfg.PeerIdleMaxRemovals = c.PeerIdleMaxRemovals
 	return nil
+}
+
+func (c *P2PConfig) peerBurstLimits() peerpolicy.BurstLimits {
+	return peerpolicy.BurstLimits{Requests: c.PeerRequestBurst, Gossip: c.PeerGossipBurst, Hashes: c.PeerHashBurst, Bytes: c.PeerByteBurst}
+}
+
+func (c *Command) peerBurstFlags(f *flagset.Flagset) {
+	f.IntFlag(&flagset.IntFlag{Name: "peer-request-burst", Usage: "Per-peer block-data request burst (1-65536)", Value: &c.cliConfig.P2P.PeerRequestBurst, Default: c.cliConfig.P2P.PeerRequestBurst, Group: "P2P"})
+	f.IntFlag(&flagset.IntFlag{Name: "peer-gossip-burst", Usage: "Per-peer block gossip message burst (1-65536)", Value: &c.cliConfig.P2P.PeerGossipBurst, Default: c.cliConfig.P2P.PeerGossipBurst, Group: "P2P"})
+	f.IntFlag(&flagset.IntFlag{Name: "peer-hash-burst", Usage: "Per-peer block announcement hash burst (1-65536)", Value: &c.cliConfig.P2P.PeerHashBurst, Default: c.cliConfig.P2P.PeerHashBurst, Group: "P2P"})
+	f.IntFlag(&flagset.IntFlag{Name: "peer-byte-burst", Usage: "Per-peer gossip and reply byte burst (20971520-1073741824 bytes; each reply queue holds half)", Value: &c.cliConfig.P2P.PeerByteBurst, Default: c.cliConfig.P2P.PeerByteBurst, Group: "P2P"})
 }

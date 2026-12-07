@@ -258,6 +258,11 @@ type PprofConfig struct {
 }
 
 type P2PConfig struct {
+	PeerRequestBurst int `hcl:"peer-request-burst,optional" toml:"peer-request-burst,optional"`
+	PeerGossipBurst  int `hcl:"peer-gossip-burst,optional" toml:"peer-gossip-burst,optional"`
+	PeerHashBurst    int `hcl:"peer-hash-burst,optional" toml:"peer-hash-burst,optional"`
+	PeerByteBurst    int `hcl:"peer-byte-burst,optional" toml:"peer-byte-burst,optional"`
+
 	PeerReputation               bool          `hcl:"peer-reputation,optional" toml:"peer-reputation,optional"`
 	PeerReputationPerPeerMetrics bool          `hcl:"peer-reputation-per-peer-metrics,optional" toml:"peer-reputation-per-peer-metrics,optional"`
 	PeerIdleEviction             bool          `hcl:"peer-idle-eviction,optional" toml:"peer-idle-eviction,optional"`
@@ -980,7 +985,12 @@ func DefaultConfig() *Config {
 			EnableBlockTracking: false,
 		},
 		P2P: &P2PConfig{
-			PeerReputation:       true,
+			PeerReputation:   true,
+			PeerRequestBurst: peerpolicy.DefaultRequestBurst,
+			PeerGossipBurst:  peerpolicy.DefaultGossipBurst,
+			PeerHashBurst:    peerpolicy.DefaultHashBurst,
+			PeerByteBurst:    peerpolicy.DefaultByteBurst,
+
 			PeerIdleEviction:     true,
 			PeerIdleGracePeriod:  peerpolicy.IdleTimeout,
 			PeerIdleMaxRemovals:  1,
@@ -1332,7 +1342,7 @@ func readConfigFile(path string) (*Config, error) {
 	}
 
 	config := &Config{
-		P2P:    &P2PConfig{PeerReputation: true, PeerIdleEviction: true, PeerIdleGracePeriod: peerpolicy.IdleTimeout, PeerIdleMaxRemovals: 1, PeerIdleReconnectCooldown: p2p.DefaultPeerIdleReconnectCooldown, PeerIdleOccupancyThreshold: p2p.DefaultPeerIdleOccupancyThreshold},
+		P2P:    &P2PConfig{PeerRequestBurst: peerpolicy.DefaultRequestBurst, PeerGossipBurst: peerpolicy.DefaultGossipBurst, PeerHashBurst: peerpolicy.DefaultHashBurst, PeerByteBurst: peerpolicy.DefaultByteBurst, PeerReputation: true, PeerIdleEviction: true, PeerIdleGracePeriod: peerpolicy.IdleTimeout, PeerIdleMaxRemovals: 1, PeerIdleReconnectCooldown: p2p.DefaultPeerIdleReconnectCooldown, PeerIdleOccupancyThreshold: p2p.DefaultPeerIdleOccupancyThreshold},
 		Cache:  &CacheConfig{},
 		Sealer: &SealerConfig{},
 		// HCL configs don't start from DefaultConfig, so an omitted
@@ -1428,6 +1438,10 @@ func (c *Config) buildEth(stack *node.Node, accountManager *accounts.Manager) (*
 	}
 
 	n := ethconfig.Defaults
+	n.PeerBurstLimits = c.P2P.peerBurstLimits()
+	if err := n.PeerBurstLimits.Validate(); err != nil {
+		return nil, err
+	}
 	n.PeerReputation = c.P2P.PeerReputation
 	n.PeerReputationPerPeerMetrics = c.P2P.PeerReputationPerPeerMetrics
 
