@@ -617,6 +617,9 @@ func (api *API) IntermediateRoots(ctx context.Context, hash common.Hash, config 
 		}
 
 		if err != nil {
+			if serr := statedb.Error(); serr != nil {
+				return nil, serr
+			}
 			log.Warn("Tracing intermediate roots did not complete", "txindex", i, "txhash", tx.Hash(), "err", err)
 			// We intentionally don't return the error here: if we do, then the RPC server will not
 			// return the roots. Most likely, the caller already knows that a certain transaction fails to
@@ -796,7 +799,15 @@ txloop:
 		statedb.SetTxContext(tx.Hash(), i)
 		res, err := core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(msg.GasLimit))
 		if err != nil {
-			failed = err
+			if serr := statedb.Error(); serr != nil {
+				failed = serr
+			} else {
+				failed = err
+			}
+			break txloop
+		}
+		if serr := statedb.Error(); serr != nil {
+			failed = serr
 			break txloop
 		}
 		cumulativeGasUsed += res.UsedGas
@@ -915,6 +926,9 @@ func (api *API) standardTraceBlockToFile(ctx context.Context, block *types.Block
 				_, err = core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(msg.GasLimit))
 			}
 			if err != nil {
+				if serr := statedb.Error(); serr != nil {
+					return nil, serr
+				}
 				return dumps, err
 			}
 			// Finalize the state so any modifications are written to the trie
@@ -985,6 +999,9 @@ func (api *API) standardTraceBlockToFile(ctx context.Context, block *types.Block
 		}
 
 		if err != nil {
+			if serr := statedb.Error(); serr != nil {
+				return nil, serr
+			}
 			return dumps, err
 		}
 		// Finalize the state so any modifications are written to the trie
@@ -1524,7 +1541,13 @@ func (api *API) traceTx(ctx context.Context, tx *types.Transaction, message *cor
 	// Handle normal transactions
 	_, err = core.ApplyTransactionWithEVM(message, new(core.GasPool).AddGas(message.GasLimit), statedb, vmctx.BlockNumber, txctx.BlockHash, vmctx.Time, tx, &usedGas, evm)
 	if err != nil {
+		if serr := statedb.Error(); serr != nil {
+			return nil, 0, serr
+		}
 		return nil, 0, fmt.Errorf("tracing failed: %w", err)
+	}
+	if serr := statedb.Error(); serr != nil {
+		return nil, 0, serr
 	}
 	result, err := tracer.GetResult()
 	return result, usedGas, err
