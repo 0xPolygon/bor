@@ -32,6 +32,13 @@ const (
 	floorLookback = 57_600
 )
 
+// ErrBelowBaseFeeFloor is returned when a transaction's fee cap cannot pay the
+// producers' base fee floor plus the minimum tip. It wraps txpool.ErrUnderpriced,
+// so the tx fetcher still caches the hash and does not penalize the peer, but it
+// is not a temporary reject: an RPC caller sees it, and the local tracker does
+// not resubmit the transaction.
+var ErrBelowBaseFeeFloor = fmt.Errorf("%w: below the producers' base fee floor", txpool.ErrUnderpriced)
+
 var (
 	floorGauge          = metrics.NewRegisteredGauge("txpool/floor/basefee", nil)
 	floorKnownGauge     = metrics.NewRegisteredGauge("txpool/floor/known", nil)
@@ -175,13 +182,15 @@ func (t *floorTracker) indexOf(h *types.Header) int {
 	return -1
 }
 
-// init loads the recent window ending at head and, when it holds no floor,
-// scans further back for the latest one. The scan starts at head, not at the
-// oldest tracked block, so it also finds a run that crosses the window edge.
-func (t *floorTracker) init(head *types.Header, getHeader headerFn) {
+// init loads the recent window ending at head and, when it holds no floor and
+// scanBack is set, scans further back for the latest one. The scan starts at
+// head, not at the oldest tracked block, so it also finds a run that crosses
+// the window edge. On a chain without a floor it reads floorLookback headers,
+// so it only runs when the floor is enforced.
+func (t *floorTracker) init(head *types.Header, getHeader headerFn, scanBack bool) {
 	start := time.Now()
 	t.update(head, getHeader)
-	if t.floor == nil && len(t.recent) > 0 {
+	if scanBack && t.floor == nil && len(t.recent) > 0 {
 		t.floor, t.floorAt = scanFloor(getHeader, head, floorLookback)
 	}
 	log.Debug("Initialized base fee floor tracker", "floor", t.floor, "blocks", len(t.recent), "elapsed", time.Since(start))
@@ -313,19 +322,19 @@ func (pool *LegacyPool) checkBaseFeeFloor(tx *types.Transaction) error {
 	if !pool.config.BaseFeeFloor {
 		return nil
 	}
-	return fmt.Errorf("%w: fee cap %v below base fee floor %v plus minimum tip %v", txpool.ErrUnderpriced, tx.GasFeeCap(), threshold, pool.gasTip.Load())
+	return fmt.Errorf("%w: fee cap %v below base fee floor %v plus minimum tip %v", ErrBelowBaseFeeFloor, tx.GasFeeCap(), threshold, pool.gasTip.Load())
 }
 
 // sweepBelowFloor drops every transaction that cannot pay a newly confirmed
 // floor plus the minimum tip. Producers do not include them while they hold
 // the floor, and the admission check keeps them out afterwards. With the floor
-// disabled it only counts them.
+// disabled it only counts them. It returns how many transactions it dropped.
 //
 // Must be called with pool.mu held.
-func (pool *LegacyPool) sweepBelowFloor() {
+func (pool *LegacyPool) sweepBelowFloor() int {
 	_, limit := pool.floorLimit()
 	if limit == nil {
-		return
+		return 0
 	}
 	var hashes []common.Hash
 	pool.all.Range(func(hash common.Hash, tx *types.Transaction) bool {
@@ -336,7 +345,7 @@ func (pool *LegacyPool) sweepBelowFloor() {
 	})
 	if !pool.config.BaseFeeFloor {
 		floorSweepableMeter.Mark(int64(len(hashes)))
-		return
+		return 0
 	}
 	for _, hash := range hashes {
 		pool.removeTx(hash, true, true)
@@ -345,4 +354,5 @@ func (pool *LegacyPool) sweepBelowFloor() {
 	if len(hashes) > 0 {
 		log.Info("Swept transactions below the base fee floor", "floor", pool.floor.floor, "limit", limit, "count", len(hashes))
 	}
+	return len(hashes)
 }

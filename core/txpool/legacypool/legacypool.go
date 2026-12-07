@@ -456,7 +456,7 @@ func (pool *LegacyPool) Init(gasTip uint64, head *types.Header, reserver txpool.
 	pool.currentHead.Store(head)
 	pool.currentState = statedb
 	pool.pendingNonces = newNoncer(statedb)
-	pool.floor.init(head, pool.floorHeader)
+	pool.floor.init(head, pool.floorHeader, pool.config.BaseFeeFloor)
 
 	pool.wg.Add(1)
 	go pool.scheduleReorgLoop()
@@ -1628,7 +1628,12 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 		pool.demoteUnexecutables()
 		if pool.floorSweepDue {
 			pool.floorSweepDue = false
-			pool.sweepBelowFloor()
+			if pool.sweepBelowFloor() > 0 {
+				// Do not announce transactions promoted above and swept just now.
+				promoted = slices.DeleteFunc(promoted, func(tx *types.Transaction) bool {
+					return pool.all.Get(tx.Hash()) == nil
+				})
+			}
 		}
 	}
 

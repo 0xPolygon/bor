@@ -334,3 +334,15 @@ func TestTrackSkipsConditional(t *testing.T) {
 		t.Fatal("conditional tx tracked")
 	}
 }
+
+// TestBaseFeeFloorRejectIsFinal checks a refusal below the producers' base fee
+// floor is returned to RPC callers instead of being tracked and resubmitted.
+func TestBaseFeeFloorRejectIsFinal(t *testing.T) {
+	err := fmt.Errorf("%w: fee cap 1 below base fee floor 2 plus minimum tip 3", legacypool.ErrBelowBaseFeeFloor)
+	if IsTemporaryReject(err) {
+		t.Fatal("floor refusal treated as temporary")
+	}
+	if !IsTemporaryReject(txpool.ErrUnderpriced) {
+		t.Fatal("plain underpriced no longer temporary")
+	}
+}

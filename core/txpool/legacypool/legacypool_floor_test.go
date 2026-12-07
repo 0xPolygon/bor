@@ -9,8 +9,11 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/event"
 	"github.com/ethereum/go-ethereum/params"
 )
 
@@ -272,7 +275,7 @@ func TestFloorTrackerInitScansBack(t *testing.T) {
 	c.extendDrift(floorWindow+100, 260)
 
 	var tr floorTracker
-	tr.init(c.head(), c.header)
+	tr.init(c.head(), c.header, true)
 	if tr.floor == nil || tr.floor.Cmp(floorGwei(250)) != 0 {
 		t.Fatalf("startup scan found floor %v, want 250 gwei", tr.floor)
 	}
@@ -280,7 +283,7 @@ func TestFloorTrackerInitScansBack(t *testing.T) {
 	var none floorTracker
 	drift := newFloorChain()
 	drift.extendDrift(100, 200)
-	none.init(drift.head(), drift.header)
+	none.init(drift.head(), drift.header, true)
 	if none.floor != nil {
 		t.Fatalf("startup scan invented floor %v", none.floor)
 	}
@@ -546,7 +549,8 @@ func TestScanFloorEdges(t *testing.T) {
 }
 
 // TestBaseFeeFloorSweepReleasesAccounts checks a sweep releases the account
-// reservation and counts the swept transactions.
+// reservation and counts the swept transactions. It must not run in parallel:
+// it reads deltas of process-global meters that other sweep tests also mark.
 func TestBaseFeeFloorSweepReleasesAccounts(t *testing.T) {
 	pool := setupFloorPool(t, true)
 	key, addr := fundedKey(t, pool)
@@ -704,8 +708,115 @@ func TestFloorTrackerInitFindsRunAcrossWindowEdge(t *testing.T) {
 	c.extendDrift(floorWindow-10, 260) // the window holds only the last 10 blocks of the 250 run
 
 	var tr floorTracker
-	tr.init(c.head(), c.header)
+	tr.init(c.head(), c.header, true)
 	if tr.floor == nil || tr.floor.Cmp(floorGwei(250)) != 0 {
 		t.Fatalf("startup floor %v, want the 250 gwei run across the window edge", tr.floor)
+	}
+}
+
+// TestBaseFeeFloorErrorIsFinal checks a floor refusal still counts as
+// underpriced for the tx fetcher, and carries its own error for RPC callers.
+func TestBaseFeeFloorErrorIsFinal(t *testing.T) {
+	t.Parallel()
+	pool := setupFloorPool(t, true)
+	key, _ := fundedKey(t, pool)
+	err := pool.addRemoteSync(dynamicFeeTx(0, 100_000, floorGwei(274), floorGwei(30), key))
+	if !errors.Is(err, ErrBelowBaseFeeFloor) || !errors.Is(err, txpool.ErrUnderpriced) {
+		t.Fatalf("err %v, want ErrBelowBaseFeeFloor wrapping ErrUnderpriced", err)
+	}
+}
+
+// TestBaseFeeFloorSweepNotAnnounced checks a transaction promoted and swept in
+// the same reorg run is not announced to peers.
+func TestBaseFeeFloorSweepNotAnnounced(t *testing.T) {
+	t.Parallel()
+	pool := setupFloorPool(t, true)
+	key, _ := fundedKey(t, pool)
+	tip := floorGwei(30)
+
+	// Nonce 1 is below the floor and waits for nonce 0, added before the
+	// floor is known.
+	pool.mu.Lock()
+	learned := pool.floor.floor
+	pool.floor.floor = nil
+	pool.mu.Unlock()
+	below := dynamicFeeTx(1, 100_000, floorGwei(240), tip, key)
+	if err := pool.addRemoteSync(below); err != nil {
+		t.Fatalf("failed to add nonce 1: %v", err)
+	}
+
+	// Nonce 0 arrives and the floor is confirmed before the same reorg run.
+	events := make(chan core.NewTxsEvent, 4)
+	sub := pool.SubscribeTransactions(events, false)
+	defer sub.Unsubscribe()
+	above := dynamicFeeTx(0, 100_000, floorGwei(400), tip, key)
+	pool.mu.Lock()
+	if _, err := pool.enqueueTx(above.Hash(), above, true); err != nil {
+		pool.mu.Unlock()
+		t.Fatalf("failed to queue nonce 0: %v", err)
+	}
+	pool.floor.floor = learned
+	pool.floorSweepDue = true
+	pool.mu.Unlock()
+	<-pool.requestReset(nil, nil)
+
+	select {
+	case ev := <-events:
+		if len(ev.Txs) != 1 || ev.Txs[0].Hash() != above.Hash() {
+			t.Fatalf("announced %d txs, want only nonce 0", len(ev.Txs))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no announcement for nonce 0")
+	}
+	if pool.Get(below.Hash()) != nil {
+		t.Fatal("nonce 1 below the floor was not swept")
+	}
+}
+
+// TestFloorTrackerInitSkipsScanWhenNotEnforced checks the long startup scan
+// only runs when the floor is enforced: shadow mode learns from the window.
+func TestFloorTrackerInitSkipsScanWhenNotEnforced(t *testing.T) {
+	t.Parallel()
+	c := newFloorChain()
+	c.extendN(floorRunLength+1, floorGwei(250))
+	c.extendDrift(floorWindow+100, 260)
+
+	reads := 0
+	var tr floorTracker
+	tr.init(c.head(), countingHeaders(c, &reads), false)
+	if tr.floor != nil || reads > floorWindow {
+		t.Fatalf("floor %v after %d header reads, want none within %d reads", tr.floor, reads, floorWindow)
+	}
+}
+
+// TestBaseFeeFloorInitScanFollowsFlag checks the pool runs the startup scan
+// back past the window only when the floor is enforced.
+func TestBaseFeeFloorInitScanFollowsFlag(t *testing.T) {
+	t.Parallel()
+	c := newFloorChain()
+	c.extendN(floorRunLength+1, floorGwei(250))
+	c.extendDrift(floorWindow+100, 260)
+
+	for _, enforce := range []bool{false, true} {
+		statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+		chain := &floorTestChain{testBlockChain: newTestBlockChain(eip1559Config, 10000000, statedb, new(event.Feed)), headers: c}
+		config := testTxPoolConfig
+		config.BaseFeeFloor = enforce
+		pool := New(config, chain)
+		if err := pool.Init(config.PriceLimit, c.head(), newReserver()); err != nil {
+			t.Fatalf("init: %v", err)
+		}
+		<-pool.initDoneCh
+		pool.mu.RLock()
+		floor := pool.floor.floor
+		pool.mu.RUnlock()
+		pool.Close()
+
+		if enforce && (floor == nil || floor.Cmp(floorGwei(250)) != 0) {
+			t.Fatalf("enforced: startup floor %v, want 250 gwei from the scan", floor)
+		}
+		if !enforce && floor != nil {
+			t.Fatalf("shadow: startup floor %v, want none without the scan", floor)
+		}
 	}
 }

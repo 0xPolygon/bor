@@ -918,8 +918,9 @@ func TestBaseFeeFloorConfig(t *testing.T) {
 
 	t.Run("Flag", func(t *testing.T) {
 		var c Command
-		assert.NoError(t, c.extractFlags([]string{"--miner.baseFeeFloor", "300000000000"}))
+		assert.NoError(t, c.extractFlags([]string{"--miner.baseFeeFloor", "300000000000", "--txpool.basefeefloor"}))
 		assert.Equal(t, uint64(300_000_000_000), c.config.Sealer.BaseFeeFloor)
+		assert.True(t, c.config.TxPool.BaseFeeFloor)
 	})
 
 	// chains.GetChain returns a shared preset: a floor-enabled configuration
