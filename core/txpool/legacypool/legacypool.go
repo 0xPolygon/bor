@@ -953,7 +953,6 @@ func (pool *LegacyPool) add(tx *types.Transaction, async bool) (replaced bool, e
 
 	// Refuse transactions that cannot pay the producers' base fee floor
 	if err := pool.checkBaseFeeFloor(tx); err != nil {
-		log.Trace("Discarding transaction below the base fee floor", "hash", hash, "gasFeeCap", tx.GasFeeCap())
 		underpricedTxMeter.Mark(1)
 		stage0Duration = time.Since(stage0Time)
 		return false, err

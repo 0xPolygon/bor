@@ -259,7 +259,6 @@ func (tracker *TxTracker) resubmit(txs []*types.Transaction) {
 				delete(tracker.byAddr, addr)
 			}
 		}
-		log.Debug("Dropped tracked transaction below the base fee floor", "hash", tx.Hash(), "err", err)
 	}
 }
 

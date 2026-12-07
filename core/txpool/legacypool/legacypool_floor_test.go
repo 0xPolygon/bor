@@ -531,9 +531,10 @@ func TestScanFloorEdges(t *testing.T) {
 	t.Parallel()
 	c := newFloorChain()
 	c.extendDrift(10, 200)
+	// 9 parents, then the parent of genesis, which does not exist.
 	reads := 0
-	if floor, _ := scanFloor(countingHeaders(c, &reads), c.head(), floorLookback); floor != nil || reads != 9 {
-		t.Fatalf("scan to genesis: floor %v after %d reads, want none after 9", floor, reads)
+	if floor, _ := scanFloor(countingHeaders(c, &reads), c.head(), floorLookback); floor != nil || reads != 10 {
+		t.Fatalf("scan to genesis: floor %v after %d reads, want none after 10", floor, reads)
 	}
 
 	gap := newFloorChain()
@@ -872,8 +873,9 @@ func TestFloorTrackerIgnoresHeadWithoutBaseFee(t *testing.T) {
 	c := newFloorChain()
 	c.extendN(floorRunLength+1, floorGwei(250))
 	var tr floorTracker
-	if tr.update(&types.Header{Number: big.NewInt(1), Difficulty: common.Big0}, c.header) || len(tr.recent) != 0 {
-		t.Fatalf("head without base fee tracked: %d blocks", len(tr.recent))
+	c.follow(&tr, 0)
+	if tr.update(&types.Header{Number: big.NewInt(1), Difficulty: common.Big0}, c.header) || len(tr.recent) != len(c.headers) {
+		t.Fatalf("head without base fee changed the window: %d blocks, want %d", len(tr.recent), len(c.headers))
 	}
 }
 
@@ -904,9 +906,10 @@ func TestBaseFeeFloorAdmissionFollowsFallingDip(t *testing.T) {
 	key, _ := fundedKey(t, pool)
 	limit := new(big.Int).Add(next, floorGwei(25))
 
+	// Below the floor the fee may still fall: the refusal is temporary.
 	below := new(big.Int).Sub(limit, common.Big1)
-	if err := pool.addRemoteSync(dynamicFeeTx(0, 100_000, below, floorGwei(25), key)); !errors.Is(err, ErrBelowBaseFeeFloor) {
-		t.Fatalf("fee cap one wei below next fee + tip: err %v, want ErrBelowBaseFeeFloor", err)
+	if err := pool.addRemoteSync(dynamicFeeTx(0, 100_000, below, floorGwei(25), key)); !errors.Is(err, txpool.ErrUnderpriced) || errors.Is(err, ErrBelowBaseFeeFloor) {
+		t.Fatalf("fee cap one wei below next fee + tip: err %v, want a temporary ErrUnderpriced", err)
 	}
 	if err := pool.addRemoteSync(dynamicFeeTx(0, 100_000, limit, floorGwei(25), key)); err != nil {
 		t.Fatalf("fee cap of next fee + tip refused during a falling dip: %v", err)
@@ -997,5 +1000,60 @@ func TestFloorTrackerConfirmsInsideBatch(t *testing.T) {
 	c.extendN(floorRunLength+6, floorGwei(250))
 	if !tr.update(c.head(), c.header) || tr.floor == nil || tr.floor.Cmp(floorGwei(250)) != 0 {
 		t.Fatalf("batch update did not report the floor confirmed inside it: floor %v", tr.floor)
+	}
+}
+
+// TestBaseFeeFloorFallbackRefusalIsTemporary checks a refusal while no floor is
+// known is a temporary ErrUnderpriced, not the final floor error.
+func TestBaseFeeFloorFallbackRefusalIsTemporary(t *testing.T) {
+	t.Parallel()
+	pool := setupFloorPool(t, true)
+	pool.mu.Lock()
+	pool.floor.floor = nil
+	pool.floor.lowest = floorGwei(250)
+	pool.mu.Unlock()
+	key, _ := fundedKey(t, pool)
+	err := pool.addRemoteSync(dynamicFeeTx(0, 100_000, floorGwei(200), floorGwei(30), key))
+	if !errors.Is(err, txpool.ErrUnderpriced) || errors.Is(err, ErrBelowBaseFeeFloor) {
+		t.Fatalf("err %v, want a temporary ErrUnderpriced without a confirmed floor", err)
+	}
+}
+
+// TestBaseFeeFloorMetrics checks the confirm meter and the known gauge follow
+// the tracker. It must not run in parallel: the metrics are process-global.
+func TestBaseFeeFloorMetrics(t *testing.T) {
+	pool, _ := setupPoolWithConfig(eip1559Config)
+	t.Cleanup(func() { pool.Close() })
+	c := newFloorChain()
+	c.extendDrift(5, 240)
+	c.extendN(floorRunLength+1, floorGwei(250))
+
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	pool.chain = &floorTestChain{testBlockChain: pool.chain.(*testBlockChain), headers: c}
+	floorKnownGauge.Update(1)
+	pool.updateFloor(c.headers[3])
+	if got := floorKnownGauge.Snapshot().Value(); got != 0 {
+		t.Fatalf("known gauge %d before any floor, want 0", got)
+	}
+	before := floorConfirmMeter.Snapshot().Count()
+	pool.updateFloor(c.head())
+	if got := floorConfirmMeter.Snapshot().Count() - before; got != 1 {
+		t.Fatalf("confirm meter moved by %d, want 1", got)
+	}
+	if known, floor := floorKnownGauge.Snapshot().Value(), floorGauge.Snapshot().Value(); known != 1 || floor != floorGwei(250).Int64() {
+		t.Fatalf("known %d floor %d after a confirmation, want 1 and 250 gwei", known, floor)
+	}
+}
+
+// TestLowestBaseFee checks the window low, and nil for an empty window.
+func TestLowestBaseFee(t *testing.T) {
+	t.Parallel()
+	if got := lowestBaseFee(nil); got != nil {
+		t.Fatalf("lowest of no blocks %v, want nil", got)
+	}
+	blocks := []floorBlock{{baseFee: floorGwei(3)}, {baseFee: floorGwei(1)}, {baseFee: floorGwei(2)}}
+	if got := lowestBaseFee(blocks); got.Cmp(floorGwei(1)) != 0 {
+		t.Fatalf("lowest %v, want 1 gwei", got)
 	}
 }

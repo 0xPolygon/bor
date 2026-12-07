@@ -34,10 +34,12 @@ const (
 )
 
 // ErrBelowBaseFeeFloor is returned when a transaction's fee cap cannot pay the
-// producers' base fee floor plus the minimum tip. It wraps txpool.ErrUnderpriced,
-// so the tx fetcher still caches the hash and does not penalize the peer, but it
-// is not a temporary reject: an RPC caller sees it, and the local tracker does
-// not resubmit the transaction.
+// producers' confirmed base fee floor plus the minimum tip. It wraps
+// txpool.ErrUnderpriced, so the tx fetcher still caches the hash and does not
+// penalize the peer, but it is not a temporary reject: an RPC caller sees it,
+// and the local tracker does not resubmit the transaction. A refusal against a
+// lower threshold (no floor known, or a producer below it) is a plain
+// txpool.ErrUnderpriced instead, since the fee may still fall.
 var ErrBelowBaseFeeFloor = fmt.Errorf("%w: below the producers' base fee floor", txpool.ErrUnderpriced)
 
 var (
@@ -94,9 +96,7 @@ func (t *floorTracker) push(b floorBlock) bool {
 		}
 	}
 	t.recent = append(t.recent, b)
-	if len(t.recent) > floorWindow {
-		t.recent = t.recent[len(t.recent)-floorWindow:]
-	}
+	t.recent = t.recent[max(0, len(t.recent)-floorWindow):]
 	if t.run < floorRunLength || !t.runVaried || t.runConfirmed {
 		return false
 	}
@@ -133,10 +133,7 @@ func (t *floorTracker) collect(head *types.Header, getHeader headerFn) ([]*types
 			return fresh, ancestor
 		}
 		fresh = append(fresh, h)
-		if h.Number.Sign() == 0 {
-			break
-		}
-		h = getHeader(h.ParentHash, h.Number.Uint64()-1)
+		h = getHeader(h.ParentHash, h.Number.Uint64()-1) // nil past genesis
 	}
 	return fresh, -1
 }
@@ -158,13 +155,10 @@ func (t *floorTracker) rewind(ancestor int) {
 
 // lowestBaseFee returns the lowest base fee among blocks, or nil if empty.
 func lowestBaseFee(blocks []floorBlock) *big.Int {
-	var lowest *big.Int
-	for _, b := range blocks {
-		if lowest == nil || b.baseFee.Cmp(lowest) < 0 {
-			lowest = b.baseFee
-		}
+	if len(blocks) == 0 {
+		return nil
 	}
-	return lowest
+	return slices.MinFunc(blocks, func(a, b floorBlock) int { return a.baseFee.Cmp(b.baseFee) }).baseFee
 }
 
 // indexOf returns the position of h in recent, or -1 when it is not tracked.
@@ -207,8 +201,8 @@ func scanFloor(getHeader headerFn, h *types.Header, limit int) (*big.Int, uint64
 		gasUsed uint64
 		varied  bool
 	)
-	for i := 0; i < limit && h != nil && h.BaseFee != nil && h.Number.Sign() > 0; i++ {
-		parent := getHeader(h.ParentHash, h.Number.Uint64()-1)
+	for i := 0; i < limit && h != nil && h.BaseFee != nil; i++ {
+		parent := getHeader(h.ParentHash, h.Number.Uint64()-1) // nil past genesis
 		if parent == nil || parent.BaseFee == nil {
 			return nil, 0
 		}
@@ -323,7 +317,13 @@ func (pool *LegacyPool) checkBaseFeeFloor(tx *types.Transaction) error {
 	if !pool.config.BaseFeeFloor {
 		return nil
 	}
-	return fmt.Errorf("%w: fee cap %v below base fee floor %v plus minimum tip %v", ErrBelowBaseFeeFloor, tx.GasFeeCap(), threshold, pool.gasTip.Load())
+	// Only a refusal against the confirmed floor is final. Below the floor, or
+	// without one, the base fee may still fall and include the tx later.
+	reason := txpool.ErrUnderpriced
+	if pool.floor.floor != nil && threshold.Cmp(pool.floor.floor) == 0 {
+		reason = ErrBelowBaseFeeFloor
+	}
+	return fmt.Errorf("%w: fee cap %v below base fee threshold %v plus minimum tip %v", reason, tx.GasFeeCap(), threshold, pool.gasTip.Load())
 }
 
 // sweepFloorIfDue sweeps the pool when a floor was confirmed since the last
