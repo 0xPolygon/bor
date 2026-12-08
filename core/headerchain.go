@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -71,6 +72,9 @@ type HeaderChain struct {
 	procInterrupt func() bool
 	engine        consensus.Engine
 
+	// Guards stateSyncData, which Finalize writes from the serial and parallel
+	// block processors and from RPC re-executions while import reads it.
+	stateSyncMu   sync.RWMutex
 	stateSyncData []*types.StateSyncData // State sync data
 }
 
@@ -782,9 +786,13 @@ func (hc *HeaderChain) GetBlock(hash common.Hash, number uint64) *types.Block {
 
 // SetStateSync set sync data in state_data
 func (hc *HeaderChain) SetStateSync(stateData []*types.StateSyncData) {
+	hc.stateSyncMu.Lock()
+	defer hc.stateSyncMu.Unlock()
 	hc.stateSyncData = stateData
 }
 
 func (hc *HeaderChain) GetStateSync() []*types.StateSyncData {
+	hc.stateSyncMu.RLock()
+	defer hc.stateSyncMu.RUnlock()
 	return hc.stateSyncData
 }

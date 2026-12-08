@@ -4110,11 +4110,7 @@ func (bc *BlockChain) insertChainWithWitnesses(chain types.Blocks, setHead bool,
 		// --- Normal (non-pipelined) write path ---
 
 		// BOR state sync feed related changes
-		bc.stateSyncMu.RLock()
-		for _, data := range bc.getStateSyncLocked() {
-			bc.stateSyncFeed.Send(StateSyncEvent{Data: data})
-		}
-		bc.stateSyncMu.RUnlock()
+		bc.emitStateSyncFeed(block)
 		// BOR
 		ptime := time.Since(pstart) - vtime - statedb.BorConsensusTime
 
@@ -5300,8 +5296,11 @@ func (bc *BlockChain) emitPostWriteEvents(block *types.Block, receipts []*types.
 		return
 	}
 	bc.chainHeadFeed.Send(ChainHeadEvent{Header: block.Header()})
+	// Pre-Madhugiri, this publishes the slot local block production fills. A
+	// stateless import finalizes against a throwaway header chain, so its
+	// pre-Madhugiri blocks' records are in neither that slot nor bc.hc's.
 	bc.stateSyncMu.RLock()
-	for _, data := range bc.getStateSyncLocked() {
+	for _, data := range bc.blockStateSyncs(block, bc.getStateSyncLocked()) {
 		bc.stateSyncFeed.Send(StateSyncEvent{Data: data})
 	}
 	bc.stateSyncMu.RUnlock()
@@ -6036,7 +6035,7 @@ func (bc *BlockChain) persistPipelinedImport(block *types.Block, parent *types.H
 		return true, err
 	}
 	phaseStart = time.Now()
-	bc.emitStateSyncFeed()
+	bc.emitStateSyncFeed(block)
 	timings.stateSyncFeed = time.Since(phaseStart)
 	pipelineImportStateSyncFeedTimer.Update(timings.stateSyncFeed)
 
@@ -6220,14 +6219,16 @@ func (bc *BlockChain) collectPrevImportSRCIfAny(block *types.Block, parent *type
 	return committedRoot, elapsed, err
 }
 
-// emitStateSyncFeed publishes any queued state-sync events under the
-// stateSyncMu read lock. Kept separate from writeBlockAndSetHeadPipelined
-// so the import path can control when subscribers see them (before the
-// FlatDiff is published, so PostExecState overlays work).
-func (bc *BlockChain) emitStateSyncFeed() {
-	bc.stateSyncMu.RLock()
-	defer bc.stateSyncMu.RUnlock()
-	for _, data := range bc.getStateSyncLocked() {
+// emitStateSyncFeed publishes the state syncs of a block the import path has
+// just processed. Import finalizes against bc.hc, so a pre-Madhugiri block's
+// records are read from bc.hc's slot, which holds another block's records, or
+// none, if an RPC re-execution finalized another block in between or the block
+// came from a claimed preconf execution, which runs no Finalize against bc.hc.
+// Kept separate from writeBlockAndSetHeadPipelined so the import path can
+// control when subscribers see them (before the FlatDiff is published, so
+// PostExecState overlays work).
+func (bc *BlockChain) emitStateSyncFeed(block *types.Block) {
+	for _, data := range bc.blockStateSyncs(block, bc.hc.GetStateSync()) {
 		bc.stateSyncFeed.Send(StateSyncEvent{Data: data})
 	}
 }

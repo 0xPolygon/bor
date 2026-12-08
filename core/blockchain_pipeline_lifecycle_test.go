@@ -96,16 +96,22 @@ func TestPipelineImportAutoCollectionFailures(t *testing.T) {
 	})
 }
 
-func TestEmitQueuedStateSyncFeed(t *testing.T) {
-	chain, _, _ := newPipelineHelperChain(t)
-	events := make(chan StateSyncEvent, 1)
+// TestEmitStateSyncFeedPublishesImportedRecords checks that import publishes
+// the records Finalize stored on the header chain, which the import processors
+// finalize against, and not whatever local block production left in the
+// BlockChain's slot.
+func TestEmitStateSyncFeedPublishesImportedRecords(t *testing.T) {
+	chain, _, blocks := newPipelineHelperChain(t)
+	events := make(chan StateSyncEvent, 2)
 	sub := chain.SubscribeStateSyncEvent(events)
 	defer sub.Unsubscribe()
 
-	data := &types.StateSyncData{ID: 99}
-	chain.SetStateSync([]*types.StateSyncData{data})
-	chain.emitStateSyncFeed()
-	require.Same(t, data, (<-events).Data)
+	imported := &types.StateSyncData{ID: 99}
+	chain.hc.SetStateSync([]*types.StateSyncData{imported})
+	chain.SetStateSync([]*types.StateSyncData{{ID: 7}})
+	chain.emitStateSyncFeed(blocks[0])
+	require.Same(t, imported, (<-events).Data)
+	require.Empty(t, events, "the block production slot must not be published for an imported block")
 }
 
 func TestGetStateSyncLockedWithQueuedWriter(t *testing.T) {
