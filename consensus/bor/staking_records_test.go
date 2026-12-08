@@ -874,6 +874,10 @@ func (f failingStakingContract) LogStakeUpdates(vm.StateDB, *types.Header, state
 	return 0, f.fail("LogStakeUpdates")
 }
 
+func (f failingStakingContract) ProducerFeeShare(vm.StateDB, *types.Header, statefull.ChainContext, vm.Config) (uint64, error) {
+	return 26, f.fail("ProducerFeeShare")
+}
+
 // TestCommitStaking_ContractErrors checks that an error from any contract
 // call fails the staking step, and that without one the step reports what it
 // delivered.

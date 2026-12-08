@@ -25,9 +25,16 @@ const (
 	logStakeUpdatesMethod          = "logStakeUpdates"
 	lastReportIDMethod             = "lastReportId"
 	applyParticipationReportMethod = "applyParticipationReport"
+	producerFeeShareMethod         = "producerFeeShare"
 )
 
-var errLastIDOverflow = errors.New("last record ID does not fit in 64 bits")
+// maxProducerFeeShare is the highest percentage the distributor may return.
+const maxProducerFeeShare = 100
+
+var (
+	errLastIDOverflow        = errors.New("last record ID does not fit in 64 bits")
+	errProducerFeeShareRange = errors.New("producer fee share is above 100 percent")
+)
 
 // StakingContractsClient makes Bor's system calls to the Polygon staking
 // contract and the distributor.
@@ -179,13 +186,43 @@ func (sc *StakingContractsClient) execute(to common.Address, data []byte, state 
 	return params.MaxTxGas - gasLeft, err
 }
 
-// readLastID runs a view call on the block's working state. A contract with no
-// code returns nothing, which fails here, so the block fails instead of
-// delivering from ID 1 again.
+// ProducerFeeShare reads the percentage of a block's priority fees that goes
+// to the block's producer, from the distributor on the block's working state.
+func (sc *StakingContractsClient) ProducerFeeShare(state vm.StateDB, header *types.Header, chCtx statefull.ChainContext, vmCfg vm.Config) (uint64, error) {
+	share, err := sc.readUint(sc.distributorABI, producerFeeShareMethod, sc.distributor, state, header, chCtx, vmCfg)
+	if err != nil {
+		return 0, err
+	}
+
+	if !share.IsUint64() || share.Uint64() > maxProducerFeeShare {
+		return 0, fmt.Errorf("%s on %s returned %s: %w", producerFeeShareMethod, sc.distributor, share, errProducerFeeShareRange)
+	}
+
+	return share.Uint64(), nil
+}
+
+// readLastID reads a list's last delivered ID. A contract with no code returns
+// nothing, which fails here, so the block fails instead of delivering from ID 1
+// again.
 func (sc *StakingContractsClient) readLastID(contractABI abi.ABI, method string, to common.Address, state vm.StateDB, header *types.Header, chCtx statefull.ChainContext, vmCfg vm.Config) (uint64, error) {
+	lastID, err := sc.readUint(contractABI, method, to, state, header, chCtx, vmCfg)
+	if err != nil {
+		return 0, err
+	}
+
+	if !lastID.IsUint64() {
+		return 0, fmt.Errorf("%s on %s: %w", method, to, errLastIDOverflow)
+	}
+
+	return lastID.Uint64(), nil
+}
+
+// readUint runs a view call that returns one uint256 on the block's working
+// state.
+func (sc *StakingContractsClient) readUint(contractABI abi.ABI, method string, to common.Address, state vm.StateDB, header *types.Header, chCtx statefull.ChainContext, vmCfg vm.Config) (*big.Int, error) {
 	data, err := contractABI.Pack(method)
 	if err != nil {
-		return 0, fmt.Errorf("packing %s: %w", method, err)
+		return nil, fmt.Errorf("packing %s: %w", method, err)
 	}
 
 	statefull.PrepareStateSyncContext(state, sc.chainConfig, header.Number, header.Time, header.Coinbase, to)
@@ -195,17 +232,13 @@ func (sc *StakingContractsClient) readLastID(contractABI abi.ABI, method string,
 
 	ret, _, err := evm.StaticCall(params.BorSystemAddress, to, data, params.MaxTxGas)
 	if err != nil {
-		return 0, fmt.Errorf("calling %s on %s: %w", method, to, err)
+		return nil, fmt.Errorf("calling %s on %s: %w", method, to, err)
 	}
 
-	lastID := new(*big.Int)
-	if err := contractABI.UnpackIntoInterface(lastID, method, ret); err != nil {
-		return 0, fmt.Errorf("unpacking %s from %s: %w", method, to, err)
+	value := new(*big.Int)
+	if err := contractABI.UnpackIntoInterface(value, method, ret); err != nil {
+		return nil, fmt.Errorf("unpacking %s from %s: %w", method, to, err)
 	}
 
-	if !(*lastID).IsUint64() {
-		return 0, fmt.Errorf("%s on %s: %w", method, to, errLastIDOverflow)
-	}
-
-	return (*lastID).Uint64(), nil
+	return *value, nil
 }

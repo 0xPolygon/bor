@@ -39,6 +39,7 @@ type StakingContract interface {
 	ApplyValidatorStatus(record *staking.ValidatorStatusRecord, state vm.StateDB, header *types.Header, chCtx statefull.ChainContext, vmCfg vm.Config) (uint64, error)
 	ApplyParticipationReport(report *staking.ParticipationReport, state vm.StateDB, header *types.Header, chCtx statefull.ChainContext, vmCfg vm.Config) (uint64, error)
 	LogStakeUpdates(state vm.StateDB, header *types.Header, chCtx statefull.ChainContext, vmCfg vm.Config) (uint64, error)
+	ProducerFeeShare(state vm.StateDB, header *types.Header, chCtx statefull.ChainContext, vmCfg vm.Config) (uint64, error)
 }
 
 // stakeUpdateInterval is how often, in blocks, the staking contract is asked

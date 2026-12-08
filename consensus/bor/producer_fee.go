@@ -7,15 +7,12 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus/bor/statefull"
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/log"
 )
-
-// producerFeeSharePercent is the part of a block's priority fees that goes to
-// the block's producer. The rest stays with the coinbase.
-const producerFeeSharePercent = 26
 
 // payProducerFeeShare moves the producer's share of the block's priority fees
 // from the coinbase, which was credited all of them as the transactions ran,
@@ -25,7 +22,11 @@ const producerFeeSharePercent = 26
 // producer is called only when there is something to pay: on import it
 // recovers the signer from the header's seal, which a header under
 // construction doesn't have.
-func (c *Bor) payProducerFeeShare(state vm.StateDB, header *types.Header, body *types.Body, receipts []*types.Receipt, producer func() (common.Address, error)) error {
+//
+// The percentage comes from the distributor. If it can't be read, the producer
+// is paid nothing for this block and the block is still valid: every node
+// fails the same read on the same state.
+func (c *Bor) payProducerFeeShare(state vm.StateDB, header *types.Header, body *types.Body, receipts []*types.Receipt, chain statefull.ChainContext, producer func() (common.Address, error)) error {
 	if !c.config.IsNativeStaking(header.Number) {
 		return nil
 	}
@@ -35,7 +36,17 @@ func (c *Bor) payProducerFeeShare(state vm.StateDB, header *types.Header, body *
 		return fmt.Errorf("summing priority fees: %w", err)
 	}
 
-	share := producerFeeShare(fees)
+	if fees.IsZero() {
+		return nil
+	}
+
+	percent, err := c.StakingContractsClient.ProducerFeeShare(state, header, chain, c.systemTxVMConfig(state))
+	if err != nil {
+		log.Error("Producer fee share could not be read, paying nothing", "number", header.Number, "err", err)
+		return nil
+	}
+
+	share := producerFeeShare(fees, percent)
 	if share.IsZero() {
 		return nil
 	}
@@ -111,9 +122,9 @@ func priorityFee(baseFee *big.Int, tx *types.Transaction, gasUsed uint64) (*uint
 	return fee, nil
 }
 
-// producerFeeShare is fees * producerFeeSharePercent / 100, rounded down.
-func producerFeeShare(fees *uint256.Int) *uint256.Int {
-	share := new(big.Int).Mul(fees.ToBig(), big.NewInt(producerFeeSharePercent))
+// producerFeeShare is fees * percent / 100, rounded down.
+func producerFeeShare(fees *uint256.Int, percent uint64) *uint256.Int {
+	share := new(big.Int).Mul(fees.ToBig(), new(big.Int).SetUint64(percent))
 	share.Div(share, big.NewInt(100))
 
 	return uint256.MustFromBig(share)

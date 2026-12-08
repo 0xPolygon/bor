@@ -1270,7 +1270,7 @@ func (c *Bor) Finalize(chain consensus.ChainHeaderReader, header *types.Header, 
 	)
 
 	producer := func() (common.Address, error) { return c.Author(header) }
-	if err = c.payProducerFeeShare(wrappedState, header, body, receipts, producer); err != nil {
+	if err = c.payProducerFeeShare(wrappedState, header, body, receipts, statefull.ChainContext{Chain: chain, Bor: c}, producer); err != nil {
 		return nil, fmt.Errorf("error while paying the producer fee share: %w", err)
 	}
 
@@ -1541,7 +1541,7 @@ func (c *Bor) finalizeAndAssemble(chain consensus.ChainHeaderReader, header *typ
 	)
 
 	if !simulated {
-		if err = c.payProducerFeeShare(state, header, body, receipts, c.localProducer); err != nil {
+		if err = c.payProducerFeeShare(state, header, body, receipts, statefull.ChainContext{Chain: chain, Bor: c}, c.localProducer); err != nil {
 			log.Error("Error while paying the producer fee share", "error", err)
 			return nil, nil, 0, err
 		}
@@ -1607,7 +1607,7 @@ func (c *Bor) FinalizeForPipeline(chain consensus.ChainHeaderReader, header *typ
 		err           error
 	)
 
-	if err = c.payProducerFeeShare(statedb, header, body, receipts, c.localProducer); err != nil {
+	if err = c.payProducerFeeShare(statedb, header, body, receipts, statefull.ChainContext{Chain: chain, Bor: c}, c.localProducer); err != nil {
 		log.Error("Error while paying the producer fee share", "error", err)
 		return nil, err
 	}

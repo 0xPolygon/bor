@@ -244,6 +244,66 @@ func TestStakingContractsClient_LastIDFitsUint64(t *testing.T) {
 	require.Equal(t, uint64(1<<64-1), lastID)
 }
 
+func TestStakingContractsClient_ProducerFeeShare(t *testing.T) {
+	t.Parallel()
+
+	t.Run("prototype default", func(t *testing.T) {
+		t.Parallel()
+
+		env := newStakingEnv(t, true)
+
+		share, err := env.client.ProducerFeeShare(env.statedb, env.header, env.chain, vm.Config{})
+		require.NoError(t, err)
+		require.Equal(t, uint64(26), share)
+	})
+
+	// returns builds code that returns one 32-byte word: PUSH1 value, MSTORE at
+	// 0, RETURN 32 bytes.
+	returns := func(value byte) []byte {
+		return []byte{0x60, value, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3}
+	}
+
+	tests := []struct {
+		name    string
+		code    []byte
+		want    uint64
+		wantErr string
+	}{
+		{name: "zero", code: returns(0)},
+		{name: "everything", code: returns(100), want: 100},
+		{name: "above 100", code: returns(101), wantErr: errProducerFeeShareRange.Error()},
+		{
+			// PUSH9 2^64, MSTORE at 0, RETURN 32 bytes.
+			name:    "above 64 bits",
+			code:    common.FromHex("0x6801000000000000000060005260206000f3"),
+			wantErr: errProducerFeeShareRange.Error(),
+		},
+		{name: "reverts", code: common.FromHex("0x60006000fd"), wantErr: "calling"},
+		{name: "no contract", wantErr: "unpacking"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			env := newStakingEnv(t, false)
+			if tt.code != nil {
+				env.statedb.SetCode(testDistributorAddr, tt.code, tracing.CodeChangeUnspecified)
+			}
+
+			share, err := env.client.ProducerFeeShare(env.statedb, env.header, env.chain, vm.Config{})
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				require.ErrorContains(t, err, producerFeeShareMethod)
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, tt.want, share)
+		})
+	}
+}
+
 func TestStakingContractsClient_LogStakeUpdates(t *testing.T) {
 	t.Parallel()
 
