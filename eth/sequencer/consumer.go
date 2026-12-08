@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -87,6 +88,15 @@ type Consumer struct {
 	// that wires none. It bounds the audit watermark: see ceiling.
 	finality func() (bool, uint64, common.Hash)
 
+	// inherited holds the heights that carried a served commitment when the
+	// consumer was built. That commitment is the only record of what an
+	// earlier process served there, so this one serves nothing at those
+	// heights rather than overwrite it. Fixed at construction: a commitment
+	// is cleared only once its height is canonical within the audit ceiling,
+	// and nothing at or below the head is served, so a stale entry matters
+	// only if the head later rewinds below it, and then costs that height.
+	inherited map[uint64]struct{}
+
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 }
@@ -117,6 +127,10 @@ func NewConsumerWithTransactionLookup(endpoint string, chain *core.BlockChain,
 		store:        NewPendingStore(chain.DB()),
 		recentTxs:    make(map[common.Hash]*types.Transaction),
 		auditTrigger: make(chan struct{}, 1),
+		inherited:    make(map[uint64]struct{}),
+	}
+	for _, height := range rawdb.ReadServedPreconfHeightsInRange(chain.DB(), 0, math.MaxUint64) {
+		consumer.inherited[height] = struct{}{}
 	}
 	consumer.reconciled.Store(chain.CurrentBlock())
 	return consumer, nil
