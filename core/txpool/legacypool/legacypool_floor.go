@@ -6,6 +6,8 @@ import (
 	"slices"
 	"time"
 
+	"github.com/holiman/uint256"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
 	"github.com/ethereum/go-ethereum/core/txpool"
@@ -291,17 +293,35 @@ func (pool *LegacyPool) updateFloor(head *types.Header) {
 	}
 }
 
+// floorLimitCache keeps what floorLimit computes for every incoming transaction:
+// the next base fee changes only with the head, and the limit only with the
+// threshold or the minimum tip.
+type floorLimitCache struct {
+	head      *types.Header
+	next      *big.Int
+	threshold *big.Int
+	tip       uint256.Int
+	limit     *big.Int
+}
+
 // floorLimit returns the lowest fee cap the pool keeps: the floor threshold
 // plus the minimum tip, or nil when no base fee is known.
 //
-// Must be called with pool.mu held.
+// Must be called with pool.mu held for writing: it updates the cache.
 func (pool *LegacyPool) floorLimit() (threshold, limit *big.Int) {
-	head := pool.currentHead.Load()
-	threshold = pool.floor.threshold(head, pool.nextBaseFee(head))
+	c := &pool.floorLimits
+	if head := pool.currentHead.Load(); head != c.head {
+		c.head, c.next = head, pool.nextBaseFee(head)
+	}
+	threshold = pool.floor.threshold(c.head, c.next)
 	if threshold == nil {
 		return nil, nil
 	}
-	return threshold, new(big.Int).Add(threshold, pool.gasTip.Load().ToBig())
+	if tip := pool.gasTip.Load(); threshold != c.threshold || !tip.Eq(&c.tip) {
+		c.threshold, c.tip = threshold, *tip
+		c.limit = new(big.Int).Add(threshold, tip.ToBig())
+	}
+	return threshold, c.limit
 }
 
 // checkBaseFeeFloor refuses a transaction whose fee cap cannot pay the floor

@@ -368,8 +368,9 @@ type LegacyPool struct {
 
 	stranded strandedState // Pending chains blocked by an unminable head
 
-	floor         floorTracker // Producers' base fee floor learned from canonical headers
-	floorSweepDue bool         // A floor was confirmed and the pool was not swept yet
+	floor         floorTracker    // Producers' base fee floor learned from canonical headers
+	floorSweepDue bool            // A floor was confirmed and the pool was not swept yet
+	floorLimits   floorLimitCache // Next base fee and fee cap limit, per head, threshold and tip
 }
 
 type txpoolResetRequest struct {

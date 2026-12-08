@@ -90,14 +90,21 @@ func (pool *LegacyPool) unminedPendingCost(addr common.Address, nonce uint64) *u
 
 // revalidateAfterRelock checks tx against the pool again after add() released
 // and re-took pool.mu to evict underpriced txs. Other adds from the same sender
-// may have run meanwhile, so the balance check from before is stale. On failure
-// the txs picked for eviction go back to the priced list.
+// may have run meanwhile, so the balance check from before is stale, and a
+// floor may have been confirmed. On failure the txs picked for eviction go
+// back to the priced list.
 //
 // Must be called with pool.mu held.
 func (pool *LegacyPool) revalidateAfterRelock(tx *types.Transaction, drop types.Transactions, reheapCount uint64) error {
-	if err := pool.validateTx(tx); err != nil {
+	err := pool.validateTx(tx)
+	if err == nil && pool.config.BaseFeeFloor {
+		// A floor may have been confirmed and swept while the lock was free.
+		// Shadow mode already counted the tx before the lock was released.
+		err = pool.checkBaseFeeFloor(tx)
+	}
+	if err != nil {
 		go pool.priced.PutMany(drop, reheapCount)
-		log.Trace("Discarding transaction that no longer fits the balance", "hash", tx.Hash(), "err", err)
+		log.Trace("Discarding transaction that no longer fits after relock", "hash", tx.Hash(), "err", err)
 		return err
 	}
 	return nil

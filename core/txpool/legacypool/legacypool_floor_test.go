@@ -14,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/event"
 	"github.com/ethereum/go-ethereum/params"
 )
@@ -1055,5 +1056,96 @@ func TestLowestBaseFee(t *testing.T) {
 	blocks := []floorBlock{{baseFee: floorGwei(3)}, {baseFee: floorGwei(1)}, {baseFee: floorGwei(2)}}
 	if got := lowestBaseFee(blocks); got.Cmp(floorGwei(1)) != 0 {
 		t.Fatalf("lowest %v, want 1 gwei", got)
+	}
+}
+
+// TestBaseFeeFloorRevalidateAfterRelock checks the full-pool async path checks
+// the floor again after re-taking the lock: a floor confirmed meanwhile refuses
+// the tx instead of letting it in after the sweep.
+func TestBaseFeeFloorRevalidateAfterRelock(t *testing.T) {
+	t.Parallel()
+	pool := setupFloorPool(t, true)
+	key, _ := fundedKey(t, pool)
+	tx := dynamicFeeTx(0, 100_000, floorGwei(260), floorGwei(30), key)
+
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	if err := pool.revalidateAfterRelock(tx, nil, 0); !errors.Is(err, ErrBelowBaseFeeFloor) {
+		t.Fatalf("err %v after relock below the floor, want ErrBelowBaseFeeFloor", err)
+	}
+	above := dynamicFeeTx(0, 100_000, floorGwei(300), floorGwei(30), key)
+	if err := pool.revalidateAfterRelock(above, nil, 0); err != nil {
+		t.Fatalf("err %v after relock above the floor", err)
+	}
+	// Paying the floor does not hide a failed validation.
+	broke, _ := crypto.GenerateKey()
+	unfunded := dynamicFeeTx(0, 100_000, floorGwei(300), floorGwei(30), broke)
+	if err := pool.revalidateAfterRelock(unfunded, nil, 0); !errors.Is(err, core.ErrInsufficientFunds) {
+		t.Fatalf("err %v for an unfunded sender above the floor, want ErrInsufficientFunds", err)
+	}
+}
+
+// TestBaseFeeFloorShadowRelockCountsOnce checks shadow mode does not count a tx
+// a second time after the relock. It must not run in parallel: the meter is
+// process-global.
+func TestBaseFeeFloorShadowRelockCountsOnce(t *testing.T) {
+	pool := setupFloorPool(t, false)
+	key, _ := fundedKey(t, pool)
+	tx := dynamicFeeTx(0, 100_000, floorGwei(260), floorGwei(30), key)
+
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	before := floorBelowMeter.Snapshot().Count()
+	if err := pool.revalidateAfterRelock(tx, nil, 0); err != nil {
+		t.Fatalf("shadow relock refused: %v", err)
+	}
+	if got := floorBelowMeter.Snapshot().Count() - before; got != 0 {
+		t.Fatalf("below meter moved by %d on relock, want 0", got)
+	}
+}
+
+// TestBaseFeeFloorCheckDoesNotAllocate checks the per-transaction floor check
+// reuses the cached next base fee and limit while nothing changes.
+func TestBaseFeeFloorCheckDoesNotAllocate(t *testing.T) {
+	pool := setupFloorPool(t, true)
+	key, _ := fundedKey(t, pool)
+	tx := dynamicFeeTx(0, 100_000, floorGwei(300), floorGwei(30), key)
+
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	if err := pool.checkBaseFeeFloor(tx); err != nil {
+		t.Fatalf("warm-up: %v", err)
+	}
+	if allocs := testing.AllocsPerRun(100, func() { _ = pool.checkBaseFeeFloor(tx) }); allocs != 0 {
+		t.Fatalf("%v allocations per floor check, want 0", allocs)
+	}
+}
+
+// TestBaseFeeFloorLimitFollowsTipAndHead checks the cached limit follows a new
+// minimum tip and a new head.
+func TestBaseFeeFloorLimitFollowsTipAndHead(t *testing.T) {
+	t.Parallel()
+	pool := setupFloorPool(t, true)
+
+	pool.mu.Lock()
+	_, limit := pool.floorLimit()
+	if limit.Cmp(floorGwei(275)) != 0 {
+		pool.mu.Unlock()
+		t.Fatalf("limit %v, want 275 gwei", limit)
+	}
+	pool.gasTip.Store(uint256.NewInt(30 * params.GWei))
+	_, limit = pool.floorLimit()
+	pool.mu.Unlock()
+	if limit.Cmp(floorGwei(280)) != 0 {
+		t.Fatalf("limit %v after a 30 gwei tip, want 280 gwei", limit)
+	}
+
+	// A head below the floor: the threshold follows its next base fee.
+	setStrandedBaseFee(pool, floorGwei(200))
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	next := eip1559.CalcBaseFee(pool.chainconfig, pool.currentHead.Load())
+	if threshold, limit := pool.floorLimit(); threshold.Cmp(next) != 0 || limit.Cmp(new(big.Int).Add(next, floorGwei(30))) != 0 {
+		t.Fatalf("threshold %v limit %v after a new head, want %v and %v plus 30 gwei", threshold, limit, next, next)
 	}
 }
