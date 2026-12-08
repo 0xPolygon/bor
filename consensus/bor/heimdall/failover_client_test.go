@@ -567,6 +567,56 @@ func TestFailover_FetchStatus(t *testing.T) {
 	require.NotNil(t, status)
 }
 
+// A Heimdall that answers /status while it is still catching up must not stay
+// active, or be promoted back, while a synced endpoint is available: bor waits
+// for as long as the status it reads says catching up.
+func TestFailover_CatchingUpEndpointIsNotActive(t *testing.T) {
+	syncStatus := func(catchingUp bool) func(context.Context) (*ctypes.SyncInfo, error) {
+		return func(context.Context) (*ctypes.SyncInfo, error) {
+			return &ctypes.SyncInfo{CatchingUp: catchingUp}, nil
+		}
+	}
+
+	tests := []struct {
+		name                string
+		primaryCatchingUp   bool
+		secondaryCatchingUp bool
+		active              int // active endpoint before the health check
+		wantActive          int
+	}{
+		{name: "catching-up primary hands over to synced secondary", primaryCatchingUp: true, active: 0, wantActive: 1},
+		{name: "catching-up primary is not promoted back", primaryCatchingUp: true, active: 1, wantActive: 1},
+		{name: "synced primary is promoted back", active: 1, wantActive: 0},
+		{name: "active stays when every endpoint is catching up", primaryCatchingUp: true, secondaryCatchingUp: true, active: 0, wantActive: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fc := newInstantMulti(
+				&mockHeimdallClient{fetchStatusFn: syncStatus(tt.primaryCatchingUp)},
+				&mockHeimdallClient{fetchStatusFn: syncStatus(tt.secondaryCatchingUp)},
+			)
+			defer fc.Close()
+
+			fc.registry.SetActive(tt.active)
+
+			// One health-check cycle, run inline instead of by the background loop.
+			fc.registry.probeAll()
+			fc.registry.maybePromote()
+			fc.registry.maybeProactiveSwitch()
+
+			snap := fc.registry.HealthSnapshot()
+			assert.Equal(t, !tt.primaryCatchingUp, snap[0].Healthy, "primary health")
+			assert.Equal(t, !tt.secondaryCatchingUp, snap[1].Healthy, "secondary health")
+			require.Equal(t, tt.wantActive, fc.registry.Active())
+
+			info, err := fc.FetchStatus(context.Background())
+			require.NoError(t, err)
+			assert.Equal(t, tt.primaryCatchingUp && tt.secondaryCatchingUp, info.CatchingUp)
+		})
+	}
+}
+
 func TestFailover_SwitchOnPrimarySubContextError(t *testing.T) {
 	tests := []struct {
 		name      string

@@ -86,14 +86,28 @@ func NewMultiHeimdallClient(clients ...Endpoint) (*MultiHeimdallClient, error) {
 	return f, nil
 }
 
-// probeEndpoint probes a single endpoint via FetchStatus.
+// errHeimdallCatchingUp fails the probe of an endpoint whose Heimdall answers
+// but is still catching up. Bor holds back block import and production while
+// the status it reads says catching up, so such an endpoint must not stay
+// active, or be promoted back, while a synced one is available.
+var errHeimdallCatchingUp = errors.New("heimdall is catching up")
+
+// probeEndpoint probes a single endpoint via FetchStatus. An endpoint that is
+// still catching up fails the probe.
 func (f *MultiHeimdallClient) probeEndpoint(i int) error {
 	ctx, cancel := context.WithTimeout(f.probeCtx, f.probeTimeout)
 	defer cancel()
 
-	_, err := f.clients[i].FetchStatus(ctx)
+	syncInfo, err := f.clients[i].FetchStatus(ctx)
+	if err != nil {
+		return err
+	}
 
-	return err
+	if syncInfo != nil && syncInfo.CatchingUp {
+		return errHeimdallCatchingUp
+	}
+
+	return nil
 }
 
 // ensureHealthRegistry lazily starts the health registry goroutine on the first
