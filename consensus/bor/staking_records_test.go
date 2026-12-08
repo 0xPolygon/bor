@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math/big"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
+	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus/bor/clerk"
 	"github.com/ethereum/go-ethereum/consensus/bor/contract"
@@ -434,25 +436,66 @@ func stakingTestEVM(cfg *params.ChainConfig, statedb *state.StateDB) *vm.EVM {
 	}, statedb, cfg, vm.Config{})
 }
 
-// registerValidator sends register(bytes) with a self-stake as a normal
-// call, which marks the new validator's stake as changed.
+// registrationABI is what a test needs to register a validator on the
+// prototype: the pass contract's issue and the staking contract's register.
+var registrationABI = mustTestABI(`[
+	{"type":"function","name":"GOVERNANCE","inputs":[],"outputs":[{"type":"address"}],"stateMutability":"view"},
+	{"type":"function","name":"VALIDATOR_PASS","inputs":[],"outputs":[{"type":"address"}],"stateMutability":"view"},
+	{"type":"function","name":"signerDigest","inputs":[{"type":"address"}],"outputs":[{"type":"bytes32"}],"stateMutability":"view"},
+	{"type":"function","name":"issue","inputs":[{"type":"address"},{"type":"address"},{"type":"uint256"}],"outputs":[],"stateMutability":"nonpayable"},
+	{"type":"function","name":"register","inputs":[{"type":"bytes"},{"type":"bytes"}],"outputs":[{"type":"uint256"}],"stateMutability":"payable"}
+]`)
+
+func mustTestABI(definition string) abi.ABI {
+	parsed, err := abi.JSON(strings.NewReader(definition))
+	if err != nil {
+		panic(err)
+	}
+
+	return parsed
+}
+
+// registerValidator registers a validator with a self-stake as a normal call,
+// which marks the new validator's stake as changed. Governance issues the
+// pass, and the signer key signs for the owner, as the contract requires.
 func registerValidator(t *testing.T, cfg *params.ChainConfig, statedb *state.StateDB, seed byte) {
 	t.Helper()
 
-	owner := common.BytesToAddress([]byte{0xa0, seed})
-	stake := uint256.NewInt(1e18)
+	evm := stakingTestEVM(cfg, statedb)
+
+	call := func(from, to common.Address, value *uint256.Int, method string, args ...any) []byte {
+		t.Helper()
+
+		data, err := registrationABI.Pack(method, args...)
+		require.NoError(t, err)
+
+		ret, _, err := evm.Call(from, to, data, 1_000_000, value)
+		require.NoError(t, err, method)
+
+		return ret
+	}
+
+	signerKey, err := crypto.ToECDSA(crypto.Keccak256([]byte{0x51, seed}))
+	require.NoError(t, err)
+
+	var (
+		owner  = common.BytesToAddress([]byte{0xa0, seed})
+		signer = crypto.PubkeyToAddress(signerKey.PublicKey)
+		pubkey = crypto.FromECDSAPub(&signerKey.PublicKey)[1:]
+		stake  = uint256.NewInt(1e18)
+		zero   = new(uint256.Int)
+	)
+
 	statedb.AddBalance(owner, stake, tracing.BalanceChangeUnspecified)
 
-	pubkey := make([]byte, 64)
-	pubkey[0] = seed
+	pass := common.BytesToAddress(call(owner, stakingContractAddr, zero, "VALIDATOR_PASS"))
+	governance := common.BytesToAddress(call(owner, pass, zero, "GOVERNANCE"))
+	call(governance, pass, zero, "issue", owner, signer, big.NewInt(1_000_000))
 
-	data := crypto.Keccak256([]byte("register(bytes)"))[:4]
-	data = append(data, common.BigToHash(big.NewInt(32)).Bytes()...)
-	data = append(data, common.BigToHash(big.NewInt(64)).Bytes()...)
-	data = append(data, pubkey...)
-
-	_, _, err := stakingTestEVM(cfg, statedb).Call(owner, stakingContractAddr, data, 1_000_000, stake)
+	signature, err := crypto.Sign(call(owner, stakingContractAddr, zero, "signerDigest", owner), signerKey)
 	require.NoError(t, err)
+
+	call(owner, stakingContractAddr, stake, "register", pubkey, signature)
 }
 
 // pendingStakeUpdates returns how many validators have stake that changed

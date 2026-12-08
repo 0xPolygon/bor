@@ -249,14 +249,18 @@ func TestStakingContractsClient_LogStakeUpdates(t *testing.T) {
 
 	env := newStakingEnv(t, true)
 
-	// Registering a validator marks its stake as changed.
-	owner := common.HexToAddress("0xa001")
-	stake := uint256.NewInt(1e18)
-	env.statedb.AddBalance(owner, stake, tracing.BalanceChangeUnspecified)
+	// A delegation to an active validator marks its stake as changed.
+	const validatorID = 7
 
-	register := append(crypto.Keccak256([]byte("register(bytes)"))[:4], common.LeftPadBytes([]byte{32}, 32)...)
-	register = append(register, common.LeftPadBytes([]byte{64}, 32)...)
-	register = append(register, make([]byte, 64)...)
+	active := &staking.ValidatorStatusRecord{ID: 1, Validators: []staking.ValidatorStatus{{ValidatorID: validatorID, InSet: true}}}
+	_, err := env.client.ApplyValidatorStatus(active, env.statedb, env.header, env.chain, vm.Config{})
+	require.NoError(t, err)
+
+	delegator := common.HexToAddress("0xa001")
+	stake := uint256.NewInt(1e18)
+	env.statedb.AddBalance(delegator, stake, tracing.BalanceChangeUnspecified)
+
+	delegate := append(crypto.Keccak256([]byte("delegate(uint256)"))[:4], common.LeftPadBytes([]byte{validatorID}, 32)...)
 
 	evm := vm.NewEVM(vm.BlockContext{
 		CanTransfer: func(db vm.StateDB, from common.Address, amount *uint256.Int) bool {
@@ -271,7 +275,7 @@ func TestStakingContractsClient_LogStakeUpdates(t *testing.T) {
 		GasLimit:    30_000_000,
 	}, env.statedb, env.client.chainConfig, vm.Config{})
 
-	_, _, err := evm.Call(owner, testStakingAddr, register, 1_000_000, stake)
+	_, _, err = evm.Call(delegator, testStakingAddr, delegate, 1_000_000, stake)
 	require.NoError(t, err)
 
 	before := len(env.statedb.Logs())
