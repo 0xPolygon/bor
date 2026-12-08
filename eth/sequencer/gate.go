@@ -273,22 +273,22 @@ func (p *Publisher) expiredVerdict(g sealGate, failed bool) miner.SealVerdict {
 // resolves as storedVerdict would, and only a still-pending gate goes unknown.
 func (p *Publisher) settleUndecided() miner.SealVerdict {
 	p.mu.Lock()
+
 	g := p.gate
-
-	if g.verdict != gatePending {
-		p.mu.Unlock()
-
-		v, _ := p.storedVerdict(g)
-
-		return v
+	if g.verdict == gatePending {
+		p.gate = sealGate{}
 	}
 
-	p.gate = sealGate{}
 	p.mu.Unlock()
 
-	gateUnknownCount.Inc(1)
+	// storedVerdict leaves a still-pending gate undecided, with the verdict
+	// unknown.
+	v, decided := p.storedVerdict(g)
+	if !decided {
+		gateUnknownCount.Inc(1)
+	}
 
-	return miner.SealUnknown
+	return v
 }
 
 // settle resolves the gate with a non-refusal verdict: clear, count, return.
@@ -478,20 +478,27 @@ func (p *Publisher) lostSealVerdict(g sealGate) miner.SealVerdict {
 		}
 
 		header, err := decodeSealHeader(seal.GetHeader())
-
-		switch {
-		case err != nil:
-			return miner.SealRefused
-		case header.Hash() == g.hash:
-			return miner.SealConfirmed
-		case p.sealConsensusInvalid(header):
-			return miner.SealUnknown
-		default:
+		if err != nil {
 			return miner.SealRefused
 		}
+
+		return p.standingSealVerdict(g, header)
 	}
 
 	return miner.SealRefused
+}
+
+// standingSealVerdict judges a lost gate against the seal standing at its
+// height.
+func (p *Publisher) standingSealVerdict(g sealGate, standing *types.Header) miner.SealVerdict {
+	verdict := miner.SealRefused
+	if standing.Hash() == g.hash {
+		verdict = miner.SealConfirmed
+	} else if p.sealConsensusInvalid(standing) {
+		verdict = miner.SealUnknown
+	}
+
+	return verdict
 }
 
 func (p *Publisher) clearGate() {
