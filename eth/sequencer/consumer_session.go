@@ -190,6 +190,11 @@ func (s *session) applyOpen(open *pb.BlockOpen) {
 		// the in-progress height; its state is unusable.
 		s.skip(s.env.header.Number.Uint64(), "producer rebuilt in-progress block", "number", number)
 	}
+	if _, ok := s.consumer.inherited[number]; ok {
+		// Serving here would overwrite the commitment an earlier process left.
+		s.skip(number, "height served before a restart", "number", number)
+		return
+	}
 
 	parentHeader, cacheable, ok := s.resolveOpenParent(parent, number)
 	if !ok {
