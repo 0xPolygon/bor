@@ -224,9 +224,6 @@ func lastStakingIDs(t *testing.T, b *Bor, chain *core.BlockChain, header *types.
 	return statusID, reportID
 }
 
-// TestFinalize_StakingRecordDelivery checks, on every finalize path, that
-// records are delivered from the fork block's first sprint start on, after
-// state syncs and in ID order, and not before the fork or between sprints.
 func TestValidateStakingConfig(t *testing.T) {
 	t.Parallel()
 
@@ -262,6 +259,9 @@ func TestValidateStakingConfig(t *testing.T) {
 	}
 }
 
+// TestFinalize_StakingRecordDelivery checks, on every finalize path, that
+// records are delivered from the fork block's first sprint start on, after
+// state syncs and in ID order, and not before the fork or between sprints.
 func TestFinalize_StakingRecordDelivery(t *testing.T) {
 	t.Parallel()
 
