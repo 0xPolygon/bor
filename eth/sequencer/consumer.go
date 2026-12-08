@@ -415,16 +415,32 @@ func (c *Consumer) markCanonicalHeadAudited() {
 	// cannot happen. The mark then trails finality by a few blocks and closes
 	// the distance one height per canonical head, which is the cadence blocks
 	// arrive at anyway.
-	if final, have := c.finalizedHeight(); have && number > final {
+	through, ok := c.liveCeiling(number)
+	if !ok {
+		c.requestAudit()
+		return
+	}
+	if number > through {
 		return
 	}
 
 	c.advanceAudited(number)
 
-	// This height was watched and reconciled on the live path, so its served
-	// commitment is no longer needed. Dropping it here keeps the set bounded
-	// to heights still in flight; the audit clears the rest as it walks them.
-	clearServedPreconf(c.chain.DB(), number)
+	// Judged rather than dropped blind: a commitment inherited from an earlier
+	// process has no pending entry, so the live reconcile never compared it.
+	// Judging here keeps the set bounded to heights still in flight.
+	c.judgeServedAtHead(number)
+}
+
+// liveCeiling bounds the live path by the rule ceiling applies to the audit
+// pass: the head on a node with no milestone source, the newest milestone on
+// one with a source, and nothing while that source has nothing final yet.
+func (c *Consumer) liveCeiling(head uint64) (uint64, bool) {
+	if c.finality == nil {
+		return head, true
+	}
+
+	return c.finalizedHeight()
 }
 
 // persistServed records the commitment to the preconfirmations this node has
@@ -447,9 +463,10 @@ func (c *Consumer) persistServed(height, count uint64, digest common.Hash) {
 	preconfServedPersistTimer.UpdateSince(start)
 }
 
-// finalizedHeight reports the newest finalized height. A node with no
-// milestone source has none, and every caller falls back to the head rather
-// than freezing on a finality it cannot see.
+// finalizedHeight reports the newest finalized height, and false when there
+// is none: on a node with no milestone source, and on one whose source has
+// nothing final yet. Callers tell the two apart by checking finality first,
+// because only the first falls back to the head.
 func (c *Consumer) finalizedHeight() (uint64, bool) {
 	if c.finality == nil {
 		return 0, false
