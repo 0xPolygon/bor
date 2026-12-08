@@ -51,11 +51,13 @@ func (h *HeimdallGRPCClient) FetchCheckpoint(ctx context.Context, number int64) 
 		heimdall.SendMetrics(ctx, start, err == nil)
 	}()
 
+	// Assign err (not :=) in both branches: the deferred SendMetrics reads it.
 	if number == -1 {
 		// If -1 is passed, we will fetch the latest checkpoint.
 		log.Info("Fetching latest checkpoint")
 
-		res, err := h.checkpointQueryClient.GetCheckpointLatest(ctx, nil)
+		var res *checkpointTypes.QueryCheckpointLatestResponse
+		res, err = h.checkpointQueryClient.GetCheckpointLatest(ctx, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -69,7 +71,8 @@ func (h *HeimdallGRPCClient) FetchCheckpoint(ctx context.Context, number int64) 
 		req := &checkpointTypes.QueryCheckpointRequest{
 			Number: uint64(number),
 		}
-		res, err := h.checkpointQueryClient.GetCheckpoint(ctx, req)
+		var res *checkpointTypes.QueryCheckpointResponse
+		res, err = h.checkpointQueryClient.GetCheckpoint(ctx, req)
 		if err != nil {
 			return nil, err
 		}
