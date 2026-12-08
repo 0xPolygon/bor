@@ -30,6 +30,7 @@ import (
 
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus/bor/heimdall/milestone"
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
@@ -2319,6 +2320,84 @@ func TestStatelessSyncWithBytecodePreFetch(t *testing.T) {
 	needsSync = tester.downloader.needsBytecodeSync(fastForwardBlock)
 	if needsSync {
 		t.Error("Should not need bytecode sync after completion")
+	}
+}
+
+// newFastForwardTestMilestone returns a milestone ending at the given block, as
+// the Heimdall milestone loop hands it to UpdateFastForwardBlockFromMilestone.
+func newFastForwardTestMilestone(end uint64) *milestone.Milestone {
+	return &milestone.Milestone{
+		EndBlock:        end,
+		Hash:            common.BigToHash(new(big.Int).SetUint64(end)),
+		TotalDifficulty: end,
+	}
+}
+
+// TestGetOrWaitFastForwardBlockFromMilestone checks that a stateless sync gets
+// the fast forward block a milestone publishes, whether the block is already set
+// when the sync looks for it or the sync has to wait for it. Run it with -race:
+// the sync reads the block while the milestone loop writes it.
+func TestGetOrWaitFastForwardBlockFromMilestone(t *testing.T) {
+	tests := []struct {
+		name    string
+		waiting bool // publish only after the sync has started waiting
+	}{
+		{name: "published before the sync looks", waiting: false},
+		{name: "published while the sync waits", waiting: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tester := newTester(t)
+			defer tester.terminate()
+
+			d := tester.downloader
+			d.mode.Store(uint32(StatelessSync))
+			d.FastForwardThreshold = 10
+
+			const end = uint64(500)
+
+			got := make(chan uint64, 1)
+			getOrWait := func() {
+				got <- d.GetOrWaitFastForwardBlock(10 * time.Second)
+			}
+			publish := func() {
+				d.UpdateFastForwardBlockFromMilestone(tester.chain.DB(), newFastForwardTestMilestone(end))
+			}
+			if tt.waiting {
+				go getOrWait()
+				// Let the sync find no block and park. A sync that is slower
+				// than this finds the block already set, with the same result.
+				time.Sleep(50 * time.Millisecond)
+				publish()
+			} else {
+				publish()
+				go getOrWait()
+			}
+			if block := <-got; block != end {
+				t.Fatalf("fast forward block mismatch: have %d, want %d", block, end)
+			}
+		})
+	}
+}
+
+// TestFastForwardMilestoneWakeupNotDropped checks that a milestone landing while
+// no stateless sync waits on fastForwardBlockCh leaves its wakeup behind. The
+// sync checks for a fast forward block before it starts waiting for one, so a
+// milestone landing in between must still wake it. Otherwise the sync sleeps
+// until the next milestone or the timeout.
+func TestFastForwardMilestoneWakeupNotDropped(t *testing.T) {
+	tester := newTester(t)
+	defer tester.terminate()
+
+	d := tester.downloader
+	d.mode.Store(uint32(StatelessSync))
+
+	d.UpdateFastForwardBlockFromMilestone(tester.chain.DB(), newFastForwardTestMilestone(500))
+
+	select {
+	case <-d.fastForwardBlockCh:
+	default:
+		t.Fatal("milestone wakeup dropped while no sync was waiting")
 	}
 }
 
