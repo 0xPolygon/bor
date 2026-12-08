@@ -1020,7 +1020,7 @@ func (srv *Server) checkInboundConn(remoteIP netip.Addr) error {
 		return errors.New("not in netrestrict list")
 	}
 
-        srv.inboundHistoryLock.Lock()
+	srv.inboundHistoryLock.Lock()
 	defer srv.inboundHistoryLock.Unlock()
 
 	// Reject Internet peers that try too often.
