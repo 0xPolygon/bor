@@ -426,8 +426,11 @@ func (s *session) retryCanonicalOpen(block *types.Block, payload pendingPayload,
 	if header == nil || header.Number.Uint64()+1 != number {
 		return false
 	}
-	s.env.cacheable = true
-	s.publishOpen(block, payload, parent, number, true)
+	// The open still executes on the parked speculative state, whose trie
+	// base is the root the lineage was first opened on, not this parent's.
+	// Keep it non-cacheable: a canonical import that claimed it would commit
+	// that state on top of the stale base.
+	s.publishOpen(block, payload, parent, number, false)
 	return true
 }
 
