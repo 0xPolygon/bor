@@ -44,7 +44,7 @@ func (b *BlockStrategy) FindEarliest(db ethdb.Database, cutoff uint64) (uint64, 
 	// earliest canonical header with data
 	return findEarliestBlockWithData(db, cutoff)
 }
-func (b *BlockStrategy) ReadNumberHashes(db ethdb.Iteratee, from, to uint64) []*NumberHash {
+func (b *BlockStrategy) ReadNumberHashes(db ethdb.Database, from, to uint64) []*NumberHash {
 	return ReadAllHashesInRange(db, from, to)
 }
 func (b *BlockStrategy) DeletePerHash(batch ethdb.KeyValueWriter, number uint64, hash common.Hash) {
