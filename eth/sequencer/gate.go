@@ -195,7 +195,7 @@ func (p *Publisher) storeDownVerdict(skipped *metrics.Counter) miner.SealVerdict
 
 	skipped.Inc(1)
 
-	return p.settle(miner.SealUnknown)
+	return p.settleUndecided()
 }
 
 // storedVerdict resolves the gate from what the store already decided: an
@@ -209,15 +209,19 @@ func (p *Publisher) storedVerdict(g sealGate) (miner.SealVerdict, bool) {
 		// consensus engine rejects (a rotated-out producer's) can never own
 		// it, and refusing this node's block against such a seal froze a
 		// devnet chain. A tail read hands the header over directly; a STALE
-		// ack carries none, so the standing seal is fetched once. When the
-		// seal cannot be inspected the refusal stays — the STALE is real
-		// evidence, and the cap bounds it.
+		// ack carries none, so the standing seal is fetched once. That fetch
+		// can also find this block's own seal standing: the store took it
+		// after all, and the gate confirms. When the seal cannot be
+		// inspected the refusal stays — the STALE is real evidence, and the
+		// cap bounds it.
 		if g.lostHeader != nil && p.sealConsensusInvalid(g.lostHeader) {
 			return p.settle(miner.SealUnknown), true
 		}
 
-		if g.lostHeader == nil && p.lostSealInvalid(g) {
-			return p.settle(miner.SealUnknown), true
+		if g.lostHeader == nil {
+			if v := p.lostSealVerdict(g); v != miner.SealRefused {
+				return p.settle(v), true
+			}
 		}
 
 		return p.refuseGated(), true
@@ -259,7 +263,32 @@ func (p *Publisher) expiredVerdict(g sealGate, failed bool) miner.SealVerdict {
 		}
 	}
 
-	return p.settle(miner.SealUnknown)
+	return p.settleUndecided()
+}
+
+// settleUndecided resolves a gate its caller found nothing decisive for. The
+// stream and the reconcile loop keep recording verdicts while that caller
+// reads the store and the chain, so the live gate gets one more look, in the
+// same critical section as the clear: a verdict that landed meanwhile
+// resolves as storedVerdict would, and only a still-pending gate goes unknown.
+func (p *Publisher) settleUndecided() miner.SealVerdict {
+	p.mu.Lock()
+	g := p.gate
+
+	if g.verdict != gatePending {
+		p.mu.Unlock()
+
+		v, _ := p.storedVerdict(g)
+
+		return v
+	}
+
+	p.gate = sealGate{}
+	p.mu.Unlock()
+
+	gateUnknownCount.Inc(1)
+
+	return miner.SealUnknown
 }
 
 // settle resolves the gate with a non-refusal verdict: clear, count, return.
@@ -423,13 +452,15 @@ func (p *Publisher) recheckSealedGeneration(ctx context.Context, g sealGate) min
 	return miner.SealUnknown // a live generation after all: nothing decisive
 }
 
-// lostSealInvalid fetches the seal standing at the lost height and reports
-// whether consensus rejects it — the check a header-less loss (a STALE ack)
-// needs before its refusal is honored. Unreadable, undecodable, or unsealed
-// keeps the refusal.
-func (p *Publisher) lostSealInvalid(g sealGate) bool {
-	if p.verifySeal == nil || p.read == nil || p.read.cons == nil {
-		return false
+// lostSealVerdict fetches the seal standing at the lost height, the check a
+// header-less loss (a STALE ack) needs before its refusal is honored. The
+// gated block's own seal there confirms: the store holds this block after
+// all, as when a resend draws the STALE for an entry whose first delivery
+// lost its ack. A seal consensus rejects owns nothing and leaves the verdict
+// unknown. Unreadable, undecodable, or unsealed keeps the refusal.
+func (p *Publisher) lostSealVerdict(g sealGate) miner.SealVerdict {
+	if p.read == nil || p.read.cons == nil {
+		return miner.SealRefused
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), checkTailTimeout)
@@ -437,7 +468,7 @@ func (p *Publisher) lostSealInvalid(g sealGate) bool {
 
 	entries, err := p.read.generation(ctx, g.height)
 	if err != nil {
-		return false
+		return miner.SealRefused
 	}
 
 	for _, e := range entries {
@@ -447,14 +478,20 @@ func (p *Publisher) lostSealInvalid(g sealGate) bool {
 		}
 
 		header, err := decodeSealHeader(seal.GetHeader())
-		if err != nil || header.Hash() == g.hash {
-			return false // unreadable, or our own seal delivered after all
-		}
 
-		return p.sealConsensusInvalid(header)
+		switch {
+		case err != nil:
+			return miner.SealRefused
+		case header.Hash() == g.hash:
+			return miner.SealConfirmed
+		case p.sealConsensusInvalid(header):
+			return miner.SealUnknown
+		default:
+			return miner.SealRefused
+		}
 	}
 
-	return false
+	return miner.SealRefused
 }
 
 func (p *Publisher) clearGate() {
@@ -512,6 +549,11 @@ func (p *Publisher) resolveGateFromSealLocked(info tailInfo) {
 // verdict: another producer's window owns the height, and waiting out the
 // liveness budget after that would broadcast a second block into a height
 // the store has already given to someone else.
+//
+// Like confirmation, the loss is keyed to the gated block's hash, which
+// height alone does not name: a refused block and its rebuild share a
+// height, and the session that sent the first attempt's seal outlives the
+// refusal, so that seal's STALE can arrive with the rebuild's gate pending.
 func (p *Publisher) markGateLost(item journalItem) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -522,7 +564,8 @@ func (p *Publisher) markGateLost(item journalItem) {
 
 	p.gate.contested = true
 
-	if item.kind == entrySeal && p.gate.height == item.height {
+	header, err := decodeSealHeader(item.entry.GetBlockSeal().GetHeader())
+	if item.kind == entrySeal && err == nil && header.Hash() == p.gate.hash {
 		p.gate.verdict = gateLost
 	}
 }
