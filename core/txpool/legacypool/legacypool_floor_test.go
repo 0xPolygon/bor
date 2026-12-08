@@ -1149,3 +1149,127 @@ func TestBaseFeeFloorLimitFollowsTipAndHead(t *testing.T) {
 		t.Fatalf("threshold %v limit %v after a new head, want %v and %v plus 30 gwei", threshold, limit, next, next)
 	}
 }
+
+// TestFloorTrackerForgetsFloorTurnedOff checks a floor is forgotten once a full
+// window runs below it with no block at it, as after producers turn it off,
+// and kept while the window still holds blocks at it.
+func TestFloorTrackerForgetsFloorTurnedOff(t *testing.T) {
+	t.Parallel()
+	c := newFloorChain()
+	c.extendN(floorRunLength+1, floorGwei(250))
+	var tr floorTracker
+	c.follow(&tr, 0)
+
+	c.extendDrift(floorWindow-floorRunLength, 200)
+	c.follow(&tr, floorRunLength+1)
+	if tr.floor == nil {
+		t.Fatal("floor forgotten while the window still holds blocks at it")
+	}
+	c.extendDrift(floorRunLength+1, 210)
+	c.follow(&tr, len(c.headers)-floorRunLength-1)
+	if tr.floor != nil {
+		t.Fatalf("floor %v kept after a full window below it", tr.floor)
+	}
+	if got := tr.threshold(c.head(), nil); got.Cmp(tr.lowest) != 0 || got.Cmp(floorGwei(250)) >= 0 {
+		t.Fatalf("threshold %v without the floor, want the window low %v below 250 gwei", got, tr.lowest)
+	}
+}
+
+// TestFloorTrackerReorgToFirstBlock checks a reorg back to the oldest tracked
+// block also forgets a floor confirmed after it.
+func TestFloorTrackerReorgToFirstBlock(t *testing.T) {
+	t.Parallel()
+	c := newFloorChain()
+	c.extendN(floorRunLength+1, floorGwei(250))
+	var tr floorTracker
+	c.follow(&tr, 0)
+	if tr.floor == nil {
+		t.Fatal("setup: no floor confirmed")
+	}
+	fork := newFloorChain()
+	fork.salt = 1
+	fork.headers = append(fork.headers, c.headers[0])
+	fork.byHash[c.headers[0].Hash()] = c.headers[0]
+	fork.extendDrift(3, 300)
+	tr.update(fork.head(), fork.header)
+	if tr.floor != nil {
+		t.Fatalf("floor %v kept after a reorg back to the first tracked block", tr.floor)
+	}
+}
+
+// TestScanFloorRespectsLimit checks the startup scan reads at most limit
+// blocks: a run it can only confirm one step later is not found.
+func TestScanFloorRespectsLimit(t *testing.T) {
+	t.Parallel()
+	c := newFloorChain()
+	c.extendDrift(3, 200)
+	c.extendN(floorRunLength+1, floorGwei(250))
+	if floor, _ := scanFloor(c.header, c.head(), floorRunLength-1); floor != nil {
+		t.Fatalf("scan limited to %d blocks found floor %v", floorRunLength-1, floor)
+	}
+	if floor, _ := scanFloor(c.header, c.head(), floorRunLength); floor == nil || floor.Cmp(floorGwei(250)) != 0 {
+		t.Fatalf("scan of %d blocks found %v, want 250 gwei", floorRunLength, floor)
+	}
+}
+
+// TestBaseFeeFloorRefusalCountsUnderpriced checks a floor refusal is counted
+// as underpriced. It must not run in parallel: the meter is process-global.
+func TestBaseFeeFloorRefusalCountsUnderpriced(t *testing.T) {
+	pool := setupFloorPool(t, true)
+	key, _ := fundedKey(t, pool)
+	before := underpricedTxMeter.Snapshot().Count()
+	if err := pool.addRemoteSync(dynamicFeeTx(0, 100_000, floorGwei(260), floorGwei(30), key)); !errors.Is(err, ErrBelowBaseFeeFloor) {
+		t.Fatalf("err %v, want ErrBelowBaseFeeFloor", err)
+	}
+	if got := underpricedTxMeter.Snapshot().Count() - before; got != 1 {
+		t.Fatalf("underpriced meter moved by %d, want 1", got)
+	}
+}
+
+// TestBaseFeeFloorNoSweepWhenNotDue checks a reorg run without a confirmed
+// floor announces promoted txs and does not sweep. It must not run in
+// parallel: the sweepable meter is process-global.
+func TestBaseFeeFloorNoSweepWhenNotDue(t *testing.T) {
+	pool := setupFloorPool(t, false)
+	addBelowFloorChain(t, pool)
+
+	events := make(chan core.NewTxsEvent, 4)
+	sub := pool.SubscribeTransactions(events, false)
+	defer sub.Unsubscribe()
+	key, _ := fundedKey(t, pool)
+	tx := dynamicFeeTx(0, 100_000, floorGwei(300), floorGwei(30), key)
+	before := floorSweepableMeter.Snapshot().Count()
+	// Queue it directly, so the reorg run itself promotes it.
+	pool.mu.Lock()
+	if _, err := pool.enqueueTx(tx.Hash(), tx, true); err != nil {
+		pool.mu.Unlock()
+		t.Fatalf("failed to queue: %v", err)
+	}
+	pool.mu.Unlock()
+	<-pool.requestReset(nil, nil)
+
+	select {
+	case ev := <-events:
+		if len(ev.Txs) != 1 || ev.Txs[0].Hash() != tx.Hash() {
+			t.Fatalf("announced %d txs, want the new one", len(ev.Txs))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("promoted tx not announced")
+	}
+	if got := floorSweepableMeter.Snapshot().Count() - before; got != 0 {
+		t.Fatalf("sweepable meter moved by %d without a confirmed floor", got)
+	}
+}
+
+// TestFloorTrackerKeepsFloorOnPartialWindow checks a floor is not forgotten on
+// a window that is not full yet, such as a short chain after startup.
+func TestFloorTrackerKeepsFloorOnPartialWindow(t *testing.T) {
+	t.Parallel()
+	c := newFloorChain()
+	c.extendDrift(10, 200)
+	tr := floorTracker{floor: floorGwei(250)}
+	c.follow(&tr, 0)
+	if tr.floor == nil {
+		t.Fatal("floor forgotten on a partial window")
+	}
+}

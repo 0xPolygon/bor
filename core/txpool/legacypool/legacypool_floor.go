@@ -122,7 +122,28 @@ func (t *floorTracker) update(head *types.Header, getHeader headerFn) bool {
 		confirmed = t.push(newFloorBlock(fresh[i])) || confirmed
 	}
 	t.lowest = lowestBaseFee(t.recent)
+	t.forgetStale()
 	return confirmed
+}
+
+// forgetStale drops a floor the producers no longer hold: a full window with no
+// block at the floor and blocks below it. A short dip keeps the floor, since
+// the window still holds blocks at it, and so does a long fee rise, which has
+// no block below it. Without the floor the threshold falls back to the window
+// low, and a new run at a floor confirms it again.
+func (t *floorTracker) forgetStale() {
+	if t.floor == nil || len(t.recent) < floorWindow {
+		return
+	}
+	for _, b := range t.recent {
+		if b.baseFee.Cmp(t.floor) == 0 {
+			return
+		}
+	}
+	// No block is at the floor, so the window low is either below it or above.
+	if t.lowest.Cmp(t.floor) == -1 {
+		t.floor = nil
+	}
 }
 
 // collect returns the blocks from head back to the newest tracked ancestor,
@@ -357,9 +378,7 @@ func (pool *LegacyPool) sweepFloorIfDue(promoted []*types.Transaction, events ma
 		return promoted
 	}
 	pool.floorSweepDue = false
-	if pool.sweepBelowFloor() == 0 {
-		return promoted
-	}
+	pool.sweepBelowFloor()
 	swept := func(tx *types.Transaction) bool { return pool.all.Get(tx.Hash()) == nil }
 	for addr, txs := range events {
 		txs.Filter(swept)
