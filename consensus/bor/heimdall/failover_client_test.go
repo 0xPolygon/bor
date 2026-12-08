@@ -16,6 +16,8 @@ import (
 	ctypes "github.com/cometbft/cometbft/rpc/core/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/ethereum/go-ethereum/consensus/bor/clerk"
 	"github.com/ethereum/go-ethereum/consensus/bor/heimdall/checkpoint"
@@ -639,6 +641,35 @@ func TestIsFailoverError(t *testing.T) {
 
 	// nil error should not trigger failover
 	assert.False(t, isFailoverError(nil, ctx), "nil error should not trigger failover")
+}
+
+// gRPC endpoints report a refused connection or a timed-out request as status
+// errors, not as net.Error values or context errors.
+func TestIsFailoverError_GRPCStatus(t *testing.T) {
+	timedOut := status.Error(codes.DeadlineExceeded, context.DeadlineExceeded.Error())
+
+	callerDone, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	tests := []struct {
+		name string
+		err  error
+		ctx  context.Context
+		want bool
+	}{
+		{"unavailable", status.Error(codes.Unavailable, "connection refused"), context.Background(), true},
+		{"deadline exceeded", timedOut, context.Background(), true},
+		{"wrapped deadline exceeded", fmt.Errorf("fetch span: %w", timedOut), context.Background(), true},
+		{"caller context done", timedOut, callerDone, false},
+		{"invalid argument", status.Error(codes.InvalidArgument, "invalid span id"), context.Background(), false},
+		{"not found", status.Error(codes.NotFound, "milestone not found"), context.Background(), false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, isFailoverError(tt.err, tt.ctx))
+		})
+	}
 }
 
 func TestFailover_ThreeClients_CascadeToTertiary(t *testing.T) {

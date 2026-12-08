@@ -9,6 +9,8 @@ import (
 
 	"github.com/0xPolygon/heimdall-v2/x/bor/types"
 	ctypes "github.com/cometbft/cometbft/rpc/core/types"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/ethereum/go-ethereum/consensus/bor/clerk"
 	"github.com/ethereum/go-ethereum/consensus/bor/heimdall/checkpoint"
@@ -308,5 +310,19 @@ func isFailoverError(err error, callerCtx context.Context) bool {
 		return true
 	}
 
-	return false
+	return isGRPCFailoverError(err)
+}
+
+// isGRPCFailoverError reports whether err is a gRPC status error from an
+// endpoint that can't be reached (Unavailable) or didn't answer in time
+// (DeadlineExceeded). The gRPC client and its retry interceptor return these
+// as status errors, which are neither net.Error values nor wrap the context
+// errors, so the checks in isFailoverError miss them.
+func isGRPCFailoverError(err error) bool {
+	switch status.Code(err) {
+	case codes.Unavailable, codes.DeadlineExceeded:
+		return true
+	default:
+		return false
+	}
 }
