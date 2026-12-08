@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/trie"
 )
@@ -150,7 +151,7 @@ func TestConsumerRejectsUnavailablePrefixClaims(t *testing.T) {
 	}
 }
 
-func TestConsumerReleasesPrefixWhenWorkerIsUnavailable(t *testing.T) {
+func TestConsumerDeclinesPrefixWhenWorkerIsUnavailable(t *testing.T) {
 	h := startExecHarness(t)
 	store := NewPendingStore(nil)
 	_, candidate := publishPrefixWithTail(t, store)
@@ -162,10 +163,36 @@ func TestConsumerReleasesPrefixWhenWorkerIsUnavailable(t *testing.T) {
 	if !consumer.canonicalHandoffMatches(candidate.Hash(), candidate.NumberU64()+1) {
 		t.Fatal("failed cache claim cleared the canonical import handoff")
 	}
-	if pending := store.PendingBlock(); pending != nil {
-		t.Fatalf("released prefix remained pending: %v", pending)
+	if pending := store.PendingBlock(); pending == nil {
+		t.Fatal("declined prefix was dropped from pending")
 	}
+	assertPendingEntryUnclaimed(t, store, candidate)
 	consumer.CompletePreconf(candidate, nil, false)
+}
+
+// An invalidation that reaches a prefix entry while a claim holds it is
+// deferred to the claim, so declining the claim must still apply it.
+func TestConsumerReleasesDeclinedPrefixInvalidatedWhileClaimed(t *testing.T) {
+	h := startExecHarness(t)
+	db := rawdb.NewMemoryDatabase()
+	store := NewPendingStore(db)
+	prefix, candidate := publishPrefixWithTail(t, store)
+	consumer := &Consumer{chain: h.chain, index: NewIndex(), store: store}
+	consumer.index.Add(prefix.tx, prefix.receipt)
+	if _, ok := store.claimPreconfPrefix(candidate); !ok {
+		t.Fatal("prefix claim failed")
+	}
+	store.invalidateFromMemory(candidate.NumberU64(), "skipped")
+	consumer.declinePreconfPrefix(candidate)
+	if pending := store.PendingBlock(); pending != nil {
+		t.Fatalf("invalidated prefix remained pending: %v", pending)
+	}
+	if _, _, ok := consumer.index.Lookup(prefix.tx.Hash()); ok {
+		t.Fatal("invalidated prefix remained indexed")
+	}
+	if records := rawdb.ReadInvalidPreconfs(db, 1); len(records) != 1 || records[0].Reason != "skipped" {
+		t.Fatalf("deferred invalidation records = %+v", records)
+	}
 }
 
 func TestConsumerRejectsClaimsFromStaleHead(t *testing.T) {
