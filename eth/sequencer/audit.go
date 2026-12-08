@@ -749,18 +749,23 @@ func (c *Consumer) advanceAudited(number uint64) {
 }
 
 // judgeServedAtHead judges and drops the served commitment at a height the
-// live path has audited. It does not go through reconcileServed, which counts
-// a height with no commitment as unheld: here such a height served nothing.
-// The caller holds servedMu.
+// live path has audited. The caller holds servedMu.
 func (c *Consumer) judgeServedAtHead(number uint64) {
-	count, digest, ok, err := rawdb.ReadPreconfServed(c.chain.DB(), number)
+	audit := &auditor{db: c.chain.DB(), chain: c.chain}
+	audit.judgeHeld(number)
+}
+
+// judgeHeld judges the served commitment at a height, if one is held. Unlike
+// reconcileServed it does not count a height with no commitment as unheld:
+// on the live path such a height served nothing.
+func (a *auditor) judgeHeld(height uint64) {
+	count, digest, ok, err := rawdb.ReadPreconfServed(a.db, height)
 	switch {
 	case err != nil:
 		// Left in place, as the audit leaves it, for the sweep below the
 		// watermark.
-		log.Warn("Served preconf commitment unreadable", "number", number, "err", err)
+		log.Warn("Served preconf commitment unreadable", "number", height, "err", err)
 	case ok:
-		audit := &auditor{db: c.chain.DB(), chain: c.chain}
-		audit.judgeServed(number, count, digest, &auditSummary{})
+		a.judgeServed(height, count, digest, &auditSummary{})
 	}
 }

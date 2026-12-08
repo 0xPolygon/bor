@@ -160,6 +160,29 @@ func TestLivePathJudgesAnInheritedServedCommitment(t *testing.T) {
 	}
 }
 
+// A commitment that cannot be read is neither judged nor dropped: the audit
+// sweep below the watermark gets another try at it.
+func TestLivePathLeavesAnUnreadableCommitmentInPlace(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	digest := common.Hash{0x01}
+
+	if err := rawdb.WritePreconfServed(db, 7, 2, digest); err != nil {
+		t.Fatalf("write served commitment: %v", err)
+	}
+
+	audit := &auditor{db: failingReadDB{db}}
+	audit.judgeHeld(7)
+
+	count, got, ok, err := rawdb.ReadPreconfServed(db, 7)
+	if err != nil || !ok || count != 2 || got != digest {
+		t.Fatalf("commitment = (%d, %x, %v, %v), want it left as written", count, got, ok, err)
+	}
+
+	if records := rawdb.ReadInvalidPreconfsInRange(db, 0, 10); len(records) != 0 {
+		t.Fatalf("records = %v, want none for a commitment that was not judged", records)
+	}
+}
+
 // serveInEarlierProcess serves txs at the height above the head through a
 // consumer that is then dropped, which is what a process that stopped before
 // the height went canonical leaves behind: a commitment and no pending entry.
