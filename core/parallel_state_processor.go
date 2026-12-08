@@ -1094,8 +1094,9 @@ func (p *V2StateProcessor) executeWithWriteBudget(ctx context.Context, block *ty
 
 	budget := blockstm.NewWriteBudget(p.writeLimit(block.GasUsed()), cancel)
 	result := ExecuteV2BlockSTM(execCtx, tasks, readBase, store, bals, blockCtx, block.Hash(), cfg, config,
-		block.GasLimit(), p.numWorkers, finalDB, p.conflictAddrs, budget)
-	p.conflictAddrs = collectVFailToAddrs(tasks, result.VFailIdxs)
+		block.GasLimit(), p.numWorkers, finalDB, p.loadConflictAddrs(), budget)
+	learned := collectVFailToAddrs(tasks, result.VFailIdxs)
+	p.conflictAddrs.Store(&learned)
 
 	if budget.Exhausted() {
 		return nil, errV2WriteBudgetExhausted
@@ -1113,8 +1114,20 @@ type V2StateProcessor struct {
 	numWorkers int
 	// conflictAddrs tracks To addresses that caused validation failures in
 	// recent blocks. Used to chain cross-contract txs that share indirect state.
-	conflictAddrs map[common.Address]bool
+	// Runs can overlap (debug_executionWitness re-executes blocks without the
+	// chain lock), so each run loads the set once and stores a new one. A
+	// stored set is never modified.
+	conflictAddrs atomic.Pointer[map[common.Address]bool]
 	writeLimit    func(gasUsed uint64) int64
+}
+
+// loadConflictAddrs returns the conflict address set the last V2 run stored,
+// or nil before the first run.
+func (p *V2StateProcessor) loadConflictAddrs() map[common.Address]bool {
+	if addrs := p.conflictAddrs.Load(); addrs != nil {
+		return *addrs
+	}
+	return nil
 }
 
 // NewV2StateProcessor creates a new V2 parallel state processor.
