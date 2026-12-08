@@ -275,3 +275,40 @@ func TestSessionRetriedSpeculativeOpenKeepsParentStateHistory(t *testing.T) {
 		})
 	}
 }
+
+// importSealedChild executes one transaction in the retried open, seals it,
+// and imports the sealed block.
+func (r *retriedOpen) importSealedChild(t *testing.T) *types.Block {
+	t.Helper()
+	r.applyTransfer(t)
+	sealed := sealedFromEnv(t, r.s)
+	r.head = handleOK(t, r.s, sealEntry(encodeHeader(t, sealed), r.head))
+	child := r.s.consumer.PendingBlock()
+	if child == nil || child.Hash() != sealed.Hash() {
+		t.Fatalf("retried open %d was not sealed", sealed.Number)
+	}
+	if _, err := r.h.chain.InsertChain(types.Blocks{child}, false); err != nil {
+		t.Fatalf("import sealed block %d: %v", child.NumberU64(), err)
+	}
+	return child
+}
+
+// Once the retried open is sealed, canonical import of its block tries a full
+// claim of the sealed execution instead of a prefix claim. That import must
+// succeed as well and commit the block on top of its parent's trie layer.
+func TestSessionRetriedSpeculativeOpenSealedKeepsParentStateHistory(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		triesInMemory uint64
+		lineage       int
+	}{
+		{name: "default diff layers", lineage: 1},
+		{name: "lineage base flattened", triesInMemory: 1, lineage: 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := pathSchemeExecHarness(t, test.triesInMemory)
+			r := openRetriedChild(t, h, test.lineage, false)
+			requireConsecutiveStateIDs(t, h.chain, r.parent, r.importSealedChild(t))
+		})
+	}
+}
