@@ -1004,6 +1004,10 @@ func (srv *Server) listenLoop() {
 	}
 }
 
+func (srv *Server) TempDisableInbound(remoteIP netip.Addr) error {
+	return srv.checkInboundConn(remoteIP)
+}
+
 func (srv *Server) checkInboundConn(remoteIP netip.Addr) error {
 	if !remoteIP.IsValid() {
 		// This case happens for internal test connections without remote address.
