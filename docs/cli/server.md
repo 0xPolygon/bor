@@ -436,6 +436,8 @@ The ```bor server``` command runs the Bor client.
 
 ### Transaction Pool Options
 
+- ```txpool.accountlocals```: Maximum number of transactions the local tracker keeps per account (default: 1024)
+
 - ```txpool.accountqueue```: Maximum number of non-executable transaction slots permitted per account (default: 64)
 
 - ```txpool.accountslots```: Minimum number of executable transaction slots guaranteed per account (default: 16)
@@ -449,6 +451,8 @@ The ```bor server``` command runs the Bor client.
 - ```txpool.filter-reload```: Interval at which the filtered addresses file is re-read and applied without a restart (0 disables) (default: 1m0s)
 
 - ```txpool.filtered-addresses```: Path to the file containing a newline-separated list of addresses whose transactions will be filtered
+
+- ```txpool.globallocals```: Maximum number of transaction slots the local tracker keeps for all accounts (default: 16384)
 
 - ```txpool.globalqueue```: Maximum number of non-executable transaction slots for all accounts (default: 131072)
 

@@ -187,6 +187,11 @@ type Config struct {
 	Journal   string           // Journal of local transactions to survive node restarts
 	Rejournal time.Duration    // Time interval to regenerate the local transaction journal
 
+	// bor: limits of the local transaction tracker. It keeps transactions the
+	// pool rejected or dropped, so the limits below don't cover it.
+	AccountLocals uint64 // Maximum number of transactions the local tracker keeps per account
+	GlobalLocals  uint64 // Maximum number of transaction slots the local tracker keeps for all accounts
+
 	PriceLimit uint64 // Minimum gas price to enforce for acceptance into the pool
 	PriceBump  uint64 // Minimum price bump percentage to replace an already existing transaction (nonce)
 
@@ -220,6 +225,9 @@ type Config struct {
 var DefaultConfig = Config{
 	Journal:   "transactions.rlp",
 	Rejournal: time.Hour,
+
+	AccountLocals: 1024,
+	GlobalLocals:  16384,
 
 	PriceLimit: params.BorDefaultTxPoolPriceLimit,
 	PriceBump:  10,

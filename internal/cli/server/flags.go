@@ -1531,6 +1531,7 @@ func (c *Command) Flags(config *Config) *flagset.Flagset {
 
 	c.registerSequencerFlags(f)
 	c.registerConditionalTxPoolFlags(f)
+	c.registerLocalTxPoolFlags(f)
 
 	return f
 }
@@ -1591,6 +1592,24 @@ func (c *Command) registerConditionalTxPoolFlags(f *flagset.Flagset) {
 		Usage:   "Maximum number of known accounts and slots across all pooled conditional transactions",
 		Value:   &c.cliConfig.TxPool.ConditionalSlots,
 		Default: c.cliConfig.TxPool.ConditionalSlots,
+		Group:   "Transaction Pool",
+	})
+}
+
+// registerLocalTxPoolFlags registers the limits of the local transaction tracker.
+func (c *Command) registerLocalTxPoolFlags(f *flagset.Flagset) {
+	f.Uint64Flag(&flagset.Uint64Flag{
+		Name:    "txpool.accountlocals",
+		Usage:   "Maximum number of transactions the local tracker keeps per account",
+		Value:   &c.cliConfig.TxPool.AccountLocals,
+		Default: c.cliConfig.TxPool.AccountLocals,
+		Group:   "Transaction Pool",
+	})
+	f.Uint64Flag(&flagset.Uint64Flag{
+		Name:    "txpool.globallocals",
+		Usage:   "Maximum number of transaction slots the local tracker keeps for all accounts",
+		Value:   &c.cliConfig.TxPool.GlobalLocals,
+		Default: c.cliConfig.TxPool.GlobalLocals,
 		Group:   "Transaction Pool",
 	})
 }

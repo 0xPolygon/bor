@@ -388,6 +388,12 @@ type TxPoolConfig struct {
 	Rejournal    time.Duration `hcl:"-,optional" toml:"-"`
 	RejournalRaw string        `hcl:"rejournal,optional" toml:"rejournal,optional"`
 
+	// AccountLocals is the maximum number of transactions the local tracker keeps per account
+	AccountLocals uint64 `hcl:"accountlocals,optional" toml:"accountlocals,optional"`
+
+	// GlobalLocals is the maximum number of transaction slots the local tracker keeps for all accounts
+	GlobalLocals uint64 `hcl:"globallocals,optional" toml:"globallocals,optional"`
+
 	// PriceLimit is the minimum gas price to enforce for acceptance into the pool
 	PriceLimit uint64 `hcl:"pricelimit,optional" toml:"pricelimit,optional"`
 
@@ -1028,6 +1034,8 @@ func DefaultConfig() *Config {
 			NoLocals:             false,
 			Journal:              "transactions.rlp",
 			Rejournal:            1 * time.Hour,
+			AccountLocals:        1024,
+			GlobalLocals:         16384,
 			PriceLimit:           params.BorDefaultTxPoolPriceLimit, // bor's default
 			PriceBump:            10,
 			AccountSlots:         16,
@@ -1492,6 +1500,8 @@ func (c *Config) buildEth(stack *node.Node, accountManager *accounts.Manager) (*
 		n.TxPool.NoLocals = c.TxPool.NoLocals
 		n.TxPool.Journal = c.TxPool.Journal
 		n.TxPool.Rejournal = c.TxPool.Rejournal
+		n.TxPool.AccountLocals = c.TxPool.AccountLocals
+		n.TxPool.GlobalLocals = c.TxPool.GlobalLocals
 		n.TxPool.PriceLimit = c.TxPool.PriceLimit
 		n.TxPool.PriceBump = c.TxPool.PriceBump
 		n.TxPool.AccountSlots = c.TxPool.AccountSlots
