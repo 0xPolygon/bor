@@ -78,7 +78,7 @@ jobs:
     needs:
       - build-bor
       - build-heimdall-v2
-    runs-on: ubuntu-latest
+    runs-on: ubuntu24.04-16core-64GB-600SSD-bor
     timeout-minutes: 30
     # GitHub withholds OIDC and repository secrets from fork pull_request runs.
     # Trusted runs use OIDC only while preparing public dependency images.
@@ -225,7 +225,7 @@ jobs:
     needs:
       - build-bor
       - build-heimdall-v2
-    runs-on: ubuntu-latest
+    runs-on: ubuntu24.04-16core-64GB-600SSD-bor
     timeout-minutes: 45
     # GitHub withholds OIDC and repository secrets from fork pull_request runs.
     # Trusted runs use OIDC only while preparing public dependency images.
@@ -363,7 +363,7 @@ jobs:
     needs:
       - build-bor
       - build-heimdall-v2
-    runs-on: ubuntu-latest
+    runs-on: ubuntu24.04-16core-64GB-600SSD-bor
     timeout-minutes: 45
     # GitHub withholds OIDC and repository secrets from fork pull_request runs.
     # Trusted runs use OIDC only while preparing public dependency images.
@@ -523,7 +523,7 @@ jobs:
     # runs get neither repository secrets nor a token that can read it, so
     # the suite would only fail at the pull; run it for trusted refs only.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-latest
+    runs-on: ubuntu24.04-16core-64GB-600SSD-bor
     # Three suites share one enclave: functional, rpc (~5m), chaos (~10m).
     timeout-minutes: 75
     permissions:
