@@ -1,6 +1,8 @@
 package whitelist
 
 import (
+	"slices"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/flags"
 	"github.com/ethereum/go-ethereum/core/rawdb"
@@ -160,12 +162,8 @@ func (m *milestone) Process(block uint64, hash common.Hash) {
 
 	m.finality.Process(block, hash)
 
-	for i := 0; i < len(m.FutureMilestoneOrder); i++ {
-		if m.FutureMilestoneOrder[i] <= block {
-			m.dequeueFutureMilestone()
-		} else {
-			break
-		}
+	for len(m.FutureMilestoneOrder) > 0 && m.FutureMilestoneOrder[0] <= block {
+		m.dequeueFutureMilestone()
 	}
 
 	whitelistedMilestoneMeter.Update(int64(block))
@@ -442,11 +440,15 @@ func (m *milestone) enqueueFutureMilestoneLocked(key uint64, hash common.Hash) {
 	log.Debug("Enqueuing new future milestone", "endBlockNumber", key, "futureMilestoneHash", hash)
 
 	m.FutureMilestoneList[key] = hash
-	m.FutureMilestoneOrder = append(m.FutureMilestoneOrder, key)
+
+	// Keep the order ascending: milestones can arrive out of order and every
+	// reader of the queue assumes the highest number is last.
+	idx, _ := slices.BinarySearch(m.FutureMilestoneOrder, key)
+	m.FutureMilestoneOrder = slices.Insert(m.FutureMilestoneOrder, idx, key)
 
 	if err := rawdb.WriteFutureMilestoneList(m.db, m.FutureMilestoneOrder, m.FutureMilestoneList); err != nil {
 		log.Error("Error in writing future milestone data to db", "err", err)
 	}
 
-	FutureMilestoneMeter.Update(int64(key))
+	FutureMilestoneMeter.Update(int64(m.FutureMilestoneOrder[len(m.FutureMilestoneOrder)-1]))
 }
