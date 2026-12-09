@@ -276,6 +276,8 @@ devfakeauthor = false
   warn_goroutine_threshold = 0
   min_peer_threshold = 0
   warn_peer_threshold = 0
+  max_head_age = "0s"
+  critical_returns_503 = false
 
 [relay]
   enable-preconfs = false

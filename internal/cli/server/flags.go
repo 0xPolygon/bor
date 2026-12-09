@@ -1491,6 +1491,20 @@ func (c *Command) Flags(config *Config) *flagset.Flagset {
 		Default: c.cliConfig.Health.WarnPeerThreshold,
 		Group:   "Health",
 	})
+	f.DurationFlag(&flagset.DurationFlag{
+		Name:    "health.max-head-age",
+		Usage:   "Maximum age of the latest block, while peers are ahead, before health check fails (0 = disabled)",
+		Value:   &c.cliConfig.Health.MaxHeadAge,
+		Default: c.cliConfig.Health.MaxHeadAge,
+		Group:   "Health",
+	})
+	f.BoolFlag(&flagset.BoolFlag{
+		Name:    "health.critical-returns-503",
+		Usage:   "Answer /health with HTTP 503 instead of 200 when the health status is critical",
+		Value:   &c.cliConfig.Health.CriticalReturns503,
+		Default: c.cliConfig.Health.CriticalReturns503,
+		Group:   "Health",
+	})
 
 	// Relay related flags
 	f.BoolFlag(&flagset.BoolFlag{

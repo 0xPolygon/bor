@@ -217,6 +217,14 @@ type HealthConfig struct {
 
 	// WarnPeerThreshold is the minimum number of peers before bor health check warns.
 	WarnPeerThreshold int `hcl:"warn_peer_threshold,optional" toml:"warn_peer_threshold,optional"`
+
+	// MaxHeadAge is the maximum age of the latest block, while peers hold a newer one,
+	// before bor health check fails.
+	MaxHeadAge    time.Duration `hcl:"-,optional" toml:"-"`
+	MaxHeadAgeRaw string        `hcl:"max_head_age,optional" toml:"max_head_age,optional"`
+
+	// CriticalReturns503 makes /health answer HTTP 503 instead of 200 when the status is critical.
+	CriticalReturns503 bool `hcl:"critical_returns_503,optional" toml:"critical_returns_503,optional"`
 }
 
 type LoggingConfig struct {
@@ -1217,6 +1225,8 @@ func DefaultConfig() *Config {
 			WarnGoRoutineThreshold: 0,
 			MinPeerThreshold:       0,
 			WarnPeerThreshold:      0,
+			MaxHeadAge:             0,
+			CriticalReturns503:     false,
 		},
 		Relay: &RelayConfig{
 			EnablePreconfs:            false,
@@ -1272,12 +1282,15 @@ func (c *Config) fillBigInt() error {
 	return nil
 }
 
+// durationField pairs a parsed duration with the raw string it is read from.
+type durationField struct {
+	path string
+	td   *time.Duration
+	str  *string
+}
+
 func (c *Config) fillTimeDurations() error {
-	tds := []struct {
-		path string
-		td   *time.Duration
-		str  *string
-	}{
+	tds := []durationField{
 		{"jsonrpc.evmtimeout", &c.JsonRPC.RPCEVMTimeout, &c.JsonRPC.RPCEVMTimeoutRaw},
 		{"miner.recommit", &c.Sealer.Recommit, &c.Sealer.RecommitRaw},
 		{"miner.blocktime", &c.Sealer.BlockTime, &c.Sealer.BlockTimeRaw},
@@ -1303,11 +1316,12 @@ func (c *Config) fillTimeDurations() error {
 	}
 
 	if c.Sequencer != nil {
-		tds = append(tds, struct {
-			path string
-			td   *time.Duration
-			str  *string
-		}{"sequencer.poll", &c.Sequencer.Poll, &c.Sequencer.PollRaw})
+		tds = append(tds, durationField{"sequencer.poll", &c.Sequencer.Poll, &c.Sequencer.PollRaw})
+	}
+
+	// HCL configs without a [health] block leave Health nil.
+	if c.Health != nil {
+		tds = append(tds, durationField{"health.max_head_age", &c.Health.MaxHeadAge, &c.Health.MaxHeadAgeRaw})
 	}
 
 	for _, x := range tds {
