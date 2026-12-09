@@ -5143,6 +5143,10 @@ func (bc *BlockChain) SetBlockValidatorAndProcessorForTesting(v Validator, p Pro
 	bc.processor = p
 }
 
+func (bc *BlockChain) SetSRCHookForTesting(hook func(uint64)) {
+	bc.srcHoldForTesting = hook
+}
+
 // SetTrieFlushInterval configures how often in-memory tries are persisted to disk.
 // The interval is in terms of block processing time, not wall clock.
 // It is thread-safe and can be called repeatedly without side effects.

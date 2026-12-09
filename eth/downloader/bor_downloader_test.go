@@ -65,6 +65,11 @@ func newTester(t *testing.T) *downloadTester {
 // newTester creates a new downloader test mocker.
 func newTesterWithNotification(t *testing.T, success func()) *downloadTester {
 	t.Helper()
+	return newTesterWithConfig(t, success, core.DefaultConfig())
+}
+
+func newTesterWithConfig(t *testing.T, success func(), config *core.BlockChainConfig) *downloadTester {
+	t.Helper()
 
 	freezer := t.TempDir()
 
@@ -83,7 +88,7 @@ func newTesterWithNotification(t *testing.T, success func()) *downloadTester {
 		BaseFee: big.NewInt(params.InitialBaseFee),
 	}
 
-	chain, err := core.NewBlockChain(db, gspec, ethash.NewFaker(), core.DefaultConfig())
+	chain, err := core.NewBlockChain(db, gspec, ethash.NewFaker(), config)
 	if err != nil {
 		panic(err)
 	}
