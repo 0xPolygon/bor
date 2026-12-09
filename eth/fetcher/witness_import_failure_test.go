@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/stateless"
@@ -802,5 +803,35 @@ func TestPushedWitnessCarriesSignedHashQuarantine(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("the pushed witness must be handed to import")
+	}
+}
+
+func TestRunBlockImportMarksHeaderVerifiedOnlyOnFullCheck(t *testing.T) {
+	hashes, blocks := makeChain(1, 0, genesis)
+	block := blocks[hashes[0]]
+
+	tests := []struct {
+		name      string
+		verifyErr error
+		want      bool
+	}{
+		{"full check passed", nil, true},
+		{"future block", consensus.ErrFutureBlock, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tester := newTester(false)
+			defer tester.fetcher.Stop()
+			tester.fetcher.verifyHeader = func(*types.Header) error { return tt.verifyErr }
+			tester.fetcher.insertChain = func(types.Blocks, []*stateless.Witness) (int, error) {
+				return 0, errors.New("import failed")
+			}
+
+			op := &blockOrHeaderInject{origin: "peer", block: block}
+			tester.fetcher.runBlockImport(op)
+			if op.headerVerified != tt.want {
+				t.Fatalf("headerVerified = %v, want %v", op.headerVerified, tt.want)
+			}
+		})
 	}
 }

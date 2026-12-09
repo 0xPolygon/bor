@@ -306,6 +306,18 @@ type Config struct {
 	// SyncWithWitnesses enables syncing blocks with witnesses
 	SyncWithWitnesses bool
 
+	// WitnessPendingPeerLimit caps the blocks one peer may have waiting for
+	// witnesses in the block fetcher. Zero keeps the fetcher default.
+	WitnessPendingPeerLimit uint64
+
+	// WitnessPendingMaxMB caps the memory, in MiB, that all blocks waiting for
+	// witnesses may retain. Zero keeps the fetcher default.
+	WitnessPendingMaxMB uint64
+
+	// WitnessPendingMaxEntries caps how many blocks may wait for witnesses in
+	// total. Zero keeps the fetcher default.
+	WitnessPendingMaxEntries uint64
+
 	// SyncAndProduceWitnesses enables producing witnesses while syncing
 	SyncAndProduceWitnesses bool
 

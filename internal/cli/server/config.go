@@ -320,6 +320,20 @@ type P2PConfig struct {
 
 	// NoSnapServing disables serving snap sync requests to peers (snap/1 protocol is not advertised)
 	NoSnapServing bool `hcl:"nosnap,optional" toml:"nosnap,optional"`
+
+	// BlockFetcher has the block fetcher limits
+	BlockFetcher *P2PBlockFetcher `hcl:"blockfetcher,block" toml:"blockfetcher,block"`
+}
+
+type P2PBlockFetcher struct {
+	// WitnessPeerLimit caps the blocks one peer may have waiting for witnesses (0 = default, 16)
+	WitnessPeerLimit uint64 `hcl:"witness-peer-limit,optional" toml:"witness-peer-limit,optional"`
+
+	// WitnessMaxMB caps the memory, in MiB, that all blocks waiting for witnesses may retain (minimum 16, 0 = default, 256)
+	WitnessMaxMB uint64 `hcl:"witness-max-mb,optional" toml:"witness-max-mb,optional"`
+
+	// WitnessMaxEntries caps how many blocks may wait for witnesses in total (0 = default, 1024)
+	WitnessMaxEntries uint64 `hcl:"witness-max-entries,optional" toml:"witness-max-entries,optional"`
 }
 
 type P2PDiscovery struct {
@@ -1009,6 +1023,11 @@ func DefaultConfig() *Config {
 			TxAnnouncementOnly:   false,
 			DisableTxPropagation: false,
 			NoSnapServing:        false,
+			BlockFetcher: &P2PBlockFetcher{
+				WitnessPeerLimit:  16,
+				WitnessMaxMB:      256,
+				WitnessMaxEntries: 1024,
+			},
 			Discovery: &P2PDiscovery{
 				DiscoveryV4:  true,
 				DiscoveryV5:  true,
@@ -1952,6 +1971,13 @@ func (c *Config) buildEth(stack *node.Node, accountManager *accounts.Manager) (*
 		n.WitnessProtocol = true
 	}
 	n.SyncWithWitnesses = c.Witness.SyncWithWitnesses
+	// An HCL config merged over the defaults can leave the block nil; zero
+	// limits then keep the fetcher defaults.
+	if c.P2P.BlockFetcher != nil {
+		n.WitnessPendingPeerLimit = c.P2P.BlockFetcher.WitnessPeerLimit
+		n.WitnessPendingMaxMB = c.P2P.BlockFetcher.WitnessMaxMB
+		n.WitnessPendingMaxEntries = c.P2P.BlockFetcher.WitnessMaxEntries
+	}
 	n.SyncAndProduceWitnesses = c.Witness.ProduceWitnesses
 	n.EnableParallelStatelessImport = c.Witness.EnableParallelStatelessImport
 	n.EnableParallelStatelessImportWorkers = c.Witness.ParallelStatelessImportWorkers

@@ -20,6 +20,7 @@ package fetcher
 import (
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"sync"
 	"time"
@@ -173,6 +174,7 @@ type blockOrHeaderInject struct {
 	witnessNotProducer    bool               // Bytes contradict the verified BP commitment (WitnessNotProducer).
 	witnessQuarantined    bool               // The block's signed size was quarantined when it was handed to import.
 	witnessImportFailures int                // Import attempts of this block that already failed with a diverged witness.
+	headerVerified        bool               // verifyHeader returned nil for this block in runBlockImport (not just ErrFutureBlock).
 	fetchWitness          witnessRequesterFn // Fetch closure to re-request the witness after an import failure.
 }
 
@@ -325,6 +327,42 @@ func NewBlockFetcher(light bool, getHeader HeaderRetrievalFn, getBlock blockRetr
 	)
 
 	return f
+}
+
+// ForgetWitnessPeer drops the references that blocks waiting for witnesses
+// hold to a disconnected peer. The blocks stay pending, still charged to it.
+func (f *BlockFetcher) ForgetWitnessPeer(peer string) {
+	f.wm.forgetPeer(peer)
+}
+
+// SetWitnessPendingLimits sets how many blocks one peer may have waiting for
+// witnesses, how many MiB all of them may retain, and how many there may be in
+// total. A zero value keeps the
+// default (maxPendingWitnessPerPeer, maxPendingWitnessBytes). Values too large
+// to represent saturate instead of wrapping to a small limit.
+func (f *BlockFetcher) SetWitnessPendingLimits(perPeer uint64, maxMB uint64, maxEntries uint64) {
+	maxBytes := uint64(math.MaxUint64)
+	if maxMB <= math.MaxUint64>>20 {
+		maxBytes = maxMB << 20
+	}
+	f.wm.setPendingLimits(saturatingInt(perPeer), maxBytes, saturatingInt(maxEntries))
+}
+
+// saturatingInt converts v to int, capping it at math.MaxInt.
+func saturatingInt(v uint64) int {
+	if v < uint64(math.MaxInt) {
+		return int(v)
+	}
+	return math.MaxInt
+}
+
+// WitnessPendingLimits returns the per-peer entry cap, the byte budget and the
+// total entry cap in effect for blocks waiting for witnesses.
+func (f *BlockFetcher) WitnessPendingLimits() (perPeer int, maxBytes uint64, maxEntries int) {
+	f.wm.mu.Lock()
+	defer f.wm.mu.Unlock()
+
+	return f.wm.pendingPeerLimit, f.wm.pendingBytesLimit, f.wm.pendingEntriesLimit
 }
 
 // Start boots up the announcement based synchroniser, accepting and processing
@@ -1306,6 +1344,11 @@ func (f *BlockFetcher) runBlockImport(op *blockOrHeaderInject) (retryWitness boo
 	// Quickly validate the header and propagate the block if it passes
 	switch err := f.verifyHeader(block.Header()); err {
 	case nil:
+		// A retry after a witness import failure trusts this block only when
+		// the full check passed: ErrFutureBlock comes back before the seal is
+		// verified.
+		op.headerVerified = true
+
 		// All ok, quickly propagate to our peers
 		blockBroadcastOutTimer.UpdateSince(block.ReceivedAt)
 

@@ -117,29 +117,32 @@ type txPool interface {
 // handlerConfig is the collection of initialization parameters to create a full
 // node network handler.
 type handlerConfig struct {
-	peerReputation          bool
-	peerReputationMetrics   bool
-	NodeID                  enode.ID            // P2P node ID used for tx propagation topology
-	Database                ethdb.Database      // Database for direct sync insertions
-	Chain                   *core.BlockChain    // Blockchain to serve data from
-	TxPool                  txPool              // Transaction pool to propagate from
-	Network                 uint64              // Network identifier to advertise
-	Sync                    downloader.SyncMode // Whether to snap or full sync
-	BloomCache              uint64              // Megabytes to alloc for snap sync bloom
-	EventMux                *event.TypeMux      // Legacy event mux, deprecate for `feed`
-	checker                 ethereum.ChainValidator
-	RequiredBlocks          map[uint64]common.Hash // Hard coded map of required block hashes for sync challenges
-	EthAPI                  *ethapi.BlockChainAPI  // EthAPI to interact
-	enableBlockTracking     bool                   // Whether to log information collected while tracking block lifecycle
-	txAnnouncementOnly      bool                   // Whether to only announce txs to peers
-	disableTxPropagation    bool                   // Whether to disable broadcasting and announcement of txs to peers
-	witnessProtocol         bool                   // Whether to enable witness protocol
-	syncWithWitnesses       bool                   // Whether to sync blocks with witnesses
-	syncAndProduceWitnesses bool                   // Whether to sync blocks and produce witnesses simultaneously
-	fastForwardThreshold    uint64                 // Minimum necessary distance between local header and peer to fast forward
-	gasCeil                 uint64                 // Gas ceiling for dynamic witness page threshold calculation
-	p2pServer               *p2p.Server            // P2P server for jailing peers
-	privateTxGetter         relay.PrivateTxGetter  // privateTxGetter to check if a transaction needs to be treated as private or not
+	peerReputation           bool
+	peerReputationMetrics    bool
+	NodeID                   enode.ID            // P2P node ID used for tx propagation topology
+	Database                 ethdb.Database      // Database for direct sync insertions
+	Chain                    *core.BlockChain    // Blockchain to serve data from
+	TxPool                   txPool              // Transaction pool to propagate from
+	Network                  uint64              // Network identifier to advertise
+	Sync                     downloader.SyncMode // Whether to snap or full sync
+	BloomCache               uint64              // Megabytes to alloc for snap sync bloom
+	EventMux                 *event.TypeMux      // Legacy event mux, deprecate for `feed`
+	checker                  ethereum.ChainValidator
+	RequiredBlocks           map[uint64]common.Hash // Hard coded map of required block hashes for sync challenges
+	EthAPI                   *ethapi.BlockChainAPI  // EthAPI to interact
+	enableBlockTracking      bool                   // Whether to log information collected while tracking block lifecycle
+	txAnnouncementOnly       bool                   // Whether to only announce txs to peers
+	disableTxPropagation     bool                   // Whether to disable broadcasting and announcement of txs to peers
+	witnessProtocol          bool                   // Whether to enable witness protocol
+	syncWithWitnesses        bool                   // Whether to sync blocks with witnesses
+	syncAndProduceWitnesses  bool                   // Whether to sync blocks and produce witnesses simultaneously
+	witnessPendingPeerLimit  uint64                 // Blocks one peer may have waiting for witnesses (0: fetcher default)
+	witnessPendingMaxMB      uint64                 // MiB all blocks waiting for witnesses may retain (0: fetcher default)
+	witnessPendingMaxEntries uint64                 // Blocks that may wait for witnesses in total (0: fetcher default)
+	fastForwardThreshold     uint64                 // Minimum necessary distance between local header and peer to fast forward
+	gasCeil                  uint64                 // Gas ceiling for dynamic witness page threshold calculation
+	p2pServer                *p2p.Server            // P2P server for jailing peers
+	privateTxGetter          relay.PrivateTxGetter  // privateTxGetter to check if a transaction needs to be treated as private or not
 }
 
 type handler struct {
@@ -390,6 +393,7 @@ func newHandler(config *handlerConfig) (*handler, error) {
 	}
 
 	h.blockFetcher = fetcher.NewBlockFetcher(false, nil, h.chain.GetBlockByHash, validator, h.BroadcastBlock, heighter, h.chain.CurrentHeader, nil, inserter, h.dropFetcherPeer, h.enableBlockTracking, h.statelessSync.Load() || h.syncWithWitnesses, config.gasCeil, h.lookupSignedWitnessHash, h.cacheVerifiedWitnessForServing)
+	h.blockFetcher.SetWitnessPendingLimits(config.witnessPendingPeerLimit, config.witnessPendingMaxMB, config.witnessPendingMaxEntries)
 	// WIT2: penalize a peer that serves a non-empty witness whose bytes mismatch
 	// the BP-signed commitment (strike, not drop — see strikeWit2PeerByID).
 	h.blockFetcher.SetWitnessServerStriker(h.strikeWit2PeerByID)
@@ -713,6 +717,12 @@ func (h *handler) unregisterPeer(id string) {
 	// witness and then disconnected leaves its *wit.Peer recorded until the TTL.
 	if h.witnessWaiters != nil {
 		h.witnessWaiters.forget(id)
+	}
+	// And drop the references its pending witness blocks hold to it, so the
+	// departed peer isn't kept alive. The blocks stay pending and charged to
+	// this ID until they expire.
+	if h.blockFetcher != nil {
+		h.blockFetcher.ForgetWitnessPeer(id)
 	}
 	// Abort if the peer does not exist
 	peer := h.peers.peer(id)

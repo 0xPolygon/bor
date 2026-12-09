@@ -57,6 +57,7 @@ func TestHandleWitnessBroadcastDivergentBodyImportFailureChargesPusher(t *testin
 	head := chain.CurrentHeader()
 	header := &types.Header{
 		ParentHash: head.Hash(),
+		UncleHash:  types.EmptyUncleHash, // as on every valid Bor header
 		Number:     new(big.Int).Add(head.Number, big.NewInt(1)),
 		GasLimit:   head.GasLimit,
 		Time:       head.Time + 2,

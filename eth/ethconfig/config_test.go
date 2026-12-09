@@ -3,6 +3,7 @@ package ethconfig
 import (
 	"context"
 	"math/big"
+	"reflect"
 	"testing"
 
 	borTypes "github.com/0xPolygon/heimdall-v2/x/bor/types"
@@ -300,4 +301,21 @@ func TestConfigTOMLDecodePrecompileCache(t *testing.T) {
 	if !out.EnablePrecompileCache {
 		t.Fatal("EnablePrecompileCache not decoded")
 	}
+}
+
+// The witness pending limits go through the generated TOML codec; a stale
+// codec rejects the keys on decode and drops the values on encode.
+func TestConfigTOMLWitnessPendingLimits(t *testing.T) {
+	var decoded Config
+	require.NoError(t, toml.Unmarshal([]byte("witness_pending_peer_limit = 4\nwitness_pending_max_mb = 64\nwitness_pending_max_entries = 100\n"), &decoded))
+	require.Equal(t, uint64(4), decoded.WitnessPendingPeerLimit)
+	require.Equal(t, uint64(64), decoded.WitnessPendingMaxMB)
+	require.Equal(t, uint64(100), decoded.WitnessPendingMaxEntries)
+
+	encoded, err := Config{WitnessPendingPeerLimit: 8, WitnessPendingMaxMB: 128, WitnessPendingMaxEntries: 200}.MarshalTOML()
+	require.NoError(t, err)
+	enc := reflect.Indirect(reflect.ValueOf(encoded))
+	require.Equal(t, uint64(8), enc.FieldByName("WitnessPendingPeerLimit").Uint())
+	require.Equal(t, uint64(128), enc.FieldByName("WitnessPendingMaxMB").Uint())
+	require.Equal(t, uint64(200), enc.FieldByName("WitnessPendingMaxEntries").Uint())
 }

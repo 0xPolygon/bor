@@ -1156,6 +1156,7 @@ func (c *Command) Flags(config *Config) *flagset.Flagset {
 		Default: c.cliConfig.P2P.NoSnapServing,
 		Group:   "P2P",
 	})
+	c.registerBlockFetcherFlags(f)
 	f.SliceStringFlag(&flagset.SliceStringFlag{
 		Name:    "discovery.dns",
 		Usage:   "Comma separated list of enrtree:// URLs which will be queried for nodes to connect to",
@@ -1534,6 +1535,37 @@ func (c *Command) Flags(config *Config) *flagset.Flagset {
 	c.registerLocalTxPoolFlags(f)
 
 	return f
+}
+
+// registerBlockFetcherFlags registers the [p2p.blockfetcher] limits.
+func (c *Command) registerBlockFetcherFlags(f *flagset.Flagset) {
+	// An HCL/JSON config without a [p2p.blockfetcher] block decodes the field
+	// as nil (only TOML starts from DefaultConfig); register against the
+	// defaults so startup does not require the block to exist.
+	if c.cliConfig.P2P.BlockFetcher == nil {
+		c.cliConfig.P2P.BlockFetcher = DefaultConfig().P2P.BlockFetcher
+	}
+	f.Uint64Flag(&flagset.Uint64Flag{
+		Name:    "blockfetcher.witness-peer-limit",
+		Usage:   "Maximum number of blocks one peer may have waiting for witnesses (stateless and witness sync; 0 = default)",
+		Value:   &c.cliConfig.P2P.BlockFetcher.WitnessPeerLimit,
+		Default: c.cliConfig.P2P.BlockFetcher.WitnessPeerLimit,
+		Group:   "P2P",
+	})
+	f.Uint64Flag(&flagset.Uint64Flag{
+		Name:    "blockfetcher.witness-max-mb",
+		Usage:   "Maximum memory in MiB that all blocks waiting for witnesses may retain (stateless and witness sync; minimum 16, 0 = default)",
+		Value:   &c.cliConfig.P2P.BlockFetcher.WitnessMaxMB,
+		Default: c.cliConfig.P2P.BlockFetcher.WitnessMaxMB,
+		Group:   "P2P",
+	})
+	f.Uint64Flag(&flagset.Uint64Flag{
+		Name:    "blockfetcher.witness-max-entries",
+		Usage:   "Maximum number of blocks that may wait for witnesses in total (stateless and witness sync; 0 = default)",
+		Value:   &c.cliConfig.P2P.BlockFetcher.WitnessMaxEntries,
+		Default: c.cliConfig.P2P.BlockFetcher.WitnessMaxEntries,
+		Group:   "P2P",
+	})
 }
 
 func (c *Command) registerSequencerFlags(f *flagset.Flagset) {

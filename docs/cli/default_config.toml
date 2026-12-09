@@ -61,6 +61,10 @@ devfakeauthor = false
     static-nodes = []
     trusted-nodes = []
     dns = []
+  [p2p.blockfetcher]
+    witness-peer-limit = 16
+    witness-max-mb = 256
+    witness-max-entries = 1024
 
 [heimdall]
   url = "http://localhost:1317"

@@ -310,6 +310,12 @@ The ```bor server``` command runs the Bor client.
 
 - ```bind```: Network binding address (default: 0.0.0.0)
 
+- ```blockfetcher.witness-max-entries```: Maximum number of blocks that may wait for witnesses in total (stateless and witness sync; 0 = default) (default: 1024)
+
+- ```blockfetcher.witness-max-mb```: Maximum memory in MiB that all blocks waiting for witnesses may retain (stateless and witness sync; minimum 16, 0 = default) (default: 256)
+
+- ```blockfetcher.witness-peer-limit```: Maximum number of blocks one peer may have waiting for witnesses (stateless and witness sync; 0 = default) (default: 16)
+
 - ```bootnodes```: Comma separated enode URLs for P2P discovery bootstrap
 
 - ```disable-tx-propagation```: Disable transaction broadcast and announcements to all peers (default: false)
