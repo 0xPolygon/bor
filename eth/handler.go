@@ -1279,8 +1279,10 @@ func (h *handler) broadcastBlockRange(state *blockRangeState) {
 	}
 	msg := state.currentRange()
 	log.Debug("Sending BlockRangeUpdate", "peers", len(peerlist), "earliest", msg.EarliestBlock, "latest", msg.LatestBlock)
+	// This runs on the chain head loop, which has to keep taking head events, so
+	// the update is queued per peer and written by the peer's own broadcaster.
 	for _, p := range peerlist {
-		p.SendBlockRangeUpdate(msg)
+		p.AsyncSendBlockRangeUpdate(msg)
 	}
 	state.prev = *state.next.Load()
 }
