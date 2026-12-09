@@ -157,7 +157,10 @@ func CalcBaseFee(config *params.ChainConfig, parent *types.Header) (result *big.
 	// Modified for bor to derive gas target by percentage instead of using elasticity multiplier post dandeli HF
 	parentGasTarget := calcParentGasTarget(config, parent)
 	// If the parent gasUsed is the same as the target, the baseFee remains unchanged.
-	if parent.GasUsed == parentGasTarget {
+	// A zero target (a tiny gas limit, or a wrapped product) used to panic in the
+	// division below whenever gasUsed > 0, so keeping the parent fee changes no
+	// result that previously validated.
+	if parent.GasUsed == parentGasTarget || parentGasTarget == 0 {
 		return new(big.Int).Set(parent.BaseFee)
 	}
 
@@ -228,6 +231,9 @@ func calcParentGasTarget(config *params.ChainConfig, parent *types.Header) uint6
 	if config.Bor != nil && config.Bor.IsDandeli(parent.Number) {
 		// Use dynamic helper which falls back to static GetTargetGasPercentage when feature is disabled
 		targetPercentage := config.Bor.GetDynamicTargetGasPercentage(parent.BaseFee, parent.Number)
+		// The product wraps for gas limits no real chain reaches. That wrapped target
+		// is historical consensus behaviour, so it is kept; only a zero target is
+		// special-cased in CalcBaseFee.
 		return parent.GasLimit * targetPercentage / 100
 	}
 	return parent.GasLimit / config.ElasticityMultiplier()
