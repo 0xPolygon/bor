@@ -1128,7 +1128,7 @@ func (d *Downloader) findAncestor(p *peerConnection, remoteHeader *types.Header)
 		if errors.Is(err, whitelist.ErrNoRemote) {
 			// Don't validate the peer against whitelisted milestones until the different of
 			// our local height and remote peer's height is less than `maxValidationThreshold`
-			if localHeight >= remoteHeight-d.maxValidationThreshold {
+			if localHeight+d.maxValidationThreshold >= remoteHeight {
 				log.Info("Remote peer didn't respond", "id", p.id, "local", localHeight, "remote", remoteHeight, "err", err)
 				return 0, err
 			}

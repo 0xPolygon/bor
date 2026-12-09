@@ -1932,6 +1932,28 @@ func TestFakedSyncProgress69BypassWhitelistValidation(t *testing.T) {
 	assert.NoError(t, err, "failed synchronisation")
 }
 
+// TestFakedSyncProgress69ValidationBelowThreshold tests that peer validation
+// via whitelist is enforced when the remote peer's height is at or below the
+// validation threshold.
+func TestFakedSyncProgress69ValidationBelowThreshold(t *testing.T) {
+	t.Parallel()
+
+	for _, length := range []int{800, 800 / 2} {
+		tester := newTester(t)
+		tester.downloader.ChainValidator = newWhitelistFake(func(count int) (bool, error) {
+			return false, whitelist.ErrNoRemote
+		})
+
+		chain := testChainBase.shorten(length)
+		tester.newPeer("light", uint(eth.ETH69), chain.blocks[1:])
+
+		err := tester.sync("light", nil, FullSync)
+		assert.ErrorIs(t, err, whitelist.ErrNoRemote, "chain length %d", length)
+
+		tester.terminate()
+	}
+}
+
 // TestNeedsBytecodeSyncLogic tests the needsBytecodeSync function logic
 func TestNeedsBytecodeSyncLogic(t *testing.T) {
 	tests := []struct {
