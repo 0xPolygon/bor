@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/eth/ethconfig"
 	"github.com/ethereum/go-ethereum/internal/cli/server/chains"
 	"github.com/ethereum/go-ethereum/log"
@@ -454,6 +455,81 @@ func TestPreloadRateLimitConfig(t *testing.T) {
 			assert.NoError(t, err)
 
 			assert.Equal(t, tt.expected, ethConfig.PreloadRateLimit, "input: %s", tt.input)
+		})
+	}
+}
+
+// TestParseAddressCacheSizes checks that cache.addresscachesizes entries are
+// converted from MB to bytes, and that sizes fastcache.New would panic on, or
+// whose byte size would overflow, are rejected.
+func TestParseAddressCacheSizes(t *testing.T) {
+	const addrHex = "0x0000000000000000000000000000000000001010"
+	addr := common.HexToAddress(addrHex)
+	other := common.HexToAddress("0x0000000000000000000000000000000000002020")
+
+	tests := []struct {
+		name    string
+		input   string
+		want    map[common.Address]int
+		wantErr string
+	}{
+		{"empty", "", map[common.Address]int{}, ""},
+		{"single entry", addrHex + "=1024", map[common.Address]int{addr: 1024 << 20}, ""},
+		{"multiple entries", " " + addrHex + " = 512 , 2020=64 ,", map[common.Address]int{addr: 512 << 20, other: 64 << 20}, ""},
+		{"smallest size", addrHex + "=1", map[common.Address]int{addr: 1 << 20}, ""},
+		{"largest size", addrHex + "=536870911", map[common.Address]int{addr: 536870911 << 20}, ""},
+
+		{"zero size", addrHex + "=0", nil, "must be between 1 and"},
+		{"negative size", addrHex + "=-5", nil, "must be between 1 and"},
+		{"512 TiB size", addrHex + "=536870912", nil, "must be between 1 and"},
+		// 2^43 MB is 2^63 bytes, which wraps to math.MinInt64.
+		{"byte size wraps negative", addrHex + "=8796093022208", nil, "must be between 1 and"},
+		// 2^44+1 MB is 2^64+2^20 bytes, which wraps to a valid looking 1 MiB.
+		{"byte size wraps positive", addrHex + "=17592186044417", nil, "must be between 1 and"},
+		{"not an integer", addrHex + "=1GB", nil, "must be integer MB"},
+		{"missing size", addrHex, nil, "invalid format"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseAddressCacheSizes(tt.input)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				require.Nil(t, got)
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// TestAddressCacheSizesConfig checks that buildEth never hands the trie
+// database an address cache size that fastcache.New panics on.
+func TestAddressCacheSizesConfig(t *testing.T) {
+	const addrHex = "0x0000000000000000000000000000000000001010"
+
+	tests := []struct {
+		name  string
+		input string
+		want  map[common.Address]int
+	}{
+		{"valid size", addrHex + "=32", map[common.Address]int{common.HexToAddress(addrHex): 32 << 20}},
+		{"zero size", addrHex + "=0", nil},
+		{"negative size", addrHex + "=-1", nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			config := DefaultConfig()
+			config.Cache.AddressCacheSizesRaw = tt.input
+			require.NoError(t, config.loadChain())
+
+			ethConfig, err := config.buildEth(nil, nil)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, ethConfig.AddressCacheSizes)
 		})
 	}
 }
