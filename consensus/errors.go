@@ -51,4 +51,8 @@ var (
 	// proves the header can never be canonical, so an engine matches it only
 	// when it knows the full validator set for that height.
 	ErrUnauthorizedSigner = errors.New("unauthorized signer")
+
+	// ErrAuthorizationPending is matched by an engine when the cached validator
+	// set cannot yet decide whether a propagated header's signer is authorized.
+	ErrAuthorizationPending = errors.New("signer authorization pending")
 )
