@@ -1868,7 +1868,7 @@ mainloop:
 				logCtx = append(logCtx, "txElapsed", common.PrettyDuration(time.Since(lastCommitStart)))
 			}
 
-			if w.IsRunning() {
+			if w.IsRunning() || w.shadow != nil {
 				log.Info("Block building interrupted due to timeout, aborting new transaction commits", logCtx...)
 			} else {
 				log.Debug("Block building interrupted due to timeout, aborting new transaction commits", logCtx...)

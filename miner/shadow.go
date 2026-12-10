@@ -17,6 +17,8 @@ package miner
 import (
 	"bytes"
 	"errors"
+	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -217,11 +219,39 @@ func (s *ShadowSource) queuedLocked() int {
 	return n
 }
 
+var (
+	dropSendersOnce sync.Once
+	dropSenders     map[common.Address]struct{}
+)
+
+// shadowDropSenders reads SHADOW_DROP_SENDERS (comma-separated addresses) once.
+// Lab only: real pool senders whose stuck txs the real BPs never include but
+// that would still sort first in every shadow block.
+func shadowDropSenders() map[common.Address]struct{} {
+	dropSendersOnce.Do(func() {
+		dropSenders = make(map[common.Address]struct{})
+		for _, a := range strings.Split(os.Getenv("SHADOW_DROP_SENDERS"), ",") {
+			if a = strings.TrimSpace(a); common.IsHexAddress(a) {
+				dropSenders[common.HexToAddress(a)] = struct{}{}
+			}
+		}
+		if len(dropSenders) > 0 {
+			log.Warn("Shadow drops real pool senders", "count", len(dropSenders))
+		}
+	})
+
+	return dropSenders
+}
+
 // mergePending adds the head synthetic tx of every operator queue to a pending
 // map built from the txpool. Operators never appear in the real pool.
 func (s *ShadowSource) mergePending(pending map[common.Address][]*txpool.LazyTransaction, baseFee *uint256.Int) {
 	if s == nil || pending == nil {
 		return
+	}
+
+	for from := range shadowDropSenders() {
+		delete(pending, from)
 	}
 
 	if s.dropRealPM && len(s.pm) > 0 {
