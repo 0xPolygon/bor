@@ -346,6 +346,116 @@ func TestTrackSkipsConditional(t *testing.T) {
 	}
 }
 
+// TestBaseFeeFloorRejectIsFinal checks a refusal below the producers' base fee
+// floor is returned to RPC callers instead of being tracked and resubmitted.
+func TestBaseFeeFloorRejectIsFinal(t *testing.T) {
+	err := fmt.Errorf("%w: fee cap 1 below base fee floor 2 plus minimum tip 3", legacypool.ErrBelowBaseFeeFloor)
+	if IsTemporaryReject(err) {
+		t.Fatal("floor refusal treated as temporary")
+	}
+	if !IsTemporaryReject(txpool.ErrUnderpriced) {
+		t.Fatal("plain underpriced no longer temporary")
+	}
+}
+
+// floorRefusingPool refuses every transaction below the base fee floor.
+type floorRefusingPool struct{ err error }
+
+func (pool *floorRefusingPool) Add(txs []*types.Transaction, _ bool) []error {
+	errs := make([]error, len(txs))
+	for i := range errs {
+		errs[i] = pool.err
+	}
+	return errs
+}
+func (pool *floorRefusingPool) Has(common.Hash) bool        { return false }
+func (pool *floorRefusingPool) Nonce(common.Address) uint64 { return 0 }
+
+// TestResubmitDropsFloorRefused checks a tracked transaction swept below the
+// floor and refused on resubmission stops being tracked, while a temporary
+// refusal keeps it.
+func TestResubmitDropsFloorRefused(t *testing.T) {
+	env := newTestEnv(t, 0, 0, "")
+	defer env.close()
+	txs := env.makeTxs(2)
+
+	for _, tc := range []struct {
+		err  error
+		kept int
+	}{
+		{fmt.Errorf("%w: fee cap 1 below base fee floor 2 plus minimum tip 3", legacypool.ErrBelowBaseFeeFloor), 0},
+		{txpool.ErrUnderpriced, 2},
+	} {
+		tracker := &TxTracker{
+			all:    make(map[common.Hash]*types.Transaction),
+			byAddr: make(map[common.Address]*legacypool.SortedMap),
+			pool:   &floorRefusingPool{err: tc.err},
+			signer: signer,
+		}
+		tracker.TrackAll(txs)
+		tracker.resubmit(txs)
+		if len(tracker.all) != tc.kept || (tc.kept == 0 && len(tracker.byAddr) != 0) {
+			t.Fatalf("err %v: %d tracked, %d senders, want %d tracked", tc.err, len(tracker.all), len(tracker.byAddr), tc.kept)
+		}
+		if want := tc.kept * numSlots(txs[0]); tracker.slots != want {
+			t.Fatalf("err %v: %d slots tracked, want %d", tc.err, tracker.slots, want)
+		}
+	}
+}
+
+// TestResubmitKeepsSameNonceReplacement checks dropping a floor-refused tx does
+// not unlink a replacement with the same nonce tracked in the meantime.
+func TestResubmitKeepsSameNonceReplacement(t *testing.T) {
+	env := newTestEnv(t, 0, 0, "")
+	defer env.close()
+	refused := env.makeTxs(1)[0]
+	replacement, err := types.SignTx(types.NewTransaction(refused.Nonce(), common.Address{0x01}, big.NewInt(1), params.TxGas, new(big.Int).Mul(refused.GasPrice(), big.NewInt(2)), nil), signer, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracker := &TxTracker{
+		all:    make(map[common.Hash]*types.Transaction),
+		byAddr: make(map[common.Address]*legacypool.SortedMap),
+		pool:   &floorRefusingPool{err: legacypool.ErrBelowBaseFeeFloor},
+		signer: signer,
+	}
+	tracker.Track(refused)
+	tracker.Track(replacement)
+	tracker.resubmit([]*types.Transaction{refused})
+
+	if _, ok := tracker.all[refused.Hash()]; ok {
+		t.Fatal("refused tx still tracked")
+	}
+	if list := tracker.byAddr[address]; list == nil || list.Get(refused.Nonce()) == nil || list.Get(refused.Nonce()).Hash() != replacement.Hash() {
+		t.Fatal("replacement unlinked from its sender")
+	}
+}
+
+// TestResubmitReportsFloorDrop checks dropping floor-refused transactions is
+// counted and updates the tracked gauge. It must not run in parallel: the
+// metrics are process-global.
+func TestResubmitReportsFloorDrop(t *testing.T) {
+	env := newTestEnv(t, 0, 0, "")
+	defer env.close()
+	txs := env.makeTxs(2)
+	tracker := &TxTracker{
+		all:    make(map[common.Hash]*types.Transaction),
+		byAddr: make(map[common.Address]*legacypool.SortedMap),
+		pool:   &floorRefusingPool{err: legacypool.ErrBelowBaseFeeFloor},
+		signer: signer,
+	}
+	tracker.TrackAll(txs)
+	localGauge.Update(-1)
+	before := floorDroppedMeter.Snapshot().Count()
+	tracker.resubmit(txs)
+	if got := floorDroppedMeter.Snapshot().Count() - before; got != 2 {
+		t.Fatalf("floor-dropped meter moved by %d, want 2", got)
+	}
+	if got := localGauge.Snapshot().Value(); got != 0 {
+		t.Fatalf("tracked gauge %d, want 0", got)
+	}
+}
+
 // txWith signs a transaction from the test account. The payload sets both its
 // hash and its size.
 func txWith(nonce uint64, data []byte) *types.Transaction {
@@ -770,5 +880,37 @@ func TestTrackKnown(t *testing.T) {
 	}
 	if len(tracker.all) != 1 || tracker.slots != 1 || tracker.journaled != 1 {
 		t.Fatalf("tracking %d txs, %d slots, %d slots journaled, want 1 each", len(tracker.all), tracker.slots, tracker.journaled)
+	}
+}
+
+// TestResubmitFloorDropReleasesSlots checks a floor drop gives its slots back,
+// so a tracker that was full can track new transactions again, and that a
+// transaction the tracker already dropped is not released twice.
+func TestResubmitFloorDropReleasesSlots(t *testing.T) {
+	env := newTestEnv(t, 0, 0, "")
+	defer env.close()
+	txs := env.makeTxs(3)
+	tracker := &TxTracker{
+		all:    make(map[common.Hash]*types.Transaction),
+		byAddr: make(map[common.Address]*legacypool.SortedMap),
+		pool:   &floorRefusingPool{err: legacypool.ErrBelowBaseFeeFloor},
+		signer: signer,
+		limits: Limits{Slots: uint64(2 * numSlots(txs[0]))},
+	}
+	if tracker.TrackAll(txs[:2]) != 2 || tracker.Track(txs[2]) {
+		t.Fatal("tracker not full after two transactions")
+	}
+
+	tracker.resubmit(txs[:1])
+	if want := numSlots(txs[1]); tracker.slots != want {
+		t.Fatalf("%d slots after a floor drop, want %d", tracker.slots, want)
+	}
+	if !tracker.Track(txs[2]) {
+		t.Fatal("slots freed by a floor drop not reusable")
+	}
+
+	tracker.resubmit(txs[:1]) // already dropped
+	if want := numSlots(txs[1]) + numSlots(txs[2]); tracker.slots != want {
+		t.Fatalf("%d slots after dropping an untracked tx again, want %d", tracker.slots, want)
 	}
 }

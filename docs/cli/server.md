@@ -460,6 +460,8 @@ The ```bor server``` command runs the Bor client.
 
 - ```txpool.accountslots```: Minimum number of executable transaction slots guaranteed per account (default: 16)
 
+- ```txpool.basefeefloor```: Refuse and sweep transactions whose fee cap cannot pay the producers' base fee floor (learned from headers) plus the minimum tip (default: false)
+
 - ```txpool.conditional```: Accept PIP-15 conditional transactions (bor_sendRawTransactionConditional). They are never gossiped, so only a block producer can include them (default: false)
 
 - ```txpool.conditionallifetime```: Maximum amount of time a conditional transaction can stay in the pool (default: 5m0s)

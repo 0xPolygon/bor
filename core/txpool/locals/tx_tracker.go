@@ -18,6 +18,7 @@
 package locals
 
 import (
+	"errors"
 	"slices"
 	"sync"
 	"time"
@@ -38,6 +39,10 @@ var (
 	recheckInterval = time.Minute
 	localGauge      = metrics.GetOrRegisterGauge("txpool/local", nil)
 	untrackedMeter  = metrics.GetOrRegisterMeter("txpool/local/untracked", nil)
+
+	// floorDroppedMeter counts local transactions no longer tracked because the
+	// pool refused them below the producers' base fee floor.
+	floorDroppedMeter = metrics.GetOrRegisterMeter("txpool/local/floordropped", nil)
 )
 
 // Limits bounds the tracked set. The tracker keeps transactions the pool
@@ -409,6 +414,50 @@ func (tracker *TxTracker) Stop() error {
 	return nil
 }
 
+// resubmit adds txs back to the pool and stops tracking those refused below the
+// producers' base fee floor: they were swept after a floor was confirmed, and
+// retrying cannot help while it holds. The next rejournal drops them from disk.
+func (tracker *TxTracker) resubmit(txs []*types.Transaction) {
+	errs := tracker.pool.Add(txs, false)
+
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	for i, err := range errs {
+		if errors.Is(err, legacypool.ErrBelowBaseFeeFloor) {
+			tracker.dropFloorRefusedLocked(txs[i], err)
+		}
+	}
+	localGauge.Update(int64(len(tracker.all)))
+}
+
+// dropFloorRefusedLocked stops tracking a transaction the pool refused below
+// the base fee floor. The caller must hold tracker.mu.
+func (tracker *TxTracker) dropFloorRefusedLocked(tx *types.Transaction, err error) {
+	// The tracker may have dropped it already while the pool was busy
+	// (included, expired): release its slots only once.
+	if _, ok := tracker.all[tx.Hash()]; !ok {
+		return
+	}
+	delete(tracker.all, tx.Hash())
+	tracker.slots -= numSlots(tx)
+	floorDroppedMeter.Mark(1)
+	log.Warn("Stopped tracking local transaction below the base fee floor", "hash", tx.Hash(), "err", err)
+	addr, serr := types.Sender(tracker.signer, tx)
+	if serr != nil {
+		return
+	}
+	// A replacement with the same nonce may have been tracked while the
+	// pool was busy: only unlink the refused transaction itself.
+	if list := tracker.byAddr[addr]; list != nil {
+		if cur := list.Get(tx.Nonce()); cur != nil && cur.Hash() == tx.Hash() {
+			list.Remove(tx.Nonce())
+		}
+		if list.Len() == 0 {
+			delete(tracker.byAddr, addr)
+		}
+	}
+}
+
 func (tracker *TxTracker) loop() {
 	defer tracker.wg.Done()
 
@@ -441,7 +490,7 @@ func (tracker *TxTracker) loop() {
 			}
 			resubmits := tracker.recheck(rejournal)
 			if len(resubmits) > 0 {
-				tracker.pool.Add(resubmits, false)
+				tracker.resubmit(resubmits)
 			}
 			timer.Reset(recheckInterval)
 		}
