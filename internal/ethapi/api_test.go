@@ -464,8 +464,6 @@ type testBackend struct {
 	acceptPreconfTxs bool
 	acceptPrivateTxs bool
 
-	conditionalTxsEnabled bool
-
 	// Callback overrides (nil = use default)
 	txStatusFn           func(common.Hash) txpool.TxStatus
 	submitTxForPreconfFn func(*types.Transaction) error
