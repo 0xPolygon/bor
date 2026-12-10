@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
+	"slices"
 	"testing"
 	"time"
 
@@ -104,6 +105,30 @@ func TestCloneProcessResultPreservesEmptyTopics(t *testing.T) {
 		if !bytes.Contains(encoded, []byte(`"topics":[]`)) {
 			t.Fatalf("%s log = %s, want empty topics array", name, encoded)
 		}
+	}
+}
+
+// A Bor block has no EIP-7685 requests, so its result carries nil Requests.
+// ValidateState rejects a non-nil slice, even an empty one, on a header
+// without RequestsHash, so the clone must not turn nil into empty.
+func TestCloneProcessResultPreservesNilRequests(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		requests [][]byte
+	}{
+		{name: "nil"},
+		{name: "empty", requests: [][]byte{}},
+		{name: "populated", requests: [][]byte{{1, 2}, {3}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			clone := cloneProcessResult(&core.ProcessResult{Requests: test.requests})
+			if (clone.Requests == nil) != (test.requests == nil) {
+				t.Fatalf("cloned requests nil = %v, want %v", clone.Requests == nil, test.requests == nil)
+			}
+			if !slices.EqualFunc(clone.Requests, test.requests, bytes.Equal) {
+				t.Fatalf("cloned requests = %x, want %x", clone.Requests, test.requests)
+			}
+		})
 	}
 }
 
