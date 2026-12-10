@@ -349,8 +349,10 @@ type shadowJob struct {
 // onTask is the worker's skipSealHook in shadow mode. It only queues the task:
 // all measurements run on the hand-off goroutine, so the task loop is not slowed.
 func (s *ShadowSource) onTask(t *task, newHeadCut bool) bool {
-	// The empty pre-seal block (committed before filling) is not a sample.
-	if len(t.block.Transactions()) == 0 {
+	// The empty pre-seal block (committed before filling, no fill passes) is
+	// not a sample. A block that ran the fill and still ended with 0 txs is
+	// kept: that is the empty-block case (a heavy tx ate the whole window).
+	if len(t.block.Transactions()) == 0 && len(t.fill.passes) == 0 {
 		return true
 	}
 
