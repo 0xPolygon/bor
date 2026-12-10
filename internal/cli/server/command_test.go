@@ -3,6 +3,8 @@ package server
 import (
 	"io"
 	"math/big"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -167,4 +169,67 @@ func TestRemovedSlowTxThresholdFlag(t *testing.T) {
 
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "miner.slowtxthreshold")
+}
+
+func TestGetHeimdallArgs(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name            string
+		runHeimdallArgs string
+		want            []string
+	}{
+		{
+			name:            "no arguments",
+			runHeimdallArgs: "",
+			want:            []string{"start"},
+		},
+		{
+			name:            "comma-separated arguments",
+			runHeimdallArgs: "--home,/var/lib/heimdall,--chain=amoy",
+			want:            []string{"start", "--home", "/var/lib/heimdall", "--chain=amoy"},
+		},
+		{
+			name:            "blank entries and surrounding spaces",
+			runHeimdallArgs: " --home , /var/lib/heimdall ,,",
+			want:            []string{"start", "--home", "/var/lib/heimdall"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			c := Command{config: &Config{Heimdall: &HeimdallConfig{RunHeimdallArgs: tt.runHeimdallArgs}}}
+			require.Equal(t, tt.want, c.getHeimdallArgs())
+		})
+	}
+}
+
+// heimdalld must run with bor.runheimdallargs, not with bor's own command
+// line, which is what os.Args holds when bor runs it in-process.
+func TestRunHeimdallIgnoresBorCommandLine(t *testing.T) {
+	// --help makes heimdalld start print its usage instead of starting a node.
+	runHeimdallArgs := "--home," + t.TempDir() + ",--help"
+
+	origArgs, origStdout := os.Args, os.Stdout
+	t.Cleanup(func() { os.Args, os.Stdout = origArgs, origStdout })
+
+	os.Args = []string{"bor", "server", "--bor.runheimdall", "--bor.runheimdallargs", runHeimdallArgs}
+
+	stdout, err := os.Create(filepath.Join(t.TempDir(), "stdout"))
+	require.NoError(t, err)
+
+	c := Command{config: &Config{Heimdall: &HeimdallConfig{RunHeimdall: true, RunHeimdallArgs: runHeimdallArgs}}}
+
+	os.Stdout = stdout
+	err = runHeimdall(c.getHeimdallArgs())
+	os.Stdout = origStdout
+
+	require.NoError(t, stdout.Close())
+	require.NoError(t, err)
+
+	usage, err := os.ReadFile(stdout.Name())
+	require.NoError(t, err)
+	require.Contains(t, string(usage), "heimdalld start [flags]")
 }
