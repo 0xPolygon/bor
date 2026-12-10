@@ -13,8 +13,8 @@ import (
 var _ = (*logMarshaling)(nil)
 
 // MarshalJSON marshals as JSON.
-func (l Log) MarshalJSON() ([]byte, error) {
-	type Log struct {
+func (l logJSON) MarshalJSON() ([]byte, error) {
+	type logJSON struct {
 		Address        common.Address `json:"address" gencodec:"required"`
 		Topics         []common.Hash  `json:"topics" gencodec:"required"`
 		Data           hexutil.Bytes  `json:"data" gencodec:"required"`
@@ -26,7 +26,7 @@ func (l Log) MarshalJSON() ([]byte, error) {
 		Index          hexutil.Uint   `json:"logIndex" rlp:"-"`
 		Removed        bool           `json:"removed" rlp:"-"`
 	}
-	var enc Log
+	var enc logJSON
 	enc.Address = l.Address
 	enc.Topics = l.Topics
 	enc.Data = l.Data
@@ -41,8 +41,8 @@ func (l Log) MarshalJSON() ([]byte, error) {
 }
 
 // UnmarshalJSON unmarshals from JSON.
-func (l *Log) UnmarshalJSON(input []byte) error {
-	type Log struct {
+func (l *logJSON) UnmarshalJSON(input []byte) error {
+	type logJSON struct {
 		Address        *common.Address `json:"address" gencodec:"required"`
 		Topics         []common.Hash   `json:"topics" gencodec:"required"`
 		Data           *hexutil.Bytes  `json:"data" gencodec:"required"`
@@ -54,27 +54,27 @@ func (l *Log) UnmarshalJSON(input []byte) error {
 		Index          *hexutil.Uint   `json:"logIndex" rlp:"-"`
 		Removed        *bool           `json:"removed" rlp:"-"`
 	}
-	var dec Log
+	var dec logJSON
 	if err := json.Unmarshal(input, &dec); err != nil {
 		return err
 	}
 	if dec.Address == nil {
-		return errors.New("missing required field 'address' for Log")
+		return errors.New("missing required field 'address' for logJSON")
 	}
 	l.Address = *dec.Address
 	if dec.Topics == nil {
-		return errors.New("missing required field 'topics' for Log")
+		return errors.New("missing required field 'topics' for logJSON")
 	}
 	l.Topics = dec.Topics
 	if dec.Data == nil {
-		return errors.New("missing required field 'data' for Log")
+		return errors.New("missing required field 'data' for logJSON")
 	}
 	l.Data = *dec.Data
 	if dec.BlockNumber != nil {
 		l.BlockNumber = uint64(*dec.BlockNumber)
 	}
 	if dec.TxHash == nil {
-		return errors.New("missing required field 'transactionHash' for Log")
+		return errors.New("missing required field 'transactionHash' for logJSON")
 	}
 	l.TxHash = *dec.TxHash
 	if dec.TxIndex != nil {
