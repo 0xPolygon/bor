@@ -1835,21 +1835,21 @@ func (pool *LegacyPool) promoteExecutables(accounts []common.Address) []*types.T
 // equal number for all for accounts with many pending transactions.
 func (pool *LegacyPool) truncatePending() {
 	pending := uint64(0)
-
-	// Assemble a spam order to penalize large transactors first
-	spammers := prque.New[uint64, common.Address](nil)
-	for addr, list := range pool.pending {
-		// Only evict transactions from high rollers
-		length := uint64(list.Len())
-		pending += length
-		if length > pool.config.AccountSlots {
-			spammers.Push(addr, length)
-		}
+	for _, list := range pool.pending {
+		pending += uint64(list.Len())
 	}
 	if pending <= pool.config.GlobalSlots {
 		return
 	}
 	pendingBeforeCap := pending
+
+	// Assemble a spam order to penalize large transactors first
+	spammers := prque.New[uint64, common.Address](nil)
+	for addr, list := range pool.pending {
+		if length := uint64(list.Len()); length > pool.config.AccountSlots {
+			spammers.Push(addr, length)
+		}
+	}
 
 	// Gradually drop transactions from offenders
 	offenders := []common.Address{}
