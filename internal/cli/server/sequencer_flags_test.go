@@ -105,9 +105,8 @@ func TestSequencerPollFromConfigFile(t *testing.T) {
 	require.Equal(t, 75*time.Millisecond, c.config.Sequencer.Poll)
 }
 
-// An HCL/JSON config without a [sequencer] block decodes the field as nil
-// (only the TOML path starts from DefaultConfig); flag registration must
-// install the defaults rather than dereference it.
+// A Config that wasn't built from DefaultConfig can leave Sequencer nil;
+// flag registration must install the defaults rather than dereference it.
 func TestSequencerFlagsWithoutConfigBlock(t *testing.T) {
 	t.Parallel()
 

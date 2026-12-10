@@ -3,6 +3,8 @@ package server
 import (
 	"io"
 	"math/big"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -149,6 +151,55 @@ func TestFlagsWithConfigAndFlags(t *testing.T) {
 	require.Equal(t, c.config.JsonRPC.Http.API, []string(nil))
 	require.Equal(t, c.config.JsonRPC.Ws.API, []string{"eth", "bor", "web3"})
 	require.Equal(t, c.config.Gpo.MaxPrice, big.NewInt(0))
+}
+
+// TestFlagsWithHCLAndJSONConfig tests flags passed via HCL and JSON config
+// files. Like TOML files, they start from the defaults, so a block or field
+// the file leaves out keeps its default value.
+func TestFlagsWithHCLAndJSONConfig(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name, file, body string
+		set              func(*Config) // the settings in body
+	}{
+		{"chain only", "config.hcl", `chain = "amoy"`, func(c *Config) { c.Chain = "amoy" }},
+		{"empty history block", "config.hcl", "history {}", func(*Config) {}},
+		{"history block", "config.hcl", "history {\n  transactions = 0\n  state = 1000\n}", func(c *Config) {
+			c.History.TransactionHistory, c.History.StateHistory = 0, 1000
+			c.Cache.TxLookupLimit = 0 // history.transactions also sets the tx lookup limit
+		}},
+		{"json history block", "config.json", `{"history": {"logs": 0, "logs.disable": true}}`, func(c *Config) {
+			c.History.LogHistory, c.History.LogNoHistory = 0, true
+		}},
+		{"p2p block without discovery", "config.hcl", "p2p {\n  maxpeers = 10\n}", func(c *Config) { c.P2P.MaxPeers = 10 }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), tt.file)
+			require.NoError(t, os.WriteFile(path, []byte(tt.body), 0o600))
+
+			// The defaults, as the server builds them without a config file.
+			want := startupConfig(t)
+			tt.set(want)
+
+			require.Equal(t, want, startupConfig(t, "--config", path))
+		})
+	}
+}
+
+// startupConfig parses args the way `bor server` does at startup and returns
+// the resulting config.
+func startupConfig(t *testing.T, args ...string) *Config {
+	t.Helper()
+
+	c := Command{UI: &cli.BasicUi{Writer: io.Discard, ErrorWriter: io.Discard}}
+
+	var err error
+	require.NotPanics(t, func() { err = c.extractFlags(args) })
+	require.NoError(t, err)
+
+	return c.config
 }
 
 func TestRemovedSlowTxThresholdFlag(t *testing.T) {

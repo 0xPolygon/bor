@@ -957,8 +957,8 @@ func TestHealthMaxHeadAgeConfig(t *testing.T) {
 	require.True(t, cfg.Health.CriticalReturns503)
 }
 
-// TestHealthMaxHeadAgeConfig_NoHealthBlock covers HCL configs, which leave Health nil
-// when the [health] block is absent.
+// TestHealthMaxHeadAgeConfig_NoHealthBlock covers a Config that wasn't built
+// from DefaultConfig and leaves Health nil.
 func TestHealthMaxHeadAgeConfig_NoHealthBlock(t *testing.T) {
 	t.Parallel()
 
