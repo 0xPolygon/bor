@@ -11,6 +11,7 @@ import (
 	"github.com/mitchellh/cli"
 	"github.com/pelletier/go-toml"
 
+	"github.com/ethereum/go-ethereum/internal/cli/flagset"
 	"github.com/ethereum/go-ethereum/log"
 
 	"github.com/0xPolygon/heimdall-v2/app"
@@ -223,9 +224,8 @@ func (c *Command) Run(args []string) int {
 		defer stop()
 
 		go func() {
-			rootCmd := heimdalld.NewRootCmd()
-			if err := svrcmd.Execute(rootCmd, "HD", app.DefaultNodeHome); err != nil {
-				_, _ = fmt.Fprintln(rootCmd.OutOrStderr(), err)
+			if err := runHeimdall(c.getHeimdallArgs()); err != nil {
+				_, _ = fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
 			}
 		}()
@@ -272,4 +272,21 @@ func (c *Command) handleSignals() int {
 // GetConfig returns the user specified config
 func (c *Command) GetConfig() *Config {
 	return c.cliConfig
+}
+
+// getHeimdallArgs returns the command line of the in-process heimdalld: the
+// start command followed by the comma-separated bor.runheimdallargs.
+func (c *Command) getHeimdallArgs() []string {
+	return append([]string{"start"}, flagset.SplitAndTrim(c.config.Heimdall.RunHeimdallArgs)...)
+}
+
+// runHeimdall runs heimdalld in-process with the given command line.
+func runHeimdall(args []string) error {
+	rootCmd := heimdalld.NewRootCmd()
+
+	// Without explicit arguments cobra parses os.Args, which holds bor's own
+	// command line.
+	rootCmd.SetArgs(args)
+
+	return svrcmd.Execute(rootCmd, "HD", app.DefaultNodeHome)
 }
