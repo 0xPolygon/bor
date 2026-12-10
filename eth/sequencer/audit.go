@@ -509,7 +509,7 @@ func (a *auditor) clearServed(height uint64) {
 }
 
 // clearServedPreconf drops a served commitment once its height is judged —
-// on the audit walk, or on the live head path in markCanonicalHeadAudited.
+// on the audit walk, or on the live head path through judgeServedAtHead.
 func clearServedPreconf(db ethdb.KeyValueWriter, height uint64) {
 	if err := rawdb.DeletePreconfServed(db, height); err != nil {
 		log.Warn("Failed to clear served preconf commitment", "number", height, "err", err)
@@ -745,5 +745,27 @@ func (c *Consumer) advanceAudited(number uint64) {
 
 	if err := rawdb.WritePreconfAuditedThrough(db, number); err != nil {
 		log.Warn("Failed to persist sequence store audit watermark", "height", number, "err", err)
+	}
+}
+
+// judgeServedAtHead judges and drops the served commitment at a height the
+// live path has audited. The caller holds servedMu.
+func (c *Consumer) judgeServedAtHead(number uint64) {
+	audit := &auditor{db: c.chain.DB(), chain: c.chain}
+	audit.judgeHeld(number)
+}
+
+// judgeHeld judges the served commitment at a height, if one is held. Unlike
+// reconcileServed it does not count a height with no commitment as unheld:
+// on the live path such a height served nothing.
+func (a *auditor) judgeHeld(height uint64) {
+	count, digest, ok, err := rawdb.ReadPreconfServed(a.db, height)
+	switch {
+	case err != nil:
+		// Left in place, as the audit leaves it, for the sweep below the
+		// watermark.
+		log.Warn("Served preconf commitment unreadable", "number", height, "err", err)
+	case ok:
+		a.judgeServed(height, count, digest, &auditSummary{})
 	}
 }
