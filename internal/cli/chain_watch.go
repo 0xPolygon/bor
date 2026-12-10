@@ -60,22 +60,16 @@ func (c *ChainWatchCommand) Run(args []string) int {
 		return 1
 	}
 
-	sub, err := borClt.ChainWatch(context.Background(), &proto.ChainWatchRequest{})
+	// Only cancelling its context ends a server-streaming call. CloseSend
+	// just closes the request side, which the stub has already done.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	sub, err := borClt.ChainWatch(ctx, &proto.ChainWatchRequest{})
 	if err != nil {
 		c.UI.Error(err.Error())
 		return 1
 	}
-
-	signalCh := make(chan os.Signal, 1)
-	signal.Notify(signalCh, os.Interrupt, syscall.SIGTERM)
-
-	go func() {
-		<-signalCh
-
-		if err := sub.CloseSend(); err != nil {
-			c.UI.Error(err.Error())
-		}
-	}()
 
 	for {
 		msg, err := sub.Recv()
