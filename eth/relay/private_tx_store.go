@@ -35,7 +35,16 @@ type TxPoolChecker func(hash common.Hash) bool
 
 type PrivateTxStore struct {
 	txs map[common.Hash]time.Time // tx hash to last updated time
-	mu  sync.RWMutex
+	// included maps private txs seen in a block to their add time. A block
+	// announced by ChainEvent can still be rolled back (pipelined import
+	// verifies its state root afterwards, on the next import), and the txpool
+	// then reinjects its transactions. So an included tx stays private until
+	// privateTxTTL after it was added, however long the rollback takes and
+	// however often the tx is re-included.
+	// Add and Purge leave it alone, so a failed resubmission of an included tx
+	// doesn't clear the marker.
+	included map[common.Hash]time.Time
+	mu       sync.RWMutex
 
 	chainEventSubFn func(ch chan<- core.ChainEvent) event.Subscription
 	txPoolChecker   TxPoolChecker
@@ -51,8 +60,9 @@ type PrivateTxStore struct {
 
 func NewPrivateTxStore() *PrivateTxStore {
 	store := &PrivateTxStore{
-		txs:     make(map[common.Hash]time.Time),
-		closeCh: make(chan struct{}),
+		txs:      make(map[common.Hash]time.Time),
+		included: make(map[common.Hash]time.Time),
+		closeCh:  make(chan struct{}),
 	}
 	go store.report()
 	go store.sweep()
@@ -82,8 +92,9 @@ func (s *PrivateTxStore) IsTxPrivate(hash common.Hash) bool {
 	if _, ok := s.txs[hash]; ok {
 		return true
 	}
+	_, ok := s.included[hash]
 
-	return false
+	return ok
 }
 
 func (s *PrivateTxStore) cleanupLoop() {
@@ -115,9 +126,10 @@ func (s *PrivateTxStore) cleanup() error {
 			s.mu.Lock()
 			deleted := uint64(0)
 			for _, tx := range event.Transactions {
-				if _, exists := s.txs[tx.Hash()]; exists {
+				if addedAt, exists := s.txs[tx.Hash()]; exists {
 					deleted++
 					delete(s.txs, tx.Hash())
+					s.included[tx.Hash()] = addedAt
 				}
 			}
 			s.txsDeleted.Add(deleted)
@@ -168,6 +180,8 @@ func (s *PrivateTxStore) sweep() {
 // can invoke the real eviction logic deterministically without waiting on a ticker.
 // The work is performed in three phases to minimise lock contention.
 func (s *PrivateTxStore) sweepOnce() {
+	s.sweepIncluded()
+
 	type entry struct {
 		hash    common.Hash
 		addedAt time.Time
@@ -213,6 +227,28 @@ func (s *PrivateTxStore) sweepOnce() {
 	s.txsExpired.Add(expired)
 }
 
+// sweepIncluded drops included entries older than privateTxTTL.
+func (s *PrivateTxStore) sweepIncluded() {
+	now := time.Now()
+	expired := uint64(0)
+	s.mu.Lock()
+	for hash, addedAt := range s.included {
+		if now.Sub(addedAt) > privateTxTTL {
+			delete(s.included, hash)
+			expired++
+		}
+	}
+	s.mu.Unlock()
+	s.txsExpired.Add(expired)
+}
+
+// size returns the number of private txs tracked, live and included.
+func (s *PrivateTxStore) size() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.txs) + len(s.included)
+}
+
 func (s *PrivateTxStore) report() {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
@@ -220,9 +256,7 @@ func (s *PrivateTxStore) report() {
 	for {
 		select {
 		case <-ticker.C:
-			s.mu.RLock()
-			storeSize := len(s.txs)
-			s.mu.RUnlock()
+			storeSize := s.size()
 			privateTxStoreSizeGauge.Update(int64(storeSize))
 			log.Info("[private-tx-store] stats", "len", storeSize, "added", s.txsAdded.Load(), "purged", s.txsPurged.Load(), "deleted", s.txsDeleted.Load(), "expired", s.txsExpired.Load())
 			s.txsAdded.Store(0)
