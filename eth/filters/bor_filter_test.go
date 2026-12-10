@@ -245,6 +245,27 @@ func TestBorFilterHonorsContextDeadline(t *testing.T) {
 	}
 }
 
+func TestBorFiltersWithoutBorConfig(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	backend := NewMockBackend(ctrl)
+	backend.EXPECT().ChainDb().Return(NewMockDatabase(ctrl)).AnyTimes()
+	backend.EXPECT().HeaderByNumber(gomock.Any(), gomock.Any()).Return(newTestHeader(1500), nil).AnyTimes()
+
+	for name, cfg := range map[string]*params.BorConfig{
+		"nil config":   nil,
+		"empty sprint": {Period: map[string]uint64{"0": 2}},
+	} {
+		logs, err := NewBorBlockLogsRangeFilter(backend, cfg, 0, 100, nil, nil).Logs(t.Context())
+		if err != nil || logs != nil {
+			t.Fatalf("%s: got logs=%v err=%v, want nil, nil", name, logs, err)
+		}
+	}
+}
+
 func TestBorFilters_SkipOnBeginAtStateSync(t *testing.T) {
 	t.Parallel()
 
