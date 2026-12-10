@@ -160,13 +160,7 @@ func (m *milestone) Process(block uint64, hash common.Hash) {
 
 	m.finality.Process(block, hash)
 
-	for i := 0; i < len(m.FutureMilestoneOrder); i++ {
-		if m.FutureMilestoneOrder[i] <= block {
-			m.dequeueFutureMilestone()
-		} else {
-			break
-		}
-	}
+	m.pruneFutureMilestonesLocked(block)
 
 	whitelistedMilestoneMeter.Update(int64(block))
 
@@ -332,13 +326,28 @@ func (m *milestone) ProcessFutureMilestone(num uint64, hash common.Hash) {
 	m.processFutureMilestoneLocked(num, hash)
 }
 
-// DequeueFutureMilestone remove the future milestone entry from the list.
-func (m *milestone) dequeueFutureMilestone() {
-	delete(m.FutureMilestoneList, m.FutureMilestoneOrder[0])
-	m.FutureMilestoneOrder = m.FutureMilestoneOrder[1:]
+// pruneFutureMilestonesLocked drops every future milestone at or below block,
+// in memory and on disk. Entries are kept in arrival order, which is not
+// necessarily ascending, so the whole list is scanned instead of stopping at
+// the first entry above block.
+// It assumes m.finality.Lock() is already held.
+func (m *milestone) pruneFutureMilestonesLocked(block uint64) {
+	pending := m.FutureMilestoneOrder[:0:0]
+	for _, num := range m.FutureMilestoneOrder {
+		if num <= block {
+			delete(m.FutureMilestoneList, num)
+		} else {
+			pending = append(pending, num)
+		}
+	}
 
-	err := rawdb.WriteFutureMilestoneList(m.db, m.FutureMilestoneOrder, m.FutureMilestoneList)
-	if err != nil {
+	if len(pending) == len(m.FutureMilestoneOrder) {
+		return
+	}
+
+	m.FutureMilestoneOrder = pending
+
+	if err := rawdb.WriteFutureMilestoneList(m.db, m.FutureMilestoneOrder, m.FutureMilestoneList); err != nil {
 		log.Error("Error in writing future milestone data to db", "err", err)
 	}
 }
