@@ -30,6 +30,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/consensus/beacon"
@@ -3455,6 +3456,141 @@ func TestGetLogsBlockRangeLimit(t *testing.T) {
 			t.Errorf("unexpected error: %v", err)
 		}
 	})
+}
+
+// logEmitterAddr holds a contract that emits one LOG0 per call:
+// PUSH1 0x00, PUSH1 0x00, LOG0, STOP.
+var logEmitterAddr = common.HexToAddress("0x000000000000000000000000000000000000c0fe")
+
+// newLogEmitterBackend builds a chain whose head is block n. Every block for
+// which emit returns true calls the log emitter once, so it holds exactly one
+// log from logEmitterAddr.
+func newLogEmitterBackend(t *testing.T, n int, emit func(number uint64) bool) *testBackend {
+	t.Helper()
+
+	acc := newAccounts(1)[0]
+	genesis := &core.Genesis{
+		Config: params.AllEthashProtocolChanges,
+		Alloc: types.GenesisAlloc{
+			acc.addr:       {Balance: big.NewInt(params.Ether)},
+			logEmitterAddr: {Code: common.FromHex("0x60006000a000")},
+		},
+	}
+	signer := types.LatestSigner(genesis.Config)
+
+	return newTestBackend(t, n, genesis, ethash.NewFaker(), func(i int, b *core.BlockGen) {
+		if !emit(b.Number().Uint64()) {
+			return
+		}
+		tx, err := types.SignTx(types.NewTx(&types.LegacyTx{
+			Nonce:    b.TxNonce(acc.addr),
+			To:       &logEmitterAddr,
+			Gas:      100000,
+			GasPrice: big.NewInt(params.GWei),
+		}), signer, acc.key)
+		require.NoError(t, err)
+		b.AddTx(tx)
+	})
+}
+
+// TestDetermineBlockRangeResolvesBounds checks how bor_getLogs and
+// bor_getLatestLogs turn fromBlock and toBlock into a block range. The
+// "latest" tag must resolve to the head block for both bounds.
+func TestDetermineBlockRangeResolvesBounds(t *testing.T) {
+	t.Parallel()
+
+	const head = 10
+	genesis := &core.Genesis{
+		Config: params.AllEthashProtocolChanges,
+		Alloc:  types.GenesisAlloc{},
+	}
+	api := NewBorAPI(newTestBackend(t, head, genesis, ethash.NewFaker(), nil))
+	latest := big.NewInt(int64(rpc.LatestBlockNumber))
+
+	tests := []struct {
+		name      string
+		from, to  *big.Int
+		wantBegin uint64
+		wantEnd   uint64
+		wantErr   string
+	}{
+		{name: "omitted_bounds_span_genesis_to_head", wantBegin: 0, wantEnd: head},
+		{name: "latest_to_latest_is_head", from: latest, to: latest, wantBegin: head, wantEnd: head},
+		{name: "latest_to_omitted_is_head", from: latest, wantBegin: head, wantEnd: head},
+		{name: "number_to_latest", from: big.NewInt(3), to: latest, wantBegin: 3, wantEnd: head},
+		{name: "to_past_head_is_clamped", from: big.NewInt(3), to: big.NewInt(head + 5), wantBegin: 3, wantEnd: head},
+		{name: "latest_above_to_rejected", from: latest, to: big.NewInt(5), wantErr: "end (5) < begin (10)"},
+		{name: "pending_from_rejected", from: big.NewInt(int64(rpc.PendingBlockNumber)), wantErr: "negative value for FromBlock"},
+		{name: "safe_to_rejected", to: big.NewInt(int64(rpc.SafeBlockNumber)), wantErr: "negative value for ToBlock"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			query := ethereum.FilterQuery{FromBlock: tc.from, ToBlock: tc.to}
+			begin, end, err := api.determineBlockRange(context.Background(), query)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.wantBegin, begin, "begin")
+			require.Equal(t, tc.wantEnd, end, "end")
+		})
+	}
+}
+
+// TestBorGetLogsFromLatestToLatest checks that the head-poll query
+// {"fromBlock":"latest","toBlock":"latest"} returns only the head block's
+// logs, whether the head is above or below GetLogsMaxBlockRange.
+func TestBorGetLogsFromLatestToLatest(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		head uint64
+	}{
+		{name: "head_above_range_limit", head: GetLogsMaxBlockRange + 5},
+		{name: "head_below_range_limit", head: 10},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// The head block and the block before it each hold one emitter log.
+			backend := newLogEmitterBackend(t, int(tc.head), func(number uint64) bool {
+				return number+1 >= tc.head
+			})
+			api := NewBorAPI(backend)
+
+			var crit FilterCriteria
+			raw := fmt.Sprintf(`{"fromBlock":"latest","toBlock":"latest","address":"%s"}`, logEmitterAddr.Hex())
+			require.NoError(t, json.Unmarshal([]byte(raw), &crit))
+
+			logs, err := api.GetLogs(context.Background(), crit)
+			require.NoError(t, err)
+			require.Len(t, logs, 1)
+			require.Equal(t, tc.head, logs[0].BlockNumber)
+		})
+	}
+}
+
+// TestBorGetLatestLogsFromLatest checks that fromBlock "latest" stops the
+// backward scan of bor_getLatestLogs at the head block.
+func TestBorGetLatestLogsFromLatest(t *testing.T) {
+	t.Parallel()
+
+	const head = 10
+	backend := newLogEmitterBackend(t, head, func(uint64) bool { return true })
+	api := NewBorAPI(backend)
+
+	logCount := uint64(head)
+	crit := FilterCriteria{
+		FromBlock: big.NewInt(int64(rpc.LatestBlockNumber)),
+		Addresses: []common.Address{logEmitterAddr},
+	}
+	logs, err := api.GetLatestLogs(context.Background(), crit, LogFilterOptions{LogCount: &logCount})
+	require.NoError(t, err)
+	require.Len(t, logs, 1)
+	require.Equal(t, uint64(head), logs[0].BlockNumber)
 }
 
 func TestGetLogsRespectsContextCancellationDuringScan(t *testing.T) {

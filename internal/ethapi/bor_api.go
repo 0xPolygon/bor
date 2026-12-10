@@ -1344,29 +1344,16 @@ func (api *BorAPI) determineBlockRange(ctx context.Context, crit ethereum.Filter
 	}
 	latest := currentHeader.Number.Uint64()
 
-	begin = 0
-	if crit.FromBlock != nil {
-		if crit.FromBlock.Sign() >= 0 {
-			begin = crit.FromBlock.Uint64()
-		} else if !crit.FromBlock.IsInt64() || crit.FromBlock.Int64() != int64(rpc.LatestBlockNumber) {
-			return 0, 0, fmt.Errorf("negative value for FromBlock: %v", crit.FromBlock)
-		}
+	begin, err = resolveLogRangeBound(crit.FromBlock, 0, latest, "FromBlock")
+	if err != nil {
+		return 0, 0, err
 	}
-
-	end = latest
-	if crit.ToBlock != nil {
-		if crit.ToBlock.Sign() >= 0 {
-			requestedEnd := crit.ToBlock.Uint64()
-			// Clamp to the latest available block (don't error on future blocks)
-			if requestedEnd > latest {
-				end = latest
-			} else {
-				end = requestedEnd
-			}
-		} else if !crit.ToBlock.IsInt64() || crit.ToBlock.Int64() != int64(rpc.LatestBlockNumber) {
-			return 0, 0, fmt.Errorf("negative value for ToBlock: %v", crit.ToBlock)
-		}
+	end, err = resolveLogRangeBound(crit.ToBlock, latest, latest, "ToBlock")
+	if err != nil {
+		return 0, 0, err
 	}
+	// Clamp to the latest available block (don't error on future blocks)
+	end = min(end, latest)
 
 	// Validate range
 	if end < begin {
@@ -1374,6 +1361,22 @@ func (api *BorAPI) determineBlockRange(ctx context.Context, crit ethereum.Filter
 	}
 
 	return begin, end, nil
+}
+
+// resolveLogRangeBound converts a FromBlock or ToBlock filter bound into a
+// block number. A nil bound resolves to def, and the "latest" tag resolves to
+// the head block for either bound. Any other negative value is rejected.
+func resolveLogRangeBound(bound *big.Int, def, latest uint64, name string) (uint64, error) {
+	switch {
+	case bound == nil:
+		return def, nil
+	case bound.Sign() >= 0:
+		return bound.Uint64(), nil
+	case bound.IsInt64() && bound.Int64() == int64(rpc.LatestBlockNumber):
+		return latest, nil
+	default:
+		return 0, fmt.Errorf("negative value for %s: %v", name, bound)
+	}
 }
 
 // getBlockAndReceipts fetches a block and its receipts for the given block number.
