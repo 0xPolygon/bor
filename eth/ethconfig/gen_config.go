@@ -13,6 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/txpool/blobpool"
 	"github.com/ethereum/go-ethereum/core/txpool/legacypool"
 	"github.com/ethereum/go-ethereum/eth/downloader"
+	"github.com/ethereum/go-ethereum/eth/fetcher"
 	"github.com/ethereum/go-ethereum/eth/gasprice"
 	"github.com/ethereum/go-ethereum/miner"
 )
@@ -104,6 +105,7 @@ func (c Config) MarshalTOML() (interface{}, error) {
 		OverrideVerkle                       *big.Int `toml:",omitempty"`
 		EnableBlockTracking                  bool
 		FastForwardThreshold                 uint64
+		BlockFetcherLimits                   fetcher.Limits
 		WitnessPruneThreshold                uint64
 		WitnessPruneInterval                 time.Duration
 		EnableParallelStatelessImport        bool
@@ -211,6 +213,7 @@ func (c Config) MarshalTOML() (interface{}, error) {
 	enc.OverrideVerkle = c.OverrideVerkle
 	enc.EnableBlockTracking = c.EnableBlockTracking
 	enc.FastForwardThreshold = c.FastForwardThreshold
+	enc.BlockFetcherLimits = c.BlockFetcherLimits
 	enc.WitnessPruneThreshold = c.WitnessPruneThreshold
 	enc.WitnessPruneInterval = c.WitnessPruneInterval
 	enc.EnableParallelStatelessImport = c.EnableParallelStatelessImport
@@ -322,6 +325,7 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 		OverrideVerkle                       *big.Int `toml:",omitempty"`
 		EnableBlockTracking                  *bool
 		FastForwardThreshold                 *uint64
+		BlockFetcherLimits                   *fetcher.Limits
 		WitnessPruneThreshold                *uint64
 		WitnessPruneInterval                 *time.Duration
 		EnableParallelStatelessImport        *bool
@@ -599,6 +603,9 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	}
 	if dec.FastForwardThreshold != nil {
 		c.FastForwardThreshold = *dec.FastForwardThreshold
+	}
+	if dec.BlockFetcherLimits != nil {
+		c.BlockFetcherLimits = *dec.BlockFetcherLimits
 	}
 	if dec.WitnessPruneThreshold != nil {
 		c.WitnessPruneThreshold = *dec.WitnessPruneThreshold

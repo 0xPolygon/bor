@@ -142,6 +142,7 @@ type handlerConfig struct {
 	fastForwardThreshold     uint64                 // Minimum necessary distance between local header and peer to fast forward
 	maxValidationThreshold   uint64                 // Block distance from a remote peer below which it must pass milestone validation
 	gasCeil                  uint64                 // Gas ceiling for dynamic witness page threshold calculation
+	blockFetcherLimits       fetcher.Limits         // Bounds on what peers can make the block fetcher hold
 	p2pServer                *p2p.Server            // P2P server for jailing peers
 	privateTxGetter          relay.PrivateTxGetter  // privateTxGetter to check if a transaction needs to be treated as private or not
 }
@@ -394,6 +395,7 @@ func newHandler(config *handlerConfig) (*handler, error) {
 	}
 
 	h.blockFetcher = fetcher.NewBlockFetcher(false, nil, h.chain.GetBlockByHash, validator, h.BroadcastBlock, heighter, h.chain.CurrentHeader, nil, inserter, h.dropFetcherPeer, h.enableBlockTracking, h.statelessSync.Load() || h.syncWithWitnesses, config.gasCeil, h.lookupSignedWitnessHash, h.cacheVerifiedWitnessForServing)
+	h.blockFetcher.SetLimits(config.blockFetcherLimits)
 	h.blockFetcher.SetWitnessPendingLimits(config.witnessPendingPeerLimit, config.witnessPendingMaxMB, config.witnessPendingMaxEntries)
 	// WIT2: penalize a peer that serves a non-empty witness whose bytes mismatch
 	// the BP-signed commitment (strike, not drop — see strikeWit2PeerByID).
@@ -741,6 +743,9 @@ func (h *handler) unregisterPeer(id string) {
 
 	h.downloader.UnregisterPeer(id)
 	h.txFetcher.Drop(id)
+	if h.blockFetcher != nil {
+		h.blockFetcher.Drop(id)
+	}
 
 	if h.peerPolicy != nil {
 		h.peerPolicy.RefreshClass(id)

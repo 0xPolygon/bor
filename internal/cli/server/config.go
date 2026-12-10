@@ -30,6 +30,7 @@ import (
 	"github.com/ethereum/go-ethereum/eth/downloader"
 	"github.com/ethereum/go-ethereum/eth/downloader/whitelist"
 	"github.com/ethereum/go-ethereum/eth/ethconfig"
+	"github.com/ethereum/go-ethereum/eth/fetcher"
 	"github.com/ethereum/go-ethereum/eth/gasprice"
 	"github.com/ethereum/go-ethereum/internal/cli/server/chains"
 	"github.com/ethereum/go-ethereum/log"
@@ -340,6 +341,9 @@ type P2PConfig struct {
 	BlockFetcher *P2PBlockFetcher `hcl:"blockfetcher,block" toml:"blockfetcher,block"`
 }
 
+// P2PBlockFetcher bounds what peers can make the block fetcher hold: blocks
+// waiting for witnesses, block announcements, propagated blocks and fetched
+// headers. Zero means the default.
 type P2PBlockFetcher struct {
 	// WitnessPeerLimit caps the blocks one peer may have waiting for witnesses (0 = default, 16)
 	WitnessPeerLimit uint64 `hcl:"witness-peer-limit,optional" toml:"witness-peer-limit,optional"`
@@ -349,6 +353,65 @@ type P2PBlockFetcher struct {
 
 	// WitnessMaxEntries caps how many blocks may wait for witnesses in total (0 = default, 1024)
 	WitnessMaxEntries uint64 `hcl:"witness-max-entries,optional" toml:"witness-max-entries,optional"`
+
+	// AnnouncePeerLimit caps the block hashes one peer can have in the block
+	// fetcher at once, from the announcement until the block is imported
+	AnnouncePeerLimit uint64 `hcl:"announce-peer-limit,optional" toml:"announce-peer-limit,optional"`
+
+	// QueuePeerLimit caps the blocks one peer can have in the import queue
+	QueuePeerLimit uint64 `hcl:"queue-peer-limit,optional" toml:"queue-peer-limit,optional"`
+
+	// QueueMaxMB caps the estimated memory of all blocks in the import queue, in MiB
+	QueueMaxMB uint64 `hcl:"queue-max-mb,optional" toml:"queue-max-mb,optional"`
+
+	// HeaderPeerMaxKB caps the bytes of fetched headers one peer can have held
+	// while their bodies are fetched, in KiB
+	HeaderPeerMaxKB uint64 `hcl:"header-peer-max-kb,optional" toml:"header-peer-max-kb,optional"`
+
+	// HeaderMaxMB caps the bytes of all fetched headers held while their bodies
+	// are fetched, in MiB
+	HeaderMaxMB uint64 `hcl:"header-max-mb,optional" toml:"header-max-mb,optional"`
+}
+
+// Upper bounds of the blockfetcher settings, so a typo can't overflow the
+// byte conversion and silently fall back to the default.
+const (
+	maxBlockFetcherCount = 1 << 20 // announce-peer-limit, queue-peer-limit
+	maxBlockFetcherMB    = 1 << 20 // queue-max-mb, header-max-mb: 1 TiB
+	maxBlockFetcherKB    = 1 << 30 // header-peer-max-kb: 1 TiB
+
+	// minQueueMaxMB is the smallest queue-max-mb that holds a few large
+	// blocks; a smaller value is allowed but logged.
+	minQueueMaxMB = 64
+)
+
+// limits converts the settings to fetcher limits. Zero keeps the default.
+func (bf *P2PBlockFetcher) limits() (fetcher.Limits, error) {
+	for _, s := range []struct {
+		name       string
+		value, max uint64
+	}{
+		{"announce-peer-limit", bf.AnnouncePeerLimit, maxBlockFetcherCount},
+		{"queue-peer-limit", bf.QueuePeerLimit, maxBlockFetcherCount},
+		{"queue-max-mb", bf.QueueMaxMB, maxBlockFetcherMB},
+		{"header-peer-max-kb", bf.HeaderPeerMaxKB, maxBlockFetcherKB},
+		{"header-max-mb", bf.HeaderMaxMB, maxBlockFetcherMB},
+	} {
+		if s.value > s.max {
+			return fetcher.Limits{}, fmt.Errorf("blockfetcher.%s (%d) must not exceed %d", s.name, s.value, s.max)
+		}
+	}
+	if bf.QueueMaxMB != 0 && bf.QueueMaxMB < minQueueMaxMB {
+		log.Warn("blockfetcher.queue-max-mb is small, large blocks may not fit the import queue", "mb", bf.QueueMaxMB, "suggested", minQueueMaxMB)
+	}
+
+	return fetcher.Limits{
+		AnnouncesPerPeer:    int(bf.AnnouncePeerLimit),
+		QueuedBlocksPerPeer: int(bf.QueuePeerLimit),
+		QueuedBytes:         bf.QueueMaxMB * 1024 * 1024,
+		HeaderBytesPerPeer:  bf.HeaderPeerMaxKB * 1024,
+		HeaderBytes:         bf.HeaderMaxMB * 1024 * 1024,
+	}, nil
 }
 
 type P2PDiscovery struct {
@@ -1069,6 +1132,11 @@ func DefaultConfig() *Config {
 				WitnessPeerLimit:  16,
 				WitnessMaxMB:      256,
 				WitnessMaxEntries: 1024,
+				AnnouncePeerLimit: uint64(fetcher.DefaultLimits().AnnouncesPerPeer),
+				QueuePeerLimit:    uint64(fetcher.DefaultLimits().QueuedBlocksPerPeer),
+				QueueMaxMB:        fetcher.DefaultLimits().QueuedBytes / (1024 * 1024),
+				HeaderPeerMaxKB:   fetcher.DefaultLimits().HeaderBytesPerPeer / 1024,
+				HeaderMaxMB:       fetcher.DefaultLimits().HeaderBytes / (1024 * 1024),
 			},
 			Discovery: &P2PDiscovery{
 				DiscoveryV4:  true,
@@ -2042,6 +2110,14 @@ func (c *Config) buildEth(stack *node.Node, accountManager *accounts.Manager) (*
 	n.WitnessAPIEnabled = c.Witness.WitnessAPI
 	n.WitnessFileStore = c.Witness.FileStore
 	n.FastForwardThreshold = c.Witness.FastForwardThreshold
+
+	if bf := c.P2P.BlockFetcher; bf != nil {
+		limits, err := bf.limits()
+		if err != nil {
+			return nil, err
+		}
+		n.BlockFetcherLimits = limits
+	}
 	n.RPCReturnDataLimit = c.RPCReturnDataLimit
 
 	if c.Ancient != "" {

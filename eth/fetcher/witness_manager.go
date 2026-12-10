@@ -929,7 +929,24 @@ func (m *witnessManager) handleWitnessFetchFailureExt(hash common.Hash, peer str
 	m.rescheduleWitness()
 }
 
+// prepareEnqueueLocked does the bookkeeping for a completed operation (block
+// and witness) about to go to the import queue. Caller must hold m.mu.
+func (m *witnessManager) prepareEnqueueLocked(op *blockOrHeaderInject) {
+	hash := op.hash()
+
+	// Remove the pending state while holding the lock, ensuring any concurrent
+	// isPending checks will see the updated state.
+	m.removePendingLocked(hash)
+	// Every witness, fetched, pushed or cached, reaches import through here.
+	// Carry the signed-size quarantine on the op before clearing it, so a
+	// re-fetch after an import failure stays on the WIT1 path.
+	op.witnessQuarantined = m.isSignedHashQuarantined(hash)
+	m.clearSignedHashMismatch(hash)
+}
+
 // safeEnqueue attempts to enqueue a completed operation (block+witness) via the parent's channel.
+// It must not be called from the fetcher loop: the loop is the channel's only
+// reader, so with the channel full the send would block forever.
 func (m *witnessManager) safeEnqueue(op *blockOrHeaderInject) {
 	hash := op.hash()
 
@@ -944,14 +961,7 @@ func (m *witnessManager) safeEnqueue(op *blockOrHeaderInject) {
 		return
 	}
 
-	// Remove the pending state while holding the lock, ensuring any concurrent
-	// isPending checks will see the updated state.
-	m.removePendingLocked(hash)
-	// Every witness, fetched, pushed or cached, reaches import through here.
-	// Carry the signed-size quarantine on the op before clearing it, so a
-	// re-fetch after an import failure stays on the WIT1 path.
-	op.witnessQuarantined = m.isSignedHashQuarantined(hash)
-	m.clearSignedHashMismatch(hash)
+	m.prepareEnqueueLocked(op)
 	m.mu.Unlock()
 
 	// Now with lock released, attempt to send the request to parent fetcher
@@ -1126,8 +1136,11 @@ func (m *witnessManager) cleanupUnavailableCache() {
 
 // handleFilterResult processes headers or bodies received from the network,
 // identifying blocks that now require witness fetching.
-// This is called from BlockFetcher's FilterHeaders case for empty blocks.
-func (m *witnessManager) handleFilterResult(announce *blockAnnounce, block *types.Block) {
+// This is called from BlockFetcher's FilterHeaders case for empty blocks, on
+// the fetcher loop. If the witness is already cached, it returns the completed
+// operation for the caller to enqueue: sending it on the enqueue channel from
+// the loop that reads that channel could block forever.
+func (m *witnessManager) handleFilterResult(announce *blockAnnounce, block *types.Block) *blockOrHeaderInject {
 	m.mu.Lock()
 
 	hash := block.Hash()
@@ -1137,7 +1150,7 @@ func (m *witnessManager) handleFilterResult(announce *blockAnnounce, block *type
 	if announce.fetchWitness == nil {
 		log.Debug("[wm] Filter result block does not require witness", "hash", hash)
 		m.mu.Unlock()
-		return // BlockFetcher will enqueue directly
+		return nil // BlockFetcher will enqueue directly
 	}
 
 	m.mu.Unlock()
@@ -1145,14 +1158,14 @@ func (m *witnessManager) handleFilterResult(announce *blockAnnounce, block *type
 	// Check if witness is known to be unavailable
 	if m.isWitnessUnavailable(hash) {
 		log.Debug("[wm] Witness for filter result block known to be unavailable, discarding", "hash", hash)
-		return
+		return nil
 	}
 
 	m.mu.Lock()
 	if _, exists := m.pending[hash]; exists {
 		m.mu.Unlock()
 		log.Debug("[wm] Block from filter result already pending witness", "hash", hash)
-		return
+		return nil
 	}
 	m.mu.Unlock()
 
@@ -1163,8 +1176,10 @@ func (m *witnessManager) handleFilterResult(announce *blockAnnounce, block *type
 		op := cached.injectFor(announce.origin, block, announce.fetchWitness)
 		m.witnessCache.Delete(hash)
 		log.Debug("[wm] Found cached witness for filter result block, using it", "hash", hash, "cachedPeer", cached.peer)
-		m.safeEnqueue(op)
-		return
+		m.mu.Lock()
+		m.prepareEnqueueLocked(op)
+		m.mu.Unlock()
+		return op
 	}
 
 	log.Debug("[wm] Block from filter result requires witness, adding to pending", "hash", hash, "peer", announce.origin)
@@ -1190,9 +1205,11 @@ func (m *witnessManager) handleFilterResult(announce *blockAnnounce, block *type
 
 	if !added {
 		log.Debug("[wm] Discarded filter result block, pending witness bounds reached", "hash", hash, "peer", announce.origin)
-		return
+		return nil
 	}
 	m.rescheduleWitness()
+
+	return nil
 }
 
 // checkCompleting is called from blockFetcher's bodyFilter case when a block body arrives for a

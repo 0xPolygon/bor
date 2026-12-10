@@ -81,10 +81,22 @@ func hasFieldsBorRejects(block *types.Block) bool {
 	if block == nil {
 		return false
 	}
-	if block.Withdrawals() != nil || block.Header().WithdrawalsHash != nil {
+	if hasHeapFieldsBorRejects(block) {
 		return true
 	}
-	if len(block.Uncles()) > 0 || block.UncleHash() != types.EmptyUncleHash {
+
+	return len(block.Uncles()) > 0 || block.UncleHash() != types.EmptyUncleHash
+}
+
+// hasHeapFieldsBorRejects reports whether block carries withdrawals (in the
+// body or header) or a transaction with a blob sidecar. No valid Bor block
+// has them, and retainedBlockSize charges them only at their encoded size,
+// while their decoded form keeps several times that on the heap.
+func hasHeapFieldsBorRejects(block *types.Block) bool {
+	if block == nil {
+		return false
+	}
+	if block.Withdrawals() != nil || block.Header().WithdrawalsHash != nil {
 		return true
 	}
 	for _, tx := range block.Transactions() {

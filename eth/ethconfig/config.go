@@ -41,6 +41,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/txpool/legacypool"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/eth/downloader"
+	"github.com/ethereum/go-ethereum/eth/fetcher"
 	"github.com/ethereum/go-ethereum/eth/gasprice"
 	"github.com/ethereum/go-ethereum/eth/tracers"
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -344,6 +345,10 @@ type Config struct {
 
 	// Minimum necessary distance between local header and peer to fast forward
 	FastForwardThreshold uint64
+
+	// BlockFetcherLimits bounds what peers can make the block fetcher hold.
+	// Zero fields take their defaults.
+	BlockFetcherLimits fetcher.Limits
 
 	// Minimum necessary distance between local header and latest non pruned witness
 	WitnessPruneThreshold uint64

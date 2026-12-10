@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/ethereum/go-ethereum/eth/fetcher"
 )
 
 func TestBlockFetcherConfigFromTOML(t *testing.T) {
@@ -52,6 +54,7 @@ func TestBlockFetcherFlagsWithoutConfigBlock(t *testing.T) {
 	require.Equal(t, uint64(16), c.cliConfig.P2P.BlockFetcher.WitnessPeerLimit)
 	require.Equal(t, uint64(256), c.cliConfig.P2P.BlockFetcher.WitnessMaxMB)
 	require.Equal(t, uint64(1024), c.cliConfig.P2P.BlockFetcher.WitnessMaxEntries)
+	require.Equal(t, fetcher.DefaultLimits(), buildBlockFetcherLimits(t, c.cliConfig))
 }
 
 func TestBlockFetcherLimitsReachEthConfig(t *testing.T) {

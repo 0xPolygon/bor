@@ -569,6 +569,7 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 		witnessPendingMaxEntries: eth.config.WitnessPendingMaxEntries,
 		fastForwardThreshold:     config.FastForwardThreshold,
 		maxValidationThreshold:   config.MaxValidationThreshold,
+		blockFetcherLimits:       config.BlockFetcherLimits,
 		p2pServer:                eth.p2pServer,
 		privateTxGetter:          privateTxGetter,
 	}); err != nil {

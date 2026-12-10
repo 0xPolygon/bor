@@ -1594,6 +1594,41 @@ func (c *Command) registerBlockFetcherFlags(f *flagset.Flagset) {
 		Default: c.cliConfig.P2P.BlockFetcher.WitnessMaxEntries,
 		Group:   "P2P",
 	})
+	f.Uint64Flag(&flagset.Uint64Flag{
+		Name:    "blockfetcher.announce-peer-limit",
+		Usage:   "Maximum block hashes one peer can have in the block fetcher at once, from announcement until import",
+		Value:   &c.cliConfig.P2P.BlockFetcher.AnnouncePeerLimit,
+		Default: c.cliConfig.P2P.BlockFetcher.AnnouncePeerLimit,
+		Group:   "P2P",
+	})
+	f.Uint64Flag(&flagset.Uint64Flag{
+		Name:    "blockfetcher.queue-peer-limit",
+		Usage:   "Maximum propagated blocks one peer can have in the block import queue",
+		Value:   &c.cliConfig.P2P.BlockFetcher.QueuePeerLimit,
+		Default: c.cliConfig.P2P.BlockFetcher.QueuePeerLimit,
+		Group:   "P2P",
+	})
+	f.Uint64Flag(&flagset.Uint64Flag{
+		Name:    "blockfetcher.queue-max-mb",
+		Usage:   "Maximum estimated memory (MiB) of all blocks in the block import queue",
+		Value:   &c.cliConfig.P2P.BlockFetcher.QueueMaxMB,
+		Default: c.cliConfig.P2P.BlockFetcher.QueueMaxMB,
+		Group:   "P2P",
+	})
+	f.Uint64Flag(&flagset.Uint64Flag{
+		Name:    "blockfetcher.header-peer-max-kb",
+		Usage:   "Maximum bytes (KiB) of fetched block headers one peer can have held while their bodies are fetched",
+		Value:   &c.cliConfig.P2P.BlockFetcher.HeaderPeerMaxKB,
+		Default: c.cliConfig.P2P.BlockFetcher.HeaderPeerMaxKB,
+		Group:   "P2P",
+	})
+	f.Uint64Flag(&flagset.Uint64Flag{
+		Name:    "blockfetcher.header-max-mb",
+		Usage:   "Maximum bytes (MiB) of all fetched block headers held while their bodies are fetched",
+		Value:   &c.cliConfig.P2P.BlockFetcher.HeaderMaxMB,
+		Default: c.cliConfig.P2P.BlockFetcher.HeaderMaxMB,
+		Group:   "P2P",
+	})
 }
 
 func (c *Command) registerSequencerFlags(f *flagset.Flagset) {

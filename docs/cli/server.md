@@ -322,6 +322,16 @@ The ```bor server``` command runs the Bor client.
 
 - ```bind```: Network binding address (default: 0.0.0.0)
 
+- ```blockfetcher.announce-peer-limit```: Maximum block hashes one peer can have in the block fetcher at once, from announcement until import (default: 256)
+
+- ```blockfetcher.header-max-mb```: Maximum bytes (MiB) of all fetched block headers held while their bodies are fetched (default: 64)
+
+- ```blockfetcher.header-peer-max-kb```: Maximum bytes (KiB) of fetched block headers one peer can have held while their bodies are fetched (default: 1024)
+
+- ```blockfetcher.queue-max-mb```: Maximum estimated memory (MiB) of all blocks in the block import queue (default: 256)
+
+- ```blockfetcher.queue-peer-limit```: Maximum propagated blocks one peer can have in the block import queue (default: 192)
+
 - ```blockfetcher.witness-max-entries```: Maximum number of blocks that may wait for witnesses in total (stateless and witness sync; 0 = default) (default: 1024)
 
 - ```blockfetcher.witness-max-mb```: Maximum memory in MiB that all blocks waiting for witnesses may retain (stateless and witness sync; minimum 16, 0 = default) (default: 256)
