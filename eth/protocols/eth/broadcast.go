@@ -112,11 +112,7 @@ func (p *Peer) broadcastTransactions() {
 				size        common.StorageSize
 			)
 			for i := 0; i < len(queue) && size < maxTxPacketSize; i++ {
-				tx := p.txpool.Get(queue[i])
-
-				// BOR specific - DO NOT REMOVE
-				// Skip PIP-15 bundled transactions
-				if tx != nil && tx.GetOptions() == nil {
+				if tx := p.txpool.Get(queue[i]); tx != nil {
 					txs = append(txs, tx)
 					size += common.StorageSize(tx.Size())
 				}
@@ -175,11 +171,7 @@ func (p *Peer) announceTransactions() {
 				size         common.StorageSize
 			)
 			for count = 0; count < len(queue) && size < maxTxPacketSize; count++ {
-				tx := p.txpool.Get(queue[count])
-				meta := p.txpool.GetMetadata(queue[count])
-				// BOR specific - DO NOT REMOVE
-				// Skip PIP-15 bundled transactions
-				if tx != nil && meta != nil && tx.GetOptions() == nil {
+				if meta := p.txpool.GetMetadata(queue[count]); meta != nil {
 					pending = append(pending, queue[count])
 					pendingTypes = append(pendingTypes, meta.Type)
 					pendingSizes = append(pendingSizes, uint32(meta.Size))

@@ -3,6 +3,8 @@ package server
 import (
 	"io"
 	"math/big"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -167,4 +169,37 @@ func TestRemovedSlowTxThresholdFlag(t *testing.T) {
 
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "miner.slowtxthreshold")
+}
+
+// The PIP-15 conditional transaction settings were removed, but existing
+// command lines and config files that still set them must keep starting.
+func TestDeprecatedConditionalTxPoolSettings(t *testing.T) {
+	t.Parallel()
+
+	t.Run("flags", func(t *testing.T) {
+		t.Parallel()
+
+		var c Command
+		require.NoError(t, c.extractFlags([]string{
+			"--txpool.conditional",
+			"--txpool.conditionallifetime", "5m",
+			"--txpool.conditionalslots", "10000",
+		}))
+	})
+
+	files := map[string]string{
+		"config.toml": "[txpool]\nconditional = true\nconditionallifetime = \"5m\"\nconditionalslots = 10000\n",
+		"config.hcl":  "gpo {}\nminer {}\njsonrpc {\nhttp {}\nws {}\ntimeouts {}\n}\ntxpool {\n  conditional = true\n  conditionallifetime = \"5m\"\n  conditionalslots = 10000\n}\n",
+	}
+	for name, content := range files {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			path := filepath.Join(t.TempDir(), name)
+			require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+
+			_, err := readConfigFile(path)
+			require.NoError(t, err)
+		})
+	}
 }
