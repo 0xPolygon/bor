@@ -12,6 +12,9 @@ ancient = ""                    # Data directory for ancient chain segments (def
 "state.scheme" = "path"         # Used to select the state scheme (default = path)
 keystore = ""                   # Path of the directory where keystores are located
 "rpc.batch-request-limit" = 1000 # Maximum number of messages in a batch (default=1000, use 0 for no limits)
+"rpc.unwritten-response-max-size" = 268435456 # Maximum response bytes per RPC server written after their calls freed their execution slots (default=256MiB, use 0 to keep the slot for every write)
+"rpc.conn-pending-write-limit" = 64 # Maximum responses a WebSocket or IPC connection may have waiting to be written before it stops being read (default=64, use 0 for no limits)
+"rpc.conn-pending-write-max-size" = 33554432 # Maximum bytes a WebSocket or IPC connection may have waiting to be written before it stops being read (default=32MiB, use 0 for no limits)
 "rpc.returndatalimit" = 100000  # Maximum size (in bytes) a result of an rpc request could have (default=100000, use 0 for no limits)
 syncmode = "full"               # Blockchain sync mode ("full", "snap" or "stateless")
 gcmode = "full"                 # Blockchain garbage collection mode ("full", "archive")

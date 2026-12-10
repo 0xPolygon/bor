@@ -99,6 +99,7 @@ func (c *Command) Flags(config *Config) *flagset.Flagset {
 		Value:   &c.cliConfig.BatchResponseMaxSize,
 		Default: c.cliConfig.BatchResponseMaxSize,
 	})
+	c.registerResponseLimitFlags(f)
 	f.Uint64Flag(&flagset.Uint64Flag{
 		Name:    "rpc.returndatalimit",
 		Usage:   "Maximum size (in bytes) a result of an rpc request could have (use 0 for no limits)",
@@ -1631,6 +1632,27 @@ func (c *Command) registerConditionalTxPoolFlags(f *flagset.Flagset) {
 		Value:   &c.cliConfig.TxPool.ConditionalSlots,
 		Default: c.cliConfig.TxPool.ConditionalSlots,
 		Group:   "Transaction Pool",
+	})
+}
+
+func (c *Command) registerResponseLimitFlags(f *flagset.Flagset) {
+	f.IntFlag(&flagset.IntFlag{
+		Name:    "rpc.unwritten-response-max-size",
+		Usage:   "Maximum number of response bytes each RPC server may be writing after their calls freed their execution slots; a response that doesn't fit keeps its slot until written (use 0 to keep the slot for every write)",
+		Value:   &c.cliConfig.UnwrittenResponseMaxSize,
+		Default: c.cliConfig.UnwrittenResponseMaxSize,
+	})
+	f.IntFlag(&flagset.IntFlag{
+		Name:    "rpc.conn-pending-write-limit",
+		Usage:   "Maximum number of responses a WebSocket or IPC connection may have waiting to be written before it stops being read (use 0 for no limits)",
+		Value:   &c.cliConfig.ConnPendingWriteLimit,
+		Default: c.cliConfig.ConnPendingWriteLimit,
+	})
+	f.IntFlag(&flagset.IntFlag{
+		Name:    "rpc.conn-pending-write-max-size",
+		Usage:   "Maximum number of bytes a WebSocket or IPC connection may have waiting to be written, responses and their requests, before it stops being read (use 0 for no limits)",
+		Value:   &c.cliConfig.ConnPendingWriteMaxSize,
+		Default: c.cliConfig.ConnPendingWriteMaxSize,
 	})
 }
 

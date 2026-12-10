@@ -98,6 +98,18 @@ type Config struct {
 	// Maximum number of response bytes across all requests in a batch (default=25MB, use 0 for no limits)
 	BatchResponseMaxSize int `hcl:"rpc.batch-response-max-size,optional" toml:"rpc.batch-response-max-size,optional"`
 
+	// Maximum number of response bytes each rpc server may be writing after their calls freed
+	// their execution slots (default=256MiB, use 0 to keep the slot until every response is written)
+	UnwrittenResponseMaxSize int `hcl:"rpc.unwritten-response-max-size,optional" toml:"rpc.unwritten-response-max-size,optional"`
+
+	// Maximum number of responses a websocket or ipc connection may have waiting to be written
+	// before it stops being read (default=64, use 0 for no limits)
+	ConnPendingWriteLimit int `hcl:"rpc.conn-pending-write-limit,optional" toml:"rpc.conn-pending-write-limit,optional"`
+
+	// Maximum number of bytes a websocket or ipc connection may have waiting to be written
+	// before it stops being read (default=32MiB, use 0 for no limits)
+	ConnPendingWriteMaxSize int `hcl:"rpc.conn-pending-write-max-size,optional" toml:"rpc.conn-pending-write-max-size,optional"`
+
 	// Maximum size (in bytes) a result of an rpc request could have (default=100000, use 0 for no limits)
 	RPCReturnDataLimit uint64 `hcl:"rpc.returndatalimit,optional" toml:"rpc.returndatalimit,optional"`
 
@@ -997,6 +1009,9 @@ func DefaultConfig() *Config {
 		VMTraceJsonConfig:           "{}",
 		BatchRequestLimit:           node.DefaultConfig.BatchRequestLimit,
 		BatchResponseMaxSize:        node.DefaultConfig.BatchResponseMaxSize,
+		UnwrittenResponseMaxSize:    node.DefaultConfig.UnwrittenResponseMaxSize,
+		ConnPendingWriteLimit:       node.DefaultConfig.ConnPendingWriteLimit,
+		ConnPendingWriteMaxSize:     node.DefaultConfig.ConnPendingWriteMaxSize,
 		RPCReturnDataLimit:          100000,
 		SyncMode:                    "full",
 		GcMode:                      "full",
@@ -1387,6 +1402,10 @@ func readConfigFile(path string) (*Config, error) {
 		// with it, and it is inert otherwise. The zero value would silently
 		// put HCL-configured witness nodes on the slower path.
 		Pipeline: &PipelineConfig{WarmSnapshot: true},
+		// Zero turns these limits off, so omitted keys keep the defaults.
+		UnwrittenResponseMaxSize: node.DefaultConfig.UnwrittenResponseMaxSize,
+		ConnPendingWriteLimit:    node.DefaultConfig.ConnPendingWriteLimit,
+		ConnPendingWriteMaxSize:  node.DefaultConfig.ConnPendingWriteMaxSize,
 	}
 
 	if err := hclsimple.DecodeFile(path, nil, config); err != nil {
@@ -2265,6 +2284,9 @@ func (c *Config) buildNode(logger log.Logger) (*node.Config, error) {
 		AuthVirtualHosts:                       c.JsonRPC.Auth.VHosts,
 		BatchRequestLimit:                      c.BatchRequestLimit,
 		BatchResponseMaxSize:                   c.BatchResponseMaxSize,
+		UnwrittenResponseMaxSize:               c.UnwrittenResponseMaxSize,
+		ConnPendingWriteLimit:                  c.ConnPendingWriteLimit,
+		ConnPendingWriteMaxSize:                c.ConnPendingWriteMaxSize,
 		WSJsonRPCExecutionPoolSize:             c.JsonRPC.Ws.ExecutionPoolSize,
 		WSJsonRPCExecutionPoolRequestTimeout:   c.JsonRPC.Ws.ExecutionPoolRequestTimeout,
 		HTTPJsonRPCExecutionPoolSize:           c.JsonRPC.Http.ExecutionPoolSize,

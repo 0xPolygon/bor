@@ -105,6 +105,16 @@ func (s *SafePool) SubmitWithSlot(ctx context.Context, fn func(*Slot) error) {
 // acquire takes a slot from sem, giving up once ctx is done or the configured
 // timeout elapses.
 func (s *SafePool) acquire(ctx context.Context, sem chan struct{}) bool {
+	// A free slot is taken even if ctx is already done: select would pick
+	// between them at random.
+	select {
+	case sem <- struct{}{}:
+		s.inFlight.Add(1)
+
+		return true
+	default:
+	}
+
 	var timeout <-chan time.Time
 	if d := s.Timeout(); d > 0 {
 		timer := time.NewTimer(d)
@@ -122,6 +132,12 @@ func (s *SafePool) acquire(ctx context.Context, sem chan struct{}) bool {
 	}
 
 	return false
+}
+
+// bounded reports whether tasks wait for a slot, so that a nil slot means the
+// task fell through the admission fallback.
+func (s *SafePool) bounded() bool {
+	return !s.fastPath.Load() && s.sem.Load() != nil
 }
 
 func (s *SafePool) ChangeSize(n int) {

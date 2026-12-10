@@ -23,8 +23,9 @@ import (
 	"github.com/ethereum/go-ethereum/log"
 )
 
-// StartIPCEndpoint starts an IPC endpoint.
-func StartIPCEndpoint(ipcEndpoint string, apis []API) (net.Listener, *Server, error) {
+// StartIPCEndpoint starts an IPC endpoint. configure, if given, runs on the
+// server before it serves anything.
+func StartIPCEndpoint(ipcEndpoint string, apis []API, configure ...func(*Server)) (net.Listener, *Server, error) {
 	// Register all the APIs exposed by the services.
 	var (
 		handler    = NewServer("", 0, 0) // we can skip reporting ipc metrics, hence empty service name
@@ -42,6 +43,10 @@ func StartIPCEndpoint(ipcEndpoint string, apis []API) (net.Listener, *Server, er
 			registered = append(registered, api.Namespace)
 			regMap[api.Namespace] = struct{}{}
 		}
+	}
+
+	for _, fn := range configure {
+		fn(handler)
 	}
 
 	log.Debug("IPCs registered", "namespaces", strings.Join(registered, ","))

@@ -70,12 +70,16 @@ type handler struct {
 	subLock    sync.Mutex
 	serverSubs map[ID]*Subscription
 
-	executionPool *SafePool
+	executionPool  *SafePool
+	responseBudget *responseBudget // the server's, nil on a dialed client
+	writeLimit     *writeLimit     // served WS and IPC connections only
 }
 
 type callProc struct {
 	ctx       context.Context
 	notifiers []*Notifier
+	deadline  time.Time // request deadline, zero if the request has none
+	expired   bool      // the call never got to run before its deadline
 }
 
 func newHandler(connCtx context.Context, conn jsonWriter, idgen func() ID, reg *serviceRegistry, pool *SafePool, batchRequestLimit, batchResponseMaxSize int) *handler {
@@ -109,10 +113,15 @@ func newHandler(connCtx context.Context, conn jsonWriter, idgen func() ID, reg *
 // call. Calls need to be synchronized between the processing and timeout-triggering
 // goroutines.
 type batchCallBuffer struct {
-	mutex sync.Mutex
-	calls []*jsonrpcMessage
-	resp  []*jsonrpcMessage
-	wrote bool
+	// writeMu is held across the write, so a slow client blocks the writers
+	// but not pushResponse, which runs while the execution slot is held.
+	writeMu sync.Mutex
+	mutex   sync.Mutex
+	calls   []*jsonrpcMessage
+	resp    []*jsonrpcMessage
+	size    int // of the results in resp
+	wrote   bool
+	claimed int // writeSize of the answer that was claimed
 }
 
 // nextCall returns the next unprocessed message.
@@ -120,7 +129,9 @@ func (b *batchCallBuffer) nextCall() *jsonrpcMessage {
 	b.mutex.Lock()
 	defer b.mutex.Unlock()
 
-	if len(b.calls) == 0 {
+	// Once the batch is answered, its remaining items were answered too: they
+	// must not start, even before the timeout's cancel lands.
+	if len(b.calls) == 0 || b.wrote {
 		return nil
 	}
 	// The popping happens in `pushAnswer`. The in progress call is kept
@@ -130,52 +141,35 @@ func (b *batchCallBuffer) nextCall() *jsonrpcMessage {
 	return msg
 }
 
-// pushResponse adds the response to last call returned by nextCall.
-func (b *batchCallBuffer) pushResponse(answer *jsonrpcMessage) {
+// pushResponse adds the response to last call returned by nextCall and returns
+// the total size of the results added.
+func (b *batchCallBuffer) pushResponse(answer *jsonrpcMessage) int {
 	b.mutex.Lock()
 	defer b.mutex.Unlock()
 
-	if answer != nil {
+	if answer != nil && !b.wrote {
 		b.resp = append(b.resp, answer)
+		b.size += len(answer.Result)
 	}
 
 	b.calls = b.calls[1:]
+
+	return b.size
 }
 
-// write sends the responses.
-func (b *batchCallBuffer) write(ctx context.Context, conn jsonWriter) {
-	b.mutex.Lock()
-	defer b.mutex.Unlock()
+// write sends the responses added so far through send, answering the remaining
+// unanswered calls with err if it is set. Only the first write sends anything.
+// claimed, if set, runs once the responses are claimed and before they are sent.
+func (b *batchCallBuffer) write(err error, claimed func(), send func([]*jsonrpcMessage, bool)) {
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
 
-	b.doWrite(ctx, conn, false)
-}
-
-// respondWithError sends the responses added so far. For the remaining unanswered call
-// messages, it responds with the given error.
-func (b *batchCallBuffer) respondWithError(ctx context.Context, conn jsonWriter, err error) {
-	b.mutex.Lock()
-	defer b.mutex.Unlock()
-
-	for _, msg := range b.calls {
-		if !msg.isNotification() {
-			b.resp = append(b.resp, msg.errorResponse(err))
-		}
+	resp, isErr := b.take(err)
+	if claimed != nil {
+		claimed()
 	}
-
-	b.doWrite(ctx, conn, true)
-}
-
-// doWrite actually writes the response.
-// This assumes b.mutex is held.
-func (b *batchCallBuffer) doWrite(ctx context.Context, conn jsonWriter, isErrorResponse bool) {
-	if b.wrote {
-		return
-	}
-
-	b.wrote = true // can only write once
-
-	if len(b.resp) > 0 {
-		_ = conn.writeJSON(ctx, b.resp, isErrorResponse)
+	if len(resp) > 0 {
+		send(resp, isErr)
 	}
 }
 
@@ -183,17 +177,18 @@ func (b *batchCallBuffer) doWrite(ctx context.Context, conn jsonWriter, isErrorR
 func (h *handler) handleBatch(msgs []*jsonrpcMessage) {
 	// Emit error response for empty batches:
 	if len(msgs) == 0 {
-		h.startCallProc(func(cp *callProc) {
-			resp := errorMessage(&invalidRequestError{"empty batch"})
-			_ = h.conn.writeJSON(cp.ctx, resp, true)
+		h.startCallProc(0, func(cp *callProc) {
+			h.writeResponse(cp, errorMessage(&invalidRequestError{"empty batch"}), true)
 		})
 
 		return
 	}
 	// Apply limit on total number of requests.
 	if h.batchRequestLimit != 0 && len(msgs) > h.batchRequestLimit {
-		h.startCallProc(func(cp *callProc) {
-			h.respondWithBatchTooLarge(cp, msgs)
+		// Keep only the ID the error echoes, not the batch, until it's written.
+		id := firstCallID(msgs)
+		h.startCallProc(len(id), func(cp *callProc) {
+			h.respondWithBatchTooLarge(cp, id)
 		})
 		return
 	}
@@ -202,72 +197,15 @@ func (h *handler) handleBatch(msgs []*jsonrpcMessage) {
 	// Here we need to find the requestOp that sent the request batch.
 	calls := make([]*jsonrpcMessage, 0, len(msgs))
 	h.handleResponses(msgs, func(msg *jsonrpcMessage) {
-		calls = append(calls, msg)
+		calls = append(calls, requestOnly(msg))
 	})
 	if len(calls) == 0 {
 		return
 	}
 
 	// Process calls on a goroutine because they may block indefinitely:
-	h.startCallProc(func(cp *callProc) {
-		var (
-			timer      *time.Timer
-			cancel     context.CancelFunc
-			callBuffer = &batchCallBuffer{calls: calls, resp: make([]*jsonrpcMessage, 0, len(calls))}
-		)
-
-		cp.ctx, cancel = context.WithCancel(cp.ctx)
-		defer cancel()
-
-		// Cancel the request context after timeout and send an error response. Since the
-		// currently-running method might not return immediately on timeout, we must wait
-		// for the timeout concurrently with processing the request.
-		timeoutErr := &internalServerError{errcodeTimeout, errMsgTimeout}
-		if timeout, ok := ContextRequestTimeout(cp.ctx); ok {
-			timer = time.AfterFunc(timeout, func() {
-				cancel()
-				callBuffer.respondWithError(cp.ctx, h.conn, timeoutErr)
-			})
-		}
-
-		slot := ExecutionSlotFromContext(cp.ctx)
-		responseBytes := 0
-		for {
-			msg := callBuffer.nextCall()
-			if msg == nil {
-				break
-			}
-
-			// The previous item may have handed the slot back and not got it again.
-			slot.acquireWait(cp.ctx)
-
-			// The timeout callback cancels before it responds; answer here in case we're first.
-			if cp.ctx.Err() != nil {
-				callBuffer.respondWithError(cp.ctx, h.conn, timeoutErr)
-				break
-			}
-
-			resp := h.handleBatchCall(cp, msg)
-			callBuffer.pushResponse(resp)
-			if resp != nil && h.batchResponseMaxSize != 0 {
-				responseBytes += len(resp.Result)
-				if responseBytes > h.batchResponseMaxSize {
-					err := &internalServerError{errcodeResponseTooLarge, errMsgResponseTooLarge}
-					callBuffer.respondWithError(cp.ctx, h.conn, err)
-					break
-				}
-			}
-		}
-
-		if timer != nil {
-			timer.Stop()
-		}
-
-		h.addSubscriptions(cp.notifiers)
-		callBuffer.write(cp.ctx, h.conn)
-		for _, n := range cp.notifiers {
-			n.activate()
-		}
+	h.startCallProc(requestSize(calls...), func(cp *callProc) {
+		h.runBatch(cp, calls)
 	})
 }
 
@@ -282,62 +220,50 @@ func (h *handler) handleBatchCall(cp *callProc, msg *jsonrpcMessage) *jsonrpcMes
 	return h.handleCallMsg(&callProc{ctx: ctx}, msg)
 }
 
-func (h *handler) respondWithBatchTooLarge(cp *callProc, batch []*jsonrpcMessage) {
+func (h *handler) respondWithBatchTooLarge(cp *callProc, id json.RawMessage) {
 	resp := errorMessage(&invalidRequestError{errMsgBatchTooLarge})
-	// Find the first call and add its "id" field to the error.
-	// This is the best we can do, given that the protocol doesn't have a way
-	// of reporting an error for the entire batch.
-	for _, msg := range batch {
-		if msg.isCall() {
-			resp.ID = msg.ID
-			break
-		}
+	if id != nil {
+		resp.ID = id
 	}
-	h.conn.writeJSON(cp.ctx, []*jsonrpcMessage{resp}, true)
+	h.writeResponse(cp, []*jsonrpcMessage{resp}, true)
 }
 
 // handleMsg handles a single non-batch message.
 func (h *handler) handleMsg(msg *jsonrpcMessage) {
 	msgs := []*jsonrpcMessage{msg}
 	h.handleResponses(msgs, func(msg *jsonrpcMessage) {
-		h.startCallProc(func(cp *callProc) {
+		msg = requestOnly(msg)
+		h.startCallProc(requestSize(msg), func(cp *callProc) {
 			h.handleNonBatchCall(cp, msg)
 		})
 	})
 }
 
 func (h *handler) handleNonBatchCall(cp *callProc, msg *jsonrpcMessage) {
-	var (
-		responded sync.Once
-		timer     *time.Timer
-		cancel    context.CancelFunc
-	)
+	var cancel context.CancelFunc
 	cp.ctx, cancel = context.WithCancel(cp.ctx)
 	defer cancel()
 
-	// Cancel the request context after timeout and send an error response. Since the
-	// running method might not return immediately on timeout, we must wait for the
-	// timeout concurrently with processing the request.
-	if timeout, ok := ContextRequestTimeout(cp.ctx); ok {
-		timer = time.AfterFunc(timeout, func() {
-			cancel()
-			responded.Do(func() {
-				resp := msg.errorResponse(&internalServerError{errcodeTimeout, errMsgTimeout})
-				h.conn.writeJSON(cp.ctx, resp, true)
-			})
-		})
+	if cp.expired {
+		if resp := timeoutResponse(msg); resp != nil {
+			h.writeResponse(cp, resp, true)
+		}
+		return
 	}
 
+	timeout := h.startTimeout(cp, msg, cancel)
 	answer := h.handleCallMsg(cp, msg)
-	if timer != nil {
-		timer.Stop()
-	}
+	won := timeout.stop()
 	h.addSubscriptions(cp.notifiers)
-	if answer != nil {
-		responded.Do(func() {
-			h.conn.writeJSON(cp.ctx, answer, false)
-		})
+	if won && answer != nil {
+		h.writeResponse(cp, answer, false)
 	}
+	if !won {
+		// The timeout error's write must finish before the call returns, or an
+		// HTTP response can end before the error is in it.
+		h.awaitClaimedWrite(cp, timeoutResponseSize(msg), timeout.wait)
+	}
+	cp.releaseSlot()
 	for _, n := range cp.notifiers {
 		n.activate()
 	}
@@ -421,16 +347,48 @@ func (h *handler) cancelServerSubscriptions(err error) {
 }
 
 // startCallProc runs fn in a new goroutine and starts tracking it in the h.calls wait group.
-func (h *handler) startCallProc(fn func(*callProc)) {
+// On the server side it first waits while the connection has too many answers
+// waiting to be written. size is what the request pins until it is answered.
+func (h *handler) startCallProc(size int, fn func(*callProc)) {
+	if h.writeLimit != nil && !h.writeLimit.wait(h.rootCtx, h.conn.closed()) {
+		return
+	}
 	h.callWG.Add(1)
 
-	ctx, cancel := context.WithCancel(h.rootCtx)
+	ctx, cancel := context.WithCancel(context.WithValue(h.rootCtx, requestSizeKey{}, size))
 
-	h.executionPool.SubmitWithSlot(context.Background(), func(slot *Slot) error {
+	// The request deadline starts before the call queues for a slot. Only admission
+	// sees it as a context deadline: the handler timers stay the only thing that
+	// cancels a running call, so one that runs out of time gets the timeout error.
+	var deadline time.Time
+	queueCtx, cancelQueue := ctx, context.CancelFunc(func() {})
+	if timeout, ok := ContextRequestTimeout(h.rootCtx); ok {
+		deadline = time.Now().Add(timeout)
+		queueCtx, cancelQueue = context.WithDeadline(ctx, deadline)
+	}
+
+	h.executionPool.SubmitWithSlot(queueCtx, func(slot *Slot) error {
 		defer h.callWG.Done()
 		defer cancel()
 
-		fn(&callProc{ctx: withExecutionSlot(ctx, slot)})
+		cancelQueue()
+
+		// A connection that went away while the call queued must not get it run
+		// unbounded by the admission fallback. Only that case is dropped: a call
+		// that got a slot runs and is answered as on the base, since net/http also
+		// cancels the request context when an HTTP/1.x client half-closes. A
+		// deadline inherited from the connection context that passed is expiry,
+		// answered like the request's.
+		err := ctx.Err()
+		inherited := errors.Is(err, context.DeadlineExceeded)
+		if err != nil && !inherited && slot == nil && h.executionPool.bounded() {
+			return nil
+		}
+
+		// Only a passed deadline is expiry: a call the pool didn't admit before
+		// ep-requesttimeout still runs unbounded, and its timer answers it.
+		expired := inherited || !deadline.IsZero() && !time.Now().Before(deadline)
+		fn(&callProc{ctx: withExecutionSlot(ctx, slot), deadline: deadline, expired: expired})
 
 		h.executionPool.processed.Add(1)
 

@@ -106,7 +106,13 @@ The ```bor server``` command runs the Bor client.
 
 - ```rpc.batch-response-max-size```: Maximum number of response bytes across all requests in a batch (use 0 for no limits) (default: 25000000)
 
+- ```rpc.conn-pending-write-limit```: Maximum number of responses a WebSocket or IPC connection may have waiting to be written before it stops being read (use 0 for no limits) (default: 64)
+
+- ```rpc.conn-pending-write-max-size```: Maximum number of bytes a WebSocket or IPC connection may have waiting to be written, responses and their requests, before it stops being read (use 0 for no limits) (default: 33554432)
+
 - ```rpc.returndatalimit```: Maximum size (in bytes) a result of an rpc request could have (use 0 for no limits) (default: 100000)
+
+- ```rpc.unwritten-response-max-size```: Maximum number of response bytes each RPC server may be writing after their calls freed their execution slots; a response that doesn't fit keeps its slot until written (use 0 to keep the slot for every write) (default: 268435456)
 
 - ```sequencer.consumer-endpoint```: Sequence store consumer service gRPC endpoint (tail reads during reconciliation)
 
