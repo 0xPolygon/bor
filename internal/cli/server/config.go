@@ -2015,17 +2015,37 @@ func parseAddressCacheSizes(input string) (map[common.Address]int, error) {
 		address := common.HexToAddress(addressStr)
 
 		// Parse size in MB and convert to bytes
-		sizeMB, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+		sizeBytes, err := parseAddressCacheSize(strings.TrimSpace(parts[1]))
 		if err != nil {
-			return nil, fmt.Errorf("invalid size for address %s: %v (must be integer MB)", addressStr, err)
+			return nil, fmt.Errorf("invalid size for address %s: %w", addressStr, err)
 		}
 
-		// Convert MB to bytes
-		sizeBytes := sizeMB * 1024 * 1024
 		result[address] = sizeBytes
 	}
 
 	return result, nil
+}
+
+// maxAddressCacheSizeMB is the largest accepted address cache size, just
+// under the 512 TiB at which fastcache.New panics. It also keeps the
+// conversion to bytes from overflowing.
+const maxAddressCacheSizeMB = 512<<20 - 1
+
+// parseAddressCacheSize converts one address cache size from MB to bytes. The
+// trie database hands each size to fastcache.New, which panics on a size of
+// zero or less, so out-of-range sizes are rejected here as config errors
+// rather than crashing the node at startup.
+func parseAddressCacheSize(input string) (int, error) {
+	sizeMB, err := strconv.Atoi(input)
+	if err != nil {
+		return 0, fmt.Errorf("%w (must be integer MB)", err)
+	}
+
+	if sizeMB < 1 || sizeMB > maxAddressCacheSizeMB {
+		return 0, fmt.Errorf("%d (must be between 1 and %d MB)", sizeMB, maxAddressCacheSizeMB)
+	}
+
+	return sizeMB * 1024 * 1024, nil
 }
 
 // parseByteSize parses a byte size string like "5MB", "10MB", "1GB", or "0" (for unlimited)
