@@ -196,6 +196,9 @@ func TestPrivateTxStoreCleanup(t *testing.T) {
 
 	// Confirm that tx2 is removed from the store
 	require.Equal(t, false, store.IsTxPrivate(tx2.Hash()), "expected tx2 to be removed from store")
+	store.mu.RLock()
+	require.NotContains(t, store.firstSeen, tx2.Hash(), "expected tx2's first-seen time to be removed")
+	store.mu.RUnlock()
 
 	// Confirm that tx1 and tx3 are still present
 	require.Equal(t, true, store.IsTxPrivate(tx1.Hash()), "expected tx1 to still be in store")
@@ -275,6 +278,98 @@ func TestPrivateTxStoreSweepTTL(t *testing.T) {
 	require.Equal(t, uint64(2), store.txsExpired.Load(), "expected 2 txsExpired")
 }
 
+// TestPrivateTxStoreSweepTTLRetained checks that the hard TTL does not release a
+// transaction the pool or local tracker still holds, up to privateTxMaxAge from
+// when it was first added, however often it is resubmitted.
+func TestPrivateTxStoreSweepTTLRetained(t *testing.T) {
+	t.Parallel()
+
+	store := NewPrivateTxStore()
+	defer store.Close()
+
+	held := common.HexToHash("0x1")
+	heldAtMaxAge := common.HexToHash("0x2")
+	heldTooLong := common.HexToHash("0x3")
+	released := common.HexToHash("0x4")
+	atGrace := common.HexToHash("0x5")
+	store.SetTxPoolChecker(func(hash common.Hash) bool { return hash != released && hash != atGrace })
+
+	now := time.Now()
+	store.mu.Lock()
+	store.txs[held] = now.Add(-(privateTxTTL + time.Minute))
+	store.firstSeen[heldAtMaxAge] = now.Add(-privateTxMaxAge)
+	store.firstSeen[heldTooLong] = now.Add(-(privateTxMaxAge + time.Nanosecond))
+	store.txs[released] = now.Add(-(privateTxTTL + time.Minute))
+	store.txs[atGrace] = now.Add(-privateTxGracePeriod)
+	store.mu.Unlock()
+
+	// Resubmitting refreshes the last-updated time but keeps the first-added one.
+	store.Add(heldAtMaxAge)
+	store.Add(heldTooLong)
+	require.Equal(t, now.Add(-(privateTxMaxAge + time.Nanosecond)), store.firstSeen[heldTooLong])
+
+	store.sweepAt(now)
+
+	require.True(t, store.IsTxPrivate(held), "a held transaction must stay private past the hard TTL")
+	require.True(t, store.IsTxPrivate(heldAtMaxAge), "a held transaction stays private up to privateTxMaxAge")
+	require.False(t, store.IsTxPrivate(heldTooLong), "resubmission must not extend privateTxMaxAge")
+	require.False(t, store.IsTxPrivate(released), "a released transaction must be removed after the hard TTL")
+	require.True(t, store.IsTxPrivate(atGrace), "a released transaction is kept up to the grace period")
+	require.NotContains(t, store.firstSeen, heldTooLong)
+
+	store.Purge(heldAtMaxAge)
+	require.NotContains(t, store.firstSeen, heldAtMaxAge)
+}
+
+// TestPrivateTxStoreSweepCapIgnoresRefresh checks that a retry between the
+// sweep's snapshot and its delete phase can't keep a marker past privateTxMaxAge,
+// while a marker purged and re-added in that window is kept.
+func TestPrivateTxStoreSweepCapIgnoresRefresh(t *testing.T) {
+	t.Parallel()
+
+	store := NewPrivateTxStore()
+	defer store.Close()
+
+	refreshed := common.HexToHash("0x1")
+	readded := common.HexToHash("0x2")
+	atCap := common.HexToHash("0x3")
+	purged := common.HexToHash("0x4")
+	trigger := common.HexToHash("0x5")
+
+	now := time.Now()
+	store.mu.Lock()
+	for _, hash := range []common.Hash{refreshed, readded} {
+		store.txs[hash] = now.Add(-time.Minute)
+		store.firstSeen[hash] = now.Add(-(privateTxMaxAge + time.Minute))
+	}
+	// Dropped by the pool, so chosen for removal, but refreshed before deletion
+	// exactly at privateTxMaxAge.
+	store.txs[atCap] = now.Add(-(privateTxGracePeriod + time.Minute))
+	store.firstSeen[atCap] = now.Add(-privateTxMaxAge)
+	store.txs[purged] = now.Add(-(privateTxGracePeriod + time.Minute))
+	store.txs[trigger] = now.Add(-(privateTxGracePeriod + time.Minute))
+	store.mu.Unlock()
+
+	// The checker runs after the snapshot and before the delete phase.
+	store.SetTxPoolChecker(func(hash common.Hash) bool {
+		if hash == trigger {
+			store.Add(refreshed)
+			store.Purge(readded)
+			store.Add(readded)
+			store.Add(atCap)
+			store.Purge(purged)
+		}
+		return hash != atCap && hash != purged
+	})
+	store.sweepAt(now)
+
+	require.False(t, store.IsTxPrivate(refreshed), "a retry must not keep a marker past privateTxMaxAge")
+	require.True(t, store.IsTxPrivate(readded), "a re-added marker starts a new privateTxMaxAge")
+	require.True(t, store.IsTxPrivate(atCap), "a refreshed marker is kept up to privateTxMaxAge")
+	require.True(t, store.IsTxPrivate(trigger))
+	require.Equal(t, uint64(1), store.txsExpired.Load(), "only the capped marker expires; the purged one is already gone")
+}
+
 // TestPrivateTxStoreSetTxPoolChecker tests the SetTxPoolChecker method.
 func TestPrivateTxStoreSetTxPoolChecker(t *testing.T) {
 	t.Parallel()
@@ -287,4 +382,64 @@ func TestPrivateTxStoreSetTxPoolChecker(t *testing.T) {
 	checker := func(hash common.Hash) bool { return true }
 	store.SetTxPoolChecker(checker)
 	require.NotNil(t, store.txPoolChecker, "txPoolChecker should be set after calling SetTxPoolChecker")
+}
+
+// TestPrivateTxStoreReleaseAtTTL checks that a relay's store releases held
+// markers at the hard TTL, while a block producer's store keeps them.
+func TestPrivateTxStoreReleaseAtTTL(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		relay     bool
+		wantHeld  bool
+		wantAtTTL bool
+	}{
+		{"relay", true, false, true},
+		{"block producer", false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			rs := Init(false, tc.relay, false, !tc.relay, nil)
+			defer rs.Close()
+			store := rs.privateTxStore
+			store.SetTxPoolChecker(func(common.Hash) bool { return true })
+
+			pastTTL := common.HexToHash("0x1")
+			atTTL := common.HexToHash("0x2")
+			now := time.Now()
+			store.mu.Lock()
+			store.txs[pastTTL] = now.Add(-(privateTxTTL + time.Minute))
+			store.txs[atTTL] = now.Add(-privateTxTTL)
+			store.mu.Unlock()
+
+			store.sweepAt(now)
+
+			require.Equal(t, tc.wantHeld, store.IsTxPrivate(pastTTL))
+			require.Equal(t, tc.wantAtTTL, store.IsTxPrivate(atTTL))
+		})
+	}
+}
+
+// TestPrivateTxStoreAddRecordsFirstSeen checks that the first Add records the
+// first-added time and a later Add keeps it, so the cap applies from the first
+// submission.
+func TestPrivateTxStoreAddRecordsFirstSeen(t *testing.T) {
+	t.Parallel()
+
+	store := NewPrivateTxStore()
+	defer store.Close()
+	store.SetTxPoolChecker(func(common.Hash) bool { return true })
+
+	hash := common.HexToHash("0x1")
+	store.Add(hash)
+	store.mu.RLock()
+	first, ok := store.firstSeen[hash]
+	store.mu.RUnlock()
+	require.True(t, ok, "the first add records the first-added time")
+
+	store.Add(hash)
+	store.sweepAt(first.Add(privateTxMaxAge + time.Second))
+	require.False(t, store.IsTxPrivate(hash), "a refresh must not restart the cap")
 }

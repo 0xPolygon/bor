@@ -55,6 +55,8 @@ type testBackend struct {
 	stateSyncFeed event.Feed
 }
 
+func (b *testBackend) IsTxPrivate(common.Hash) bool { return false }
+
 func (b *testBackend) SubscribeStateSyncEvent(ch chan<- core.StateSyncEvent) event.Subscription {
 	return b.stateSyncFeed.Subscribe(ch)
 }

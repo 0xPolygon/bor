@@ -328,6 +328,7 @@ func (b *backendMock) SubmitPrivateTx(tx *types.Transaction) error       { retur
 func (b *backendMock) AcceptPreconfTxs() bool                            { return false }
 func (b *backendMock) AcceptPrivateTxs() bool                            { return false }
 func (b *backendMock) RecordPrivateTx(hash common.Hash)                  {}
+func (b *backendMock) ReannounceTx(*types.Transaction)                   {}
 func (b *backendMock) PurgePrivateTx(hash common.Hash)                   {}
 
 func (b *backendMock) SuggestGasTipCap(ctx context.Context) (*big.Int, error) {
@@ -539,3 +540,5 @@ func (b *backendMock) HistoryPruningCutoff() uint64 { return 0 }
 func (b *backendMock) IsParallelImportActive() bool {
 	return false
 }
+
+func (b *backendMock) IsTxPrivate(common.Hash) bool { return false }

@@ -81,6 +81,7 @@ type Backend interface {
 
 	CurrentView() *filtermaps.ChainView
 	NewMatcherBackend() filtermaps.MatcherBackend
+	IsTxPrivate(hash common.Hash) bool
 }
 
 // FilterSystem holds resources shared by all filters.
@@ -483,8 +484,21 @@ func (es *EventSystem) handlePendingLogs(filters filterIndex, ev []*types.Log) {
 }
 
 func (es *EventSystem) handleTxsEvent(filters filterIndex, ev core.NewTxsEvent) {
+	if len(filters[PendingTransactionsSubscription]) == 0 {
+		return
+	}
+	// Private transactions stay out of pending-transaction subscriptions.
+	txs := make([]*types.Transaction, 0, len(ev.Txs))
+	for _, tx := range ev.Txs {
+		if !es.backend.IsTxPrivate(tx.Hash()) {
+			txs = append(txs, tx)
+		}
+	}
+	if len(txs) == 0 {
+		return
+	}
 	for _, f := range filters[PendingTransactionsSubscription] {
-		f.txs <- ev.Txs
+		f.txs <- txs
 	}
 }
 

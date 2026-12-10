@@ -473,6 +473,9 @@ type testBackend struct {
 	submitPrivateTxFn    func(*types.Transaction) error
 	recordPrivateTxFn    func(common.Hash)
 	purgePrivateTxFn     func(common.Hash)
+	isTxPrivateFn        func(common.Hash) bool
+	reannounceFn         func(*types.Transaction)
+	poolTxs              types.Transactions
 
 	// Error to inject from SendTx (nil = existing logic)
 	sendTxErr error
@@ -557,6 +560,11 @@ func (b testBackend) RecordPrivateTx(hash common.Hash) {
 func (b testBackend) PurgePrivateTx(hash common.Hash) {
 	if b.purgePrivateTxFn != nil {
 		b.purgePrivateTxFn(hash)
+	}
+}
+func (b testBackend) ReannounceTx(tx *types.Transaction) {
+	if b.reannounceFn != nil {
+		b.reannounceFn(tx)
 	}
 }
 
@@ -782,7 +790,7 @@ func (b *testBackend) GetCanonicalReceipt(tx *types.Transaction, blockHash commo
 func (b testBackend) TxIndexDone() bool {
 	return true
 }
-func (b testBackend) GetPoolTransactions() (types.Transactions, error) { return nil, nil }
+func (b testBackend) GetPoolTransactions() (types.Transactions, error) { return b.poolTxs, nil }
 func (b testBackend) GetPoolTransaction(txHash common.Hash) *types.Transaction {
 	return nil
 }
@@ -4916,6 +4924,7 @@ func TestSendRawTransactionPrivate(t *testing.T) {
 		var purgeCount atomic.Int32
 		b.recordPrivateTxFn = func(hash common.Hash) { recordCount.Add(1) }
 		b.purgePrivateTxFn = func(hash common.Hash) { purgeCount.Add(1) }
+		b.reannounceFn = func(*types.Transaction) { t.Error("a rejected transaction must not be reannounced") }
 
 		api := NewTransactionAPI(b, new(AddrLocker))
 		raw, _ := makeSelfSignedRaw(t, api, b.acc.Address)
@@ -4927,23 +4936,128 @@ func TestSendRawTransactionPrivate(t *testing.T) {
 		require.Equal(t, int32(1), purgeCount.Load(), "PurgePrivateTx should be called on SendTx failure")
 	})
 
-	t.Run("ErrAlreadyKnown does not purge", func(t *testing.T) {
+	t.Run("known public tx is not marked private", func(t *testing.T) {
 		t.Parallel()
 		genesis := &core.Genesis{Config: params.TestChainConfig, Alloc: types.GenesisAlloc{}}
 		b := newTestBackend(t, 0, genesis, ethash.NewFaker(), nil)
 		b.acceptPrivateTxs = true
-		b.sendTxErr = txpool.ErrAlreadyKnown
+		b.txStatusFn = func(common.Hash) txpool.TxStatus { return txpool.TxStatusPending }
 
-		var purgeCount atomic.Int32
-		b.purgePrivateTxFn = func(hash common.Hash) { purgeCount.Add(1) }
+		var recordCount atomic.Int32
+		b.recordPrivateTxFn = func(common.Hash) { recordCount.Add(1) }
 
 		api := NewTransactionAPI(b, new(AddrLocker))
 		raw, _ := makeSelfSignedRaw(t, api, b.acc.Address)
 
-		_, err := api.SendRawTransactionPrivate(context.Background(), raw)
+		_, err := api.SendRawTransactionPrivate(t.Context(), raw)
 		require.ErrorIs(t, err, txpool.ErrAlreadyKnown)
-		require.Equal(t, int32(0), purgeCount.Load(), "PurgePrivateTx should NOT be called for ErrAlreadyKnown")
+		require.Zero(t, recordCount.Load(), "a pooled public tx must not be marked private")
 	})
+
+	t.Run("a failed private retry keeps the existing marker", func(t *testing.T) {
+		t.Parallel()
+		genesis := &core.Genesis{Config: params.TestChainConfig, Alloc: types.GenesisAlloc{}}
+		b := newTestBackend(t, 0, genesis, ethash.NewFaker(), nil)
+		b.acceptPrivateTxs = true
+		b.sendTxErr = txpool.ErrUnderpriced
+		b.isTxPrivateFn = func(common.Hash) bool { return true }
+		b.purgePrivateTxFn = func(common.Hash) { t.Error("a retry must not purge a marker it did not create") }
+		b.reannounceFn = func(*types.Transaction) { t.Error("a private transaction must not be reannounced") }
+
+		api := NewTransactionAPI(b, new(AddrLocker))
+		raw, _ := makeSelfSignedRaw(t, api, b.acc.Address)
+
+		_, err := api.SendRawTransactionPrivate(t.Context(), raw)
+		require.ErrorIs(t, err, txpool.ErrUnderpriced)
+	})
+
+	t.Run("private submissions are serialized", func(t *testing.T) {
+		t.Parallel()
+		genesis := &core.Genesis{Config: params.TestChainConfig, Alloc: types.GenesisAlloc{}}
+		b := newTestBackend(t, 0, genesis, ethash.NewFaker(), nil)
+		b.acceptPrivateTxs = true
+		// Concurrent retries of an already-private transaction. ErrAlreadyKnown
+		// keeps the mock's SendTx from writing shared state.
+		b.sendTxErr = txpool.ErrAlreadyKnown
+		b.isTxPrivateFn = func(common.Hash) bool { return true }
+		b.reannounceFn = func(*types.Transaction) { t.Error("a private transaction must not be reannounced") }
+
+		var (
+			mu                sync.Mutex
+			active, maxActive int
+		)
+		b.recordPrivateTxFn = func(common.Hash) {
+			mu.Lock()
+			active++
+			maxActive = max(maxActive, active)
+			mu.Unlock()
+			time.Sleep(5 * time.Millisecond)
+			mu.Lock()
+			active--
+			mu.Unlock()
+		}
+
+		api := NewTransactionAPI(b, new(AddrLocker))
+		raw, _ := makeSelfSignedRaw(t, api, b.acc.Address)
+
+		errs := make(chan error, 8)
+		for range 8 {
+			go func() {
+				_, err := api.SendRawTransactionPrivate(t.Context(), raw)
+				errs <- err
+			}()
+		}
+		for range 8 {
+			require.ErrorIs(t, <-errs, txpool.ErrAlreadyKnown)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		require.Equal(t, 1, maxActive, "marker decisions must not overlap")
+	})
+
+	// The pool check found nothing, then a public submission added the tx
+	// before this call failed: the marker must not hide it, and only a
+	// transaction that went straight to pending had its event withheld. The
+	// call may fail on the pool's ErrAlreadyKnown or on an RPC-only check
+	// that runs before the pool is reached.
+	errRPCOnly := errors.New("rejected before reaching the pool")
+	for _, tc := range []struct {
+		name           string
+		sendErr        error
+		admitted       txpool.TxStatus
+		wantReannounce int32
+	}{
+		{"ErrAlreadyKnown without a prior marker purges and reannounces a pending tx", txpool.ErrAlreadyKnown, txpool.TxStatusPending, 1},
+		{"ErrAlreadyKnown without a prior marker does not reannounce a queued tx", txpool.ErrAlreadyKnown, txpool.TxStatusQueued, 0},
+		{"an RPC-only rejection without a prior marker reannounces a pending tx", errRPCOnly, txpool.TxStatusPending, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			genesis := &core.Genesis{Config: params.TestChainConfig, Alloc: types.GenesisAlloc{}}
+			b := newTestBackend(t, 0, genesis, ethash.NewFaker(), nil)
+			b.acceptPrivateTxs = true
+			b.sendTxErr = tc.sendErr
+			var statusCalls atomic.Int32
+			b.txStatusFn = func(common.Hash) txpool.TxStatus {
+				if statusCalls.Add(1) == 1 {
+					return txpool.TxStatusUnknown // the pre-check, before the public admission
+				}
+				return tc.admitted
+			}
+
+			var purgeCount, reannounceCount atomic.Int32
+			b.purgePrivateTxFn = func(common.Hash) { purgeCount.Add(1) }
+			b.reannounceFn = func(*types.Transaction) { reannounceCount.Add(1) }
+
+			api := NewTransactionAPI(b, new(AddrLocker))
+			raw, _ := makeSelfSignedRaw(t, api, b.acc.Address)
+
+			_, err := api.SendRawTransactionPrivate(t.Context(), raw)
+			require.ErrorIs(t, err, tc.sendErr)
+			require.Equal(t, int32(1), purgeCount.Load())
+			require.Equal(t, tc.wantReannounce, reannounceCount.Load())
+		})
+	}
 
 	t.Run("PrivateTxEnabled, SubmitPrivateTx succeeds", func(t *testing.T) {
 		t.Parallel()
@@ -6001,4 +6115,24 @@ func TestRPCGetTransactionReceiptRetriesCanonicalAfterPreconfMiss(t *testing.T) 
 			t.Fatalf("receipt after the head moved = %v (lookups %d), want %v after 2", got, backend.lookups, want)
 		}
 	}
+}
+
+func (b testBackend) IsTxPrivate(hash common.Hash) bool {
+	return b.isTxPrivateFn != nil && b.isTxPrivateFn(hash)
+}
+
+func TestPendingTransactionsSkipsPrivate(t *testing.T) {
+	t.Parallel()
+	genesis := &core.Genesis{Config: params.TestChainConfig, Alloc: types.GenesisAlloc{}}
+	b := newTestBackend(t, 0, genesis, ethash.NewFaker(), nil)
+	api := NewTransactionAPI(b, new(AddrLocker))
+	_, public := makeSignedRaw(t, api, b.acc.Address, b.acc.Address, big.NewInt(0))
+	_, private := makeSignedRaw(t, api, b.acc.Address, b.acc.Address, big.NewInt(1))
+	b.poolTxs = types.Transactions{public, private}
+	b.isTxPrivateFn = func(hash common.Hash) bool { return hash == private.Hash() }
+
+	txs, err := api.PendingTransactions()
+	require.NoError(t, err)
+	require.Len(t, txs, 1)
+	require.Equal(t, public.Hash(), txs[0].Hash)
 }

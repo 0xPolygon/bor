@@ -78,8 +78,12 @@ type Backend interface {
 	// Preconf / Private tx related API for block producers
 	AcceptPreconfTxs() bool
 	AcceptPrivateTxs() bool
+	IsTxPrivate(hash common.Hash) bool
 	RecordPrivateTx(hash common.Hash)
 	PurgePrivateTx(hash common.Hash)
+	// ReannounceTx publishes a pooled transaction to peers and pending-transaction
+	// subscribers again, after its original new-transaction event was withheld.
+	ReannounceTx(tx *types.Transaction)
 
 	// Blockchain API
 	SetHead(number uint64)

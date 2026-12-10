@@ -1572,3 +1572,10 @@ func TestAdjustTimeAfterFork(t *testing.T) {
 		t.Errorf("failed to build block on fork")
 	}
 }
+
+// The simulated backend has no private transaction relay.
+func TestFilterBackendIsTxPrivate(t *testing.T) {
+	if (&filterBackend{}).IsTxPrivate(common.Hash{1}) {
+		t.Fatal("simulated backend reported a private transaction")
+	}
+}

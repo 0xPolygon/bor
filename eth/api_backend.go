@@ -60,6 +60,8 @@ type EthAPIBackend struct {
 	gpo                 *gasprice.Oracle
 
 	relay *relay.RelayService
+
+	reannounceFeed event.Feed // new-transaction events republished by ReannounceTx
 }
 
 // ChainConfig returns the active chain configuration.
@@ -447,7 +449,13 @@ func (b *EthAPIBackend) GetPoolTransactions() (types.Transactions, error) {
 }
 
 func (b *EthAPIBackend) GetPoolTransaction(hash common.Hash) *types.Transaction {
-	return b.eth.txPool.Get(hash)
+	// Fetch before checking the marker: a private submission that lands after
+	// the fetch is still caught by the check, never returned.
+	tx := b.eth.txPool.Get(hash)
+	if tx == nil || b.IsTxPrivate(hash) {
+		return nil
+	}
+	return tx
 }
 
 // GetTransaction retrieves the lookup along with the transaction itself associate
@@ -522,22 +530,38 @@ func (b *EthAPIBackend) Stats() (runnable int, blocked int) {
 }
 
 func (b *EthAPIBackend) TxPoolContent() (map[common.Address][]*types.Transaction, map[common.Address][]*types.Transaction) {
-	return b.eth.txPool.Content()
+	pending, queued := b.eth.txPool.Content()
+	b.filterPoolContent(pending)
+	b.filterPoolContent(queued)
+	return pending, queued
 }
 
 func (b *EthAPIBackend) TxPoolContentFrom(addr common.Address) ([]*types.Transaction, []*types.Transaction) {
-	return b.eth.txPool.ContentFrom(addr)
+	pending, queued := b.eth.txPool.ContentFrom(addr)
+	return b.publicTransactions(pending), b.publicTransactions(queued)
 }
 
+// TxStatus reports TxStatusUnknown on a node without a txpool, such as a
+// stateless node.
 func (b *EthAPIBackend) TxStatus(hash common.Hash) txpool.TxStatus {
-	return b.eth.txPool.Status(hash)
+	status := txpool.TxStatusUnknown
+	if b.eth.txPool != nil {
+		status = b.eth.txPool.Status(hash)
+	}
+	return status
 }
 
 func (b *EthAPIBackend) TxPool() *txpool.TxPool {
 	return b.eth.txPool
 }
 
+// SubscribeNewTxsEvent delivers the txpool's new-transaction events and the ones
+// republished by ReannounceTx.
 func (b *EthAPIBackend) SubscribeNewTxsEvent(ch chan<- core.NewTxsEvent) event.Subscription {
+	return joinUntilClosed(b.subscribePoolTxs(ch), b.reannounceFeed.Subscribe(ch))
+}
+
+func (b *EthAPIBackend) subscribePoolTxs(ch chan<- core.NewTxsEvent) event.Subscription {
 	return b.eth.txPool.SubscribeTransactions(ch, true)
 }
 

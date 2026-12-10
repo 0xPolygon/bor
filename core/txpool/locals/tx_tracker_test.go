@@ -334,3 +334,21 @@ func TestTrackSkipsConditional(t *testing.T) {
 		t.Fatal("conditional tx tracked")
 	}
 }
+
+// Has reports transactions the tracker holds, even when the pool does not.
+func TestTrackerHas(t *testing.T) {
+	env := newTestEnv(t, 1, 0, "")
+	defer env.close()
+
+	tx := env.makeTxs(1)[0]
+	if env.tracker.Has(tx.Hash()) {
+		t.Fatal("untracked transaction reported as tracked")
+	}
+	env.tracker.Track(tx)
+	if !env.tracker.Has(tx.Hash()) {
+		t.Fatal("tracked transaction not reported")
+	}
+	if env.pool.Has(tx.Hash()) {
+		t.Fatal("tracking must not add the transaction to the pool")
+	}
+}
