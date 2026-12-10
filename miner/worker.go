@@ -539,6 +539,9 @@ type worker struct {
 	// Used to prevent duplicate work.
 	pendingWorkBlock atomic.Uint64
 
+	// Head the build claimed in pendingWorkBlock was requested on.
+	pendingWorkParent atomic.Pointer[types.Header]
+
 	// When set, the next sequential build is recovering a discarded
 	// speculative block and should preserve its original target slot.
 	nextCommitAbortRecovery atomic.Bool
@@ -937,6 +940,34 @@ func decideVeblopFallback(pendingWorkBlock, nextBlock uint64, hasPendingTasks bo
 	return veblopWait
 }
 
+// claimPendingWork records that the child of parent is being built. The parent
+// is stored first, so a reader that sees the new number also sees its parent.
+func (w *worker) claimPendingWork(parent *types.Header) {
+	w.pendingWorkParent.Store(parent)
+	w.pendingWorkBlock.Store(parent.Number.Uint64() + 1)
+}
+
+// pendingWorkCoversHead reports whether the claimed build is already the child
+// of head, so a head event for head needs no new build. The number alone is not
+// enough: a same-height sibling can replace the head (an equal-TD sibling wins
+// the hash tie-break), and the build in flight on the orphaned block must then
+// restart on the new head. A claim with no parent recorded for its number, as
+// the pipeline makes for the block after next before it seals next, still
+// matches on the number alone.
+func (w *worker) pendingWorkCoversHead(head *types.Header) bool {
+	next := head.Number.Uint64() + 1
+	if w.pendingWorkBlock.Load() != next {
+		return false
+	}
+
+	parent := w.pendingWorkParent.Load()
+	if parent == nil || parent.Number.Uint64()+1 != next {
+		return true
+	}
+
+	return parent.Hash() == head.Hash()
+}
+
 // newWorkLoop is a standalone goroutine to submit new sealing work upon received events.
 //
 //nolint:gocognit
@@ -1021,7 +1052,7 @@ func (w *worker) newWorkLoop(recommit time.Duration) {
 			w.watchNextBlock(w.chain.CurrentBlock())
 
 			timestamp = time.Now().Unix()
-			w.pendingWorkBlock.Store(w.chain.CurrentBlock().Number.Uint64() + 1)
+			w.claimPendingWork(w.chain.CurrentBlock())
 			pendingWorkSubmittedAt = time.Now()
 			commit(false, commitInterruptNewHead, false)
 
@@ -1031,14 +1062,13 @@ func (w *worker) newWorkLoop(recommit time.Duration) {
 			// block still needs its stall clock.
 			w.watchNextBlock(head.Header)
 
-			pendingWorkBlock := w.pendingWorkBlock.Load()
-			if pendingWorkBlock == head.Header.Number.Uint64()+1 {
-				// Next block is already being worked on, skip the commit.
+			if w.pendingWorkCoversHead(head.Header) {
+				// The child of this head is already being worked on, skip the commit.
 				continue
 			}
 
 			timestamp = time.Now().Unix()
-			w.pendingWorkBlock.Store(head.Header.Number.Uint64() + 1)
+			w.claimPendingWork(head.Header)
 			pendingWorkSubmittedAt = time.Now()
 			commit(false, commitInterruptNewHead, false)
 
@@ -1104,7 +1134,7 @@ func (w *worker) newWorkLoop(recommit time.Duration) {
 				// pendingWorkBlock once the request is actually accepted.
 				timestamp = time.Now().Unix()
 				if commit(false, commitInterruptNewHead, true) {
-					w.pendingWorkBlock.Store(currentBlock.Number.Uint64() + 1)
+					w.claimPendingWork(currentBlock)
 					pendingWorkSubmittedAt = time.Now()
 				} else {
 					// mainLoop not ready; retry on the next tick.
@@ -1200,7 +1230,7 @@ func (w *worker) schedulePipelineRetry() {
 		if w.pendingWorkBlock.Load() >= target {
 			return
 		}
-		w.pendingWorkBlock.Store(target)
+		w.claimPendingWork(current)
 
 		select {
 		case w.newWorkCh <- &newWorkReq{timestamp: time.Now().Unix()}:
