@@ -1910,6 +1910,27 @@ func TestVerifyHeader_Giugliano_Boundary(t *testing.T) {
 		err := b.VerifyHeader(chain.HeaderChain(), h)
 		require.ErrorIs(t, err, consensus.ErrFutureBlock, "post-Giugliano: timestamp beyond upper bound must be rejected")
 	})
+
+	t.Run("at GiuglianoBlock – parent time in the future is rejected", func(t *testing.T) {
+		borCfg := &params.BorConfig{
+			Sprint:         map[string]uint64{"0": 64},
+			Period:         map[string]uint64{"0": 2},
+			GiuglianoBlock: big.NewInt(0),
+		}
+		chain, b := newChainAndBorForTest(t, sp, borCfg, false, common.Address{}, now+60)
+
+		genesis := chain.HeaderChain().GetHeaderByNumber(0)
+		require.NotNil(t, genesis)
+
+		h := &types.Header{
+			Number:     big.NewInt(1),
+			ParentHash: genesis.Hash(),
+			Time:       now, // within the upper bound, so only the parent-time check can reject it
+			Extra:      make([]byte, 32+65),
+		}
+		err := b.VerifyHeader(chain.HeaderChain(), h)
+		require.ErrorIs(t, err, consensus.ErrFutureBlock, "post-Giugliano: a block whose parent is ahead of the local clock must be rejected")
+	})
 }
 
 func TestVerifyCascadingFields_Genesis(t *testing.T) {
@@ -6035,6 +6056,26 @@ func TestVerifyHeader_GiuglianoFieldsPresent(t *testing.T) {
 	if err != nil {
 		require.NotErrorIs(t, err, errMissingGiuglianoFields)
 	}
+}
+
+func TestVerifyHeader_GiuglianoMissingParentIsUnknownAncestor(t *testing.T) {
+	t.Parallel()
+	s := newGiuglianoVerifySetup(t, true)
+
+	gasTarget := uint64(15_000_000)
+	bfcd := uint64(64)
+	extra := buildBlockExtraBytes(&types.BlockExtraData{
+		GasTarget:                &gasTarget,
+		BaseFeeChangeDenominator: &bfcd,
+	})
+	h := types.CopyHeader(s.makeSignedChild(t, extra, big.NewInt(params.InitialBaseFee)))
+	h.ParentHash = common.HexToHash("0xdead")
+	require.Less(t, h.Time, uint64(time.Now().Unix()))
+
+	chain := newRawDBChain(s.db, s.cfg, h, nil, nil)
+	err := s.b.verifyHeader(chain, h, nil)
+	require.ErrorIs(t, err, consensus.ErrUnknownAncestor)
+	require.NotErrorIs(t, err, consensus.ErrFutureBlock)
 }
 
 func TestVerifyHeader_PreGiugliano_NoCheck(t *testing.T) {

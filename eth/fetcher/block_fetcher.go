@@ -20,6 +20,7 @@ package fetcher
 import (
 	"errors"
 	"fmt"
+	"math/big"
 	"math/rand"
 	"sync"
 	"time"
@@ -367,6 +368,16 @@ func (f *BlockFetcher) SetWitnessSourceExcluder(fn func(peer string, blockHash c
 // Install before Start; the callback must not block.
 func (f *BlockFetcher) SetInvalidHeaderObserver(observe func(peer string, err error)) {
 	f.invalidHeader = observe
+}
+
+// parentVanished reports a verification failure caused by the parent leaving
+// the local chain (a rewind) after the import's own parent lookup: the
+// supplier did nothing wrong, so it keeps its connection. A header whose number
+// doesn't follow the parent's fails the same lookup and is still the supplier's fault.
+func parentVanished(err error, parent, header *types.Header) bool {
+	return errors.Is(err, consensus.ErrUnknownAncestor) &&
+		parent.Number != nil && header.Number != nil &&
+		new(big.Int).Add(parent.Number, common.Big1).Cmp(header.Number) == 0
 }
 
 func (f *BlockFetcher) observeInvalidHeader(peer string, err error) {
@@ -1233,7 +1244,9 @@ func (f *BlockFetcher) importHeaders(peer string, header *types.Header) {
 		if err := f.verifyHeader(header); err != nil && err != consensus.ErrFutureBlock {
 			log.Debug("Propagated header verification failed", "peer", peer, "number", header.Number, "hash", hash, "err", err)
 			f.observeInvalidHeader(peer, err)
-			f.dropPeer(peer)
+			if !parentVanished(err, parent, header) {
+				f.dropPeer(peer)
+			}
 
 			return
 		}
@@ -1299,7 +1312,8 @@ func (f *BlockFetcher) runBlockImport(op *blockOrHeaderInject) (retryWitness boo
 	hash := block.Hash()
 
 	// If the parent's unknown, abort insertion
-	if f.getBlock(block.ParentHash()) == nil {
+	parent := f.getBlock(block.ParentHash())
+	if parent == nil {
 		log.Debug("Unknown parent of propagated block", "peer", peer, "number", block.Number(), "hash", hash, "parent", block.ParentHash())
 		return false
 	}
@@ -1318,7 +1332,9 @@ func (f *BlockFetcher) runBlockImport(op *blockOrHeaderInject) (retryWitness boo
 		// Something went very wrong, drop the peer
 		log.Debug("Propagated block verification failed", "peer", peer, "number", block.Number(), "hash", hash, "err", err)
 		f.observeInvalidHeader(peer, err)
-		f.dropPeer(peer)
+		if !parentVanished(err, parent.Header(), block.Header()) {
+			f.dropPeer(peer)
+		}
 
 		return false
 	}
