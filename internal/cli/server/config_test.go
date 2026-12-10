@@ -213,6 +213,84 @@ func TestConfigBootnodesDefault(t *testing.T) {
 	})
 }
 
+// TestConfigBootnodesV4 checks that p2p.discovery.bootnodesv4 seeds discv4
+// together with bootnodes and the chain's own bootnodes, and that its entries
+// are validated like the other bootnode lists.
+func TestConfigBootnodesV4(t *testing.T) {
+	t.Parallel()
+
+	const (
+		// A legacy genesis file carries no bootnodes, like the genesis of a
+		// custom or private network.
+		customGenesis  = "./chains/test_files/chain_legacy_test.json"
+		otherEnodeAddr = "enode://d860a01f9722d78051619d1e2351aba3f43f943f6f00718d1b9baa4101932a1f5011f16bb2b1bb35db20d6fe28fa0bf09636d26a87d31de9ec6203eeedb1f666@127.0.0.1:30303"
+	)
+
+	for _, tc := range []struct {
+		name        string
+		chain       string
+		bootnodes   []string
+		bootnodesV4 []string
+		want        []string
+		wantErr     string
+	}{
+		{
+			name:        "custom genesis",
+			chain:       customGenesis,
+			bootnodesV4: []string{dummyEnodeAddr},
+			want:        []string{dummyEnodeAddr},
+		},
+		{
+			name:        "custom genesis with bootnodes",
+			chain:       customGenesis,
+			bootnodes:   []string{otherEnodeAddr},
+			bootnodesV4: []string{dummyEnodeAddr},
+			want:        []string{otherEnodeAddr, dummyEnodeAddr},
+		},
+		{
+			name:        "mainnet",
+			chain:       "mainnet",
+			bootnodesV4: []string{dummyEnodeAddr},
+			want:        append([]string{dummyEnodeAddr}, params.BorMainnetBootnodes...),
+		},
+		{
+			name:        "invalid entry",
+			chain:       customGenesis,
+			bootnodesV4: []string{"enode://invalid"},
+			wantErr:     "invalid bootstrap url",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			config := DefaultConfig()
+			config.DataDir = t.TempDir()
+			config.Chain = tc.chain
+			config.P2P.Discovery.Bootnodes = tc.bootnodes
+			config.P2P.Discovery.BootnodesV4 = tc.bootnodesV4
+			if err := config.loadChain(); err != nil {
+				t.Fatalf("load chain: %v", err)
+			}
+
+			cfg, err := config.buildNode(log.Root())
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			if err != nil {
+				t.Fatalf("build node: %v", err)
+			}
+
+			got := make([]string, 0, len(cfg.P2P.BootstrapNodes))
+			for _, node := range cfg.P2P.BootstrapNodes {
+				got = append(got, node.URLv4())
+			}
+			assert.Equal(t, tc.want, got)
+			assert.Empty(t, cfg.P2P.BootstrapNodesV5)
+		})
+	}
+}
+
 func TestMakePasswordListFromFile(t *testing.T) {
 	t.Parallel()
 

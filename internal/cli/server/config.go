@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -2281,8 +2282,9 @@ func (c *Config) buildNode(logger log.Logger) (*node.Config, error) {
 	// only check for non-developer modes
 	if !c.Developer.Enabled {
 		// Discovery
-		// Append the bootnodes defined with those hardcoded in the config file
-		bootnodes := c.P2P.Discovery.Bootnodes
+		// Append the bootnodes defined with those hardcoded in the config file.
+		// BootstrapNodes seeds discv4, so it also takes the bootnodesv4 entries.
+		bootnodes := slices.Concat(c.P2P.Discovery.Bootnodes, c.P2P.Discovery.BootnodesV4)
 		if c.chain != nil {
 			bootnodes = append(bootnodes, c.chain.Bootnodes...)
 		}
