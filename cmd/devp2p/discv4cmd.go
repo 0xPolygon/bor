@@ -189,9 +189,17 @@ func discv4Listen(ctx *cli.Context) error {
 	log.Info("Starting RPC API server", "addr", httpAddr)
 	srv := rpc.NewServer("", 0, 0)
 	srv.RegisterName("discv4", api)
-	http.DefaultServeMux.Handle("/", srv)
-	httpsrv := http.Server{Addr: httpAddr, Handler: http.DefaultServeMux}
+	httpsrv := http.Server{Addr: httpAddr, Handler: discv4RPCHandler(srv)}
 	return httpsrv.ListenAndServe()
+}
+
+// discv4RPCHandler serves the RPC server on its own mux so that handlers
+// registered on http.DefaultServeMux by other packages are not exposed.
+func discv4RPCHandler(srv http.Handler) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("/", srv)
+
+	return mux
 }
 
 func discv4RequestRecord(ctx *cli.Context) error {
