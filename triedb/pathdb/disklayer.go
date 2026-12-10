@@ -622,6 +622,17 @@ func (dl *diskLayer) resetCache() {
 	}
 }
 
+// discard releases a disk layer that is dropped without ever being installed
+// in the layer tree. Its address cache starts preloading, or reloads the saved
+// snapshots, as soon as the layer is built, and nothing else would stop that
+// preload or return the memory, which fastcache only frees on Reset.
+func (dl *diskLayer) discard() {
+	if dl.nodes != nil {
+		dl.nodes.stopPreload()
+	}
+	dl.resetCache()
+}
+
 // genMarker returns the current state snapshot generation progress marker. If
 // the state snapshot has already been fully generated, nil is returned.
 func (dl *diskLayer) genMarker() []byte {
