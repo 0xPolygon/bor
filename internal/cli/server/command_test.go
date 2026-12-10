@@ -1,15 +1,20 @@
 package server
 
 import (
+	"context"
 	"io"
+	"log/slog"
 	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/mitchellh/cli"
 	"github.com/stretchr/testify/require"
+
+	"github.com/ethereum/go-ethereum/log"
 )
 
 // TestFlagsWithoutConfig tests all types of flags passed only
@@ -205,17 +210,6 @@ func TestDeprecatedConditionalTxPoolSettings(t *testing.T) {
 		require.False(t, DefaultConfig().TxPool.setsDeprecatedConditional())
 	})
 
-	t.Run("buildEth", func(t *testing.T) {
-		t.Parallel()
-
-		config := DefaultConfig()
-		require.NoError(t, config.loadChain())
-		config.TxPool.Conditional = true
-
-		_, err := config.buildEth(nil, nil)
-		require.NoError(t, err)
-	})
-
 	files := map[string]string{
 		"config.toml": "[txpool]\nconditional = true\nconditionallifetime = \"5m\"\nconditionalslots = 10000\n",
 		"config.hcl":  "gpo {}\nminer {}\njsonrpc {\nhttp {}\nws {}\ntimeouts {}\n}\ntxpool {\n  conditional = true\n  conditionallifetime = \"5m\"\n  conditionalslots = 10000\n}\n",
@@ -230,5 +224,47 @@ func TestDeprecatedConditionalTxPoolSettings(t *testing.T) {
 			_, err := readConfigFile(path)
 			require.NoError(t, err)
 		})
+	}
+}
+
+type warnCapture struct {
+	slog.Handler
+	messages chan string
+}
+
+func (h *warnCapture) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *warnCapture) Handle(_ context.Context, record slog.Record) error {
+	if record.Level == slog.LevelWarn {
+		select {
+		case h.messages <- record.Message:
+		default:
+		}
+	}
+	return nil
+}
+
+// Not parallel: it swaps the global logger to see the startup warning.
+func TestDeprecatedConditionalTxPoolWarning(t *testing.T) {
+	for _, set := range []bool{false, true} {
+		capture := &warnCapture{Handler: log.DiscardHandler(), messages: make(chan string, 64)}
+		previous := log.Root()
+		log.SetDefault(log.NewLogger(capture))
+
+		config := DefaultConfig()
+		require.NoError(t, config.loadChain())
+		config.TxPool.Conditional = set
+		_, err := config.buildEth(nil, nil)
+
+		log.SetDefault(previous)
+		require.NoError(t, err)
+
+		warned := false
+		for len(capture.messages) > 0 {
+			if strings.Contains(<-capture.messages, "txpool.conditional") {
+				warned = true
+			}
+		}
+		require.Equal(t, set, warned, "conditional=%v", set)
 	}
 }
