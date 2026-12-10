@@ -65,6 +65,10 @@ func (api *adminAPI) SetMaxPeers(maxPeers int) (bool, error) {
 		return false, ErrNodeStopped
 	}
 
+	if maxPeers < 0 {
+		return false, fmt.Errorf("invalid maxPeers %d: must not be negative", maxPeers)
+	}
+
 	server.SetMaxPeers(maxPeers)
 
 	return true, nil

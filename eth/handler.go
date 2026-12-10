@@ -157,7 +157,7 @@ type handler struct {
 	database ethdb.Database
 	txpool   txPool
 	chain    *core.BlockChain
-	maxPeers int
+	maxPeers int // Peer limit when no p2p server is attached, see peerLimit
 
 	downloader     *downloader.Downloader
 	blockFetcher   *fetcher.BlockFetcher
@@ -497,7 +497,7 @@ func (h *handler) runEthPeer(peer *eth.Peer, handler eth.Handler) error {
 	}
 	// Ignore maxPeers if this is a trusted peer
 	if !peer.Peer.Info().Network.Trusted {
-		if reject || h.peers.len() >= h.maxPeers {
+		if reject || h.peers.len() >= h.peerLimit() {
 			return p2p.DiscTooManyPeers
 		}
 	}
@@ -742,6 +742,17 @@ func (h *handler) unregisterPeer(id string) {
 	case h.chainSync.peerEventCh <- struct{}{}:
 	default:
 	}
+}
+
+// peerLimit returns the eth peer count at which non-trusted peers are
+// refused. With a p2p server attached it is the server's MaxPeers, which
+// admin_setMaxPeers can change at runtime; otherwise it is the limit passed
+// to Start.
+func (h *handler) peerLimit() int {
+	if h.p2pServer != nil {
+		return h.p2pServer.GetMaxPeers()
+	}
+	return h.maxPeers
 }
 
 func (h *handler) Start(maxPeers int) {

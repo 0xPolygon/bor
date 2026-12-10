@@ -246,8 +246,8 @@ func (cs *chainSyncer) nextSyncOp() (*chainSyncOp, time.Duration) {
 	minPeers := defaultMinSyncPeers
 	if cs.forced {
 		minPeers = 1
-	} else if minPeers > cs.handler.maxPeers {
-		minPeers = cs.handler.maxPeers
+	} else if limit := cs.handler.peerLimit(); minPeers > limit {
+		minPeers = limit
 	}
 
 	if cs.handler.peers.len() < minPeers {
