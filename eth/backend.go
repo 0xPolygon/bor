@@ -236,7 +236,7 @@ func configureMinerForSequencer(config *ethconfig.Config, chainConfig *params.Ch
 
 // New creates a new Ethereum object (including the initialisation of the common Ethereum object),
 // whose lifecycle will be managed by the provided node.
-func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
+func New(stack *node.Node, config *ethconfig.Config) (_ *Ethereum, err error) {
 	// Ensure configuration values are compatible and sane
 	if !config.SyncMode.IsValid() {
 		return nil, fmt.Errorf("invalid sync mode %d", config.SyncMode)
@@ -323,6 +323,13 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	}
 
 	relayService := relay.Init(config.EnablePreconfs, config.EnablePrivateTx, config.AcceptPreconfTx, config.AcceptPrivateTx, config.BlockProducerRpcEndpoints)
+	// Init starts the relay's background goroutines, so close the relay if
+	// New fails from here on.
+	defer func() {
+		if err != nil {
+			relayService.Close()
+		}
+	}()
 	privateTxGetter := relayService.GetPrivateTxGetter()
 
 	// START: Bor changes
@@ -461,9 +468,6 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 		eth.blockchain, err = core.NewBlockChain(chainDb, config.Genesis, eth.engine, options)
 	}
 
-	// Set the chain head event subscription function for private tx store
-	relayService.SetchainEventSubFn(eth.blockchain.SubscribeChainEvent)
-
 	// Set parallel stateless import toggle on blockchain
 	if err == nil && eth.blockchain != nil && config.EnableParallelStatelessImport {
 		eth.blockchain.ParallelStatelessImportEnable()
@@ -475,6 +479,11 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	// Set the chain head event subscription function for private tx store.
+	// The store subscribes from a goroutine as soon as it gets the function,
+	// so this has to wait until the blockchain exists.
+	relayService.SetchainEventSubFn(eth.blockchain.SubscribeChainEvent)
 
 	// Set blockchain reference for fork detection in whitelist service
 	checker.SetBlockchain(eth.blockchain)
