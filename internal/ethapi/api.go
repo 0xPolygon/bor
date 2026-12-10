@@ -793,8 +793,8 @@ func (api *BlockChainAPI) GetBlockReceipts(ctx context.Context, blockNrOrHash rp
 		return nil, err
 	}
 	if stateSyncReceipt != nil {
-		tx, _, _, _ := rawdb.ReadBorTransaction(api.b.ChainDb(), stateSyncReceipt.TxHash)
-		result = append(result, marshalReceipt(stateSyncReceipt, block.Hash(), block.NumberU64(), signer, tx, len(result), true))
+		// Use a placeholder bor tx: snap sync writes no lookup outside the tx index window.
+		result = append(result, marshalReceipt(stateSyncReceipt, block.Hash(), block.NumberU64(), signer, types.NewBorTransaction(), len(result), true))
 	}
 
 	return result, nil
@@ -2030,9 +2030,8 @@ func (api *TransactionAPI) GetTransactionReceipt(ctx context.Context, hash commo
 		err     error
 	)
 	if borTx {
-		// Fetch bor block receipt
-		receipt, err = api.b.GetBorBlockReceipt(ctx, blockHash)
-		if err != nil && err != ethereum.NotFound {
+		receipt, err = borTxReceipt(ctx, api.b, hash, blockHash)
+		if err != nil || receipt == nil {
 			return nil, err
 		}
 	} else {
