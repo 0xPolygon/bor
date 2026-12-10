@@ -148,7 +148,13 @@ func headerToProtoBorHeader(h *types.Header) *protobor.Header {
 		out.Difficulty = h.Difficulty.Bytes()
 	}
 	if h.BaseFee != nil {
+		// big.Int.Bytes() is empty for zero, which decoders read as an absent
+		// BaseFee. A present zero is part of the header's RLP, so send one zero
+		// byte to keep the hash.
 		out.BaseFee = h.BaseFee.Bytes()
+		if len(out.BaseFee) == 0 {
+			out.BaseFee = []byte{0}
+		}
 	}
 	if h.WithdrawalsHash != nil {
 		out.WithdrawalsHash = protoutil.ConvertHashToH256(*h.WithdrawalsHash)
