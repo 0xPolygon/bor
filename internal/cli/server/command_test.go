@@ -185,6 +185,35 @@ func TestDeprecatedConditionalTxPoolSettings(t *testing.T) {
 			"--txpool.conditionallifetime", "5m",
 			"--txpool.conditionalslots", "10000",
 		}))
+		require.True(t, c.config.TxPool.setsDeprecatedConditional())
+	})
+
+	t.Run("detection", func(t *testing.T) {
+		t.Parallel()
+
+		for name, tc := range map[string]struct {
+			cfg  TxPoolConfig
+			want bool
+		}{
+			"none":                {TxPoolConfig{}, false},
+			"conditional":         {TxPoolConfig{Conditional: true}, true},
+			"conditionallifetime": {TxPoolConfig{ConditionalLifetimeRaw: "5m"}, true},
+			"conditionalslots":    {TxPoolConfig{ConditionalSlots: 1}, true},
+		} {
+			require.Equal(t, tc.want, tc.cfg.setsDeprecatedConditional(), name)
+		}
+		require.False(t, DefaultConfig().TxPool.setsDeprecatedConditional())
+	})
+
+	t.Run("buildEth", func(t *testing.T) {
+		t.Parallel()
+
+		config := DefaultConfig()
+		require.NoError(t, config.loadChain())
+		config.TxPool.Conditional = true
+
+		_, err := config.buildEth(nil, nil)
+		require.NoError(t, err)
 	})
 
 	files := map[string]string{

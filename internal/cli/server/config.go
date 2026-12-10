@@ -1330,6 +1330,12 @@ func (c *Config) fillTimeDurations() error {
 	return nil
 }
 
+// setsDeprecatedConditional reports whether any of the removed PIP-15
+// conditional transaction settings is set.
+func (t *TxPoolConfig) setsDeprecatedConditional() bool {
+	return t.Conditional || t.ConditionalLifetimeRaw != "" || t.ConditionalSlots != 0
+}
+
 func readConfigFile(path string) (*Config, error) {
 	ext := filepath.Ext(path)
 	if ext == ".toml" {
@@ -1491,7 +1497,7 @@ func (c *Config) buildEth(stack *node.Node, accountManager *accounts.Manager) (*
 		n.TxPool.GlobalQueue = c.TxPool.GlobalQueue
 		n.TxPool.Lifetime = c.TxPool.LifeTime
 		n.TxPool.StrandedLifetime = c.TxPool.StrandedLifetime
-		if c.TxPool.Conditional || c.TxPool.ConditionalLifetimeRaw != "" || c.TxPool.ConditionalSlots != 0 {
+		if c.TxPool.setsDeprecatedConditional() {
 			log.Warn("txpool.conditional, txpool.conditionallifetime and txpool.conditionalslots are deprecated and have no effect: bor_sendRawTransactionConditional (PIP-15) was removed")
 		}
 
