@@ -235,10 +235,10 @@ type LoggingConfig struct {
 	// Format logs with JSON
 	Json bool `hcl:"json,optional" toml:"json,optional"`
 
-	// Request a stack trace at a specific logging statement (e.g. "block.go:271")
+	// Request a stack trace at a specific logging statement (deprecated, has no effect)
 	Backtrace string `hcl:"backtrace,optional" toml:"backtrace,optional"`
 
-	// Prepends log messages with call-site location (file and line number)
+	// Prepends log messages with call-site location (deprecated, has no effect)
 	Debug bool `hcl:"debug,optional" toml:"debug,optional"`
 
 	// EnableBlockTracking allows logging of information collected while tracking block lifecycle

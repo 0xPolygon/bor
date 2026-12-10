@@ -176,14 +176,14 @@ func (c *Command) Flags(config *Config) *flagset.Flagset {
 	})
 	f.StringFlag(&flagset.StringFlag{
 		Name:    "log.backtrace",
-		Usage:   "Request a stack trace at a specific logging statement (e.g. 'block.go:271')",
+		Usage:   "Request a stack trace at a specific logging statement (deprecated, has no effect)",
 		Value:   &c.cliConfig.Logging.Backtrace,
 		Default: c.cliConfig.Logging.Backtrace,
 		Group:   "Logging",
 	})
 	f.BoolFlag(&flagset.BoolFlag{
 		Name:    "log.debug",
-		Usage:   "Prepends log messages with call-site location (file and line number)",
+		Usage:   "Prepends log messages with call-site location (deprecated, has no effect)",
 		Value:   &c.cliConfig.Logging.Debug,
 		Default: c.cliConfig.Logging.Debug,
 		Group:   "Logging",
