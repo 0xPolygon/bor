@@ -498,13 +498,7 @@ func (f *Filter) checkMatches(ctx context.Context, header *types.Header) ([]*typ
 
 // filterLogs creates a slice of logs matching the given criteria.
 func filterLogs(logs []*types.Log, fromBlock, toBlock *big.Int, addresses []common.Address, topics [][]common.Hash) []*types.Log {
-	var check = func(log *types.Log) bool {
-		if fromBlock != nil && fromBlock.Int64() >= 0 && fromBlock.Uint64() > log.BlockNumber {
-			return false
-		}
-		if toBlock != nil && toBlock.Int64() >= 0 && toBlock.Uint64() < log.BlockNumber {
-			return false
-		}
+	return filterLogsFunc(logs, fromBlock, toBlock, func(log *types.Log) bool {
 		if len(addresses) > 0 && !slices.Contains(addresses, log.Address) {
 			return false
 		}
@@ -521,15 +515,94 @@ func filterLogs(logs []*types.Log, fromBlock, toBlock *big.Int, addresses []comm
 			}
 		}
 		return true
-	}
+	})
+}
+
+// filterLogsFunc creates a slice of the logs in the block range that match.
+func filterLogsFunc(logs []*types.Log, fromBlock, toBlock *big.Int, match func(*types.Log) bool) []*types.Log {
 	var ret []*types.Log
 	for _, log := range logs {
-		if check(log) {
+		if fromBlock != nil && fromBlock.Int64() >= 0 && fromBlock.Uint64() > log.BlockNumber {
+			continue
+		}
+		if toBlock != nil && toBlock.Int64() >= 0 && toBlock.Uint64() < log.BlockNumber {
+			continue
+		}
+		if match(log) {
 			ret = append(ret, log)
 		}
 	}
 
 	return ret
+}
+
+// logMatcherSetThreshold is the number of addresses, or of topics in one
+// position, above which logMatcher indexes them in a set instead of scanning.
+const logMatcherSetThreshold = 16
+
+// termSet reports whether a value is one of a filter's terms. Short lists are
+// scanned; longer ones are indexed once, so the cost per log stays constant
+// while typical filters pay no extra memory.
+type termSet[T comparable] struct {
+	list []T
+	set  map[T]struct{}
+}
+
+func newTermSet[T comparable](list []T) termSet[T] {
+	s := termSet[T]{list: list}
+	if len(list) > logMatcherSetThreshold {
+		s.set = make(map[T]struct{}, len(list))
+		for _, v := range list {
+			s.set[v] = struct{}{}
+		}
+	}
+
+	return s
+}
+
+func (s termSet[T]) contains(v T) bool {
+	if s.set != nil {
+		_, ok := s.set[v]
+		return ok
+	}
+
+	return slices.Contains(s.list, v)
+}
+
+// logMatcher matches logs against a filter's addresses and topics. Long lists
+// are indexed in a set so matching a log costs O(1) per criterion.
+type logMatcher struct {
+	addresses termSet[common.Address]
+	topics    []termSet[common.Hash]
+}
+
+func newLogMatcher(addresses []common.Address, topics [][]common.Hash) *logMatcher {
+	m := &logMatcher{addresses: newTermSet(addresses), topics: make([]termSet[common.Hash], len(topics))}
+	for i, sub := range topics {
+		m.topics[i] = newTermSet(sub)
+	}
+
+	return m
+}
+
+// matches reports whether the log satisfies the criteria, as filterLogs does.
+func (m *logMatcher) matches(log *types.Log) bool {
+	if len(m.addresses.list) > 0 && !m.addresses.contains(log.Address) {
+		return false
+	}
+	if len(m.topics) > len(log.Topics) {
+		return false
+	}
+	for i, sub := range m.topics {
+		if len(sub.list) == 0 {
+			continue // empty rule set == wildcard
+		}
+		if !sub.contains(log.Topics[i]) {
+			return false
+		}
+	}
+
+	return true
 }
 
 func bloomFilter(bloom types.Bloom, addresses []common.Address, topics [][]common.Hash) bool {

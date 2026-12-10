@@ -22,6 +22,7 @@ import (
 	"math/big"
 	"reflect"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -1148,6 +1149,68 @@ func TestRangeLimit(t *testing.T) {
 	// Suppress unused variable warnings.
 	_ = bc
 	_ = bc2
+}
+
+// TestLogMatcherAgreesWithFilterLogs checks that the set-based matcher used by
+// the event loop selects exactly the logs filterLogs selects.
+func TestLogMatcherAgreesWithFilterLogs(t *testing.T) {
+	t.Parallel()
+
+	var (
+		addr1, addr2 = common.Address{1}, common.Address{2}
+		t1, t2, t3   = common.Hash{1}, common.Hash{2}, common.Hash{3}
+		from, to     = big.NewInt(2), big.NewInt(3)
+	)
+
+	// Criteria above logMatcherSetThreshold take the set path.
+	var (
+		manyAddrs  = []common.Address{addr2}
+		manyTopics = []common.Hash{t1}
+	)
+	for i := range logMatcherSetThreshold {
+		manyAddrs = append(manyAddrs, common.Address{byte(100 + i)})
+		manyTopics = append(manyTopics, common.Hash{byte(100 + i)})
+	}
+
+	logs := []*types.Log{
+		{Address: addr1, BlockNumber: 1, Topics: []common.Hash{t1}},
+		{Address: addr1, BlockNumber: 2},
+		{Address: addr1, BlockNumber: 2, Topics: []common.Hash{t1}},
+		{Address: addr1, BlockNumber: 3, Topics: []common.Hash{t1, t2}},
+		{Address: addr2, BlockNumber: 3, Topics: []common.Hash{t2, t1}},
+		{Address: addr2, BlockNumber: 3, Topics: []common.Hash{t3, t2, t1}},
+		{Address: addr2, BlockNumber: 4, Topics: []common.Hash{t1, t2}},
+	}
+
+	for name, crit := range map[string]struct {
+		addresses []common.Address
+		topics    [][]common.Hash
+	}{
+		"no criteria":           {},
+		"one address":           {addresses: []common.Address{addr1}},
+		"two addresses":         {addresses: []common.Address{addr1, addr2}},
+		"unknown address":       {addresses: []common.Address{{9}}},
+		"one topic":             {topics: [][]common.Hash{{t1}}},
+		"topic alternatives":    {topics: [][]common.Hash{{t1, t3}}},
+		"wildcard then topic":   {topics: [][]common.Hash{nil, {t2}}},
+		"empty then topic":      {topics: [][]common.Hash{{}, {t1}}},
+		"all wildcards":         {topics: [][]common.Hash{nil, nil, nil}},
+		"address and topics":    {addresses: []common.Address{addr2}, topics: [][]common.Hash{{t2, t3}, {t1, t2}}},
+		"more topics than logs": {topics: [][]common.Hash{{t1}, {t2}, {t3}, {t1}}},
+		"many addresses":        {addresses: manyAddrs},
+		"many topics":           {topics: [][]common.Hash{nil, manyTopics}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			want := filterLogs(logs, from, to, crit.addresses, crit.topics)
+			got := filterLogsFunc(logs, from, to, newLogMatcher(crit.addresses, crit.topics).matches)
+
+			if !slices.Equal(got, want) {
+				t.Fatalf("matched %d logs, want %d", len(got), len(want))
+			}
+		})
+	}
 }
 
 // TestFilterAPIHasNoChainConfigSetter ensures the filter API exposes no RPC
