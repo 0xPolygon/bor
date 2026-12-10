@@ -1,12 +1,18 @@
 package server
 
 import (
+	"io/fs"
 	"math/big"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/BurntSushi/toml"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+const repoRoot = "../../.."
 
 func TestConfigLegacy(t *testing.T) {
 	readFile := func(path string) {
@@ -61,4 +67,50 @@ func TestDefaultConfigLegacy(t *testing.T) {
 	t.Run("toml", func(t *testing.T) {
 		readFile("./testdata/default.toml")
 	})
+}
+
+// TestConfigTemplatesDecodeAllKeys requires every key of a shipped TOML config
+// to reach a Config field. TOML reads a bare dotted key such as
+// state.scheme = "hash" as table "state" with key "scheme", which no field
+// matches, and the loader ignores keys it cannot place.
+func TestConfigTemplatesDecodeAllKeys(t *testing.T) {
+	templates := filepath.Join(repoRoot, "packaging", "templates")
+	paths := []string{filepath.Join(repoRoot, "builder", "files", "config.toml")}
+	err := filepath.WalkDir(templates, func(path string, _ fs.DirEntry, err error) error {
+		if err == nil && filepath.Ext(path) == ".toml" {
+			paths = append(paths, path)
+		}
+
+		return err
+	})
+	require.NoError(t, err)
+	require.Greater(t, len(paths), 1, "no packaging templates found")
+
+	for _, path := range paths {
+		name, err := filepath.Rel(repoRoot, path)
+		require.NoError(t, err)
+
+		t.Run(name, func(t *testing.T) {
+			_, err := readConfigFile(path)
+			require.NoError(t, err)
+
+			md, err := toml.DecodeFile(path, DefaultConfig())
+			require.NoError(t, err)
+			require.Empty(t, md.Undecoded(), "keys ignored by the config loader")
+		})
+	}
+}
+
+func TestArchiveConfigTemplates(t *testing.T) {
+	for _, network := range []string{"mainnet-v1", "testnet-amoy"} {
+		t.Run(network, func(t *testing.T) {
+			config, err := readConfigFile(filepath.Join(repoRoot, "packaging", "templates", network, "archive", "config.toml"))
+			require.NoError(t, err)
+
+			require.Equal(t, "archive", config.GcMode)
+			require.Equal(t, "hash", config.StateScheme)
+			require.NotEmpty(t, config.P2P.Discovery.StaticNodes)
+			require.NotEmpty(t, config.P2P.Discovery.DNS)
+		})
+	}
 }
