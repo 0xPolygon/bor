@@ -527,3 +527,12 @@ func TestRelayGracefulShutdownOnStop(t *testing.T) {
 		}
 	})
 }
+
+func TestRPCLogQueryLimit(t *testing.T) {
+	t.Parallel()
+
+	for _, limit := range []int{0, 1000} {
+		b := &EthAPIBackend{eth: &Ethereum{config: &ethconfig.Config{LogQueryLimit: limit}}}
+		require.Equal(t, limit, b.RPCLogQueryLimit())
+	}
+}

@@ -605,6 +605,10 @@ func (b *EthAPIBackend) RPCRpcReturnDataLimit() uint64 {
 	return b.eth.config.RPCReturnDataLimit
 }
 
+func (b *EthAPIBackend) RPCLogQueryLimit() int {
+	return b.eth.config.LogQueryLimit
+}
+
 func (b *EthAPIBackend) RPCEVMTimeout() time.Duration {
 	return b.eth.config.RPCEVMTimeout
 }
