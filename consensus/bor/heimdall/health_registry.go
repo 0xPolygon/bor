@@ -104,6 +104,31 @@ func (r *HealthRegistry) SetActive(i int) {
 	}
 }
 
+// CompareAndSetActive switches the active endpoint to i only if it is still
+// from, and reports whether it did. Callers that chose i after reading Active()
+// and then made a slow request use it so they can't undo a switch the registry
+// made in the meantime. The caller must not hold r.mu.
+func (r *HealthRegistry) CompareAndSetActive(from, i int) bool {
+	r.mu.Lock()
+	if r.active != from {
+		r.mu.Unlock()
+		return false
+	}
+
+	r.active = i
+
+	if r.metrics.ActiveGauge != nil {
+		r.metrics.ActiveGauge.Update(int64(i))
+	}
+	r.mu.Unlock()
+
+	if from != i && r.onSwitch != nil {
+		r.onSwitch(from, i)
+	}
+
+	return true
+}
+
 // MarkUnhealthy resets the health state of endpoint i to unhealthy.
 func (r *HealthRegistry) MarkUnhealthy(i int, err error) {
 	r.mu.Lock()
