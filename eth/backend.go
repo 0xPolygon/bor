@@ -643,10 +643,7 @@ func (s *Ethereum) APIs() []rpc.API {
 		LogQueryLimit: s.config.LogQueryLimit,
 		RangeLimit:    s.config.RPCBlockRangeLimit,
 	})
-	// set genesis to public filter api
 	publicFilterAPI := filters.NewFilterAPI(filterSystem, s.config.BorLogs)
-	// avoiding constructor changed by introducing new method to set genesis
-	publicFilterAPI.SetChainConfig(s.blockchain.Config())
 	// BOR change ends
 
 	// Append all the local APIs and return

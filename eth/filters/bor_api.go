@@ -7,22 +7,19 @@ import (
 	ethereum "github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
 )
 
-// SetChainConfig sets chain config
-func (api *FilterAPI) SetChainConfig(chainConfig *params.ChainConfig) {
-	api.chainConfig = chainConfig
-}
-
 func (api *FilterAPI) GetBorBlockLogs(ctx context.Context, crit FilterCriteria) ([]*types.Log, error) {
-	if api.chainConfig == nil {
-		return nil, errors.New("no chain config found. Proper PublicFilterAPI initialization required")
+	if err := api.checkLogQueryLimit(crit); err != nil {
+		return nil, err
 	}
 
 	// get sprint from bor config
-	borConfig := api.chainConfig.Bor
+	borConfig := api.sys.backend.ChainConfig().Bor
+	if borConfig == nil {
+		return nil, errors.New("no bor config found")
+	}
 
 	var filter *BorBlockLogsFilter
 	if crit.BlockHash != nil {
