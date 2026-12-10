@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/network"
 	"github.com/ethereum/go-ethereum/consensus/bor/heimdall/checkpoint"
+	"github.com/ethereum/go-ethereum/metrics"
 
 	"github.com/stretchr/testify/require"
 )
@@ -518,4 +520,46 @@ func TestFetchDefaultsTimeoutWhenUnset(t *testing.T) {
 
 	require.NoError(t, srv.Shutdown(t.Context()))
 	wg.Wait()
+}
+
+// TestGetLatestSpanMeteredAsLatestSpanRequest: the span store polls
+// GetLatestSpan every 200ms, so the HTTP client must count it under
+// client/requests/latestspan, as the gRPC client does, and keep it out of the
+// span-by-id meters. It reads the process-wide request meters, so it must not
+// run in parallel.
+func TestGetLatestSpanMeteredAsLatestSpanRequest(t *testing.T) {
+	const (
+		latestSpanMeter = "client/requests/latestspan/valid"
+		spanMeter       = "client/requests/span/valid"
+	)
+
+	// Fetch records request metrics only when metrics are enabled.
+	metrics.Enable()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"span":{"id":"7","start_block":"100","end_block":"6499","bor_chain_id":"137"}}`))
+	}))
+	defer srv.Close()
+
+	client := NewHeimdallClient(srv.URL, 5*time.Second)
+	defer client.Close()
+
+	latestSpans, spans := meterCount(t, latestSpanMeter), meterCount(t, spanMeter)
+
+	span, err := client.GetLatestSpan(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, uint64(7), span.Id)
+
+	require.Equal(t, latestSpans+1, meterCount(t, latestSpanMeter), latestSpanMeter)
+	require.Equal(t, spans, meterCount(t, spanMeter), spanMeter)
+}
+
+// meterCount returns the current count of the registered meter name.
+func meterCount(t *testing.T, name string) int64 {
+	t.Helper()
+
+	m, ok := metrics.DefaultRegistry.Get(name).(*metrics.Meter)
+	require.True(t, ok, "meter %q is not registered", name)
+
+	return m.Snapshot().Count()
 }
