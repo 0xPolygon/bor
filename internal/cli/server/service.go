@@ -11,11 +11,14 @@ import (
 	"time"
 
 	grpc_net_conn "github.com/JekaMas/go-grpc-net-conn"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/eth/tracers"
 	"github.com/ethereum/go-ethereum/eth/tracers/logger"
+	"github.com/ethereum/go-ethereum/event"
 	"github.com/ethereum/go-ethereum/internal/cli/server/pprof"
 	"github.com/ethereum/go-ethereum/internal/cli/server/proto"
 	"github.com/ethereum/go-ethereum/p2p"
@@ -328,27 +331,70 @@ func convertHeaderToBlockStub(headers []*types.Header) []*proto.BlockStub {
 	return blockStubs
 }
 
+// chainWatchQueueSize bounds the events ChainWatch holds for a client whose
+// stream is not keeping up. The stream is ended when the queue overflows.
+const chainWatchQueueSize = 100
+
+// errChainWatchTooSlow ends the stream of a ChainWatch client that stopped
+// reading. Waiting for it instead would back-pressure chain2HeadFeed, which
+// BlockChain sends to while holding chainmu, and so halt block import.
+var errChainWatchTooSlow = status.Error(codes.ResourceExhausted, "chain watch client fell too far behind")
+
 func (s *Server) ChainWatch(req *proto.ChainWatchRequest, reply proto.Bor_ChainWatchServer) error {
 	chain2HeadChanSize := 10
 
 	chain2HeadCh := make(chan core.Chain2HeadEvent, chain2HeadChanSize)
 
+	// The subscription is nil once the chain has been stopped.
 	headSub := s.backend.APIBackend.SubscribeChain2HeadEvent(chain2HeadCh)
-	defer func() {
-		if headSub != nil {
-			headSub.Unsubscribe()
-		}
+	if headSub == nil {
+		return ErrUnavailable
+	}
+	defer headSub.Unsubscribe()
+
+	// reply.Send blocks while the client is not reading, so the
+	// subscription is drained by a goroutine that never waits for it.
+	ctx := reply.Context()
+	queue := make(chan core.Chain2HeadEvent, chainWatchQueueSize)
+	errc := make(chan error, 1)
+
+	go func() {
+		defer close(queue)
+		errc <- forwardChain2HeadEvents(ctx, headSub, chain2HeadCh, queue)
 	}()
 
-	for {
-		msg := <-chain2HeadCh
-
+	for msg := range queue {
 		err := reply.Send(&proto.ChainWatchResponse{Type: msg.Type,
 			Newchain: convertHeaderToBlockStub(msg.NewChain),
 			Oldchain: convertHeaderToBlockStub(msg.OldChain),
 		})
 		if err != nil {
 			return err
+		}
+	}
+
+	return <-errc
+}
+
+// forwardChain2HeadEvents moves events from in to out until the
+// subscription ends, ctx is done or out is full, and returns why it
+// stopped. It never blocks on out, and it unsubscribes before returning so
+// the feed is released even while the caller is still stuck on the client.
+func forwardChain2HeadEvents(ctx context.Context, sub event.Subscription, in <-chan core.Chain2HeadEvent, out chan<- core.Chain2HeadEvent) error {
+	defer sub.Unsubscribe()
+
+	for {
+		select {
+		case ev := <-in:
+			select {
+			case out <- ev:
+			default:
+				return errChainWatchTooSlow
+			}
+		case err := <-sub.Err():
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
 		}
 	}
 }
