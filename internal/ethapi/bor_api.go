@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
@@ -1212,9 +1213,10 @@ func (api *BorAPI) GetLatestLogs(ctx context.Context, crit FilterCriteria, logOp
 			break
 		}
 
-		// Extract logs from receipts
-		for _, receipt := range receipts {
-			for _, log := range receipt.Logs {
+		// Walk receipts and logs backwards so the block's logs are appended
+		// newest first and an early logCount return keeps its latest logs.
+		for _, receipt := range slices.Backward(receipts) {
+			for _, log := range slices.Backward(receipt.Logs) {
 				// Apply filter
 				if matchesFilter(log, addressSet, filterQuery.Topics, logOptions.IgnoreTopicsOrder) {
 					// Copy log to avoid mutating cached receipt data
