@@ -140,6 +140,7 @@ type handlerConfig struct {
 	witnessPendingMaxMB      uint64                 // MiB all blocks waiting for witnesses may retain (0: fetcher default)
 	witnessPendingMaxEntries uint64                 // Blocks that may wait for witnesses in total (0: fetcher default)
 	fastForwardThreshold     uint64                 // Minimum necessary distance between local header and peer to fast forward
+	maxValidationThreshold   uint64                 // Block distance from a remote peer below which it must pass milestone validation
 	gasCeil                  uint64                 // Gas ceiling for dynamic witness page threshold calculation
 	p2pServer                *p2p.Server            // P2P server for jailing peers
 	privateTxGetter          relay.PrivateTxGetter  // privateTxGetter to check if a transaction needs to be treated as private or not
@@ -353,7 +354,7 @@ func newHandler(config *handlerConfig) (*handler, error) {
 	}
 
 	// Construct the downloader (long sync)
-	h.downloader = downloader.New(config.Database, h.eventMux, h.chain, nil, h.removePeer, h.enableSyncedFeatures, config.checker, config.fastForwardThreshold, config.syncAndProduceWitnesses)
+	h.downloader = downloader.New(config.Database, h.eventMux, h.chain, nil, h.removePeer, h.enableSyncedFeatures, config.checker, config.fastForwardThreshold, config.syncAndProduceWitnesses, config.maxValidationThreshold)
 	if ttd := h.chain.Config().TerminalTotalDifficulty; ttd != nil {
 		head := h.chain.CurrentBlock()
 		if td := h.chain.GetTd(head.Hash(), head.Number.Uint64()); td.Cmp(ttd) >= 0 {

@@ -158,6 +158,12 @@ func (c *Command) Flags(config *Config) *flagset.Flagset {
 		Value:   &c.cliConfig.MaxBlindForkValidationLimit,
 		Default: c.cliConfig.MaxBlindForkValidationLimit,
 	})
+	f.Uint64Flag(&flagset.Uint64Flag{
+		Name:    "max-validation-threshold",
+		Usage:   `Block distance from a remote peer below which it must pass milestone validation`,
+		Value:   &c.cliConfig.MaxValidationThreshold,
+		Default: c.cliConfig.MaxValidationThreshold,
+	})
 
 	// logging related flags
 	f.StringFlag(&flagset.StringFlag{

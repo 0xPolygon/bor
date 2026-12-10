@@ -110,6 +110,7 @@ func (c Config) MarshalTOML() (interface{}, error) {
 		WitnessFileStore                     bool
 		DisableBlindForkValidation           bool
 		MaxBlindForkValidationLimit          uint64
+		MaxValidationThreshold               uint64
 		TxSyncDefaultTimeout                 time.Duration `toml:",omitempty"`
 		TxSyncMaxTimeout                     time.Duration `toml:",omitempty"`
 		TxSyncMaxConcurrent                  int           `toml:",omitempty"`
@@ -214,6 +215,7 @@ func (c Config) MarshalTOML() (interface{}, error) {
 	enc.WitnessFileStore = c.WitnessFileStore
 	enc.DisableBlindForkValidation = c.DisableBlindForkValidation
 	enc.MaxBlindForkValidationLimit = c.MaxBlindForkValidationLimit
+	enc.MaxValidationThreshold = c.MaxValidationThreshold
 	enc.TxSyncDefaultTimeout = c.TxSyncDefaultTimeout
 	enc.TxSyncMaxTimeout = c.TxSyncMaxTimeout
 	enc.TxSyncMaxConcurrent = c.TxSyncMaxConcurrent
@@ -322,6 +324,7 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 		WitnessFileStore                     *bool
 		DisableBlindForkValidation           *bool
 		MaxBlindForkValidationLimit          *uint64
+		MaxValidationThreshold               *uint64
 		TxSyncDefaultTimeout                 *time.Duration `toml:",omitempty"`
 		TxSyncMaxTimeout                     *time.Duration `toml:",omitempty"`
 		TxSyncMaxConcurrent                  *int           `toml:",omitempty"`
@@ -608,6 +611,9 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	}
 	if dec.MaxBlindForkValidationLimit != nil {
 		c.MaxBlindForkValidationLimit = *dec.MaxBlindForkValidationLimit
+	}
+	if dec.MaxValidationThreshold != nil {
+		c.MaxValidationThreshold = *dec.MaxValidationThreshold
 	}
 	if dec.TxSyncDefaultTimeout != nil {
 		c.TxSyncDefaultTimeout = *dec.TxSyncDefaultTimeout

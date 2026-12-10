@@ -66,10 +66,12 @@ var (
 	fsHeaderContCheck = 3 * time.Second // Time interval to check for header continuations during state download
 	fsMinFullBlocks   = 64              // Number of blocks to retrieve fully even in snap sync
 
-	maxValidationThreshold = uint64(1024) // Number of block difference from remote peer to start validation
-
 	fastForwardTimeout = 30 * time.Second // Timeout for waiting for fast forward block
 )
+
+// DefaultMaxValidationThreshold is the block distance to a remote peer below
+// which the peer is validated against the local milestones.
+const DefaultMaxValidationThreshold uint64 = 1024
 
 var (
 	errBusy                    = errors.New("busy")
@@ -259,9 +261,12 @@ type BlockChain interface {
 
 // New creates a new downloader to fetch hashes and blocks from remote peers.
 // nolint:staticcheck
-func New(stateDb ethdb.Database, mux *event.TypeMux, chain BlockChain, lightchain LightChain, dropPeer peerDropFn, success func(), whitelistService ethereum.ChainValidator, fastForwardThreshold uint64, syncAndProduceWitnesses bool) *Downloader {
+func New(stateDb ethdb.Database, mux *event.TypeMux, chain BlockChain, lightchain LightChain, dropPeer peerDropFn, success func(), whitelistService ethereum.ChainValidator, fastForwardThreshold uint64, syncAndProduceWitnesses bool, maxValidationThreshold uint64) *Downloader {
 	if lightchain == nil {
 		lightchain = chain
+	}
+	if maxValidationThreshold == 0 {
+		maxValidationThreshold = DefaultMaxValidationThreshold
 	}
 
 	dl := &Downloader{
@@ -1101,7 +1106,7 @@ func (d *Downloader) findAncestor(p *peerConnection, remoteHeader *types.Header)
 		if errors.Is(err, whitelist.ErrNoRemote) {
 			// Don't validate the peer against whitelisted milestones until the different of
 			// our local height and remote peer's height is less than `maxValidationThreshold`
-			if localHeight+d.maxValidationThreshold >= remoteHeight {
+			if remoteHeight <= localHeight || remoteHeight-localHeight <= d.maxValidationThreshold {
 				log.Info("Remote peer didn't respond", "id", p.id, "local", localHeight, "remote", remoteHeight, "err", err)
 				return 0, err
 			}

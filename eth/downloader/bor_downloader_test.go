@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"os"
 	"strings"
@@ -100,7 +101,7 @@ func newTesterWithConfig(t *testing.T, success func(), config *core.BlockChainCo
 	}
 
 	//nolint: staticcheck
-	tester.downloader = New(db, new(event.TypeMux), tester.chain, nil, tester.dropPeer, success, whitelist.NewService(db, false, 0), 0, false)
+	tester.downloader = New(db, new(event.TypeMux), tester.chain, nil, tester.dropPeer, success, whitelist.NewService(db, false, 0), 0, false, 0)
 
 	return tester
 }
@@ -2662,4 +2663,55 @@ func TestProcessSnapSyncContentEmptyQueue(t *testing.T) {
 			t.Fatalf("expected nil or sync cancellation when committed, got %v", err)
 		}
 	})
+}
+
+func TestMaxValidationThresholdDefault(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct{ configured, want uint64 }{
+		{0, DefaultMaxValidationThreshold},
+		{64, 64},
+	} {
+		db := rawdb.NewMemoryDatabase()
+		gspec := &core.Genesis{Config: params.TestChainConfig, BaseFee: big.NewInt(params.InitialBaseFee)}
+		chain, err := core.NewBlockChain(db, gspec, ethash.NewFaker(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		//nolint: staticcheck
+		d := New(db, new(event.TypeMux), chain, nil, func(string) {}, nil, whitelist.NewService(db, false, 0), 0, false, tc.configured)
+		if d.maxValidationThreshold != tc.want {
+			t.Errorf("configured %d: got %d, want %d", tc.configured, d.maxValidationThreshold, tc.want)
+		}
+		d.Terminate()
+		chain.Stop()
+	}
+}
+
+// TestMaxValidationThresholdDistance checks that a peer within the threshold
+// of a non-zero local head must pass validation, including thresholds that would
+// overflow localHeight+threshold.
+func TestMaxValidationThresholdDistance(t *testing.T) {
+	t.Parallel()
+
+	const localHead = 99
+	distance := uint64(len(testChainBase.blocks)-1) - localHead
+
+	for _, threshold := range []uint64{distance, math.MaxUint64} {
+		tester := newTester(t)
+
+		tester.newPeer("short", uint(eth.ETH69), testChainBase.shorten(localHead + 1).blocks[1:])
+		if err := tester.sync("short", nil, FullSync); err != nil {
+			t.Fatal(err)
+		}
+
+		tester.downloader.ChainValidator = newWhitelistFake(func(int) (bool, error) {
+			return false, whitelist.ErrNoRemote
+		})
+		tester.downloader.maxValidationThreshold = threshold
+		tester.newPeer("long", uint(eth.ETH69), testChainBase.blocks[1:])
+
+		assert.Equal(t, whitelist.ErrNoRemote, tester.sync("long", nil, FullSync), "threshold %d", threshold)
+		tester.terminate()
+	}
 }

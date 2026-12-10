@@ -82,6 +82,8 @@ The ```bor server``` command runs the Bor client.
 
 - ```max-blind-fork-validation-limit```: Maximum number of blocks to traverse back in the database when validating blind forks (default: 256)
 
+- ```max-validation-threshold```: Block distance from a remote peer below which it must pass milestone validation (default: 1024)
+
 - ```parallelevm.enable```: Enable Block STM (default: true)
 
 - ```parallelevm.enforce```: Enforce block processing via Block STM (default: false)

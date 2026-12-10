@@ -125,6 +125,9 @@ type Config struct {
 	// MaxBlindForkValidationLimit denotes the maximum number of blocks to traverse back in the database when validating blind forks
 	MaxBlindForkValidationLimit uint64 `hcl:"max-blind-fork-validation-limit,optional" toml:"max-blind-fork-validation-limit,optional"`
 
+	// MaxValidationThreshold is the block distance from a remote peer below which it must pass milestone validation
+	MaxValidationThreshold uint64 `hcl:"max-validation-threshold,optional" toml:"max-validation-threshold,optional"`
+
 	// Logging has the logging related settings
 	Logging *LoggingConfig `hcl:"log,block" toml:"log,block"`
 
@@ -989,6 +992,7 @@ func DefaultConfig() *Config {
 		KeyStoreDir:                 "",
 		DisableBlindForkValidation:  false,
 		MaxBlindForkValidationLimit: whitelist.DefaultMaxForkCorrectnessLimit,
+		MaxValidationThreshold:      downloader.DefaultMaxValidationThreshold,
 		VMTrace:                     "",
 		VMTraceJsonConfig:           "{}",
 		BatchRequestLimit:           node.DefaultConfig.BatchRequestLimit,
@@ -1995,6 +1999,7 @@ func (c *Config) buildEth(stack *node.Node, accountManager *accounts.Manager) (*
 	// Blind fork acceptance configs
 	n.DisableBlindForkValidation = c.DisableBlindForkValidation
 	n.MaxBlindForkValidationLimit = c.MaxBlindForkValidationLimit
+	n.MaxValidationThreshold = c.MaxValidationThreshold
 
 	// Sequence store: role is derived — a mining node publishes, a
 	// non-mining node consumes the stream for preconf receipts.

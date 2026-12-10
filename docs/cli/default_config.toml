@@ -22,6 +22,7 @@ snapshot = true
 ethstats = ""
 disable-blind-fork-validation = false
 max-blind-fork-validation-limit = 256
+max-validation-threshold = 1024
 devfakeauthor = false
 
 ["eth.requiredblocks"]
