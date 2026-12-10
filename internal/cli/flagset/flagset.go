@@ -75,12 +75,10 @@ func (f *Flagset) Help() string {
 }
 
 func (f *Flagset) GetAllFlags() []string {
-	i := 0
 	flags := make([]string, 0, len(f.flags))
 
 	for name := range f.flags {
-		flags[i] = name
-		i++
+		flags = append(flags, name)
 	}
 
 	return flags
