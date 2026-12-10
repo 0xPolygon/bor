@@ -39,6 +39,8 @@ import (
 	"github.com/ethereum/go-ethereum/core/stateless"
 	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/core/vm/program"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/internal/ethapi/override"
 	"github.com/ethereum/go-ethereum/params"
@@ -3917,6 +3919,111 @@ func TestGetLatestLogsLogCopySafety(t *testing.T) {
 		if l.BlockTimestamp == 999999 {
 			t.Fatal("GetLatestLogs returned logs sharing cached pointers")
 		}
+	}
+}
+
+// TestGetLatestLogsNewestFirst verifies that GetLatestLogs orders logs by
+// descending block number and log index, across and within transactions, and
+// that a LogCount limit keeps the newest logs of the block it stops in.
+func TestGetLatestLogsNewestFirst(t *testing.T) {
+	t.Parallel()
+
+	var (
+		acc     = newAccounts(1)[0]
+		emitter = common.HexToAddress("0xc0de")
+		// Every call to the emitter logs twice.
+		code    = program.New().Push(0).Push(0).Op(vm.LOG0).Push(0).Push(0).Op(vm.LOG0).Bytes()
+		genesis = &core.Genesis{
+			Config: params.AllEthashProtocolChanges,
+			Alloc: types.GenesisAlloc{
+				acc.addr: {Balance: big.NewInt(params.Ether)},
+				emitter:  {Code: code},
+			},
+		}
+	)
+	// Block 1 calls the emitter once and block 2, the head, calls it twice.
+	backend := newTestBackend(t, 2, genesis, ethash.NewFaker(), func(i int, b *core.BlockGen) {
+		for range i + 1 {
+			tx, err := types.SignTx(types.NewTx(&types.LegacyTx{
+				Nonce:    b.TxNonce(acc.addr),
+				To:       &emitter,
+				Gas:      100000,
+				GasPrice: big.NewInt(params.GWei),
+			}), types.LatestSigner(genesis.Config), acc.key)
+			require.NoError(t, err)
+			b.AddTx(tx)
+		}
+	})
+	api := NewBorAPI(backend)
+
+	// emitterLogs returns the emitter's logs in a block, in canonical order.
+	emitterLogs := func(number uint64) []*types.Log {
+		receipts, err := backend.GetReceipts(context.Background(), backend.chain.GetCanonicalHash(number))
+		require.NoError(t, err)
+		var logs []*types.Log
+		for _, receipt := range receipts {
+			for _, l := range receipt.Logs {
+				if l.Address == emitter {
+					logs = append(logs, l)
+				}
+			}
+		}
+		return logs
+	}
+	older, head := emitterLogs(1), emitterLogs(2)
+	require.Len(t, older, 2)
+	require.Len(t, head, 4)
+
+	type logPosition struct {
+		Block uint64
+		Index uint
+	}
+	positions := func(logs []*types.Log) []logPosition {
+		out := make([]logPosition, 0, len(logs))
+		for _, l := range logs {
+			out = append(out, logPosition{Block: l.BlockNumber, Index: l.Index})
+		}
+		return out
+	}
+
+	tests := []struct {
+		name string
+		opts LogFilterOptions
+		want []*types.Log
+	}{
+		{
+			name: "block count 1",
+			opts: LogFilterOptions{BlockCount: ptrTo(uint64(1))},
+			want: []*types.Log{head[3], head[2], head[1], head[0]},
+		},
+		{
+			name: "block count 2",
+			opts: LogFilterOptions{BlockCount: ptrTo(uint64(2))},
+			want: []*types.Log{head[3], head[2], head[1], head[0], older[1], older[0]},
+		},
+		{
+			name: "log count 1 stops inside the last transaction",
+			opts: LogFilterOptions{LogCount: ptrTo(uint64(1))},
+			want: []*types.Log{head[3]},
+		},
+		{
+			name: "log count 3 stops inside the head block",
+			opts: LogFilterOptions{LogCount: ptrTo(uint64(3))},
+			want: []*types.Log{head[3], head[2], head[1]},
+		},
+		{
+			name: "log count 5 stops inside the older block",
+			opts: LogFilterOptions{LogCount: ptrTo(uint64(5))},
+			want: []*types.Log{head[3], head[2], head[1], head[0], older[1]},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			crit := FilterCriteria{Addresses: []common.Address{emitter}}
+			logs, err := api.GetLatestLogs(context.Background(), crit, tt.opts)
+			require.NoError(t, err)
+			require.Equal(t, positions(tt.want), positions(logs))
+		})
 	}
 }
 
