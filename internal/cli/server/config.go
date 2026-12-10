@@ -192,17 +192,17 @@ type Config struct {
 
 type HistoryConfig struct {
 	// TransactionHistory denotes the maximum number of blocks from head whose tx indices are reserved.
-	TransactionHistory uint64 `hcl:"transactions,block" toml:"transactions,block"`
+	TransactionHistory uint64 `hcl:"transactions,optional" toml:"transactions,optional"`
 
 	// LogHistory denotes the maximum number of blocks from head where a log search index is maintained.
-	LogHistory uint64 `hcl:"logs,block" toml:"logs,block"`
+	LogHistory uint64 `hcl:"logs,optional" toml:"logs,optional"`
 
 	// LogNoHistory denotes whether log search index is maintained or not.
-	LogNoHistory bool `hcl:"logs.disable,block" toml:"logs.disable,block"`
+	LogNoHistory bool `hcl:"logs.disable,optional" toml:"logs.disable,optional"`
 
 	// StateHistory denotes number of recent blocks to retain state history for (only relevant
 	// in state.scheme=path)
-	StateHistory uint64 `hcl:"state,block" toml:"state,block"`
+	StateHistory uint64 `hcl:"state,optional" toml:"state,optional"`
 }
 
 type HealthConfig struct {
@@ -1319,7 +1319,7 @@ func (c *Config) fillTimeDurations() error {
 		tds = append(tds, durationField{"sequencer.poll", &c.Sequencer.Poll, &c.Sequencer.PollRaw})
 	}
 
-	// HCL configs without a [health] block leave Health nil.
+	// A Config that wasn't built from DefaultConfig can leave Health nil.
 	if c.Health != nil {
 		tds = append(tds, durationField{"health.max_head_age", &c.Health.MaxHeadAge, &c.Health.MaxHeadAgeRaw})
 	}
@@ -1345,18 +1345,10 @@ func readConfigFile(path string) (*Config, error) {
 		return readLegacyConfig(path)
 	}
 
-	config := &Config{
-		P2P:    &P2PConfig{PeerReputation: true, PeerIdleEviction: true, PeerIdleGracePeriod: peerpolicy.IdleTimeout, PeerIdleMaxRemovals: 1, PeerIdleReconnectCooldown: p2p.DefaultPeerIdleReconnectCooldown, PeerIdleOccupancyThreshold: p2p.DefaultPeerIdleOccupancyThreshold},
-		Cache:  &CacheConfig{},
-		Sealer: &SealerConfig{},
-		// HCL configs don't start from DefaultConfig, so an omitted
-		// filter-reload would otherwise disable reloading.
-		TxPool: &TxPoolConfig{FilterReload: time.Minute},
-		// WarmSnapshot defaults on: witness-producing nodes measure faster
-		// with it, and it is inert otherwise. The zero value would silently
-		// put HCL-configured witness nodes on the slower path.
-		Pipeline: &PipelineConfig{WarmSnapshot: true},
-	}
+	// Start from the defaults, as TOML files do. gohcl only overwrites what the
+	// file sets, so an omitted field keeps its default and an omitted block is
+	// not left nil for Flags, which reads every block.
+	config := DefaultConfig()
 
 	if err := hclsimple.DecodeFile(path, nil, config); err != nil {
 		return nil, fmt.Errorf("failed to decode config file '%s': %v", path, err)

@@ -1536,9 +1536,8 @@ func (c *Command) Flags(config *Config) *flagset.Flagset {
 }
 
 func (c *Command) registerSequencerFlags(f *flagset.Flagset) {
-	// An HCL/JSON config without a [sequencer] block decodes the field as
-	// nil (only TOML starts from DefaultConfig); register against the
-	// defaults so startup does not require the block to exist.
+	// A Config that wasn't built from DefaultConfig, such as a sparse one in
+	// tests, can leave Sequencer nil; register against the defaults then.
 	if c.cliConfig.Sequencer == nil {
 		c.cliConfig.Sequencer = DefaultConfig().Sequencer
 	}
