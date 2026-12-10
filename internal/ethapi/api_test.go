@@ -4318,6 +4318,119 @@ func TestRPCGetBlockReceipts(t *testing.T) {
 	}
 }
 
+// newPreMadhugiriTestBackend returns a backend on a private pre-Madhugiri copy
+// of TestChainConfig with a sprint length of 4, whose n blocks each hold one
+// transfer.
+func newPreMadhugiriTestBackend(t *testing.T, n int) *testBackend {
+	t.Helper()
+
+	config := *params.TestChainConfig
+	borConfig := *params.TestChainConfig.Bor
+	borConfig.Sprint = map[string]uint64{"0": 4}
+	borConfig.MadhugiriBlock = nil
+	config.Bor = &borConfig
+
+	acc := newAccounts(1)[0]
+	genesis := &core.Genesis{
+		Config: &config,
+		Alloc:  types.GenesisAlloc{acc.addr: {Balance: big.NewInt(params.Ether)}},
+	}
+	signer := types.LatestSigner(&config)
+
+	return newTestBackend(t, n, genesis, ethash.NewFaker(), func(i int, b *core.BlockGen) {
+		tx, err := types.SignTx(types.NewTx(&types.LegacyTx{
+			Nonce:    b.TxNonce(acc.addr),
+			To:       &common.Address{0x01},
+			Value:    big.NewInt(1000),
+			Gas:      params.TxGas,
+			GasPrice: b.BaseFee(),
+		}), signer, acc.key)
+		require.NoError(t, err)
+		b.AddTx(tx)
+	})
+}
+
+// writeStateSyncReceipt stores a state-sync receipt for a pre-Madhugiri block,
+// without a bor tx lookup entry, and returns the derived state-sync tx hash.
+func writeStateSyncReceipt(backend *testBackend, block *types.Block) common.Hash {
+	rawdb.WriteBorReceipt(backend.ChainDb(), block.Hash(), block.NumberU64(), &types.ReceiptForStorage{
+		Status: types.ReceiptStatusSuccessful,
+		Logs:   []*types.Log{{Address: common.HexToAddress("0x1001"), Data: []byte{0x01}}},
+	})
+	return types.GetDerivedBorTxHash(types.BorReceiptKey(block.NumberU64(), block.Hash()))
+}
+
+// Snap sync writes no bor tx lookup entries for blocks older than the
+// transaction index window, so a state-sync receipt can be stored without one.
+func TestRPCGetBlockReceiptsWithoutBorTxLookup(t *testing.T) {
+	backend := newPreMadhugiriTestBackend(t, 8)
+	unindexed, indexed := backend.chain.GetBlockByNumber(4), backend.chain.GetBlockByNumber(8)
+	unindexedTxHash := writeStateSyncReceipt(backend, unindexed)
+	indexedTxHash := writeStateSyncReceipt(backend, indexed)
+	rawdb.WriteBorTxLookupEntry(backend.ChainDb(), indexed.Hash(), indexed.NumberU64())
+
+	tests := []struct {
+		name      string
+		block     *types.Block
+		query     rpc.BlockNumberOrHash
+		borTxHash common.Hash
+	}{
+		{"by hash without lookup", unindexed, rpc.BlockNumberOrHashWithHash(unindexed.Hash(), false), unindexedTxHash},
+		{"by number without lookup", unindexed, rpc.BlockNumberOrHashWithNumber(4), unindexedTxHash},
+		{"by hash with lookup", indexed, rpc.BlockNumberOrHashWithHash(indexed.Hash(), false), indexedTxHash},
+	}
+	api := NewBlockChainAPI(backend)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			receipts, err := api.GetBlockReceipts(t.Context(), tt.query)
+			require.NoError(t, err)
+
+			txCount := len(tt.block.Transactions())
+			require.Len(t, receipts, txCount+1)
+			stateSync := receipts[txCount]
+			require.Equal(t, tt.borTxHash, stateSync["transactionHash"])
+			require.Equal(t, hexutil.Uint64(txCount), stateSync["transactionIndex"])
+			require.Len(t, stateSync["logs"], 1)
+		})
+	}
+}
+
+// A bor tx lookup written for a pre-Madhugiri block that was later reorged out
+// resolves to the canonical block at the same height.
+func TestRPCGetTransactionReceiptStaleBorTxLookup(t *testing.T) {
+	backend := newPreMadhugiriTestBackend(t, 8)
+	canonical := backend.chain.GetBlockByNumber(8)
+	canonicalTxHash := writeStateSyncReceipt(backend, canonical)
+	rawdb.WriteBorTxLookupEntry(backend.ChainDb(), canonical.Hash(), canonical.NumberU64())
+
+	reorgedOut := crypto.Keccak256Hash([]byte("reorged-out block"))
+	for _, number := range []uint64{4, 8} {
+		rawdb.WriteBorTxLookupEntry(backend.ChainDb(), reorgedOut, number)
+	}
+
+	tests := []struct {
+		name  string
+		hash  common.Hash
+		found bool
+	}{
+		{"canonical state-sync tx", canonicalTxHash, true},
+		{"stale lookup to a block without state-sync receipt", types.GetDerivedBorTxHash(types.BorReceiptKey(4, reorgedOut)), false},
+		{"stale lookup to a block with another state-sync receipt", types.GetDerivedBorTxHash(types.BorReceiptKey(8, reorgedOut)), false},
+	}
+	api := NewTransactionAPI(backend, new(AddrLocker))
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			receipt, err := api.GetTransactionReceipt(t.Context(), tt.hash)
+			require.NoError(t, err)
+			if !tt.found {
+				require.Nil(t, receipt)
+				return
+			}
+			require.Equal(t, tt.hash, receipt["transactionHash"])
+		})
+	}
+}
+
 func TestAccessListWorksForAnyEmptyAddress(t *testing.T) {
 	api, _, _ := setupBlocksToApiTest(t)
 

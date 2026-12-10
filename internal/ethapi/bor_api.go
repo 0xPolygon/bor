@@ -131,6 +131,21 @@ func (api *BlockChainAPI) appendRPCMarshalBorTransaction(ctx context.Context, bl
 	return fields
 }
 
+// borTxReceipt returns the state-sync receipt for the bor tx hash from the block
+// its lookup resolved to, or nil if that block holds no receipt for this tx. A
+// lookup can outlive its block: one written for a pre-Madhugiri block that was
+// reorged out resolves to the canonical block at the same height.
+func borTxReceipt(ctx context.Context, b Backend, hash common.Hash, blockHash common.Hash) (*types.Receipt, error) {
+	receipt, err := b.GetBorBlockReceipt(ctx, blockHash)
+	if err != nil && !errors.Is(err, ethereum.NotFound) {
+		return nil, err
+	}
+	if receipt == nil || receipt.TxHash != hash {
+		return nil, nil
+	}
+	return receipt, nil
+}
+
 // BorAPI provides an API to access Bor related information.
 type BorAPI struct {
 	b Backend
