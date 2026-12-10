@@ -59,6 +59,7 @@ import (
 	"github.com/ethereum/go-ethereum/eth/sequencer"
 	"github.com/ethereum/go-ethereum/eth/tracers"
 	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/ethereum/go-ethereum/ethdb/leveldb"
 	"github.com/ethereum/go-ethereum/event"
 	"github.com/ethereum/go-ethereum/internal/ethapi"
 	"github.com/ethereum/go-ethereum/internal/shutdowncheck"
@@ -289,6 +290,12 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 		BlockPruneEnabled:   blockPruneEnabled,
 		Stateless:           config.SyncMode == downloader.StatelessSync,
 		WitnessFileStore:    config.WitnessFileStore,
+		LevelDB: leveldb.LevelDBConfig{
+			CompactionTableSize:           config.LevelDbCompactionTableSize,
+			CompactionTableSizeMultiplier: config.LevelDbCompactionTableSizeMultiplier,
+			CompactionTotalSize:           config.LevelDbCompactionTotalSize,
+			CompactionTotalSizeMultiplier: config.LevelDbCompactionTotalSizeMultiplier,
+		},
 	}
 	chainDb, err := stack.OpenDatabaseWithOptions("chaindata", dbOptions)
 	if err != nil {
