@@ -96,6 +96,10 @@ var (
 	pendingPipelinedMaskedCounter  = metrics.NewRegisteredCounter("chain/sync/pending_pipelined_masked_total", nil)
 )
 
+// errMinerDisabled is returned by the mining controls of stateless nodes,
+// which run without a miner.
+var errMinerDisabled = errors.New("stateless client: miner disabled")
+
 func hasPendingPipelinedHeadState(chain *core.BlockChain, head *types.Header) bool {
 	if !chain.HasRecentPipelinedHeadState(head.Hash(), head.Root) {
 		return false
@@ -734,6 +738,9 @@ func (s *Ethereum) SetEtherbase(etherbase common.Address) {
 // is already running, this method adjust the number of threads allowed to use
 // and updates the minimum price required by the transaction pool.
 func (s *Ethereum) StartMining() error {
+	if s.miner == nil {
+		return errMinerDisabled
+	}
 	// If the miner was not running, initialize it
 	if !s.IsMining() {
 		// Propagate the initial price point to the transaction pool
@@ -808,7 +815,7 @@ func (s *Ethereum) StopMining() {
 	s.miner.Stop(ch)
 }
 
-func (s *Ethereum) IsMining() bool      { return s.miner.Mining() }
+func (s *Ethereum) IsMining() bool      { return s.miner != nil && s.miner.Mining() }
 func (s *Ethereum) Miner() *miner.Miner { return s.miner }
 
 func (s *Ethereum) AccountManager() *accounts.Manager { return s.accountManager }

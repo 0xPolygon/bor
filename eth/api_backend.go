@@ -793,6 +793,9 @@ func (b *EthAPIBackend) Etherbase() (common.Address, error) {
 
 // Hashrate returns the POW hashrate.
 func (b *EthAPIBackend) Hashrate() (uint64, error) {
+	if b.eth.miner == nil {
+		return 0, nil
+	}
 	return b.eth.Miner().Hashrate(), nil
 }
 
