@@ -601,6 +601,10 @@ func (b *EthAPIBackend) RPCGasCap() uint64 {
 	return b.eth.config.RPCGasCap
 }
 
+func (b *EthAPIBackend) RPCVMTraceMemLimits() (uint64, uint64) {
+	return b.eth.config.RPCVMTraceMaxCallMem, b.eth.config.RPCVMTraceMaxMem
+}
+
 func (b *EthAPIBackend) RPCRpcReturnDataLimit() uint64 {
 	return b.eth.config.RPCReturnDataLimit
 }

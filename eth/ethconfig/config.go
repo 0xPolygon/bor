@@ -42,6 +42,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/eth/downloader"
 	"github.com/ethereum/go-ethereum/eth/gasprice"
+	"github.com/ethereum/go-ethereum/eth/tracers"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/internal/ethapi"
 	"github.com/ethereum/go-ethereum/log"
@@ -102,6 +103,8 @@ var Defaults = Config{
 	RPCEVMTimeout:         5 * time.Second,
 	GPO:                   FullNodeGPO,
 	RPCTxFeeCap:           1, // 1 ether
+	RPCVMTraceMaxCallMem:  tracers.DefaultVMTraceMaxCallMemBytes,
+	RPCVMTraceMaxMem:      tracers.DefaultVMTraceMaxMemBytes,
 	FastForwardThreshold:  6400,
 	WitnessPruneThreshold: 64000,
 	WitnessPruneInterval:  120 * time.Second,
@@ -260,6 +263,12 @@ type Config struct {
 
 	// RPCBlockRangeLimit is the maximum block range allowed in eth_getLogs / bor_getLogs (0 = unlimited)
 	RPCBlockRangeLimit uint64
+
+	// RPCVMTraceMaxCallMem caps, in bytes, the memory regions a vmTrace request
+	// retains at call opcodes. RPCVMTraceMaxMem caps everything a vmTrace
+	// request retains. Both are per request (per block for debug_traceChain).
+	RPCVMTraceMaxCallMem uint64
+	RPCVMTraceMaxMem     uint64
 
 	// URL to connect to Heimdall node (comma-separated for failover: "url1,url2,url3")
 	HeimdallURL string

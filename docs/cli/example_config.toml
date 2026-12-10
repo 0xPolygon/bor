@@ -117,6 +117,8 @@ bp-rpc-endpoints = [ ] # Comma separated rpc endpoints of all block producers
   gascap = 50000000                                # Sets a cap on gas that can be used in eth_call/estimateGas (0=infinite)
   evmtimeout = "5s"                                # Sets a timeout used for eth_call (0=infinite)
   txfeecap = 5.0                                   # Sets a cap on transaction fee (in ether) that can be sent via the RPC APIs (0 = no cap)
+  "vmtrace.maxcallmem" = 16777216                 # Maximum bytes of call memory regions one vmTrace request retains (must be > 0 and <= vmtrace.maxmem)
+  "vmtrace.maxmem" = 1073741824                    # Maximum bytes one vmTrace request retains, per block for debug_traceChain (must be > 0)
   allow-unprotected-txs = false                    # Allow for unprotected (non EIP155 signed) transactions to be submitted via RPC (default: false)
   enabledeprecatedpersonal = false                 # Enables the (deprecated) personal namespace
   accept-preconf-tx = false                        # Allows the RPC server to accept transactions for preconfirmation

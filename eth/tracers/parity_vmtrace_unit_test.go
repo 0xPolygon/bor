@@ -5,7 +5,10 @@ package tracers
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"runtime"
+	"sync"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -427,4 +430,306 @@ func TestVMTraceStackTail(t *testing.T) {
 			t.Errorf("region = [%#x, +%#x) writes=%v, want [0x200, +0x40) true", off, size, writes)
 		}
 	})
+}
+
+func TestParityVMTracerMemRegionLimit(t *testing.T) {
+	t.Parallel()
+
+	const regionLen = DefaultVMTraceMaxCallMemBytes / 4
+	// STATICCALL stack, bottom-first: retLen, retOff, argsLen, argsOff, addr, gas
+	callStack := []uint256.Int{*uint256.NewInt(regionLen), {}, {}, {}, {}, {}}
+	scope := stubOpContext{stack: callStack, mem: make([]byte, regionLen)}
+
+	tr := &parityVMTracer{}
+	tr.OnEnter(0, byte(vm.CALL), common.Address{}, common.Address{}, nil, 0, nil)
+	gas := uint64(1000)
+	for i := 0; i < 4; i++ {
+		tr.OnOpcode(uint64(i), byte(vm.STATICCALL), gas, 100, scope, nil, 0, nil)
+		tr.OnOpcode(uint64(i), byte(vm.STOP), gas-100, 0, scope, nil, 0, nil)
+		if m := tr.root.Ops[len(tr.root.Ops)-2].Ex.Mem; m == nil || len(m.Data) != regionLen {
+			t.Fatalf("call %d: mem not recorded in full", i)
+		}
+	}
+	if _, err := tr.GetResult(); err != nil {
+		t.Fatalf("result within limit: %v", err)
+	}
+
+	tr.OnOpcode(9, byte(vm.STATICCALL), gas, 100, scope, nil, 0, nil)
+	tr.OnOpcode(9, byte(vm.STOP), gas-100, 0, scope, nil, 0, nil)
+	if m := tr.root.Ops[len(tr.root.Ops)-2].Ex.Mem; m != nil {
+		t.Errorf("over-budget call recorded mem of %d bytes", len(m.Data))
+	}
+	raw, err := tr.GetResult()
+	if !errors.Is(err, errVMTraceMemLimit) {
+		t.Fatalf("GetResult error = %v, want %v", err, errVMTraceMemLimit)
+	}
+	if raw != nil {
+		t.Errorf("GetResult marshaled a result for an over-budget trace: %d bytes", len(raw))
+	}
+}
+
+func TestVMTraceBudgetRejectsOverflow(t *testing.T) {
+	t.Parallel()
+
+	b := new(vmTraceBudget)
+	for i := 0; i < 2; i++ {
+		if b.reserve(true, 1<<63) == nil || b.reserve(false, 1<<63) == nil {
+			t.Fatalf("reserve %d of 1<<63 succeeded", i)
+		}
+	}
+}
+
+func TestVMTraceBudgetCaps(t *testing.T) {
+	t.Parallel()
+
+	b := new(vmTraceBudget)
+	// Gas-priced regions are not subject to the call cap, only the total.
+	if b.reserve(false, DefaultVMTraceMaxCallMemBytes+1) != nil {
+		t.Fatal("non-call region rejected by the call cap")
+	}
+	if b.reserve(true, DefaultVMTraceMaxCallMemBytes+1) == nil {
+		t.Error("oversized call region accepted")
+	}
+	if b.reserve(false, DefaultVMTraceMaxMemBytes-DefaultVMTraceMaxCallMemBytes-1) != nil {
+		t.Fatal("total budget not usable up to the cap")
+	}
+	if b.reserve(false, 1) == nil {
+		t.Error("total cap not enforced")
+	}
+}
+
+func TestParityVMTracerReserveMemChargesCallsSeparately(t *testing.T) {
+	t.Parallel()
+
+	for _, op := range []vm.OpCode{vm.MSTORE, vm.CALLDATACOPY, vm.RETURNDATACOPY} {
+		tr := &parityVMTracer{}
+		if !tr.reserveMem(op, DefaultVMTraceMaxCallMemBytes+1) {
+			t.Errorf("%s hit the call cap", op)
+		}
+	}
+	for _, op := range []vm.OpCode{vm.CALL, vm.CALLCODE, vm.DELEGATECALL, vm.STATICCALL} {
+		tr := &parityVMTracer{}
+		if tr.reserveMem(op, DefaultVMTraceMaxCallMemBytes+1) {
+			t.Errorf("%s ignored the call cap", op)
+		}
+	}
+	if new(vmTraceBudget).reserve(false, DefaultVMTraceMaxMemBytes) != nil {
+		t.Error("a region of exactly the total cap was rejected")
+	}
+}
+
+func TestParityVMTracerSharedBudgetAcrossTracers(t *testing.T) {
+	t.Parallel()
+
+	budget := new(vmTraceBudget)
+	first := &parityVMTracer{budget: budget}
+	second := &parityVMTracer{budget: budget}
+	if !first.reserveMem(vm.STATICCALL, DefaultVMTraceMaxCallMemBytes) {
+		t.Fatal("first tracer could not use the full budget")
+	}
+	if second.reserveMem(vm.STATICCALL, 1) {
+		t.Error("second tracer was not charged against the shared budget")
+	}
+	if !errors.Is(second.stop.get(), errVMTraceMemLimit) {
+		t.Errorf("second tracer reason = %v, want %v", second.stop.get(), errVMTraceMemLimit)
+	}
+	if first.stop.get() != nil {
+		t.Errorf("first tracer stopped: %v", first.stop.get())
+	}
+}
+
+func TestParityVMTracerKeepsLimitErrorAfterTimeout(t *testing.T) {
+	t.Parallel()
+
+	tr := &parityVMTracer{}
+	tr.OnEnter(0, byte(vm.CALL), common.Address{}, common.Address{}, nil, 0, nil)
+	if tr.reserveMem(vm.STATICCALL, DefaultVMTraceMaxCallMemBytes+1) {
+		t.Fatal("over-cap call region accepted")
+	}
+	tr.Stop(errors.New("execution timeout"))
+
+	raw, err := tr.GetResult()
+	if !errors.Is(err, errVMTraceMemLimit) {
+		t.Fatalf("GetResult error = %v, want %v", err, errVMTraceMemLimit)
+	}
+	if raw != nil {
+		t.Errorf("GetResult marshaled %d bytes after the limit", len(raw))
+	}
+}
+
+func TestParityVMTracerConcurrentStop(t *testing.T) {
+	t.Parallel()
+
+	// The EVM goroutine charges the budget while the timeout goroutine stops.
+	tr := &parityVMTracer{budget: new(vmTraceBudget)}
+	timeout := errors.New("execution timeout")
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		tr.reserveMem(vm.STATICCALL, DefaultVMTraceMaxCallMemBytes+1)
+	}()
+	go func() {
+		defer wg.Done()
+		tr.Stop(timeout)
+	}()
+	wg.Wait()
+	if err := tr.stop.get(); !errors.Is(err, timeout) && !errors.Is(err, errVMTraceMemLimit) {
+		t.Fatalf("stop reason = %v", err)
+	}
+}
+
+func TestParityVMTracerChargesOpRecords(t *testing.T) {
+	t.Parallel()
+
+	budget := new(vmTraceBudget)
+	tr := &parityVMTracer{budget: budget}
+	tr.OnEnter(0, byte(vm.CALL), common.Address{}, common.Address{}, nil, 0, nil)
+	tr.OnOpcode(0, byte(vm.JUMPDEST), 1000, 1, stubOpContext{}, nil, 0, nil)
+	if got, want := budget.total.Load(), uint64(vmTraceOpBytes+len("0")); got != want {
+		t.Fatalf("charged %d bytes for one op, want %d", got, want)
+	}
+
+	budget.total.Store(DefaultVMTraceMaxMemBytes - vmTraceOpBytes)
+	tr.OnOpcode(1, byte(vm.JUMPDEST), 999, 1, stubOpContext{}, nil, 0, nil)
+	if n := len(tr.root.Ops); n != 1 {
+		t.Errorf("recorded %d ops past the budget, want 1", n)
+	}
+	if _, err := tr.GetResult(); !errors.Is(err, errVMTraceMemLimit) {
+		t.Fatalf("GetResult error = %v, want %v", err, errVMTraceMemLimit)
+	}
+}
+
+func TestParityVMTracerChargesStoreAndPush(t *testing.T) {
+	t.Parallel()
+
+	budget := new(vmTraceBudget)
+	tr := &parityVMTracer{budget: budget}
+	tr.OnEnter(0, byte(vm.CALL), common.Address{}, common.Address{}, nil, 0, nil)
+	// SSTORE stack, bottom-first: value 0x2, key 0x1.
+	tr.OnOpcode(0, byte(vm.SSTORE), 1000, 100, stubOpContext{stack: []uint256.Int{*uint256.NewInt(2), *uint256.NewInt(1)}}, nil, 0, nil)
+	want := uint64(vmTraceOpBytes + len("0") + 2*vmTraceStringBytes + len("0x1") + len("0x2"))
+	if got := budget.total.Load(); got != want {
+		t.Fatalf("SSTORE charged %d, want %d", got, want)
+	}
+
+	tr.OnOpcode(1, byte(vm.PUSH1), 900, 3, stubOpContext{}, nil, 0, nil)
+	before := budget.total.Load()
+	tr.OnOpcode(2, byte(vm.STOP), 897, 0, stubOpContext{stack: []uint256.Int{*uint256.NewInt(0xff)}}, nil, 0, nil)
+	if got := budget.total.Load() - before; got != uint64(vmTraceOpBytes+len("2")+vmTraceStringBytes+len("0xff")) {
+		t.Fatalf("PUSH1 finalize + STOP charged %d", got)
+	}
+
+	budget.total.Store(uint64(DefaultVMTraceMaxMemBytes - vmTraceOpBytes - len("3")))
+	tr.OnOpcode(3, byte(vm.PUSH1), 897, 3, stubOpContext{}, nil, 0, nil)
+	tr.OnOpcode(4, byte(vm.STOP), 894, 0, stubOpContext{stack: []uint256.Int{*uint256.NewInt(0xff)}}, nil, 0, nil)
+	if p := tr.root.Ops[3].Ex.Push; len(p) != 0 {
+		t.Errorf("push recorded past the budget: %v", p)
+	}
+	if _, err := tr.GetResult(); !errors.Is(err, errVMTraceMemLimit) {
+		t.Fatalf("GetResult error = %v, want %v", err, errVMTraceMemLimit)
+	}
+}
+
+func TestParityVMTracerChargesFrameCode(t *testing.T) {
+	t.Parallel()
+
+	budget := new(vmTraceBudget)
+	tr := &parityVMTracer{budget: budget}
+	code := make([]byte, 100)
+	tr.OnEnter(0, byte(vm.CREATE), common.Address{}, common.Address{}, code, 0, nil)
+	if got := budget.total.Load(); got != uint64(len(code)) {
+		t.Fatalf("charged %d for %d bytes of code", got, len(code))
+	}
+
+	tr.OnOpcode(0, byte(vm.CREATE), 1000, 100, stubOpContext{}, nil, 0, nil)
+	budget.total.Store(DefaultVMTraceMaxMemBytes - 50)
+	tr.OnEnter(1, byte(vm.CREATE), common.Address{}, common.Address{}, code, 0, nil)
+	if tr.root.Ops[0].Sub != nil {
+		t.Error("frame recorded past the budget")
+	}
+	if _, err := tr.GetResult(); !errors.Is(err, errVMTraceMemLimit) {
+		t.Fatalf("GetResult error = %v, want %v", err, errVMTraceMemLimit)
+	}
+}
+
+func TestVMTraceStoreOf(t *testing.T) {
+	t.Parallel()
+
+	two := stubOpContext{stack: []uint256.Int{*uint256.NewInt(2), *uint256.NewInt(1)}}
+	if got := vmTraceStoreOf(vm.ADD, two); got != nil {
+		t.Errorf("ADD recorded a store: %+v", got)
+	}
+	if got := vmTraceStoreOf(vm.SSTORE, stubOpContext{stack: []uint256.Int{*uint256.NewInt(1)}}); got != nil {
+		t.Errorf("SSTORE with one operand recorded a store: %+v", got)
+	}
+	if got := vmTraceStoreOf(vm.SSTORE, two); got == nil || got.Key != "0x1" || got.Val != "0x2" {
+		t.Errorf("SSTORE store = %+v, want key 0x1 val 0x2", got)
+	}
+}
+
+func TestParityVMTracerStopDuringGetResult(t *testing.T) {
+	t.Parallel()
+
+	tr := &parityVMTracer{}
+	tr.OnEnter(0, byte(vm.CALL), common.Address{}, common.Address{}, nil, 0, nil)
+	timeout := errors.New("execution timeout")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tr.Stop(timeout)
+	}()
+	_, err := tr.GetResult()
+	<-done
+	if err != nil && !errors.Is(err, timeout) {
+		t.Fatalf("GetResult error = %v", err)
+	}
+	if _, err := tr.GetResult(); !errors.Is(err, timeout) {
+		t.Fatalf("GetResult after stop = %v, want %v", err, timeout)
+	}
+}
+
+func TestTraceChainThreads(t *testing.T) {
+	t.Parallel()
+
+	vmTrace, mux, callTracer := vmTraceName, "muxTracer", "callTracer"
+	cpus := runtime.NumCPU()
+	for _, tc := range []struct {
+		name   string
+		config *TraceConfig
+		blocks int
+		want   int
+	}{
+		{"nil config", nil, 1 << 20, cpus},
+		{"struct logger", &TraceConfig{}, 1 << 20, cpus},
+		{"call tracer", &TraceConfig{Tracer: &callTracer}, 1 << 20, cpus},
+		{"fewer blocks than cpus", &TraceConfig{Tracer: &callTracer}, 1, 1},
+		{"vmTrace", &TraceConfig{Tracer: &vmTrace}, 1 << 20, 1},
+		{"mux with vmTrace", &TraceConfig{Tracer: &mux, TracerConfig: json.RawMessage(`{"callTracer":{},"` + vmTraceName + `":{}}`)}, 1 << 20, 1},
+		{"nested mux with vmTrace", &TraceConfig{Tracer: &mux, TracerConfig: json.RawMessage(`{"muxTracer":{"` + vmTraceName + `":{}}}`)}, 1 << 20, 1},
+		{"mux without vmTrace", &TraceConfig{Tracer: &mux, TracerConfig: json.RawMessage(`{"callTracer":{}}`)}, 1 << 20, cpus},
+		{"mux with bad config", &TraceConfig{Tracer: &mux, TracerConfig: json.RawMessage(`[1]`)}, 1 << 20, cpus},
+	} {
+		if got := traceChainThreads(tc.config, tc.blocks); got != tc.want {
+			t.Errorf("%s: threads = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestVMTraceBudgetErrorNamesCap(t *testing.T) {
+	b := newVMTraceBudget(8, 16)
+	if err := b.reserve(true, 9); !errors.Is(err, errVMTraceCallMemLimit) || !errors.Is(err, errVMTraceMemLimit) {
+		t.Fatalf("call cap: error = %v, want %v", err, errVMTraceCallMemLimit)
+	}
+	b = newVMTraceBudget(8, 16)
+	if err := b.reserve(false, 17); !errors.Is(err, errVMTraceTotalMemLimit) {
+		t.Fatalf("total cap: error = %v, want %v", err, errVMTraceTotalMemLimit)
+	}
+	b = newVMTraceBudget(8, 16)
+	if err := b.reserve(true, 8); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.reserve(false, 9); !errors.Is(err, errVMTraceTotalMemLimit) {
+		t.Fatalf("total after calls: error = %v, want %v", err, errVMTraceTotalMemLimit)
+	}
 }

@@ -79,6 +79,8 @@ func (c Config) MarshalTOML() (interface{}, error) {
 		RPCEVMTimeout                        time.Duration
 		RPCTxFeeCap                          float64
 		RPCBlockRangeLimit                   uint64
+		RPCVMTraceMaxCallMem                 uint64
+		RPCVMTraceMaxMem                     uint64
 		HeimdallURL                          string
 		HeimdallTimeout                      time.Duration
 		WithoutHeimdall                      bool
@@ -184,6 +186,8 @@ func (c Config) MarshalTOML() (interface{}, error) {
 	enc.RPCEVMTimeout = c.RPCEVMTimeout
 	enc.RPCTxFeeCap = c.RPCTxFeeCap
 	enc.RPCBlockRangeLimit = c.RPCBlockRangeLimit
+	enc.RPCVMTraceMaxCallMem = c.RPCVMTraceMaxCallMem
+	enc.RPCVMTraceMaxMem = c.RPCVMTraceMaxMem
 	enc.HeimdallURL = c.HeimdallURL
 	enc.HeimdallTimeout = c.HeimdallTimeout
 	enc.WithoutHeimdall = c.WithoutHeimdall
@@ -293,6 +297,8 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 		RPCEVMTimeout                        *time.Duration
 		RPCTxFeeCap                          *float64
 		RPCBlockRangeLimit                   *uint64
+		RPCVMTraceMaxCallMem                 *uint64
+		RPCVMTraceMaxMem                     *uint64
 		HeimdallURL                          *string
 		HeimdallTimeout                      *time.Duration
 		WithoutHeimdall                      *bool
@@ -518,6 +524,12 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	}
 	if dec.RPCBlockRangeLimit != nil {
 		c.RPCBlockRangeLimit = *dec.RPCBlockRangeLimit
+	}
+	if dec.RPCVMTraceMaxCallMem != nil {
+		c.RPCVMTraceMaxCallMem = *dec.RPCVMTraceMaxCallMem
+	}
+	if dec.RPCVMTraceMaxMem != nil {
+		c.RPCVMTraceMaxMem = *dec.RPCVMTraceMaxMem
 	}
 	if dec.HeimdallURL != nil {
 		c.HeimdallURL = *dec.HeimdallURL

@@ -286,6 +286,10 @@ The ```bor server``` command runs the Bor client.
 
 - ```rpc.txsync.maxtimeout```: Maximum allowed timeout for eth_sendRawTransactionSync (e.g. 5m) (default: 1m0s)
 
+- ```rpc.vmtrace.maxcallmem```: Maximum bytes of call memory regions one vmTrace request retains (must be > 0 and <= rpc.vmtrace.maxmem) (default: 16777216)
+
+- ```rpc.vmtrace.maxmem```: Maximum bytes one vmTrace request retains, per block for debug_traceChain (must be > 0) (default: 1073741824)
+
 - ```ws```: Enable the WS-RPC server (default: false)
 
 - ```ws.addr```: WS-RPC server listening interface (default: localhost)

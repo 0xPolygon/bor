@@ -6,6 +6,7 @@ package tracers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"strconv"
@@ -113,7 +114,8 @@ type parityVMTracer struct {
 	stack      []*vmTraceState // index 0 == root frame
 	rootPrefix string          // idx prefix of the root frame (tx index, or "" for trace_call)
 	interrupt  atomic.Bool
-	reason     error
+	stop       vmTraceStopState
+	budget     *vmTraceBudget // shared by all tracers of one request
 }
 
 // vmTraceJoinIdx builds an op idx from a frame prefix and op index. An empty
@@ -135,6 +137,9 @@ func newParityVMTracer(ctx *Context, _ json.RawMessage, _ *params.ChainConfig) (
 		rootPrefix = strconv.Itoa(ctx.TxIndex)
 	}
 	t := &parityVMTracer{rootPrefix: rootPrefix}
+	if ctx != nil {
+		t.budget = ctx.vmBudget
+	}
 	return &Tracer{
 		Hooks: &tracing.Hooks{
 			OnTxStart: t.OnTxStart,
@@ -166,19 +171,24 @@ func (t *parityVMTracer) OnEnter(depth int, typ byte, _ common.Address, to commo
 	}
 	op := vm.OpCode(typ)
 
-	frame := &vmTraceFrame{Code: hexutil.Bytes{}, Ops: []*vmTraceOp{}}
+	var code []byte
 	switch op {
 	case vm.CREATE, vm.CREATE2:
-		frame.Code = append(hexutil.Bytes{}, input...)
+		code = input
 	case vm.SELFDESTRUCT:
 		// A SELFDESTRUCT enters a frame only to transfer the balance to the
 		// beneficiary; no code executes there, so erigon reports empty code.
 		// Leave frame.Code empty (do NOT resolve the beneficiary's code).
 	default:
 		if t.statedb != nil {
-			frame.Code = append(hexutil.Bytes{}, t.statedb.GetCode(to)...)
+			code = t.statedb.GetCode(to)
 		}
 	}
+	// Each frame keeps its own copy of the code until the response is built.
+	if !t.reserveRecord(uint64(len(code))) {
+		return
+	}
+	frame := &vmTraceFrame{Code: append(hexutil.Bytes{}, code...), Ops: []*vmTraceOp{}}
 
 	if depth == 0 || len(t.stack) == 0 {
 		t.root = frame
@@ -245,20 +255,15 @@ func (t *parityVMTracer) OnOpcode(pc uint64, opcode byte, gas, cost uint64, scop
 		Op:   op.String(),
 		Idx:  vmTraceJoinIdx(cur.prefix, cur.next),
 	}
+
+	store := vmTraceStoreOf(op, scope)
+
+	// Op records are kept until the response is built, like memory regions.
+	if !t.reserveRecord(vmTraceOpRecordBytes(entry, store)) {
+		return
+	}
 	cur.next++
 	cur.frame.Ops = append(cur.frame.Ops, entry)
-
-	// SSTORE store value is available now (operands still on the stack).
-	var store *vmTraceSto
-	if op == vm.SSTORE {
-		data := scope.StackData()
-		if n := len(data); n >= 2 {
-			store = &vmTraceSto{
-				Key: hexutil.EncodeBig(data[n-1].ToBig()),
-				Val: hexutil.EncodeBig(data[n-2].ToBig()),
-			}
-		}
-	}
 
 	// Pre-op snapshot: opcode (push count / mem region) + a copy of the stack
 	// (memory-write operands). push/mem are finalized at the next OnOpcode.
@@ -288,26 +293,27 @@ func (t *parityVMTracer) finalizeWithScope(p *vmTracePending, scope tracing.OpCo
 			n = len(curStack)
 		}
 		push := make([]string, 0, n)
+		var size uint64
 		for i := len(curStack) - n; i < len(curStack); i++ {
-			push = append(push, hexutil.EncodeBig(curStack[i].ToBig()))
+			v := hexutil.EncodeBig(curStack[i].ToBig())
+			size += vmTraceStringBytes + uint64(len(v))
+			push = append(push, v)
+		}
+		if !t.reserveRecord(size) {
+			return
 		}
 		p.op.Ex.Push = push
 	}
 	// mem = the region the op touched, read from post-op memory. erigon reports the
 	// FULL declared region (MSTORE/MLOAD = 32, COPY/CALL = declared length) and
 	// zero-pads when memory is shorter — it does NOT cap a call to the actually
-	// returned byte count. Mirror that with a zero-padded copy.
+	// returned byte count. Mirror that with a zero-padded copy, charged against the
+	// per-request budget (reserveMem).
 	if off, size, writes := vmTraceMemRegion(p.opcode, p.preStack); writes {
-		mem := scope.MemoryData()
-		data := make([]byte, size)
-		if off < uint64(len(mem)) {
-			end := off + size
-			if end > uint64(len(mem)) {
-				end = uint64(len(mem))
-			}
-			copy(data, mem[off:end])
+		if !t.reserveMem(p.opcode, size) {
+			return
 		}
-		p.op.Ex.Mem = &vmTraceMem{Off: int(off), Data: data}
+		p.op.Ex.Mem = &vmTraceMem{Off: int(off), Data: vmTraceCopyRegion(scope.MemoryData(), off, size)}
 	}
 }
 
@@ -444,6 +450,10 @@ func vmTraceMemRegion(op vm.OpCode, stack []uint256.Int) (off uint64, size uint6
 // GetResult marshals the root frame as the vmTrace object. For a plain value
 // transfer to an EOA (no code, no ops) it yields {"code":"0x","ops":[]}.
 func (t *parityVMTracer) GetResult() (json.RawMessage, error) {
+	reason := t.stop.get()
+	if errors.Is(reason, errVMTraceMemLimit) {
+		return nil, reason
+	}
 	frame := t.root
 	if frame == nil {
 		frame = &vmTraceFrame{Code: hexutil.Bytes{}, Ops: []*vmTraceOp{}}
@@ -452,12 +462,14 @@ func (t *parityVMTracer) GetResult() (json.RawMessage, error) {
 	if err != nil {
 		return nil, fmt.Errorf("marshal vmTrace: %w", err)
 	}
-	return raw, t.reason
+	// The trace timeout can fire while marshaling; report it if it did.
+	return raw, t.stop.get()
 }
 
-// Stop terminates tracing at the next opportunity.
+// Stop terminates tracing at the next opportunity. It can race with the trace
+// timeout, so the reason is guarded and the first one is kept.
 func (t *parityVMTracer) Stop(err error) {
-	t.reason = err
+	t.stop.set(err)
 	t.interrupt.Store(true)
 }
 
@@ -468,6 +480,7 @@ func (t *parityVMTracer) Stop(err error) {
 // tracer re-executes the message and advances the state it is given.
 func (api *API) parityVMTraceFor(ctx context.Context, in parityExecInput) (json.RawMessage, error) {
 	cfg := parityPhaseConfig(vmTraceName, nil, in.config)
+	cfg.vmBudget = in.budget
 
 	res, _, err := api.traceTx(ctx, in.tx, in.msg, in.txctx, in.vmctx, in.statedb, cfg, nil)
 	if err != nil {

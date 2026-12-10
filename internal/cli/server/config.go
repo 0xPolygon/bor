@@ -573,6 +573,14 @@ type JsonRPCConfig struct {
 	// RangeLimit is the maximum block range allowed for eth_getLogs and bor_getLogs (0 = no limit).
 	RangeLimit uint64 `hcl:"rangelimit,optional" toml:"rangelimit,optional"`
 
+	// VMTraceMaxCallMem caps, in bytes, the memory regions one vmTrace request
+	// retains at call opcodes. Must be > 0 and <= VMTraceMaxMem.
+	VMTraceMaxCallMem uint64 `hcl:"vmtrace.maxcallmem,optional" toml:"vmtrace.maxcallmem,optional"`
+
+	// VMTraceMaxMem caps, in bytes, everything one vmTrace request retains (per
+	// block for debug_traceChain). Must be > 0.
+	VMTraceMaxMem uint64 `hcl:"vmtrace.maxmem,optional" toml:"vmtrace.maxmem,optional"`
+
 	// Http has the json-rpc http related settings
 	Http *APIConfig `hcl:"http,block" toml:"http,block"`
 
@@ -668,6 +676,18 @@ type APIConfig struct {
 	// ExecutionPoolRequestTimeout is timeout used by execution pool for rpc execution
 	ExecutionPoolRequestTimeout    time.Duration `hcl:"-,optional" toml:"-"`
 	ExecutionPoolRequestTimeoutRaw string        `hcl:"ep-requesttimeout,optional" toml:"ep-requesttimeout,optional"`
+}
+
+func (c *JsonRPCConfig) applyVMTraceLimits(n *ethconfig.Config) error {
+	if c.VMTraceMaxCallMem == 0 || c.VMTraceMaxMem == 0 {
+		return fmt.Errorf("rpc.vmtrace.maxcallmem (%d) and rpc.vmtrace.maxmem (%d) must be greater than 0", c.VMTraceMaxCallMem, c.VMTraceMaxMem)
+	}
+	if c.VMTraceMaxCallMem > c.VMTraceMaxMem {
+		return fmt.Errorf("rpc.vmtrace.maxcallmem (%d) must not exceed rpc.vmtrace.maxmem (%d)", c.VMTraceMaxCallMem, c.VMTraceMaxMem)
+	}
+	n.RPCVMTraceMaxCallMem = c.VMTraceMaxCallMem
+	n.RPCVMTraceMaxMem = c.VMTraceMaxMem
+	return nil
 }
 
 // Used from rpc.HTTPTimeouts
@@ -1132,6 +1152,8 @@ func DefaultConfig() *Config {
 			TxFeeCap:             ethconfig.Defaults.RPCTxFeeCap,
 			LogQueryLimit:        ethconfig.Defaults.LogQueryLimit,
 			RPCEVMTimeout:        ethconfig.Defaults.RPCEVMTimeout,
+			VMTraceMaxCallMem:    ethconfig.Defaults.RPCVMTraceMaxCallMem,
+			VMTraceMaxMem:        ethconfig.Defaults.RPCVMTraceMaxMem,
 			AllowUnprotectedTxs:  false,
 			EnablePersonal:       false,
 			EnableTrace:          false,
@@ -1402,6 +1424,11 @@ func readConfigFile(path string) (*Config, error) {
 		// with it, and it is inert otherwise. The zero value would silently
 		// put HCL-configured witness nodes on the slower path.
 		Pipeline: &PipelineConfig{WarmSnapshot: true},
+		// Zero vmtrace caps are rejected at startup, so omitted keys keep the defaults.
+		JsonRPC: &JsonRPCConfig{
+			VMTraceMaxCallMem: ethconfig.Defaults.RPCVMTraceMaxCallMem,
+			VMTraceMaxMem:     ethconfig.Defaults.RPCVMTraceMaxMem,
+		},
 		// Zero turns these limits off, so omitted keys keep the defaults.
 		UnwrittenResponseMaxSize: node.DefaultConfig.UnwrittenResponseMaxSize,
 		ConnPendingWriteLimit:    node.DefaultConfig.ConnPendingWriteLimit,
@@ -1930,6 +1957,9 @@ func (c *Config) buildEth(stack *node.Node, accountManager *accounts.Manager) (*
 
 	n.LogQueryLimit = c.JsonRPC.LogQueryLimit
 	n.RPCBlockRangeLimit = c.JsonRPC.RangeLimit
+	if err := c.JsonRPC.applyVMTraceLimits(&n); err != nil {
+		return nil, err
+	}
 
 	// Choose the sync mode
 	switch c.SyncMode {

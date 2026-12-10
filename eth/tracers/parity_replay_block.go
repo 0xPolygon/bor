@@ -62,6 +62,7 @@ func (api *API) replayBlockTransactions(ctx context.Context, block *types.Block,
 	txs := exec.block.Transactions()
 	results := make([]*ReplayResult, 0, len(txs))
 	var cumulativeGasUsed uint64
+	budget := api.newVMTraceBudget()
 	for txIndex, tx := range txs {
 		message, txctx, err := exec.txInput(txIndex, tx, cumulativeGasUsed)
 		if err != nil {
@@ -69,7 +70,7 @@ func (api *API) replayBlockTransactions(ctx context.Context, block *types.Block,
 		}
 
 		// includeTxMeta=false: trace_replay* entries omit block/tx identifiers.
-		in := parityExecInput{tx: tx, msg: message, txctx: txctx, vmctx: exec.blockCtx, statedb: exec.statedb}
+		in := parityExecInput{tx: tx, msg: message, txctx: txctx, vmctx: exec.blockCtx, statedb: exec.statedb, budget: budget}
 		result, gasUsed, err := api.buildReplayResult(ctx, in, set, false)
 		if err != nil {
 			return nil, fmt.Errorf("failed to trace tx %d: %w", txIndex, err)

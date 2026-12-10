@@ -115,6 +115,7 @@ type parityExecInput struct {
 	vmctx   vm.BlockContext
 	statedb *state.StateDB
 	config  *TraceConfig
+	budget  *vmTraceBudget // request-scoped; nil gives each tracer its own
 }
 
 // withStateCopy returns a copy of in with a freshly copied statedb. Used to run

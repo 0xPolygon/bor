@@ -804,6 +804,20 @@ func (c *Command) Flags(config *Config) *flagset.Flagset {
 		Default: c.cliConfig.JsonRPC.RangeLimit,
 		Group:   "JsonRPC",
 	})
+	f.Uint64Flag(&flagset.Uint64Flag{
+		Name:    "rpc.vmtrace.maxcallmem",
+		Usage:   "Maximum bytes of call memory regions one vmTrace request retains (must be > 0 and <= rpc.vmtrace.maxmem)",
+		Value:   &c.cliConfig.JsonRPC.VMTraceMaxCallMem,
+		Default: c.cliConfig.JsonRPC.VMTraceMaxCallMem,
+		Group:   "JsonRPC",
+	})
+	f.Uint64Flag(&flagset.Uint64Flag{
+		Name:    "rpc.vmtrace.maxmem",
+		Usage:   "Maximum bytes one vmTrace request retains, per block for debug_traceChain (must be > 0)",
+		Value:   &c.cliConfig.JsonRPC.VMTraceMaxMem,
+		Default: c.cliConfig.JsonRPC.VMTraceMaxMem,
+		Group:   "JsonRPC",
+	})
 	f.BoolFlag(&flagset.BoolFlag{
 		Name:    "rpc.allow-unprotected-txs",
 		Usage:   "Allow for unprotected (non EIP155 signed) transactions to be submitted via RPC",

@@ -528,6 +528,15 @@ func TestRelayGracefulShutdownOnStop(t *testing.T) {
 	})
 }
 
+func TestEthAPIBackendVMTraceMemLimits(t *testing.T) {
+	t.Parallel()
+
+	b := &EthAPIBackend{eth: &Ethereum{config: &ethconfig.Config{RPCVMTraceMaxCallMem: 1 << 20, RPCVMTraceMaxMem: 8 << 20}}}
+	callBytes, totalBytes := b.RPCVMTraceMemLimits()
+	require.Equal(t, uint64(1<<20), callBytes)
+	require.Equal(t, uint64(8<<20), totalBytes)
+}
+
 func TestRPCLogQueryLimit(t *testing.T) {
 	t.Parallel()
 
