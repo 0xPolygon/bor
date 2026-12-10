@@ -1,11 +1,13 @@
 package rawdb
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -510,5 +512,68 @@ func TestFSWitnessStore_CritOnDBPutFailure(t *testing.T) {
 	}
 	if !runCrashTest(t, "TestFSWitnessStore_CritOnDBPutFailure") {
 		t.Fatal("expected subprocess to exit non-zero on DB Put failure")
+	}
+}
+
+// TestFSWitnessStore_ConcurrentWriteAndDeleteSameShard runs WriteWitness while
+// DeleteWitness keeps deleting another witness of the same shard, the way block
+// import and the witness pruner run side by side. The empty shard directory
+// cleanup in DeleteWitness must not remove a directory that WriteWitness has
+// just created for its file, or WriteWitness exits through log.Crit. The
+// workload therefore runs in a subprocess that has to exit cleanly.
+func TestFSWitnessStore_ConcurrentWriteAndDeleteSameShard(t *testing.T) {
+	tests := []struct {
+		name            string
+		written, pruned common.Hash
+	}{
+		// Both witnesses are stored in ab/cd.
+		{name: "same leaf shard", written: common.Hash{0xab, 0xcd, 0x01}, pruned: common.Hash{0xab, 0xcd, 0x02}},
+		// The witnesses are stored in ab/01 and ab/02 and only share ab.
+		{name: "same parent shard", written: common.Hash{0xab, 0x01}, pruned: common.Hash{0xab, 0x02}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if os.Getenv("WITNESS_CRASH_TEST") == "1" {
+				writeWhileDeletingInShard(t, tt.written, tt.pruned)
+				return
+			}
+			if runCrashTest(t, t.Name()) {
+				t.Fatal("WriteWitness failed while DeleteWitness ran on the same shard")
+			}
+		})
+	}
+}
+
+// writeWhileDeletingInShard repeatedly writes and deletes the witness of
+// written, so that every write has to create its shard directory again, while
+// another goroutine keeps deleting the witness of pruned. That witness is never
+// written, but DeleteWitness still tries to remove the shard directories.
+func writeWhileDeletingInShard(t *testing.T, written, pruned common.Hash) {
+	t.Helper()
+
+	ws := NewFSWitnessStore(t.TempDir(), NewMemoryDatabase())
+
+	var (
+		stop atomic.Bool
+		done = make(chan struct{})
+	)
+	go func() {
+		defer close(done)
+		for !stop.Load() {
+			ws.DeleteWitness(pruned)
+		}
+	}()
+	defer func() {
+		stop.Store(true)
+		<-done
+	}()
+
+	blob := []byte("witness")
+	for i := 0; i < 1000; i++ {
+		ws.WriteWitness(written, blob)
+		if got := ws.ReadWitness(written); !bytes.Equal(got, blob) {
+			t.Fatalf("iteration %d: read witness %q, want %q", i, got, blob)
+		}
+		ws.DeleteWitness(written)
 	}
 }
