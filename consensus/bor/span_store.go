@@ -53,6 +53,10 @@ type SpanStore struct {
 	rangeDB              ethdb.KeyValueStore
 	rangeDBKey           []byte
 	pendingRangeSnapshot *spanRangeSnapshot
+	rangePersistMu       sync.Mutex
+	persistedRangeLatest uint64
+	hasPersistedRanges   bool
+	rangePersistenceOn   atomic.Bool
 
 	// lifetime bounds the span fetches shared by concurrent lookups; Close cancels it.
 	lifetime      context.Context
@@ -234,14 +238,16 @@ func (s *SpanStore) updateLatestSpan(ctx context.Context) error {
 		}
 	}
 
-	s.storeLatestSpan(&borTypes.Span{
+	latest := &borTypes.Span{
 		Id:                latestSpan.Id,
 		StartBlock:        latestSpan.StartBlock,
 		EndBlock:          latestSpan.EndBlock,
 		SelectedProducers: span.ConvertBorValidatorsToHeimdallValidators(selectedProducers),
 		ValidatorSet:      span.ConvertBorValSetToHeimdallValSet(valset.NewValidatorSet(validators)),
 		BorChainId:        s.chainId,
-	})
+	}
+	s.storeLatestSpan(latest)
+	s.indexLatestSpanRange(latest)
 	s.latestSpanAt.Store(time.Now().UnixNano())
 	return nil
 }

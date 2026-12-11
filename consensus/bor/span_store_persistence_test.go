@@ -16,6 +16,24 @@ type getCountingDB struct {
 	gets int
 }
 
+type instrumentedSpanRangeDB struct {
+	ethdb.KeyValueStore
+	puts      int
+	deleteErr error
+}
+
+func (db *instrumentedSpanRangeDB) Put(key, value []byte) error {
+	db.puts++
+	return db.KeyValueStore.Put(key, value)
+}
+
+func (db *instrumentedSpanRangeDB) Delete(key []byte) error {
+	if db.deleteErr != nil {
+		return db.deleteErr
+	}
+	return db.KeyValueStore.Delete(key)
+}
+
 func (db *getCountingDB) Get(key []byte) ([]byte, error) {
 	db.gets++
 	return db.KeyValueStore.Get(key)
@@ -67,7 +85,7 @@ func TestSpanRangePersistenceRestoresAndWarmsIncrementally(t *testing.T) {
 	restarted.setSpanRangeDatabase(db)
 	require.True(t, restarted.warmSpanRanges(t.Context()))
 	defer restarted.Close()
-	require.Equal(t, 2, restartClient.totalCalls(), "only the saved tip validation and new span should be fetched")
+	require.Equal(t, 1, restartClient.totalCalls(), "only the saved tip validation should be fetched")
 
 	latest, err := restarted.getLatestSpan(t.Context())
 	require.NoError(t, err)
@@ -82,6 +100,59 @@ func TestSpanRangePersistenceRestoresAndWarmsIncrementally(t *testing.T) {
 	}
 }
 
+func TestSpanRangePersistenceSavesRangesLearnedAfterWarmup(t *testing.T) {
+	ranges := contiguousRanges(5, 64)
+	rio := ranges[3].start
+	db := rawdb.NewMemoryDatabase()
+	first := NewSpanStore(newCountingClient(ranges[:5], 0), nil, "1337", new(big.Int).SetUint64(rio))
+	first.setSpanRangeDatabase(db)
+	require.True(t, first.warmSpanRanges(t.Context()))
+	first.stopPollLoop()
+	first.setHeimdallClient(newCountingClient(ranges, 0))
+	require.NoError(t, first.updateLatestSpan(t.Context()))
+	first.Close()
+
+	restartClient := newCountingClient(ranges, 0)
+	restarted := NewSpanStore(restartClient, nil, "1337", new(big.Int).SetUint64(rio))
+	restarted.setSpanRangeDatabase(db)
+	require.True(t, restarted.warmSpanRanges(t.Context()))
+	require.Zero(t, restartClient.totalCalls())
+	restarted.Close()
+}
+
+func TestSpanRangePersistenceSkipsAlreadyPersistedLatest(t *testing.T) {
+	ranges := contiguousRanges(5, 64)
+	rio := ranges[3].start
+	db := &instrumentedSpanRangeDB{KeyValueStore: rawdb.NewMemoryDatabase()}
+	store := NewSpanStore(newCountingClient(ranges, 0), nil, "1337", new(big.Int).SetUint64(rio))
+	store.setSpanRangeDatabase(db)
+	require.True(t, store.warmSpanRanges(t.Context()))
+	require.Equal(t, 1, db.puts)
+	require.NoError(t, store.persistSpanRangeSnapshot(uint64(len(ranges)-1)))
+	require.Equal(t, 1, db.puts)
+	store.Close()
+}
+
+func TestSpanRangePersistenceIndexesCachedLatestDuringWarmup(t *testing.T) {
+	ranges := contiguousRanges(5, 64)
+	rio := ranges[3].start
+	client := newCountingClient(ranges, 0)
+	store := NewSpanStore(nil, nil, "1337", new(big.Int).SetUint64(rio))
+	store.latestSpanCache.Store(client.latestSpan)
+	store.setHeimdallClient(client)
+	store.setSpanRangeDatabase(rawdb.NewMemoryDatabase())
+	require.True(t, store.warmSpanRanges(t.Context()))
+	require.Equal(t, 3, client.totalCalls())
+	store.Close()
+}
+
+func TestSpanRangePersistenceStaysDisabledWithoutDatabase(t *testing.T) {
+	store := NewSpanStore(nil, nil, "1337", big.NewInt(300))
+	store.indexLatestSpanRange(makeTestSpan(3, 300, 363, "0x0000000000000000000000000000000000001003"))
+	require.Empty(t, store.spanRanges)
+	store.Close()
+}
+
 func TestSpanRangePersistenceRestoresWithRioAtGenesis(t *testing.T) {
 	ranges := contiguousRanges(5, 64)
 	db := rawdb.NewMemoryDatabase()
@@ -89,7 +160,7 @@ func TestSpanRangePersistenceRestoresWithRioAtGenesis(t *testing.T) {
 	first := NewSpanStore(firstClient, nil, "1337", new(big.Int))
 	first.setSpanRangeDatabase(db)
 	require.True(t, first.warmSpanRanges(t.Context()))
-	require.Equal(t, len(ranges), firstClient.totalCalls())
+	require.Equal(t, len(ranges)-1, firstClient.totalCalls())
 	first.Close()
 
 	restartClient := newCountingClient(ranges, 0)
@@ -133,6 +204,7 @@ func TestSpanRangePersistenceRecoversSavedTipFetchPanic(t *testing.T) {
 	var completed bool
 	require.NotPanics(t, func() { completed = restarted.warmSpanRanges(t.Context()) })
 	require.False(t, completed)
+	require.NotNil(t, restarted.pendingRangeSnapshot, "failed validation must remain retryable")
 	restarted.Close()
 }
 
@@ -152,7 +224,7 @@ func TestSpanRangePersistenceFallsBackForCorruptSnapshot(t *testing.T) {
 	restarted.setSpanRangeDatabase(db)
 	require.True(t, restarted.warmSpanRanges(t.Context()))
 	restarted.Close()
-	require.Equal(t, 4, client.totalCalls(), "corrupt snapshot should fall back to the full post-Rio walk")
+	require.Equal(t, 3, client.totalCalls(), "corrupt snapshot should fall back to the full post-Rio walk")
 }
 
 func TestSpanRangePersistenceRejectsNewerSnapshot(t *testing.T) {
@@ -170,7 +242,7 @@ func TestSpanRangePersistenceRejectsNewerSnapshot(t *testing.T) {
 	restarted.setSpanRangeDatabase(db)
 	require.True(t, restarted.warmSpanRanges(t.Context()))
 	restarted.Close()
-	require.Equal(t, 3, client.totalCalls(), "snapshot ahead of Heimdall should be ignored")
+	require.Equal(t, 2, client.totalCalls(), "snapshot ahead of Heimdall should be ignored")
 }
 
 func TestSpanRangePersistenceIsKeyedByChainAndRio(t *testing.T) {
@@ -189,8 +261,8 @@ func TestSpanRangePersistenceIsKeyedByChainAndRio(t *testing.T) {
 		rio       uint64
 		wantCalls int
 	}{
-		{name: "chain", chainID: "other-chain", rio: rio, wantCalls: 4},
-		{name: "Rio", chainID: "1337", rio: rio + 1, wantCalls: 3},
+		{name: "chain", chainID: "other-chain", rio: rio, wantCalls: 3},
+		{name: "Rio", chainID: "1337", rio: rio + 1, wantCalls: 2},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -220,6 +292,15 @@ func TestSpanRangePersistencePurgeDeletesSnapshot(t *testing.T) {
 	present, err = db.Has(key)
 	require.NoError(t, err)
 	require.False(t, present)
+	store.Close()
+}
+
+func TestSpanRangePersistenceDeleteError(t *testing.T) {
+	deleteErr := errors.New("delete failed")
+	db := &instrumentedSpanRangeDB{KeyValueStore: rawdb.NewMemoryDatabase(), deleteErr: deleteErr}
+	store := NewSpanStore(nil, nil, "1337", big.NewInt(300))
+	store.setSpanRangeDatabase(db)
+	require.ErrorIs(t, store.deleteSpanRangeSnapshot(), deleteErr)
 	store.Close()
 }
 
@@ -373,4 +454,24 @@ func TestSpanRangePersistenceEncodeErrors(t *testing.T) {
 		return original(value)
 	}
 	require.ErrorIs(t, store.persistSpanRangeSnapshot(3), encodeErr)
+
+	calls = 0
+	encodeSpanRangeRLP = func(value any) ([]byte, error) {
+		calls++
+		if calls == 1 {
+			return nil, encodeErr
+		}
+		return original(value)
+	}
+	require.ErrorIs(t, store.persistSpanRangeSnapshot(3), encodeErr)
+
+	calls = 0
+	encodeSpanRangeRLP = func(value any) ([]byte, error) {
+		calls++
+		if calls == 2 {
+			return make([]byte, maxSpanRangeSnapshotSize), nil
+		}
+		return original(value)
+	}
+	require.NoError(t, store.persistSpanRangeSnapshot(3))
 }

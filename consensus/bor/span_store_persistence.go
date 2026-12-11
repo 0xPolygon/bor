@@ -10,6 +10,8 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/rlp"
+
+	borTypes "github.com/0xPolygon/heimdall-v2/x/bor/types"
 )
 
 const (
@@ -55,6 +57,7 @@ func (s *SpanStore) setSpanRangeDatabase(db ethdb.KeyValueStore) {
 	}
 	s.rangeDB = db
 	s.rangeDBKey = key
+	s.rangePersistenceOn.Store(true)
 
 	present, err := db.Has(key)
 	if err != nil {
@@ -200,6 +203,11 @@ func (s *SpanStore) persistSpanRangeSnapshot(latestID uint64) error {
 	if s.rangeDB == nil || len(s.rangeDBKey) == 0 {
 		return nil
 	}
+	s.rangePersistMu.Lock()
+	defer s.rangePersistMu.Unlock()
+	if s.hasPersistedRanges && latestID <= s.persistedRangeLatest {
+		return nil
+	}
 	payload, err := s.snapshotPayload(latestID)
 	if err != nil {
 		return err
@@ -215,7 +223,31 @@ func (s *SpanStore) persistSpanRangeSnapshot(latestID uint64) error {
 	if len(blob) > maxSpanRangeSnapshotSize {
 		return fmt.Errorf("span range snapshot is too large")
 	}
-	return s.rangeDB.Put(s.rangeDBKey, blob)
+	if err := s.rangeDB.Put(s.rangeDBKey, blob); err != nil {
+		return err
+	}
+	s.persistedRangeLatest = latestID
+	s.hasPersistedRanges = true
+	return nil
+}
+
+func (s *SpanStore) persistLatestSpanRange(latestID uint64) {
+	s.rangePersistMu.Lock()
+	shouldPersist := s.hasPersistedRanges && latestID > s.persistedRangeLatest
+	s.rangePersistMu.Unlock()
+	if shouldPersist {
+		if err := s.persistSpanRangeSnapshot(latestID); err != nil {
+			log.Warn("Failed to persist latest span range", "err", err)
+		}
+	}
+}
+
+func (s *SpanStore) indexLatestSpanRange(latest *borTypes.Span) {
+	if !s.rangePersistenceOn.Load() {
+		return
+	}
+	s.recordSpanRange(s.rangeGeneration(), latest.Id, latest)
+	s.persistLatestSpanRange(latest.Id)
 }
 
 func (s *SpanStore) snapshotPayload(latestID uint64) (spanRangeSnapshotPayload, error) {
@@ -257,8 +289,14 @@ func (s *SpanStore) isSnapshotBoundary(item persistedSpanRange) bool {
 }
 
 func (s *SpanStore) deleteSpanRangeSnapshot() error {
+	s.rangePersistMu.Lock()
+	defer s.rangePersistMu.Unlock()
 	if s.rangeDB != nil && len(s.rangeDBKey) != 0 {
-		return s.rangeDB.Delete(s.rangeDBKey)
+		if err := s.rangeDB.Delete(s.rangeDBKey); err != nil {
+			return err
+		}
 	}
+	s.persistedRangeLatest = 0
+	s.hasPersistedRanges = false
 	return nil
 }
