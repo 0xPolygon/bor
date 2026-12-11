@@ -95,6 +95,10 @@ func TestBorHardforkPrecompileContinuityProfiles(t *testing.T) {
 		// Hampi gates only the SSTORE committed-state read ordering, so it carries
 		// Chicago's profile unchanged. At a post-Hampi block IsChicago is also set.
 		{name: "Hampi", rules: params.Rules{IsChicago: true, IsHampi: true}, profile: borPrecompileProfileChicago},
+		// Amsterdam adds no precompile, so a Bor fork keeps its profile with it.
+		{name: "Lisovo+Amsterdam", rules: params.Rules{IsLisovo: true, IsAmsterdam: true}, profile: borPrecompileProfileLisovo},
+		{name: "LisovoPro+Amsterdam", rules: params.Rules{IsLisovoPro: true, IsAmsterdam: true}, profile: borPrecompileProfileLisovoPro},
+		{name: "Chicago+Amsterdam", rules: params.Rules{IsChicago: true, IsAmsterdam: true}, profile: borPrecompileProfileChicago},
 	}
 
 	for _, tc := range cases {

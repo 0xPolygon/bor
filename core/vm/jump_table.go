@@ -74,6 +74,12 @@ var (
 	bogotaInstructionSet           = newBogotaInstructionSet()
 )
 
+var (
+	lisovoAmsterdamInstructionSet    = newLisovoAmsterdamInstructionSet()
+	lisovoProAmsterdamInstructionSet = newLisovoProAmsterdamInstructionSet()
+	chicagoAmsterdamInstructionSet   = newChicagoAmsterdamInstructionSet()
+)
+
 // JumpTable contains the EVM opcodes supported at a given fork.
 type JumpTable [256]*operation
 
@@ -119,12 +125,55 @@ func newChicagoInstructionSet() JumpTable {
 	return validate(instructionSet)
 }
 
+// borAmsterdamInstructionSet returns the Bor fork table with Amsterdam layered on
+// top, or nil when no Bor VM fork or Amsterdam is active. Both selectors check it
+// ahead of their fork switch, since the Bor forks would otherwise shadow
+// Amsterdam's state-gas handlers. Bogota needs Amsterdam (CheckConfigForkOrder),
+// and its table adds nothing to Amsterdam's.
+func borAmsterdamInstructionSet(rules params.Rules) *JumpTable {
+	if !rules.IsAmsterdam {
+		return nil
+	}
+	switch {
+	case rules.IsChicago:
+		return &chicagoAmsterdamInstructionSet
+	case rules.IsLisovoPro:
+		return &lisovoProAmsterdamInstructionSet
+	case rules.IsLisovo:
+		return &lisovoAmsterdamInstructionSet
+	}
+	return nil
+}
+
+func newLisovoAmsterdamInstructionSet() JumpTable {
+	instructionSet := newLisovoInstructionSet()
+	enableAmsterdam(&instructionSet)
+	return validate(instructionSet)
+}
+
+func newLisovoProAmsterdamInstructionSet() JumpTable {
+	instructionSet := newLisovoProInstructionSet()
+	enableAmsterdam(&instructionSet)
+	return validate(instructionSet)
+}
+
+func newChicagoAmsterdamInstructionSet() JumpTable {
+	instructionSet := newChicagoInstructionSet()
+	enableAmsterdam(&instructionSet)
+	enablePIP88Amsterdam(&instructionSet)
+	return validate(instructionSet)
+}
+
 func newAmsterdamInstructionSet() JumpTable {
 	instructionSet := newOsakaInstructionSet()
-	enable7843(&instructionSet)        // EIP-7843 (SLOTNUM opcode)
-	enable8024(&instructionSet)        // EIP-8024 (Backward compatible SWAPN, DUPN, EXCHANGE)
-	enable8037And8038(&instructionSet) // EIP-8037 (state-gas metering) + EIP-8038 (state-access repricing)
+	enableAmsterdam(&instructionSet)
 	return validate(instructionSet)
+}
+
+func enableAmsterdam(jt *JumpTable) {
+	enable7843(jt)        // EIP-7843 (SLOTNUM opcode)
+	enable8024(jt)        // EIP-8024 (Backward compatible SWAPN, DUPN, EXCHANGE)
+	enable8037And8038(jt) // EIP-8037 (state-gas metering) + EIP-8038 (state-access repricing)
 }
 
 func newOsakaInstructionSet() JumpTable {
