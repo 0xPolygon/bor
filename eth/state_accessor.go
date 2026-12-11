@@ -283,7 +283,14 @@ func (eth *Ethereum) stateAtTransaction(ctx context.Context, block *types.Block,
 		// nolint : contextcheck
 		if _, err := core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(tx.Gas())); err != nil {
 			release()
+			if serr := statedb.Error(); serr != nil {
+				return eth.stateAtTransactionHistoric(ctx, block, txIndex, reexec, serr)
+			}
 			return nil, vm.BlockContext{}, nil, nil, fmt.Errorf("transaction %#x failed: %v", tx.Hash(), err)
+		}
+		if serr := statedb.Error(); serr != nil {
+			release()
+			return eth.stateAtTransactionHistoric(ctx, block, txIndex, reexec, serr)
 		}
 		// Ensure any modifications are committed to the state
 		// Only delete empty objects if EIP158/161 (a.k.a Spurious Dragon) is in effect
@@ -291,5 +298,69 @@ func (eth *Ethereum) stateAtTransaction(ctx context.Context, block *types.Block,
 	}
 
 	release()
+	return nil, vm.BlockContext{}, nil, nil, fmt.Errorf("transaction index %d out of range for block %#x", txIndex, block.Hash())
+}
+
+// stateAtTransactionHistoric retries stateAtTransaction from historic state.
+// It is used when the live replay recorded a state database error (via
+// statedb.Error()), which indicates the live state is corrupt or unavailable
+// for the replayed range. The parent state is opened from HistoricState
+// instead of stateAtBlock, so no reexecution against the live database is
+// attempted. If the historic state is unavailable, or the historic replay
+// records an error itself, the original recorded error is returned.
+// The out-of-range tail mirrors stateAtTransaction: it is only reachable
+// for a negative txIndex (non-negative out-of-range indexes are rejected
+// up front by the caller), and reports that error rather than origErr.
+// reexec and ctx are accepted for signature symmetry with stateAtTransaction
+// and are unused: HistoricState needs no reexecution and the replay loop
+// performs no context checks, matching the existing live path.
+func (eth *Ethereum) stateAtTransactionHistoric(ctx context.Context, block *types.Block, txIndex int, reexec uint64, origErr error) (*types.Transaction, vm.BlockContext, *state.StateDB, tracers.StateReleaseFunc, error) {
+	// Look up the parent block.
+	parent := eth.blockchain.GetBlock(block.ParentHash(), block.NumberU64()-1)
+	if parent == nil {
+		return nil, vm.BlockContext{}, nil, nil, origErr
+	}
+	// Open the parent state from historic state. The historic state's
+	// releaser is a no-op, matching pathState's HistoricState branch.
+	statedb, err := eth.blockchain.HistoricState(parent.Root())
+	if err != nil {
+		return nil, vm.BlockContext{}, nil, nil, origErr
+	}
+	// Insert parent beacon block root in the state as per EIP-4788.
+	context := core.NewEVMBlockContext(block.Header(), eth.blockchain, nil)
+	evm := vm.NewEVM(context, statedb, eth.blockchain.Config(), vm.Config{})
+	if beaconRoot := block.BeaconRoot(); beaconRoot != nil {
+		core.ProcessBeaconBlockRoot(*beaconRoot, evm)
+	}
+	// If prague hardfork, insert parent block hash in the state as per EIP-2935.
+	if eth.blockchain.Config().IsPrague(block.Number()) {
+		core.ProcessParentBlockHash(block.ParentHash(), evm)
+	}
+	if txIndex == 0 && len(block.Transactions()) == 0 {
+		return nil, context, statedb, noopReleaser, nil
+	}
+	// Recompute transactions up to the target index.
+	signer := types.MakeSigner(eth.blockchain.Config(), block.Number(), block.Time())
+	for idx, tx := range block.Transactions() {
+		if idx == txIndex {
+			return tx, context, statedb, noopReleaser, nil
+		}
+		// Assemble the transaction call message and return if the requested offset
+		msg, _ := core.TransactionToMessage(tx, signer, block.BaseFee())
+
+		// Not yet the searched for transaction, execute on top of the current state
+		statedb.SetTxContext(tx.Hash(), idx)
+		// nolint : contextcheck
+		if _, err := core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(tx.Gas())); err != nil {
+			return nil, vm.BlockContext{}, nil, nil, origErr
+		}
+		if serr := statedb.Error(); serr != nil {
+			return nil, vm.BlockContext{}, nil, nil, origErr
+		}
+		// Ensure any modifications are committed to the state
+		// Only delete empty objects if EIP158/161 (a.k.a Spurious Dragon) is in effect
+		statedb.Finalise(evm.ChainConfig().IsEIP158(block.Number()))
+	}
+
 	return nil, vm.BlockContext{}, nil, nil, fmt.Errorf("transaction index %d out of range for block %#x", txIndex, block.Hash())
 }
