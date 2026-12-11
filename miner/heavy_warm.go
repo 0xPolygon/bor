@@ -31,10 +31,13 @@ import (
 // pebble and OS page cache) now hold the state the transaction reads, so
 // the builder's later apply is served from memory.
 //
-// The builder side is shouldDefer: while a transaction's warm is running
-// (and has run for less than HeavyWarmDeferMax), the builder skips it for
-// the current pass and retries on a later pass. A transaction whose warm is
-// only queued, was dropped, or ran too long is applied immediately. The
+// The builder side is shouldDefer: while a transaction's warm is queued or
+// running, the builder skips it for the current pass and retries on a later
+// pass. There is no time limit on the skip: applying the tx cold while its
+// warm is still pending is exactly the case that empties a block. The skip
+// ends when the warm finishes, is cancelled at heavyWarmMaxRun, or the item
+// leaves the queue (evicted or gone). A transaction with no pending warm
+// (never queued, dropped, or already warmed) is applied normally. The
 // builder only defers under continuous building (a sequencer refreshing the
 // block from the pool, see worker.heavyDeferAllowed), so a deferred
 // transaction normally lands later in the same block; one deferred near the
@@ -46,29 +49,28 @@ import (
 // against the current base fee right before each run.
 
 const (
-	// heavyWarmMaxRun cancels a warm run that takes longer than this. The
-	// builder stops waiting after HeavyWarmDeferMax anyway; the cap only
-	// returns the worker to the queue.
+	// heavyWarmMaxRun cancels a warm run that takes longer than this, so
+	// one slow transaction cannot hold a worker (or its own deferral)
+	// forever. The reads done before the cancel still warmed the caches.
 	heavyWarmMaxRun = 2 * time.Second
 
 	heavyWarmTxChanSize = 4096
 )
 
 var (
-	heavyWarmSeenMeter         = metrics.NewRegisteredMeter("worker/heavywarm/seen", nil)
-	heavyWarmQueuedMeter       = metrics.NewRegisteredMeter("worker/heavywarm/queued", nil)
-	heavyWarmDropFeeMeter      = metrics.NewRegisteredMeter("worker/heavywarm/dropped/fee", nil)
-	heavyWarmDropSenderMeter   = metrics.NewRegisteredMeter("worker/heavywarm/dropped/sender", nil)
-	heavyWarmDropFullMeter     = metrics.NewRegisteredMeter("worker/heavywarm/dropped/full", nil)
-	heavyWarmEvictedMeter      = metrics.NewRegisteredMeter("worker/heavywarm/dropped/evicted", nil)
-	heavyWarmGoneMeter         = metrics.NewRegisteredMeter("worker/heavywarm/skipped/gone", nil)
-	heavyWarmErrorMeter        = metrics.NewRegisteredMeter("worker/heavywarm/error", nil)
-	heavyWarmCancelledMeter    = metrics.NewRegisteredMeter("worker/heavywarm/cancelled", nil)
-	heavyWarmRunTimer          = metrics.NewRegisteredTimer("worker/heavywarm/run", nil)
-	heavyWarmQueueWaitTimer    = metrics.NewRegisteredTimer("worker/heavywarm/queuewait", nil)
-	heavyWarmQueueGauge        = metrics.NewRegisteredGauge("worker/heavywarm/queue", nil)
-	heavyWarmDeferredMeter     = metrics.NewRegisteredMeter("worker/heavywarm/deferred", nil)
-	heavyWarmColdAfterMaxMeter = metrics.NewRegisteredMeter("worker/heavywarm/coldaftermax", nil)
+	heavyWarmSeenMeter       = metrics.NewRegisteredMeter("worker/heavywarm/seen", nil)
+	heavyWarmQueuedMeter     = metrics.NewRegisteredMeter("worker/heavywarm/queued", nil)
+	heavyWarmDropFeeMeter    = metrics.NewRegisteredMeter("worker/heavywarm/dropped/fee", nil)
+	heavyWarmDropSenderMeter = metrics.NewRegisteredMeter("worker/heavywarm/dropped/sender", nil)
+	heavyWarmDropFullMeter   = metrics.NewRegisteredMeter("worker/heavywarm/dropped/full", nil)
+	heavyWarmEvictedMeter    = metrics.NewRegisteredMeter("worker/heavywarm/dropped/evicted", nil)
+	heavyWarmGoneMeter       = metrics.NewRegisteredMeter("worker/heavywarm/skipped/gone", nil)
+	heavyWarmErrorMeter      = metrics.NewRegisteredMeter("worker/heavywarm/error", nil)
+	heavyWarmCancelledMeter  = metrics.NewRegisteredMeter("worker/heavywarm/cancelled", nil)
+	heavyWarmRunTimer        = metrics.NewRegisteredTimer("worker/heavywarm/run", nil)
+	heavyWarmQueueWaitTimer  = metrics.NewRegisteredTimer("worker/heavywarm/queuewait", nil)
+	heavyWarmQueueGauge      = metrics.NewRegisteredGauge("worker/heavywarm/queue", nil)
+	heavyWarmDeferredMeter   = metrics.NewRegisteredMeter("worker/heavywarm/deferred", nil)
 )
 
 // warmChain is the part of the blockchain the warmer reads.
@@ -90,7 +92,6 @@ type heavyWarmConfig struct {
 	workers   int           // concurrent warm runs
 	queue     int           // max queued (not yet running) warms
 	perSender int           // max queued + running warms per sender
-	deferMax  time.Duration // longest the builder waits on a running warm
 	maxRun    time.Duration // a warm run is cancelled after this
 }
 
@@ -100,7 +101,6 @@ func heavyWarmConfigFrom(c *Config) heavyWarmConfig {
 		workers:   c.HeavyWarmWorkers,
 		queue:     c.HeavyWarmQueue,
 		perSender: c.HeavyWarmPerSender,
-		deferMax:  c.HeavyWarmDeferMax,
 		maxRun:    heavyWarmMaxRun,
 	}
 	if hc.gas == 0 {
@@ -114,9 +114,6 @@ func heavyWarmConfigFrom(c *Config) heavyWarmConfig {
 	}
 	if hc.perSender <= 0 {
 		hc.perSender = DefaultConfig.HeavyWarmPerSender
-	}
-	if hc.deferMax < 0 {
-		hc.deferMax = 0
 	}
 	return hc
 }
@@ -220,7 +217,7 @@ func (w *heavyWarmer) start() {
 		go w.workLoop()
 	}
 	log.Info("Heavy-tx warmer started", "gas", w.cfg.gas, "workers", w.cfg.workers,
-		"queue", w.cfg.queue, "perSender", w.cfg.perSender, "deferMax", w.cfg.deferMax)
+		"queue", w.cfg.queue, "perSender", w.cfg.perSender, "maxRun", w.cfg.maxRun)
 }
 
 // stop ends the subscription and the workers. Running warms finish (each is
@@ -483,33 +480,28 @@ func (w *heavyWarmer) warm(tx *types.Transaction) {
 	}
 }
 
-// runningFor reports whether hash has a warm running now, and for how long.
-func (w *heavyWarmer) runningFor(hash common.Hash) (time.Duration, bool) {
+// pending reports whether hash has a warm queued or running now.
+func (w *heavyWarmer) pending(hash common.Hash) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	started, ok := w.running[hash]
-	if !ok {
-		return 0, false
+	if _, ok := w.queued[hash]; ok {
+		return true
 	}
-	return time.Since(started), true
+	_, ok := w.running[hash]
+	return ok
 }
 
 // shouldDefer is the builder's late-tx rule: skip a heavy tx for this pass
-// while its warm is running and has run for less than deferMax. A queued,
-// dropped, finished or over-long warm never delays the tx.
+// while its warm is queued or running. A tx with no pending warm (never
+// queued, dropped, finished or cancelled) is never delayed.
 func (w *heavyWarmer) shouldDefer(tx *types.Transaction) bool {
-	if w == nil || w.cfg.deferMax == 0 || tx.Gas() < w.cfg.gas {
+	if w == nil || tx.Gas() < w.cfg.gas {
 		return false
 	}
-	ran, ok := w.runningFor(tx.Hash())
-	if !ok {
+	if !w.pending(tx.Hash()) {
 		return false
 	}
-	if ran < w.cfg.deferMax {
-		heavyWarmDeferredMeter.Mark(1)
-		return true
-	}
-	heavyWarmColdAfterMaxMeter.Mark(1)
-	return false
+	heavyWarmDeferredMeter.Mark(1)
+	return true
 }

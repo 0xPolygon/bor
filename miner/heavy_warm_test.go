@@ -26,7 +26,6 @@ func testWarmConfig() heavyWarmConfig {
 		workers:   1,
 		queue:     8,
 		perSender: 8,
-		deferMax:  100 * time.Millisecond,
 		maxRun:    time.Second,
 	}
 }
@@ -87,25 +86,29 @@ func TestHeavyWarmShouldDefer(t *testing.T) {
 
 	offerTest(w, heavy)
 	require.True(t, queuedHashes(w)[heavy.Hash()])
-	require.False(t, w.shouldDefer(heavy), "queued warm: apply now")
+	require.True(t, w.shouldDefer(heavy), "queued warm: skip")
 
+	// Move it from the queue to running, as workLoop does.
 	w.mu.Lock()
+	delete(w.queued, heavy.Hash())
 	w.running[heavy.Hash()] = time.Now()
 	w.running[light.Hash()] = time.Now()
 	w.mu.Unlock()
-	require.True(t, w.shouldDefer(heavy), "running warm under deferMax: skip")
+	require.True(t, w.shouldDefer(heavy), "running warm: skip")
 	require.False(t, w.shouldDefer(light), "light tx is never deferred")
 
+	// No time limit: a warm that has run for a long time still defers.
+	// Applying the tx cold here is what empties a block.
 	w.mu.Lock()
-	w.running[heavy.Hash()] = time.Now().Add(-200 * time.Millisecond)
+	w.running[heavy.Hash()] = time.Now().Add(-10 * time.Second)
 	w.mu.Unlock()
-	require.False(t, w.shouldDefer(heavy), "running warm past deferMax: apply cold")
+	require.True(t, w.shouldDefer(heavy), "long-running warm: still skip, never apply cold")
 
+	// Warm finished (or cancelled at maxRun): apply now.
 	w.mu.Lock()
-	w.running[heavy.Hash()] = time.Now()
+	delete(w.running, heavy.Hash())
 	w.mu.Unlock()
-	w.cfg.deferMax = 0
-	require.False(t, w.shouldDefer(heavy), "deferMax 0 disables the rule")
+	require.False(t, w.shouldDefer(heavy), "warm done: apply now")
 }
 
 func TestHeavyWarmAdmission(t *testing.T) {
@@ -200,8 +203,7 @@ func TestHeavyWarmWarmsPoolTx(t *testing.T) {
 		t.Fatal("pool tx was not warmed")
 	}
 
-	_, running := w.runningFor(tx.Hash())
-	require.False(t, running)
+	require.False(t, w.pending(tx.Hash()))
 	w.mu.Lock()
 	require.Empty(t, w.senders)
 	require.Empty(t, w.queued)
@@ -226,7 +228,6 @@ func TestCommitTransactionsDefersRunningHeavyWarm(t *testing.T) {
 
 	cfg := testWarmConfig()
 	cfg.gas = params.TxGas
-	cfg.deferMax = time.Hour
 	w.heavyWarm = newHeavyWarmer(cfg, &chainConfig, backend.chain, backend.txPool, w.minerTip, nil)
 
 	// Same sender, nonces 0 and 1: skipping nonce 0 also skips nonce 1.

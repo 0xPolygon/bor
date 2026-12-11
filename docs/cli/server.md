@@ -384,9 +384,7 @@ The ```bor server``` command runs the Bor client.
 
 - ```miner.gasprice```: Minimum gas price for mining a transaction (default: 25000000000)
 
-- ```miner.heavywarm```: Execute heavy pool transactions once on arrival to cache their state, and (with continuous building) skip a heavy transaction for a build pass while its warm runs (default: false)
-
-- ```miner.heavywarm.defermax```: Longest the builder skips a heavy transaction whose warm is running (0 = never skip) (default: 800ms)
+- ```miner.heavywarm```: Execute heavy pool transactions once on arrival to cache their state, and (with continuous building) skip a heavy transaction for a build pass while its warm is queued or running (default: false)
 
 - ```miner.heavywarm.gas```: Minimum gas limit of a transaction warmed by miner.heavywarm (0 = default) (default: 5000000)
 

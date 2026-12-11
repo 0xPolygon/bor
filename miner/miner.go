@@ -160,12 +160,11 @@ type Config struct {
 
 	// Heavy-tx warmer: execute heavy pool txs once on arrival so their state
 	// is cached before a build applies them (see heavy_warm.go).
-	HeavyWarm          bool          // Enable the heavy-tx warmer and the builder's late-tx rule
-	HeavyWarmGas       uint64        // Minimum gas limit of a heavy tx
-	HeavyWarmWorkers   int           // Concurrent warm runs
-	HeavyWarmQueue     int           // Max queued warms (lowest fee evicted first)
-	HeavyWarmPerSender int           // Max queued + running warms per sender
-	HeavyWarmDeferMax  time.Duration // Longest the builder skips a heavy tx whose warm is running (0 = never skip)
+	HeavyWarm          bool   // Enable the heavy-tx warmer and the builder's late-tx rule
+	HeavyWarmGas       uint64 // Minimum gas limit of a heavy tx
+	HeavyWarmWorkers   int    // Concurrent warm runs
+	HeavyWarmQueue     int    // Max queued warms (lowest fee evicted first)
+	HeavyWarmPerSender int    // Max queued + running warms per sender
 
 	DisablePendingBlock bool // Disable the pending block creation loop on non block producer nodes
 }
@@ -196,7 +195,6 @@ var DefaultConfig = Config{
 	HeavyWarmWorkers:   4,
 	HeavyWarmQueue:     256,
 	HeavyWarmPerSender: 4,
-	HeavyWarmDeferMax:  800 * time.Millisecond,
 
 	DisablePendingBlock: false,
 }

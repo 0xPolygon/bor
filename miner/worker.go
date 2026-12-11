@@ -1973,13 +1973,14 @@ mainloop:
 			txs.Pop()
 			continue
 		}
-		// Late-tx rule: a heavy tx whose warm is still running is skipped
-		// for this pass (with the rest of its sender's txs, like any Pop) so
-		// a later pass of the same block applies it warm. shouldDefer stops
-		// skipping after HeavyWarmDeferMax, so a slow warm cannot keep the
-		// tx out; heavyDeferAllowed limits skipping to continuous building.
+		// Late-tx rule: a heavy tx whose warm is queued or running is
+		// skipped for this pass (with the rest of its sender's txs, like any
+		// Pop) so a later pass applies it warm. A heavy tx is never applied
+		// cold while its own warm is pending: that cold apply is what runs
+		// into the deadline and empties the block. heavyDeferAllowed limits
+		// skipping to continuous building.
 		if w.heavyDeferAllowed(env) && w.heavyWarm.shouldDefer(tx) {
-			log.Trace("Deferring heavy transaction while its warm runs", "hash", ltx.Hash)
+			log.Trace("Deferring heavy transaction while its warm is pending", "hash", ltx.Hash)
 			txs.Pop()
 
 			continue

@@ -123,7 +123,6 @@ devfakeauthor = false
   heavywarm-workers = 4
   heavywarm-queue = 256
   heavywarm-persender = 4
-  heavywarm-defermax = "800ms"
   disable-pending-block = false
 
 [jsonrpc]
