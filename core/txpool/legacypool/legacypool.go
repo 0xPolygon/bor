@@ -360,7 +360,12 @@ type txpoolResetRequest struct {
 // transactions from the network.
 func New(config Config, chain BlockChain, options ...func(pool *LegacyPool)) *LegacyPool {
 	// Sanitize the input to ensure no vulnerable gas prices are set
+	priceLimit := config.PriceLimit
 	config = (&config).sanitize()
+	// PIP-35 min price limit not enforced in dev mode (chainid = 1337)
+	if chain.Config().ChainID.Cmp(big.NewInt(1337)) == 0 {
+		config.PriceLimit = priceLimit
+	}
 
 	// Create the transaction pool with its initial settings
 	signer := types.LatestSigner(chain.Config())

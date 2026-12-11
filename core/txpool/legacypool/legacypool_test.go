@@ -479,6 +479,18 @@ func TestTxPoolDefaultPriceLimit(t *testing.T) {
 	}
 }
 
+// TestTxPoolDevChainPriceLimit ensures PIP-35 does not override the price limit on a dev chain.
+func TestTxPoolDevChainPriceLimit(t *testing.T) {
+	t.Parallel()
+
+	pool, _ := setupPoolWithConfig(params.AllDevChainProtocolChanges)
+	defer pool.Close()
+
+	if have, want := pool.config.PriceLimit, testTxPoolConfig.PriceLimit; have != want {
+		t.Fatalf("txpool price limit incorrect: have %d, want %d", have, want)
+	}
+}
+
 // This test simulates a scenario where a new block is imported during a
 // state reset and tests whether the pending state is in sync with the
 // block head event that initiated the resetState().

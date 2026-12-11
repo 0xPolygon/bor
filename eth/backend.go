@@ -250,12 +250,15 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 		config.Miner.GasPrice = big.NewInt(params.BorDefaultMinerGasPrice)
 	}
 	// PIP-35: Enforce min gas price to 25 gwei only if gas tip override is not allowed
-	if !config.Miner.AllowGasTipOverride && config.Miner.GasPrice.Cmp(big.NewInt(params.BorDefaultMinerGasPrice)) != 0 {
-		log.Warn("Sanitizing invalid miner gas price", "provided", config.Miner.GasPrice, "updated", ethconfig.Defaults.Miner.GasPrice)
-		config.Miner.GasPrice = ethconfig.Defaults.Miner.GasPrice
-	}
-	if config.Miner.AllowGasTipOverride {
-		log.Info("Setting miner gas price", "value", config.Miner.GasPrice)
+	// Not enforced in `dev mode` (chainid = 1337)
+	if config.NetworkId != 1337 {
+		if !config.Miner.AllowGasTipOverride && config.Miner.GasPrice.Cmp(big.NewInt(params.BorDefaultMinerGasPrice)) != 0 {
+			log.Warn("Sanitizing invalid miner gas price", "provided", config.Miner.GasPrice, "updated", ethconfig.Defaults.Miner.GasPrice)
+			config.Miner.GasPrice = ethconfig.Defaults.Miner.GasPrice
+		}
+		if config.Miner.AllowGasTipOverride {
+			log.Info("Setting miner gas price", "value", config.Miner.GasPrice)
+		}
 	}
 
 	if config.NoPruning && config.TrieDirtyCache > 0 && config.StateScheme == rawdb.HashScheme {
