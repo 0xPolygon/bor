@@ -361,6 +361,9 @@ func (s *ShadowSource) consume(block *types.Block) int {
 			continue
 		}
 
+		log.Info("Shadow synthetic included", "number", block.Number(), "hash", tx.Hash(),
+			"waitMs", time.Since(q[0].added).Milliseconds())
+
 		if len(q) == 1 {
 			delete(s.queues, from)
 		} else {
