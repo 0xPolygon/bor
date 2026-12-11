@@ -126,6 +126,16 @@ func TestWarmSnapshotSurvivesFormerOwnerMutation(t *testing.T) {
 	require.Equal(t, len(entries), snapshot.Len())
 }
 
+// nibblePath encodes id as an 8-nibble trie path, the only shape the trie
+// produces and the snapshot indexes.
+func nibblePath(id uint32) []byte {
+	path := make([]byte, 8)
+	for i := range path {
+		path[i] = byte(id>>(28-4*i)) & 0x0f
+	}
+	return path
+}
+
 func syntheticWarmTries(nodes, blobSize int) []TrieWarmNodes {
 	tries := make([]TrieWarmNodes, 0, 8)
 	perTrie := nodes / 8
@@ -134,7 +144,7 @@ func syntheticWarmTries(nodes, blobSize int) []TrieWarmNodes {
 		for i := 0; i < perTrie; i++ {
 			blob := make([]byte, blobSize)
 			binary.BigEndian.PutUint32(blob, uint32(owner<<24|i))
-			m[string(binary.BigEndian.AppendUint32(nil, uint32(i)))] = blob
+			m[string(nibblePath(uint32(i)))] = blob
 		}
 		tries = append(tries, TrieWarmNodes{Owner: common.BigToHash(big.NewInt(int64(owner))), Nodes: m})
 	}
@@ -146,6 +156,7 @@ func syntheticWarmTries(nodes, blobSize int) []TrieWarmNodes {
 func TestWarmSnapshotBuildDoesNotCopyBlobs(t *testing.T) {
 	const nodes = 1024
 	tries := syntheticWarmTries(nodes, 256)
+	require.Equal(t, nodes, NewWarmSnapshot(tries).Len(), "every fixture node must be indexed")
 	allocs := testing.AllocsPerRun(10, func() {
 		NewWarmSnapshot(tries)
 	})
@@ -198,11 +209,11 @@ func BenchmarkWarmSnapshotLookup(b *testing.B) {
 	tries := syntheticWarmTries(7168, 300)
 	snap := NewWarmSnapshot(tries)
 	owner := tries[3].Owner
-	path := make([]byte, 12)
-	for i := range path {
-		path[i] = byte(i % 16)
+	path := nibblePath(42)
+	hash := crypto.Keccak256Hash(tries[3].Nodes[string(path)])
+	if _, ok := snap.Lookup(owner, path, hash); !ok {
+		b.Fatal("benchmark lookup must hit")
 	}
-	hash := common.HexToHash("0x1234")
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -214,6 +225,9 @@ func BenchmarkWarmSnapshotLookup(b *testing.B) {
 // set: about 7k nodes and 2 MiB of blobs.
 func BenchmarkWarmSnapshotBuild(b *testing.B) {
 	tries := syntheticWarmTries(7168, 300)
+	if n := NewWarmSnapshot(tries).Len(); n != 7168 {
+		b.Fatalf("indexed %d of 7168 fixture nodes", n)
+	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
