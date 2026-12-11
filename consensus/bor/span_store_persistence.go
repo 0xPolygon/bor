@@ -18,6 +18,8 @@ const (
 	spanRangeSnapshotPrefix   = "bor-span-ranges-"
 )
 
+var encodeSpanRangeRLP = rlp.EncodeToBytes
+
 type persistedSpanRange struct {
 	ID    uint64
 	Start uint64
@@ -98,7 +100,8 @@ func validateSpanRangeSnapshot(snapshot spanRangeSnapshot, chainID string, rioBl
 	if len(payload.Ranges) == 0 || len(payload.Ranges) > maxSpanRangeSnapshotItems {
 		return fmt.Errorf("invalid span range snapshot length")
 	}
-	if !bytes.Equal(snapshot.Checksum, spanRangeSnapshotChecksum(payload)) {
+	checksum, err := spanRangeSnapshotChecksum(payload)
+	if err != nil || !bytes.Equal(snapshot.Checksum, checksum) {
 		return fmt.Errorf("invalid span range snapshot checksum")
 	}
 	return validatePersistedSpanRanges(payload)
@@ -116,9 +119,12 @@ func validatePersistedSpanRanges(payload spanRangeSnapshotPayload) error {
 	return nil
 }
 
-func spanRangeSnapshotChecksum(payload spanRangeSnapshotPayload) []byte {
-	blob, _ := rlp.EncodeToBytes(payload)
-	return crypto.Keccak256(blob)
+func spanRangeSnapshotChecksum(payload spanRangeSnapshotPayload) ([]byte, error) {
+	blob, err := encodeSpanRangeRLP(payload)
+	if err != nil {
+		return nil, err
+	}
+	return crypto.Keccak256(blob), nil
 }
 
 func (s *SpanStore) restoreSpanRangeSnapshot(latestID, latestStart, latestEnd uint64) {
@@ -141,11 +147,11 @@ func (s *SpanStore) restoreSpanRangeSnapshot(latestID, latestStart, latestEnd ui
 }
 
 func (s *SpanStore) snapshotMatchesLatest(snapshot *spanRangeSnapshot, latestID, latestStart, latestEnd uint64) bool {
-	if snapshot == nil || snapshot.Payload.LatestID > latestID || !s.beforeRio(snapshot.Payload.Ranges[0].Start) {
+	if snapshot == nil || snapshot.Payload.LatestID > latestID || !s.isSnapshotBoundary(snapshot.Payload.Ranges[0]) {
 		return false
 	}
 	for _, item := range snapshot.Payload.Ranges[1:] {
-		if s.beforeRio(item.Start) {
+		if s.isSnapshotBoundary(item) {
 			return false
 		}
 	}
@@ -161,8 +167,14 @@ func (s *SpanStore) persistSpanRangeSnapshot(latestID uint64) error {
 	if err != nil {
 		return err
 	}
-	checksum := spanRangeSnapshotChecksum(payload)
-	blob, _ := rlp.EncodeToBytes(spanRangeSnapshot{Payload: payload, Checksum: checksum})
+	checksum, err := spanRangeSnapshotChecksum(payload)
+	if err != nil {
+		return err
+	}
+	blob, err := encodeSpanRangeRLP(spanRangeSnapshot{Payload: payload, Checksum: checksum})
+	if err != nil {
+		return err
+	}
 	if len(blob) > maxSpanRangeSnapshotSize {
 		return fmt.Errorf("span range snapshot is too large")
 	}
@@ -182,8 +194,9 @@ func (s *SpanStore) snapshotPayload(latestID uint64) (spanRangeSnapshotPayload, 
 		if !ok {
 			return spanRangeSnapshotPayload{}, fmt.Errorf("span range %d is missing", id)
 		}
-		ranges = append(ranges, persistedSpanRange{ID: id, Start: r.start, End: r.end})
-		if s.beforeRio(r.start) {
+		item := persistedSpanRange{ID: id, Start: r.start, End: r.end}
+		ranges = append(ranges, item)
+		if s.isSnapshotBoundary(item) {
 			break
 		}
 		if id == 0 {
@@ -200,6 +213,10 @@ func (s *SpanStore) snapshotPayload(latestID uint64) (spanRangeSnapshotPayload, 
 		LatestID: latestID,
 		Ranges:   ranges,
 	}, nil
+}
+
+func (s *SpanStore) isSnapshotBoundary(item persistedSpanRange) bool {
+	return s.beforeRio(item.Start) || (s.rioBlock != nil && s.rioBlock.Sign() == 0 && item.ID == 0 && item.Start == 0)
 }
 
 func (s *SpanStore) deleteSpanRangeSnapshot() error {

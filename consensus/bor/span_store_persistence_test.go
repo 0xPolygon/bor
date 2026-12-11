@@ -1,6 +1,7 @@
 package bor
 
 import (
+	"errors"
 	"math/big"
 	"testing"
 
@@ -35,7 +36,8 @@ func validTestSpanRangePayload() spanRangeSnapshotPayload {
 
 func encodeTestSpanRangeSnapshot(t *testing.T, payload spanRangeSnapshotPayload) []byte {
 	t.Helper()
-	checksum := spanRangeSnapshotChecksum(payload)
+	checksum, err := spanRangeSnapshotChecksum(payload)
+	require.NoError(t, err)
 	blob, err := rlp.EncodeToBytes(spanRangeSnapshot{Payload: payload, Checksum: checksum})
 	require.NoError(t, err)
 	return blob
@@ -78,6 +80,24 @@ func TestSpanRangePersistenceRestoresAndWarmsIncrementally(t *testing.T) {
 			require.Equal(t, want, got, "span %d block %d", id, block)
 		}
 	}
+}
+
+func TestSpanRangePersistenceRestoresWithRioAtGenesis(t *testing.T) {
+	ranges := contiguousRanges(5, 64)
+	db := rawdb.NewMemoryDatabase()
+	firstClient := newCountingClient(ranges, 0)
+	first := NewSpanStore(firstClient, nil, "1337", new(big.Int))
+	first.setSpanRangeDatabase(db)
+	require.True(t, first.warmSpanRanges(t.Context()))
+	require.Equal(t, len(ranges), firstClient.totalCalls())
+	first.Close()
+
+	restartClient := newCountingClient(ranges, 0)
+	restarted := NewSpanStore(restartClient, nil, "1337", new(big.Int))
+	restarted.setSpanRangeDatabase(db)
+	require.True(t, restarted.warmSpanRanges(t.Context()))
+	require.Zero(t, restartClient.totalCalls())
+	restarted.Close()
 }
 
 func TestSpanRangePersistenceFallsBackForCorruptSnapshot(t *testing.T) {
@@ -212,7 +232,8 @@ func TestSpanRangePersistenceDecodeValidation(t *testing.T) {
 	maxItems := validTestSpanRangePayload()
 	maxItems.Ranges = make([]persistedSpanRange, maxSpanRangeSnapshotItems)
 	require.EqualError(t, validateSpanRangeSnapshot(spanRangeSnapshot{Payload: maxItems}, "1337", rio), "invalid span range snapshot checksum")
-	checksum := spanRangeSnapshotChecksum(valid)
+	checksum, err := spanRangeSnapshotChecksum(valid)
+	require.NoError(t, err)
 	checksum[0] ^= 0xff
 	blob, err := rlp.EncodeToBytes(spanRangeSnapshot{Payload: valid, Checksum: checksum})
 	require.NoError(t, err)
@@ -287,4 +308,33 @@ func TestSpanRangePersistenceSnapshotPayloadErrors(t *testing.T) {
 	emptyStore.setSpanRangeDatabase(emptyDB)
 	require.Zero(t, emptyDB.gets, "a missing snapshot should not be read")
 	emptyStore.Close()
+}
+
+func TestSpanRangePersistenceEncodeErrors(t *testing.T) {
+	original := encodeSpanRangeRLP
+	t.Cleanup(func() { encodeSpanRangeRLP = original })
+	encodeErr := errors.New("encode failed")
+	encodeSpanRangeRLP = func(any) ([]byte, error) { return nil, encodeErr }
+	_, err := spanRangeSnapshotChecksum(validTestSpanRangePayload())
+	require.ErrorIs(t, err, encodeErr)
+
+	store := NewSpanStore(nil, nil, "1337", big.NewInt(300))
+	defer store.Close()
+	store.rangeDB = rawdb.NewMemoryDatabase()
+	store.rangeDBKey = []byte("snapshot")
+	store.spanRanges = map[uint64]spanRange{
+		2: {start: 256, end: 319},
+		3: {start: 300, end: 363},
+	}
+	require.ErrorIs(t, store.persistSpanRangeSnapshot(3), encodeErr)
+
+	calls := 0
+	encodeSpanRangeRLP = func(value any) ([]byte, error) {
+		calls++
+		if calls == 2 {
+			return nil, encodeErr
+		}
+		return original(value)
+	}
+	require.ErrorIs(t, store.persistSpanRangeSnapshot(3), encodeErr)
 }
