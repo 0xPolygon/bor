@@ -13,7 +13,6 @@ import (
 	"github.com/ethereum/go-ethereum/core/forkid"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
-	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
@@ -244,53 +243,6 @@ func (api *BorAPI) resolveInvalidPreconfBound(ctx context.Context, number rpc.Bl
 
 func (api *BorAPI) GetPreconfTransactionReceipt(hash common.Hash) map[string]interface{} {
 	return preconfTransactionReceipt(api.b, hash)
-}
-
-// SendRawTransactionConditional will add the signed transaction to the transaction pool.
-// The sender/bundler is responsible for signing the transaction
-func (api *BorAPI) SendRawTransactionConditional(ctx context.Context, input hexutil.Bytes, options types.OptionsPIP15) (common.Hash, error) {
-	// Refuse before any state read: conditional txs are never gossiped, so they
-	// only make sense on a block producer that opted in with txpool.conditional.
-	if !api.b.ConditionalTxsEnabled() {
-		return common.Hash{}, txpool.ErrConditionalTxsDisabled
-	}
-
-	tx := new(types.Transaction)
-	if err := tx.UnmarshalBinary(input); err != nil {
-		return common.Hash{}, err
-	}
-
-	currentHeader := api.b.CurrentHeader()
-	currentState, _, err := api.b.StateAndHeaderByNumber(ctx, rpc.BlockNumber(currentHeader.Number.Int64()))
-
-	if currentState == nil || err != nil {
-		return common.Hash{}, err
-	}
-
-	// check block number range
-	if err := currentHeader.ValidateBlockNumberOptionsPIP15(options.BlockNumberMin, options.BlockNumberMax); err != nil {
-		return common.Hash{}, &rpc.OptionsValidateError{Message: "out of block range. err: " + err.Error()}
-	}
-
-	// check timestamp range
-	if err := currentHeader.ValidateTimestampOptionsPIP15(options.TimestampMin, options.TimestampMax); err != nil {
-		return common.Hash{}, &rpc.OptionsValidateError{Message: "out of time range. err: " + err.Error()}
-	}
-
-	// check knownAccounts length (number of slots/accounts) should be less than 1000
-	if err := options.KnownAccounts.ValidateLength(); err != nil {
-		return common.Hash{}, &rpc.KnownAccountsLimitExceededError{Message: "limit exceeded. err: " + err.Error()}
-	}
-
-	// check knownAccounts
-	if err := currentState.ValidateKnownAccounts(options.KnownAccounts); err != nil {
-		return common.Hash{}, &rpc.OptionsValidateError{Message: "storage error. err: " + err.Error()}
-	}
-
-	// put options data in Tx to use it later while block building
-	tx.PutOptions(&options)
-
-	return SubmitTransaction(ctx, api.b, tx)
 }
 
 func (api *BorAPI) GetVoteOnHash(ctx context.Context, starBlockNr uint64, endBlockNr uint64, hash string, milestoneId string) (bool, error) {

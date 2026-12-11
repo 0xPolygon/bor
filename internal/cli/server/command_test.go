@@ -1,13 +1,20 @@
 package server
 
 import (
+	"context"
 	"io"
+	"log/slog"
 	"math/big"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/mitchellh/cli"
 	"github.com/stretchr/testify/require"
+
+	"github.com/ethereum/go-ethereum/log"
 )
 
 // TestFlagsWithoutConfig tests all types of flags passed only
@@ -167,4 +174,97 @@ func TestRemovedSlowTxThresholdFlag(t *testing.T) {
 
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "miner.slowtxthreshold")
+}
+
+// The PIP-15 conditional transaction settings were removed, but existing
+// command lines and config files that still set them must keep starting.
+func TestDeprecatedConditionalTxPoolSettings(t *testing.T) {
+	t.Parallel()
+
+	t.Run("flags", func(t *testing.T) {
+		t.Parallel()
+
+		var c Command
+		require.NoError(t, c.extractFlags([]string{
+			"--txpool.conditional",
+			"--txpool.conditionallifetime", "5m",
+			"--txpool.conditionalslots", "10000",
+		}))
+		require.True(t, c.config.TxPool.setsDeprecatedConditional())
+	})
+
+	t.Run("detection", func(t *testing.T) {
+		t.Parallel()
+
+		for name, tc := range map[string]struct {
+			cfg  TxPoolConfig
+			want bool
+		}{
+			"none":                {TxPoolConfig{}, false},
+			"conditional":         {TxPoolConfig{Conditional: true}, true},
+			"conditionallifetime": {TxPoolConfig{ConditionalLifetimeRaw: "5m"}, true},
+			"conditionalslots":    {TxPoolConfig{ConditionalSlots: 1}, true},
+		} {
+			require.Equal(t, tc.want, tc.cfg.setsDeprecatedConditional(), name)
+		}
+		require.False(t, DefaultConfig().TxPool.setsDeprecatedConditional())
+	})
+
+	files := map[string]string{
+		"config.toml": "[txpool]\nconditional = true\nconditionallifetime = \"5m\"\nconditionalslots = 10000\n",
+		"config.hcl":  "gpo {}\nminer {}\njsonrpc {\nhttp {}\nws {}\ntimeouts {}\n}\ntxpool {\n  conditional = true\n  conditionallifetime = \"5m\"\n  conditionalslots = 10000\n}\n",
+	}
+	for name, content := range files {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			path := filepath.Join(t.TempDir(), name)
+			require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+
+			_, err := readConfigFile(path)
+			require.NoError(t, err)
+		})
+	}
+}
+
+type warnCapture struct {
+	slog.Handler
+	messages chan string
+}
+
+func (h *warnCapture) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *warnCapture) Handle(_ context.Context, record slog.Record) error {
+	if record.Level == slog.LevelWarn {
+		select {
+		case h.messages <- record.Message:
+		default:
+		}
+	}
+	return nil
+}
+
+// Not parallel: it swaps the global logger to see the startup warning.
+func TestDeprecatedConditionalTxPoolWarning(t *testing.T) {
+	for _, set := range []bool{false, true} {
+		capture := &warnCapture{Handler: log.DiscardHandler(), messages: make(chan string, 64)}
+		previous := log.Root()
+		log.SetDefault(log.NewLogger(capture))
+
+		config := DefaultConfig()
+		require.NoError(t, config.loadChain())
+		config.TxPool.Conditional = set
+		_, err := config.buildEth(nil, nil)
+
+		log.SetDefault(previous)
+		require.NoError(t, err)
+
+		warned := false
+		for len(capture.messages) > 0 {
+			if strings.Contains(<-capture.messages, "txpool.conditional") {
+				warned = true
+			}
+		}
+		require.Equal(t, set, warned, "conditional=%v", set)
+	}
 }
