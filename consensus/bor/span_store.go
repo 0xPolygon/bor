@@ -14,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus/bor/heimdall/span"
 	"github.com/ethereum/go-ethereum/consensus/bor/valset"
+	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/rpc"
 
@@ -45,10 +46,28 @@ type SpanStore struct {
 	// for old blocks walk thousands of span ids without refetching them. spanRangesMu also guards
 	// rangeGen and the swap of store, so a fetch started before PurgeCache can't write into the
 	// caches that replace the purged ones.
-	spanRangesMu sync.Mutex
-	spanRanges   map[uint64]spanRange
-	rangeGen     uint64
-	rangeFetches singleflight.Group
+	spanRangesMu            sync.Mutex
+	spanRanges              map[uint64]spanRange
+	rangeGen                uint64
+	rangeFetches            singleflight.Group
+	rangeDB                 ethdb.KeyValueStore
+	rangeDBKey              []byte
+	pendingRangeSnapshot    *spanRangeSnapshot
+	rangePersistMu          sync.Mutex
+	persistedRangeLatest    uint64
+	hasPersistedRanges      bool
+	attemptedRangeLatest    uint64
+	hasAttemptedRangeLatest bool
+	retryRangePersistence   bool
+	rangePersistenceOn      atomic.Bool
+	rangePersistenceReady   atomic.Bool
+	rangePersistLogMu       sync.Mutex
+	lastRangePersistLog     time.Time
+	rangeWorkerMu           sync.Mutex
+	rangePersistWake        chan struct{}
+	rangePersistTarget      atomic.Uint64
+	rangePersistCancel      context.CancelFunc
+	rangePersistWg          sync.WaitGroup
 
 	// lifetime bounds the span fetches shared by concurrent lookups; Close cancels it.
 	lifetime      context.Context
@@ -230,16 +249,27 @@ func (s *SpanStore) updateLatestSpan(ctx context.Context) error {
 		}
 	}
 
-	s.storeLatestSpan(&borTypes.Span{
+	latest := &borTypes.Span{
 		Id:                latestSpan.Id,
 		StartBlock:        latestSpan.StartBlock,
 		EndBlock:          latestSpan.EndBlock,
 		SelectedProducers: span.ConvertBorValidatorsToHeimdallValidators(selectedProducers),
 		ValidatorSet:      span.ConvertBorValSetToHeimdallValSet(valset.NewValidatorSet(validators)),
 		BorChainId:        s.chainId,
-	})
+	}
+	s.storeLatestSpan(latest)
 	s.latestSpanAt.Store(time.Now().UnixNano())
+	s.indexLatestSpanRange(latest)
 	return nil
+}
+
+func (s *SpanStore) logRangePersistenceError(err error) {
+	s.rangePersistLogMu.Lock()
+	defer s.rangePersistLogMu.Unlock()
+	if time.Since(s.lastRangePersistLog) >= 10*time.Second {
+		log.Warn("Failed to persist latest span range", "err", err)
+		s.lastRangePersistLog = time.Now()
+	}
 }
 
 // storeLatestSpan keeps latestSpanCache from going back to a lower span id. Heimdall never
@@ -375,6 +405,10 @@ func (s *SpanStore) setHeimdallClient(client IHeimdallClient) {
 func (s *SpanStore) PurgeCache() {
 	s.stopPollLoop()
 	s.stopRangeWarmup()
+	s.stopRangePersistence()
+	if err := s.deleteSpanRangeSnapshot(); err != nil {
+		log.Warn("Failed to delete span range snapshot", "err", err)
+	}
 
 	// Create a new cache to replace the old one. Bumping the generation keeps fetches still in
 	// flight from the purged state out of the new caches, and out of lookups started from now on.
@@ -382,6 +416,7 @@ func (s *SpanStore) PurgeCache() {
 	s.spanRangesMu.Lock()
 	s.store = newCache
 	s.spanRanges = nil
+	s.pendingRangeSnapshot = nil
 	s.rangeGen++
 	s.spanRangesMu.Unlock()
 	// Clear the latest span cache
@@ -390,6 +425,7 @@ func (s *SpanStore) PurgeCache() {
 	// CatchingUp:false would otherwise let waitUntilHeimdallIsSynced skip
 	// refreshing status against a newly-swapped heimdall client.
 	s.heimdallStatus.Store(nil)
+	s.startRangePersistence()
 }
 
 // getMockSpan0 constructs a mock span 0 by fetching validator set from genesis state. This should
@@ -426,6 +462,7 @@ func getMockSpan0(ctx context.Context, spanner Spanner, chainId string) (*borTyp
 func (s *SpanStore) Close() {
 	s.stopPollLoop()
 	s.stopRangeWarmup()
+	s.stopRangePersistence()
 	s.closeLifetime()
 }
 
