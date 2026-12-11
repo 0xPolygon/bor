@@ -107,6 +107,10 @@ type ShadowSource struct {
 	handoff chan shadowJob
 	send    func(*ShadowBuild)
 
+	// onSubmit, when set, sees every accepted synthetic tx (outside mu): the
+	// heavy-tx warmer subscribes here because synthetic txs skip the pool.
+	onSubmit func([]*types.Transaction)
+
 	// Deadline gate: one shadow block per height, released at the time a
 	// real producer would seal it (header actual time).
 	gateMu       sync.Mutex
@@ -179,6 +183,13 @@ func (s *ShadowSource) Table() *vm.ShadowEcrecoverTable { return s.table }
 func (s *ShadowSource) Submit(txs []*types.Transaction) (accepted int, errs []error) {
 	now := time.Now()
 
+	var ok []*types.Transaction
+	defer func() {
+		if s.onSubmit != nil && len(ok) > 0 {
+			s.onSubmit(ok)
+		}
+	}()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -201,6 +212,7 @@ func (s *ShadowSource) Submit(txs []*types.Transaction) (accepted int, errs []er
 		}
 
 		s.queues[from] = append(s.queues[from], shadowQueued{tx: tx, added: now})
+		ok = append(ok, tx)
 		accepted++
 	}
 
@@ -208,6 +220,26 @@ func (s *ShadowSource) Submit(txs []*types.Transaction) (accepted int, errs []er
 	shadowQueuedGauge.Update(int64(s.queuedLocked()))
 
 	return accepted, errs
+}
+
+// has reports whether hash is a queued synthetic tx. Nil-safe.
+func (s *ShadowSource) has(hash common.Hash) bool {
+	if s == nil {
+		return false
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for _, q := range s.queues {
+		for _, e := range q {
+			if e.tx.Hash() == hash {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 func (s *ShadowSource) queuedLocked() int {
@@ -592,6 +624,35 @@ func encodeWitness(b *ShadowBuild, st *state.StateDB) {
 func (m *Miner) SetShadow(s *ShadowSource) {
 	m.worker.shadow = s
 	m.worker.skipSealHook = func(t *task) bool { return s.onTask(t, t.shadowNewHeadCut) }
+
+	// The heavy-tx warmer must see synthetic txs (they skip the pool), warm
+	// them on the overlay state, and run although the shadow worker never
+	// reports running (it never seals).
+	if hw := m.worker.heavyWarm; hw != nil {
+		hw.shadowKnown = s.has
+		hw.shadowPrepare = s.applyOverlay
+		hw.active = func() bool { return true }
+		s.onSubmit = hw.offerAll
+	}
+}
+
+// SetWarmGate switches the lab warm gate and returns the applied setting.
+func (m *Miner) SetWarmGate(on bool, coldBudget, warmBudget, coldAllow, warmAllow time.Duration) (warmGateConfig, bool) {
+	if m.worker.warmGate == nil {
+		return warmGateConfig{}, false
+	}
+
+	return m.worker.warmGate.set(warmGateConfig{On: on, ColdBudget: coldBudget, WarmBudget: warmBudget,
+		ColdAllow: coldAllow, WarmAllow: warmAllow}), true
+}
+
+// WarmGateStats returns the cumulative warm gate counters.
+func (m *Miner) WarmGateStats() (warmGateStats, warmGateConfig) {
+	if m.worker.warmGate == nil {
+		return warmGateStats{}, warmGateConfig{}
+	}
+
+	return m.worker.warmGate.snapshot(), *m.worker.warmGate.cfg.Load()
 }
 
 // fillPollInterval is the shadow refill cadence (0 = stock one-shot fill). Nil-safe.

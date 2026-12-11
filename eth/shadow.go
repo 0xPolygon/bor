@@ -93,6 +93,7 @@ type shadowNode struct {
 	overlay   *state.ShadowOverlay
 	mulmodOff bool
 	source    *miner.ShadowSource // producer only
+	miner     *miner.Miner        // producer only (warm gate switch)
 	hub       *shadow.Hub
 	peers     []*enode.Node
 
@@ -193,6 +194,7 @@ func setupShadow(eth *Ethereum, cfg ethconfig.ShadowConfig) (*shadowNode, error)
 			Send:          n.send,
 		})
 		eth.miner.SetShadow(n.source)
+		n.miner = eth.miner
 
 	case shadowRoleImporter:
 		n.hub = shadow.NewHub(allow, n.receive)
@@ -651,4 +653,31 @@ func (api *ShadowAPI) SetPlanAll(on bool, capPerPass int) map[string]any {
 	log.Warn("Shadow planAll switch", "on", on, "cap", c)
 
 	return map[string]any{"on": on, "cap": c}
+}
+
+// SetWarmGate switches the lab warm gate ("warm first, contain always") on the
+// producer. Durations in ms; 0 keeps the lab default (cold 100, warm 300,
+// Wc 300, Ww 300). Needs [miner] heavywarm = true.
+func (api *ShadowAPI) SetWarmGate(on bool, coldMs, warmMs, wcMs, wwMs int) (map[string]any, error) {
+	if api.n.miner == nil {
+		return nil, errors.New("shadow: warm gate needs the producer role")
+	}
+	ms := func(v int) time.Duration { return time.Duration(v) * time.Millisecond }
+	c, ok := api.n.miner.SetWarmGate(on, ms(coldMs), ms(warmMs), ms(wcMs), ms(wwMs))
+	if !ok {
+		return nil, errors.New("shadow: warm gate needs [miner] heavywarm = true")
+	}
+
+	return map[string]any{"on": c.On, "coldBudgetMs": c.ColdBudget.Milliseconds(), "warmBudgetMs": c.WarmBudget.Milliseconds(),
+		"coldAllowMs": c.ColdAllow.Milliseconds(), "warmAllowMs": c.WarmAllow.Milliseconds()}, nil
+}
+
+// WarmGate returns the warm gate counters and setting.
+func (api *ShadowAPI) WarmGate() map[string]any {
+	if api.n.miner == nil {
+		return nil
+	}
+	st, c := api.n.miner.WarmGateStats()
+
+	return map[string]any{"on": c.On, "stats": st}
 }

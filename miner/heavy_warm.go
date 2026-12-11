@@ -214,6 +214,11 @@ type heavyWarmer struct {
 	wg    sync.WaitGroup
 
 	onWarmed func(common.Hash) // test hook, called after each warm attempt
+
+	// Lab-only live shadow hooks (nil on a normal node): extra known txs
+	// (synthetic txs skip the pool) and the overlay for warm states.
+	shadowKnown   func(common.Hash) bool
+	shadowPrepare func(*state.StateDB)
 }
 
 func newHeavyWarmer(cfg heavyWarmConfig, chainConfig *params.ChainConfig, chain warmChain, pool warmPool, minTip func() *uint256.Int, active func() bool) *heavyWarmer {
@@ -465,7 +470,7 @@ func (w *heavyWarmer) warm(tx *types.Transaction) (ran bool) {
 	}()
 
 	// Already included or evicted: nothing left to warm for.
-	if !w.pool.Has(tx.Hash()) {
+	if !w.pool.Has(tx.Hash()) && (w.shadowKnown == nil || !w.shadowKnown(tx.Hash())) {
 		heavyWarmGoneMeter.Mark(1)
 		return false
 	}
@@ -484,6 +489,9 @@ func (w *heavyWarmer) warm(tx *types.Transaction) (ran bool) {
 	if err != nil {
 		heavyWarmErrorMeter.Mark(1)
 		return false
+	}
+	if w.shadowPrepare != nil {
+		w.shadowPrepare(st)
 	}
 	signer := types.MakeSigner(w.chainConfig, header.Number, header.Time)
 	msg, err := core.TransactionToMessage(tx, signer, header.BaseFee)
@@ -673,4 +681,36 @@ func (w *heavyWarmer) shouldDefer(tx *types.Transaction) bool {
 	}
 	heavyWarmColdAfterMaxMeter.Mark(1)
 	return false
+}
+
+// warmPending reports whether hash has a warm queued or running.
+func (w *heavyWarmer) warmPending(hash common.Hash) (queued, running bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	_, queued = w.queued[hash]
+	_, running = w.running[hash]
+
+	return queued, running
+}
+
+// warmDoneAt returns when hash's last warm finished (within the memory TTL).
+func (w *heavyWarmer) warmDoneAt(hash common.Hash) (time.Time, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if !w.isWarmLocked(hash) {
+		return time.Time{}, false
+	}
+
+	return w.done[hash], true
+}
+
+// reoffer queues tx for a warm whatever its gas, with the usual admission,
+// while the worker is active.
+func (w *heavyWarmer) reoffer(tx *types.Transaction, baseFee *big.Int, signer types.Signer, minTip *uint256.Int) {
+	if w == nil || (w.active != nil && !w.active()) {
+		return
+	}
+	w.offer(tx, baseFee, signer, minTip)
 }

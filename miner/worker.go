@@ -644,6 +644,7 @@ type worker struct {
 	stallWatch *producerStallWatch // Reports when this node, as the span producer, stops announcing blocks
 
 	heavyWarm *heavyWarmer // Warms heavy pool txs on arrival; nil when disabled
+	warmGate  *warmGate    // Lab switch: warm first, contain always (nil when the warmer is off)
 
 	budgetStartHook func(env *environment) // test hook: a budgeted tx is about to run
 }
@@ -721,6 +722,7 @@ func newWorker(config *Config, chainConfig *params.ChainConfig, engine consensus
 	if config.HeavyWarm {
 		worker.heavyWarm = newHeavyWarmer(heavyWarmConfigFrom(config), chainConfig, worker.chain, eth.TxPool(), worker.minerTip, worker.IsRunning)
 		worker.heavyWarm.start()
+		worker.warmGate = newWarmGate()
 	}
 
 	worker.wg.Add(4)
@@ -916,7 +918,8 @@ func (w *worker) heavyDeferAllowed(env *environment) bool {
 		return false
 	}
 
-	return w.sequencerPoll(env.header.Number) > 0
+	// Lab-only live shadow refills like a sequencing BP (fillpoll).
+	return w.sequencerPoll(env.header.Number) > 0 || w.shadow.fillPollInterval() > 0
 }
 
 // commitWithBudget commits tx, under a per-tx cold budget when budget > 0.
@@ -2071,7 +2074,8 @@ mainloop:
 		// skipping after HeavyWarmDeferMax, so a slow warm cannot keep the
 		// tx out; heavyDeferAllowed limits skipping to continuous building.
 		deferAllowed := w.heavyDeferAllowed(env)
-		if deferAllowed && w.heavyWarm.shouldDefer(tx) {
+		gateOn := deferAllowed && w.warmGate.on()
+		if !gateOn && deferAllowed && w.heavyWarm.shouldDefer(tx) {
 			log.Trace("Deferring heavy transaction while its warm runs", "hash", ltx.Hash)
 			txs.Pop()
 			continue
@@ -2079,8 +2083,23 @@ mainloop:
 		// Per-tx cold budget: a tx that is not warm yet runs with its own
 		// interrupt (budget or block deadline); one interrupted before waits
 		// for its warm. Plain transfers are never budgeted.
-		var txBudget time.Duration
-		if deferAllowed && tx.Gas() > params.TxGas {
+		var (
+			txBudget time.Duration
+			gkind    gateKind
+		)
+		if gateOn && tx.Gas() > params.TxGas {
+			prefetched := false
+			if env.prefetchedTxHashes != nil {
+				_, prefetched = env.prefetchedTxHashes.Load(tx.Hash())
+			}
+			budget, kind, skip := w.warmGate.decide(w.heavyWarm, env.header.Number.Uint64(), tx, from, prefetched)
+			if skip {
+				txs.Pop()
+
+				continue
+			}
+			txBudget, gkind = budget, kind
+		} else if deferAllowed && tx.Gas() > params.TxGas {
 			prefetched := false
 			if env.prefetchedTxHashes != nil {
 				_, prefetched = env.prefetchedTxHashes.Load(tx.Hash())
@@ -2174,6 +2193,13 @@ mainloop:
 				}
 			}
 
+		case budgetFired && gkind != gateNone:
+			// Warm gate: only this tx is reverted; charge the allowance, skip
+			// the sender for this block, re-offer the tx for a warm.
+			w.warmGate.onBudgetHit(w.heavyWarm, env.header.Number.Uint64(), tx, from, gkind, txDuration,
+				env.header.BaseFee, env.signer, w.minerTip())
+			txs.Pop()
+
 		case budgetFired:
 			// The tx ran past its cold budget: reverted by commitTransaction.
 			// Queue it for a warm and move on to the next transaction.
@@ -2195,6 +2221,12 @@ mainloop:
 				}
 			}
 			log.Debug("Transaction interrupted due to timeout", "hash", ltx.Hash, "err", err)
+			if gateOn && tx.Gas() > params.TxGas {
+				// The block deadline fired while this tx ran: revoke its
+				// fresh-warm and re-offer it (not charged to Wc/Ww).
+				w.warmGate.onDeadlineHit(w.heavyWarm, env.header.Number.Uint64(), tx, txDuration,
+					env.header.BaseFee, env.signer, w.minerTip())
+			}
 			txs.Pop()
 
 		default:
