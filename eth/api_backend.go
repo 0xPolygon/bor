@@ -123,10 +123,8 @@ func (b *EthAPIBackend) HeaderByNumber(ctx context.Context, number rpc.BlockNumb
 			return nil, errors.New("finalized block not found")
 		}
 
-		block := b.eth.blockchain.CurrentFinalizedBlock(finalBlockNumber)
-
-		if block != nil {
-			return block.Header(), nil
+		if header := b.eth.blockchain.GetHeaderByNumber(finalBlockNumber); header != nil {
+			return header, nil
 		}
 
 		return nil, errors.New("finalized block not found")
@@ -193,7 +191,12 @@ func (b *EthAPIBackend) BlockByNumber(ctx context.Context, number rpc.BlockNumbe
 			return nil, errors.New("finalized block not found")
 		}
 
-		return b.eth.blockchain.CurrentFinalizedBlock(finalBlocknumber), nil
+		block := b.eth.blockchain.CurrentFinalizedBlock(finalBlocknumber)
+		if block == nil && finalBlocknumber < b.HistoryPruningCutoff() {
+			return nil, &history.PrunedHistoryError{}
+		}
+
+		return block, nil
 	}
 
 	if number == rpc.SafeBlockNumber {

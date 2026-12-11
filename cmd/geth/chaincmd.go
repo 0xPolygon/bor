@@ -747,7 +747,7 @@ func pruneHistory(ctx *cli.Context) error {
 			targetBlock, targetBlock+params.FullImmutabilityThreshold-currentHeader.Number.Uint64())
 	}
 
-	if err := requireFrozen(chaindb, targetBlock); err != nil {
+	if err := requirePrunable(chaindb, targetBlock); err != nil {
 		return err
 	}
 
@@ -773,9 +773,13 @@ func pruneHistory(ctx *cli.Context) error {
 	return nil
 }
 
-// requireFrozen checks that the target block is in the ancient store, which can
-// trail the header chain, during snap sync above all.
-func requireFrozen(db ethdb.AncientReader, target uint64) error {
+// requirePrunable checks that the target block is in the ancient store, which
+// can trail the header chain, during snap sync above all. A freezer offset left
+// by 'bor snapshot prune-block' is refused, as its tail isn't a block number.
+func requirePrunable(db ethdb.Database, target uint64) error {
+	if offset := rawdb.ReadOffsetOfCurrentAncientFreezer(db); offset > 0 {
+		return fmt.Errorf("database was pruned with 'bor snapshot prune-block' (offset %d), which prune-history doesn't support", offset)
+	}
 	frozen, err := db.Ancients()
 	if err != nil {
 		return fmt.Errorf("failed to read the ancient head: %v", err)

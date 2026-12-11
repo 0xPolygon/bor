@@ -9,6 +9,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/rpc"
 )
 
 // Milestone votes and verification only need the end block's hash, so they keep
@@ -65,4 +66,36 @@ func TestMilestoneVoteHeadersAheadOfBlocks(t *testing.T) {
 	voted, err := ethBackend.APIBackend.GetVoteOnHash(context.Background(), end-4, end, endHeader.Hash().String(), "milestone-1")
 	require.ErrorIs(t, err, errTipConfirmationBlock)
 	require.False(t, voted)
+}
+
+// The finalized tag resolves from the whitelisted milestone or checkpoint by
+// header, so it keeps working when their body is below the history cutoff.
+func TestFinalizedTagWithoutBody(t *testing.T) {
+	t.Parallel()
+
+	stack, ethBackend, head := startMinedBorNode(t, 8)
+	defer stack.Close()
+
+	end := head - 2
+	header := ethBackend.BlockChain().GetHeaderByNumber(end)
+	require.NotNil(t, header)
+	rawdb.DeleteBody(ethBackend.ChainDb(), header.Hash(), end)
+	require.NoError(t, ethBackend.BlockChain().SetHead(head))
+	require.Nil(t, ethBackend.BlockChain().GetBlockByNumber(end))
+	ethBackend.handler.downloader.ProcessMilestone(end, header.Hash())
+
+	ctx := context.Background()
+	finalized, err := ethBackend.APIBackend.HeaderByNumber(ctx, rpc.FinalizedBlockNumber)
+	require.NoError(t, err)
+	require.Equal(t, header.Hash(), finalized.Hash())
+
+	block, err := ethBackend.APIBackend.BlockByNumber(ctx, rpc.FinalizedBlockNumber)
+	require.NoError(t, err)
+	require.Nil(t, block)
+
+	ethBackend.handler.downloader.PurgeWhitelistedMilestone()
+	ethBackend.handler.downloader.ProcessCheckpoint(end, header.Hash())
+	number, err := ethBackend.APIBackend.GetFinalizedBlockNumber(ctx)
+	require.NoError(t, err)
+	require.Equal(t, end, number)
 }

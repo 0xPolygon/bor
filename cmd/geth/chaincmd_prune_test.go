@@ -13,7 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb/memorydb"
 )
 
-func TestRequireFrozen(t *testing.T) {
+func TestRequirePrunable(t *testing.T) {
 	t.Parallel()
 
 	db, err := rawdb.Open(memorydb.New(), rawdb.OpenOptions{Ancient: t.TempDir(), Ephemeral: true})
@@ -27,7 +27,10 @@ func TestRequireFrozen(t *testing.T) {
 	_, err = rawdb.WriteAncientHeaderChain(db, headers)
 	require.NoError(t, err)
 
-	require.NoError(t, requireFrozen(db, 9))
-	require.ErrorContains(t, requireFrozen(db, 10), "not in the ancient store")
-	require.ErrorContains(t, requireFrozen(db, 11), "not in the ancient store")
+	require.NoError(t, requirePrunable(db, 9))
+	require.ErrorContains(t, requirePrunable(db, 10), "not in the ancient store")
+	require.ErrorContains(t, requirePrunable(db, 11), "not in the ancient store")
+
+	rawdb.WriteOffsetOfCurrentAncientFreezer(db, 5)
+	require.ErrorContains(t, requirePrunable(db, 9), "prune-block")
 }
