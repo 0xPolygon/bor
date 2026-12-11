@@ -693,10 +693,11 @@ func pruneHistory(ctx *cli.Context) error {
 	if !ctx.IsSet(utils.ChainHistoryFlag.Name) {
 		return errors.New("--history.chain flag is required")
 	}
-	var mode history.HistoryMode
-	if err := mode.UnmarshalText([]byte(ctx.String(utils.ChainHistoryFlag.Name))); err != nil {
+	var retention history.HistoryPolicy
+	if err := retention.UnmarshalText([]byte(ctx.String(utils.ChainHistoryFlag.Name))); err != nil {
 		return err
 	}
+	mode := retention.Mode
 	if mode == history.KeepAll {
 		return errors.New("--history.chain=all is not valid for pruning. To restore history, use 'geth import-history'")
 	}
@@ -710,50 +711,66 @@ func pruneHistory(ctx *cli.Context) error {
 	defer chain.Stop()
 
 	// Determine the prune point based on the history mode.
-	genesisHash := chain.Genesis().Hash()
-	prunePoint := history.GetPrunePoint(genesisHash, mode)
-	if prunePoint == nil {
+	policy, err := retention.Resolve(chain.Genesis().Hash())
+	if err != nil {
+		return err
+	}
+	if policy.Target == nil {
 		return fmt.Errorf("prune point for %q not found for this network", mode.String())
 	}
-	var (
-		targetBlock     = prunePoint.BlockNumber
-		targetBlockHash = prunePoint.BlockHash
-	)
-
-	// Check the current freezer tail to see if pruning is needed/possible.
-	freezerTail, _ := chaindb.Tail(rawdb.ChainFreezerBlockDataGroup)
-	if freezerTail > 0 {
-		if freezerTail == targetBlock {
-			log.Info("Database already pruned to target block", "tail", freezerTail)
-			return nil
-		}
-		if freezerTail > targetBlock {
-			// Database is pruned beyond the target - can't unprune.
-			return fmt.Errorf("database is already pruned to block %d, which is beyond target %d. Cannot unprune. To restore history, use 'geth import-history'", freezerTail, targetBlock)
-		}
-		// freezerTail < targetBlock: we can prune further, continue below.
-	}
-
-	// Check we're far enough past the target to ensure all data is in freezer.
 	currentHeader := chain.CurrentHeader()
 	if currentHeader == nil {
 		return errors.New("current header not found")
 	}
-	if currentHeader.Number.Uint64() < targetBlock+params.FullImmutabilityThreshold {
+	return pruneHistoryTo(chaindb, currentHeader.Number.Uint64(), policy.Target)
+}
+
+// pruneHistoryTo truncates the ancient block data below the target. The checks
+// run before the freezer tail is read: a tail left by 'bor snapshot prune-block'
+// is offset, so it isn't a block number, and a database already pruned to the
+// target still has to match its hash, as startup verifies it.
+func pruneHistoryTo(db ethdb.Database, head uint64, target *history.PrunePoint) error {
+	targetBlock := target.BlockNumber
+	if offset := rawdb.ReadOffsetOfCurrentAncientFreezer(db); offset > 0 {
+		return fmt.Errorf("database was pruned with 'bor snapshot prune-block' (offset %d), which prune-history doesn't support", offset)
+	}
+	// Check we're far enough past the target to ensure all data is in freezer.
+	if head < targetBlock+params.FullImmutabilityThreshold {
 		return fmt.Errorf("chain not far enough past target block %d, need %d more blocks",
-			targetBlock, targetBlock+params.FullImmutabilityThreshold-currentHeader.Number.Uint64())
+			targetBlock, targetBlock+params.FullImmutabilityThreshold-head)
+	}
+	if hash := rawdb.ReadCanonicalHash(db, targetBlock); hash != target.BlockHash {
+		return fmt.Errorf("target block hash mismatch: got %s, want %s", hash.Hex(), target.BlockHash.Hex())
 	}
 
-	// Double-check the target block in db has the expected hash.
-	hash := rawdb.ReadCanonicalHash(chaindb, targetBlock)
-	if hash != targetBlockHash {
-		return fmt.Errorf("target block hash mismatch: got %s, want %s", hash.Hex(), targetBlockHash.Hex())
+	freezerTail, err := db.Tail(rawdb.ChainFreezerBlockDataGroup)
+	if err != nil {
+		return fmt.Errorf("failed to read the ancient tail: %v", err)
+	}
+	if freezerTail == targetBlock {
+		log.Info("Database already pruned to target block", "tail", freezerTail)
+		return nil
+	}
+	if freezerTail > targetBlock {
+		// Database is pruned beyond the target - can't unprune.
+		return fmt.Errorf("database is already pruned to block %d, which is beyond target %d. Cannot unprune. To restore history, use 'geth import-history'", freezerTail, targetBlock)
+	}
+	// The ancient store can trail the header chain, during snap sync above all.
+	frozen, err := db.Ancients()
+	if err != nil {
+		return fmt.Errorf("failed to read the ancient head: %v", err)
+	}
+	if targetBlock >= frozen {
+		return fmt.Errorf("target block %d is not in the ancient store yet (frozen %d)", targetBlock, frozen)
 	}
 
-	log.Info("Starting history pruning", "head", currentHeader.Number, "target", targetBlock, "targetHash", targetBlockHash.Hex())
+	log.Info("Starting history pruning", "head", head, "target", targetBlock, "targetHash", target.BlockHash.Hex())
 	start := time.Now()
-	rawdb.PruneTransactionIndex(chaindb, targetBlock)
-	if _, err := chaindb.TruncateTail(rawdb.ChainFreezerBlockDataGroup, targetBlock); err != nil {
+	rawdb.PruneTransactionIndex(db, targetBlock)
+	if _, err := rawdb.PruneBorTxLookupEntries(db, targetBlock); err != nil {
+		return fmt.Errorf("failed to prune bor transaction lookups: %v", err)
+	}
+	if _, err := db.TruncateTail(rawdb.ChainFreezerBlockDataGroup, targetBlock); err != nil {
 		return fmt.Errorf("failed to truncate ancient data: %v", err)
 	}
 	log.Info("History pruning completed", "tail", targetBlock, "elapsed", common.PrettyDuration(time.Since(start)))

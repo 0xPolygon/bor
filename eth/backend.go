@@ -248,8 +248,8 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	if !config.SyncMode.IsValid() {
 		return nil, fmt.Errorf("invalid sync mode %d", config.SyncMode)
 	}
-	if !config.HistoryMode.IsValid() {
-		return nil, fmt.Errorf("invalid history mode %d", config.HistoryMode)
+	if !config.HistoryMode.Mode.IsValid() {
+		return nil, fmt.Errorf("invalid history mode %d", config.HistoryMode.Mode)
 	}
 
 	if config.Miner.GasPrice == nil {
@@ -421,7 +421,7 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 			BinTrieGroupDepth:        config.BinTrieGroupDepth,
 			StateScheme:              scheme,
 			TriesInMemory:            config.TriesInMemory,
-			ChainHistoryMode:         config.HistoryMode,
+			HistoryPolicy:            config.HistoryMode,
 			TxLookupLimit:            int64(min(config.TransactionHistory, math.MaxInt64)),
 			AddressCacheSizes:        config.AddressCacheSizes,
 			PreloadRateLimit:         config.PreloadRateLimit,

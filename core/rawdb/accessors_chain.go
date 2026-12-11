@@ -1047,6 +1047,9 @@ func WriteAncientHeaderChain(db ethdb.AncientWriter, headers []*types.Header) (i
 			if err := op.AppendRaw(ChainFreezerReceiptTable, num, nil); err != nil {
 				return fmt.Errorf("can't append block %d receipts: %v", num, err)
 			}
+			if err := appendEmptyBorAncients(op, num); err != nil {
+				return err
+			}
 			// The assumption is held that BAL of ancient block is no longer available
 			// (it may still reachable, but it's not worthwhile to even retrieve it
 			// from the network). A nil entry is stored in the BAL table as the absence
@@ -1057,6 +1060,20 @@ func WriteAncientHeaderChain(db ethdb.AncientWriter, headers []*types.Header) (i
 		}
 		return nil
 	})
+}
+
+// appendEmptyBorAncients stores the absence placeholders of Bor's extra
+// freezer tables. The block data group also holds state-sync receipts, absent
+// below the cutoff like the bodies, and snap sync doesn't learn the total
+// difficulties below it either.
+func appendEmptyBorAncients(op ethdb.AncientWriteOp, num uint64) error {
+	if err := op.AppendRaw(freezerBorReceiptTable, num, nil); err != nil {
+		return fmt.Errorf("can't append block %d bor receipts: %v", num, err)
+	}
+	if err := op.AppendRaw(ChainFreezerDifficultyTable, num, nil); err != nil {
+		return fmt.Errorf("can't append block %d difficulty: %v", num, err)
+	}
+	return nil
 }
 
 // DeleteBlock removes all block data associated with a hash.

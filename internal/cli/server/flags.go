@@ -1462,6 +1462,12 @@ func (c *Command) Flags(config *Config) *flagset.Flagset {
 		Value:   &c.cliConfig.History.StateHistory,
 		Default: c.cliConfig.History.StateHistory,
 	})
+	f.StringFlag(&flagset.StringFlag{
+		Name:    "history.chain",
+		Usage:   "Block history to keep: \"all\" (default), or a \"<number>:<hash>\" cutoff below which bodies and receipts were removed by 'bor snapshot prune-history'",
+		Value:   &c.cliConfig.History.Chain,
+		Default: c.cliConfig.History.Chain,
+	})
 
 	// Health check related flags
 	f.IntFlag(&flagset.IntFlag{
