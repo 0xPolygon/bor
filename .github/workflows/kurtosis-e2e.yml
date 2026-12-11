@@ -56,7 +56,9 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: 0xPolygon/heimdall-v2
-          ref: develop
+          # The heimdall-v2 stable release this seed runs with. develop follows the
+          # public line and drifts under a private release.
+          ref: v0.14.2
           persist-credentials: false
 
       - name: Build heimdall-v2 docker image
@@ -137,7 +139,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: 0xPolygon/pos-workflows
-          ref: main
+          ref: 218e93a688dea96730af0d2507d29cf3248866cd # main at the v2.13.0 reseed
           path: pos-workflows
           persist-credentials: false
 
@@ -284,7 +286,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: 0xPolygon/pos-workflows
-          ref: main
+          ref: 218e93a688dea96730af0d2507d29cf3248866cd # main at the v2.13.0 reseed
           path: pos-workflows
           persist-credentials: false
 
@@ -422,7 +424,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: 0xPolygon/pos-workflows
-          ref: main
+          ref: 218e93a688dea96730af0d2507d29cf3248866cd # main at the v2.13.0 reseed
           path: pos-workflows
           persist-credentials: false
 
@@ -552,7 +554,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: 0xPolygon/pos-workflows
-          ref: main
+          ref: 218e93a688dea96730af0d2507d29cf3248866cd # main at the v2.13.0 reseed
           path: pos-workflows
           persist-credentials: false
 
