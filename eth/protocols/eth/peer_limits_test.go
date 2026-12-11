@@ -19,7 +19,7 @@ import (
 )
 
 func limitedTestPeer() *Peer {
-	return &Peer{Peer: p2p.NewPeer(enode.ID{1}, "", nil), limits: newPeerLimits(), term: make(chan struct{})}
+	return &Peer{Peer: p2p.NewPeer(enode.ID{1}, "", nil), limits: newPeerLimits(peerpolicy.DefaultBurstLimits()), term: make(chan struct{})}
 }
 
 func TestPeerMessageLimits(t *testing.T) {
@@ -172,7 +172,7 @@ func TestPeerConfiguredLimits(t *testing.T) {
 	for _, mode := range []string{"ordinary", "trusted", "static", "static inbound", "added inbound"} {
 		t.Run(mode, func(t *testing.T) {
 			p := configuredLimitsTestPeer(t, mode)
-			peer, now := &Peer{Peer: p, limits: newPeerLimits()}, time.Now()
+			peer, now := &Peer{Peer: p, limits: newPeerLimits(peerpolicy.DefaultBurstLimits())}, time.Now()
 			if peer.IsStatic() != p.Static() {
 				t.Fatal("broadcast static classification differs from configured membership")
 			}

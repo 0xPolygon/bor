@@ -14,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/p2p"
 	"github.com/ethereum/go-ethereum/p2p/enode"
+	"github.com/ethereum/go-ethereum/p2p/peerpolicy"
 	"github.com/ethereum/go-ethereum/rlp"
 )
 
@@ -277,7 +278,7 @@ func TestPeerPooledReplyKnownHashes(t *testing.T) {
 	for _, mode := range []string{"accepted", "full", "oversized", "closed", "stopped"} {
 		t.Run(mode, func(t *testing.T) {
 			p := limitedTestPeer()
-			p.knownTxs, p.txReplies = newKnownCache(maxKnownTxs), newPeerReplies()
+			p.knownTxs, p.txReplies = newKnownCache(maxKnownTxs), newPeerReplies(peerpolicy.DefaultBurstLimits())
 			var want error
 			var data []rlp.RawValue
 			switch mode {
@@ -454,7 +455,7 @@ func TestPeerPooledRequestReleasesCapacity(t *testing.T) {
 	for _, mode := range []string{"accepted", "malformed", "oversized", "closed", "stopped"} {
 		t.Run(mode, func(t *testing.T) {
 			p := limitedTestPeer()
-			p.knownTxs, p.txReplies = newKnownCache(maxKnownTxs), newPeerReplies()
+			p.knownTxs, p.txReplies = newKnownCache(maxKnownTxs), newPeerReplies(peerpolicy.DefaultBurstLimits())
 			hash := common.Hash{1}
 			data, err := rlp.EncodeToBytes(GetPooledTransactionsPacket{1, []common.Hash{hash}})
 			if err != nil {
@@ -502,7 +503,7 @@ func TestPeerPooledReplyReservations(t *testing.T) {
 	for _, limit := range []string{"count", "bytes"} {
 		t.Run(limit, func(t *testing.T) {
 			p := limitedTestPeer()
-			p.knownTxs, p.txReplies = newKnownCache(maxKnownTxs), newPeerReplies()
+			p.knownTxs, p.txReplies = newKnownCache(maxKnownTxs), newPeerReplies(peerpolicy.DefaultBurstLimits())
 			var txs []rlp.RawValue
 			count := peerRequestBurst - 1
 			if limit == "bytes" {
