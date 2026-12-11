@@ -58,6 +58,7 @@ func (s *SpanStore) setSpanRangeDatabase(db ethdb.KeyValueStore) {
 	s.rangeDB = db
 	s.rangeDBKey = key
 	s.rangePersistenceOn.Store(true)
+	s.startRangePersistence()
 
 	present, err := db.Has(key)
 	if err != nil {
@@ -279,12 +280,79 @@ func (s *SpanStore) fillSpanRangeGap(ctx context.Context, gapBase, latestID uint
 	return nil
 }
 
-func (s *SpanStore) indexLatestSpanRange(ctx context.Context, latest *borTypes.Span) error {
+func (s *SpanStore) indexLatestSpanRange(latest *borTypes.Span) {
 	if !s.rangePersistenceOn.Load() {
-		return nil
+		return
 	}
 	s.recordSpanRange(s.rangeGeneration(), latest.Id, latest)
-	return s.persistLatestSpanRange(ctx, latest.Id)
+	s.enqueueRangePersistence(latest.Id)
+}
+
+func (s *SpanStore) startRangePersistence() {
+	if !s.rangePersistenceOn.Load() {
+		return
+	}
+	s.rangeWorkerMu.Lock()
+	defer s.rangeWorkerMu.Unlock()
+	if s.rangePersistCancel != nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(s.lifetime)
+	wake := make(chan struct{}, 1)
+	s.rangePersistTarget.Store(0)
+	s.rangePersistWake = wake
+	s.rangePersistCancel = cancel
+	s.rangePersistWg.Add(1)
+	go s.runRangePersistence(ctx, wake)
+}
+
+func (s *SpanStore) stopRangePersistence() {
+	s.rangeWorkerMu.Lock()
+	cancel := s.rangePersistCancel
+	s.rangePersistCancel = nil
+	s.rangePersistWake = nil
+	s.rangeWorkerMu.Unlock()
+	if cancel != nil {
+		cancel()
+		s.rangePersistWg.Wait()
+	}
+}
+
+func (s *SpanStore) enqueueRangePersistence(latestID uint64) {
+	s.rangePersistMu.Lock()
+	ready := s.hasPersistedRanges || s.retryRangePersistence
+	s.rangePersistMu.Unlock()
+	if !ready {
+		return
+	}
+	s.rangeWorkerMu.Lock()
+	defer s.rangeWorkerMu.Unlock()
+	if s.rangePersistWake == nil {
+		return
+	}
+	for target := s.rangePersistTarget.Load(); latestID > target; target = s.rangePersistTarget.Load() {
+		if s.rangePersistTarget.CompareAndSwap(target, latestID) {
+			break
+		}
+	}
+	select {
+	case s.rangePersistWake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *SpanStore) runRangePersistence(ctx context.Context, wake <-chan struct{}) {
+	defer s.rangePersistWg.Done()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-wake:
+			if err := s.persistLatestSpanRange(ctx, s.rangePersistTarget.Load()); err != nil {
+				s.logRangePersistenceError(err)
+			}
+		}
+	}
 }
 
 func (s *SpanStore) snapshotPayload(latestID uint64) (spanRangeSnapshotPayload, error) {

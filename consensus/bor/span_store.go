@@ -62,6 +62,11 @@ type SpanStore struct {
 	rangePersistenceOn      atomic.Bool
 	rangePersistLogMu       sync.Mutex
 	lastRangePersistLog     time.Time
+	rangeWorkerMu           sync.Mutex
+	rangePersistWake        chan struct{}
+	rangePersistTarget      atomic.Uint64
+	rangePersistCancel      context.CancelFunc
+	rangePersistWg          sync.WaitGroup
 
 	// lifetime bounds the span fetches shared by concurrent lookups; Close cancels it.
 	lifetime      context.Context
@@ -253,9 +258,7 @@ func (s *SpanStore) updateLatestSpan(ctx context.Context) error {
 	}
 	s.storeLatestSpan(latest)
 	s.latestSpanAt.Store(time.Now().UnixNano())
-	if err := s.indexLatestSpanRange(ctx, latest); err != nil {
-		s.logRangePersistenceError(err)
-	}
+	s.indexLatestSpanRange(latest)
 	return nil
 }
 
@@ -401,6 +404,7 @@ func (s *SpanStore) setHeimdallClient(client IHeimdallClient) {
 func (s *SpanStore) PurgeCache() {
 	s.stopPollLoop()
 	s.stopRangeWarmup()
+	s.stopRangePersistence()
 	if err := s.deleteSpanRangeSnapshot(); err != nil {
 		log.Warn("Failed to delete span range snapshot", "err", err)
 	}
@@ -420,6 +424,7 @@ func (s *SpanStore) PurgeCache() {
 	// CatchingUp:false would otherwise let waitUntilHeimdallIsSynced skip
 	// refreshing status against a newly-swapped heimdall client.
 	s.heimdallStatus.Store(nil)
+	s.startRangePersistence()
 }
 
 // getMockSpan0 constructs a mock span 0 by fetching validator set from genesis state. This should
@@ -456,6 +461,7 @@ func getMockSpan0(ctx context.Context, spanner Spanner, chainId string) (*borTyp
 func (s *SpanStore) Close() {
 	s.stopPollLoop()
 	s.stopRangeWarmup()
+	s.stopRangePersistence()
 	s.closeLifetime()
 }
 

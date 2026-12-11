@@ -1,9 +1,12 @@
 package bor
 
 import (
+	"context"
 	"errors"
 	"math/big"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -18,12 +21,15 @@ type getCountingDB struct {
 
 type instrumentedSpanRangeDB struct {
 	ethdb.KeyValueStore
+	mu        sync.Mutex
 	puts      int
 	putErr    error
 	deleteErr error
 }
 
 func (db *instrumentedSpanRangeDB) Put(key, value []byte) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
 	db.puts++
 	if db.putErr != nil {
 		err := db.putErr
@@ -34,10 +40,36 @@ func (db *instrumentedSpanRangeDB) Put(key, value []byte) error {
 }
 
 func (db *instrumentedSpanRangeDB) Delete(key []byte) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
 	if db.deleteErr != nil {
 		return db.deleteErr
 	}
 	return db.KeyValueStore.Delete(key)
+}
+
+func (db *instrumentedSpanRangeDB) putCount() int {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	return db.puts
+}
+
+func (db *instrumentedSpanRangeDB) failNextPut(err error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	db.putErr = err
+}
+
+func spanRangePersistenceState(store *SpanStore) (uint64, bool) {
+	store.rangePersistMu.Lock()
+	defer store.rangePersistMu.Unlock()
+	return store.persistedRangeLatest, store.retryRangePersistence
+}
+
+func lastSpanRangePersistenceLog(store *SpanStore) time.Time {
+	store.rangePersistLogMu.Lock()
+	defer store.rangePersistLogMu.Unlock()
+	return store.lastRangePersistLog
 }
 
 func (db *getCountingDB) Get(key []byte) ([]byte, error) {
@@ -116,6 +148,10 @@ func TestSpanRangePersistenceSavesRangesLearnedAfterWarmup(t *testing.T) {
 	first.stopPollLoop()
 	first.setHeimdallClient(newCountingClient(ranges, 0))
 	require.NoError(t, first.updateLatestSpan(t.Context()))
+	require.Eventually(t, func() bool {
+		latest, _ := spanRangePersistenceState(first)
+		return latest == 5
+	}, time.Second, 10*time.Millisecond)
 	first.Close()
 
 	restartClient := newCountingClient(ranges, 0)
@@ -138,6 +174,10 @@ func TestSpanRangePersistenceFillsLatestSpanGap(t *testing.T) {
 	advancedClient := newCountingClient(ranges, 0)
 	store.setHeimdallClient(advancedClient)
 	require.NoError(t, store.updateLatestSpan(t.Context()))
+	require.Eventually(t, func() bool {
+		latest, _ := spanRangePersistenceState(store)
+		return latest == 6 && advancedClient.callsFor(5) == 1
+	}, time.Second, 10*time.Millisecond)
 	require.Equal(t, 1, advancedClient.callsFor(5), "the skipped range should be indexed before persistence")
 	require.Equal(t, 1, advancedClient.totalCalls(), "only skipped ranges should be fetched")
 	store.Close()
@@ -148,6 +188,32 @@ func TestSpanRangePersistenceFillsLatestSpanGap(t *testing.T) {
 	require.True(t, restarted.warmSpanRanges(t.Context()))
 	require.Zero(t, restartClient.totalCalls())
 	restarted.Close()
+}
+
+func TestSpanRangePersistenceGapFetchDoesNotBlockLatestRefresh(t *testing.T) {
+	ranges := contiguousRanges(6, 64)
+	rio := ranges[3].start
+	store := NewSpanStore(newCountingClient(ranges[:5], 0), nil, "1337", new(big.Int).SetUint64(rio))
+	store.stopPollLoop()
+	store.setSpanRangeDatabase(rawdb.NewMemoryDatabase())
+	require.True(t, store.warmSpanRanges(t.Context()))
+
+	advancedClient := newCountingClient(ranges, 10*time.Second)
+	advancedClient.entered = make(chan struct{})
+	store.setHeimdallClient(advancedClient)
+	started := time.Now()
+	require.NoError(t, store.updateLatestSpan(t.Context()))
+	require.Less(t, time.Since(started), 100*time.Millisecond)
+	select {
+	case <-advancedClient.entered:
+	case <-time.After(time.Second):
+		t.Fatal("persistence worker did not start the gap fetch")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	require.NoError(t, store.updateLatestSpan(ctx))
+	store.Close()
 }
 
 func TestSpanRangePersistenceRetriesLatestSpanGap(t *testing.T) {
@@ -163,10 +229,18 @@ func TestSpanRangePersistenceRetriesLatestSpanGap(t *testing.T) {
 	advancedClient.fail = map[uint64]bool{5: true}
 	store.setHeimdallClient(advancedClient)
 	require.NoError(t, store.updateLatestSpan(t.Context()))
-	require.True(t, store.retryRangePersistence)
-	require.False(t, store.lastRangePersistLog.IsZero())
+	require.Eventually(t, func() bool {
+		_, retry := spanRangePersistenceState(store)
+		return retry && !lastSpanRangePersistenceLog(store).IsZero()
+	}, time.Second, 10*time.Millisecond)
+	advancedClient.mu.Lock()
 	advancedClient.fail[5] = false
+	advancedClient.mu.Unlock()
 	require.NoError(t, store.updateLatestSpan(t.Context()))
+	require.Eventually(t, func() bool {
+		latest, retry := spanRangePersistenceState(store)
+		return latest == 6 && !retry && advancedClient.callsFor(5) == 2
+	}, time.Second, 10*time.Millisecond)
 	require.Equal(t, 2, advancedClient.callsFor(5))
 	store.Close()
 
@@ -182,10 +256,10 @@ func TestSpanRangePersistenceRateLimitsErrors(t *testing.T) {
 	store := NewSpanStore(nil, nil, "1337", big.NewInt(300))
 	defer store.Close()
 	store.logRangePersistenceError(errors.New("first"))
-	firstLog := store.lastRangePersistLog
+	firstLog := lastSpanRangePersistenceLog(store)
 	require.False(t, firstLog.IsZero())
 	store.logRangePersistenceError(errors.New("second"))
-	require.Equal(t, firstLog, store.lastRangePersistLog)
+	require.Equal(t, firstLog, lastSpanRangePersistenceLog(store))
 }
 
 func TestSpanRangePersistenceKeepsRetryAcrossLaggingLatest(t *testing.T) {
@@ -197,21 +271,20 @@ func TestSpanRangePersistenceKeepsRetryAcrossLaggingLatest(t *testing.T) {
 	store.setSpanRangeDatabase(db)
 	require.True(t, store.warmSpanRanges(t.Context()))
 
-	db.putErr = errors.New("transient write failure")
+	db.failNextPut(errors.New("transient write failure"))
 	store.setHeimdallClient(newCountingClient(ranges, 0))
 	require.NoError(t, store.updateLatestSpan(t.Context()))
-	require.True(t, store.retryRangePersistence)
-	require.Equal(t, 2, db.puts)
+	require.Eventually(t, func() bool {
+		_, retry := spanRangePersistenceState(store)
+		return retry && db.putCount() == 2
+	}, time.Second, 10*time.Millisecond)
 
 	store.setHeimdallClient(newCountingClient(ranges[:5], 0))
 	require.NoError(t, store.updateLatestSpan(t.Context()))
-	require.True(t, store.retryRangePersistence)
-	require.Equal(t, 2, db.puts, "a lagging latest response must not consume the retry")
-
-	store.setHeimdallClient(newCountingClient(ranges, 0))
-	require.NoError(t, store.updateLatestSpan(t.Context()))
-	require.False(t, store.retryRangePersistence)
-	require.Equal(t, 3, db.puts)
+	require.Eventually(t, func() bool {
+		latest, retry := spanRangePersistenceState(store)
+		return latest == 5 && !retry && db.putCount() == 3
+	}, time.Second, 10*time.Millisecond, "a lagging response must not lower the queued persistence target")
 	store.Close()
 }
 
@@ -259,9 +332,9 @@ func TestSpanRangePersistenceSkipsAlreadyPersistedLatest(t *testing.T) {
 	store := NewSpanStore(newCountingClient(ranges, 0), nil, "1337", new(big.Int).SetUint64(rio))
 	store.setSpanRangeDatabase(db)
 	require.True(t, store.warmSpanRanges(t.Context()))
-	require.Equal(t, 1, db.puts)
+	require.Equal(t, 1, db.putCount())
 	require.NoError(t, store.persistSpanRangeSnapshot(uint64(len(ranges)-1)))
-	require.Equal(t, 1, db.puts)
+	require.Equal(t, 1, db.putCount())
 	store.Close()
 }
 
@@ -276,12 +349,13 @@ func TestSpanRangePersistenceRetriesFailedInitialWrite(t *testing.T) {
 	store.stopPollLoop()
 	store.setSpanRangeDatabase(db)
 	require.True(t, store.warmSpanRanges(t.Context()))
-	require.Equal(t, 1, db.puts)
-	require.True(t, store.retryRangePersistence)
+	require.Equal(t, 1, db.putCount())
+	_, retry := spanRangePersistenceState(store)
+	require.True(t, retry)
 
 	store.setHeimdallClient(newCountingClient(ranges[:6], 0))
 	require.NoError(t, store.updateLatestSpan(t.Context()))
-	require.Equal(t, 2, db.puts, "the next latest-span refresh should retry the failed write")
+	require.Eventually(t, func() bool { return db.putCount() == 2 }, time.Second, 10*time.Millisecond, "the next latest-span refresh should retry the failed write")
 	store.Close()
 
 	restartClient := newCountingClient(ranges[:6], 0)
@@ -303,13 +377,18 @@ func TestSpanRangePersistenceFillsGapAfterFailedInitialWrite(t *testing.T) {
 	store.stopPollLoop()
 	store.setSpanRangeDatabase(db)
 	require.True(t, store.warmSpanRanges(t.Context()))
-	require.True(t, store.retryRangePersistence)
+	_, retry := spanRangePersistenceState(store)
+	require.True(t, retry)
 
 	advancedClient := newCountingClient(ranges, 0)
 	store.setHeimdallClient(advancedClient)
 	require.NoError(t, store.updateLatestSpan(t.Context()))
+	require.Eventually(t, func() bool {
+		latest, _ := spanRangePersistenceState(store)
+		return latest == 6 && db.putCount() == 2
+	}, time.Second, 10*time.Millisecond)
 	require.Equal(t, 1, advancedClient.callsFor(5))
-	require.Equal(t, 2, db.puts)
+	require.Equal(t, 2, db.putCount())
 	store.Close()
 
 	restartClient := newCountingClient(ranges, 0)
@@ -335,7 +414,7 @@ func TestSpanRangePersistenceIndexesCachedLatestDuringWarmup(t *testing.T) {
 
 func TestSpanRangePersistenceStaysDisabledWithoutDatabase(t *testing.T) {
 	store := NewSpanStore(nil, nil, "1337", big.NewInt(300))
-	require.NoError(t, store.indexLatestSpanRange(t.Context(), makeTestSpan(3, 300, 363, "0x0000000000000000000000000000000000001003")))
+	store.indexLatestSpanRange(makeTestSpan(3, 300, 363, "0x0000000000000000000000000000000000001003"))
 	require.Empty(t, store.spanRanges)
 	store.Close()
 }
