@@ -333,3 +333,22 @@ func TestStopCommitsRecentStates(t *testing.T) {
 		require.True(t, rawdb.HasLegacyTrieNode(db, block.Root()), "state of block %d", block.NumberU64())
 	}
 }
+
+func TestStopSkipsMissingRecentHeader(t *testing.T) {
+	t.Parallel()
+
+	gspec, gen := newHistoryGenesis()
+	_, blocks, _ := GenerateChainWithGenesis(gspec, ethash.NewFaker(), 8, gen)
+
+	db := newHistoryDB(t)
+	chain, err := newHistoryBlockChain(db, gspec, history.HistoryPolicy{Mode: history.KeepAll})
+	require.NoError(t, err)
+	_, err = chain.InsertChain(blocks, false)
+	require.NoError(t, err)
+
+	head := len(blocks)
+	rawdb.DeleteCanonicalHash(db, uint64(head-1))
+
+	require.NotPanics(t, chain.Stop)
+	require.True(t, rawdb.HasLegacyTrieNode(db, blocks[head-1].Root()))
+}

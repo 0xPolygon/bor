@@ -2692,7 +2692,10 @@ func (bc *BlockChain) Stop() {
 				if number := bc.CurrentBlock().Number.Uint64(); number > offset {
 					// Headers are never pruned, bodies below the history cutoff are.
 					recent := bc.GetHeaderByNumber(number - offset)
-
+					if recent == nil {
+						log.Warn("Missing header for cached state", "number", number-offset)
+						continue
+					}
 					log.Info("Writing cached state to disk", "block", recent.Number, "hash", recent.Hash(), "root", recent.Root)
 					if err := triedb.Commit(recent.Root, true); err != nil {
 						log.Error("Failed to commit recent state trie", "err", err)
