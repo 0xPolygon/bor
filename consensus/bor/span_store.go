@@ -60,6 +60,7 @@ type SpanStore struct {
 	hasAttemptedRangeLatest bool
 	retryRangePersistence   bool
 	rangePersistenceOn      atomic.Bool
+	rangePersistenceReady   atomic.Bool
 	rangePersistLogMu       sync.Mutex
 	lastRangePersistLog     time.Time
 	rangeWorkerMu           sync.Mutex

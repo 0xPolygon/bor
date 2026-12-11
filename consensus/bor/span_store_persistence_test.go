@@ -24,17 +24,30 @@ type instrumentedSpanRangeDB struct {
 	mu        sync.Mutex
 	puts      int
 	putErr    error
+	putBlock  <-chan struct{}
+	putEnter  chan struct{}
 	deleteErr error
 }
 
 func (db *instrumentedSpanRangeDB) Put(key, value []byte) error {
 	db.mu.Lock()
-	defer db.mu.Unlock()
 	db.puts++
 	if db.putErr != nil {
 		err := db.putErr
 		db.putErr = nil
+		db.mu.Unlock()
 		return err
+	}
+	block := db.putBlock
+	entered := db.putEnter
+	db.putBlock = nil
+	db.putEnter = nil
+	db.mu.Unlock()
+	if entered != nil {
+		close(entered)
+	}
+	if block != nil {
+		<-block
 	}
 	return db.KeyValueStore.Put(key, value)
 }
@@ -58,6 +71,15 @@ func (db *instrumentedSpanRangeDB) failNextPut(err error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	db.putErr = err
+}
+
+func (db *instrumentedSpanRangeDB) blockNextPut(block <-chan struct{}) <-chan struct{} {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	entered := make(chan struct{})
+	db.putBlock = block
+	db.putEnter = entered
+	return entered
 }
 
 func spanRangePersistenceState(store *SpanStore) (uint64, bool) {
@@ -213,6 +235,38 @@ func TestSpanRangePersistenceGapFetchDoesNotBlockLatestRefresh(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 	require.NoError(t, store.updateLatestSpan(ctx))
+	store.Close()
+}
+
+func TestSpanRangePersistenceWriteDoesNotBlockLatestRefresh(t *testing.T) {
+	ranges := contiguousRanges(5, 64)
+	rio := ranges[3].start
+	db := &instrumentedSpanRangeDB{KeyValueStore: rawdb.NewMemoryDatabase()}
+	store := NewSpanStore(newCountingClient(ranges[:5], 0), nil, "1337", new(big.Int).SetUint64(rio))
+	store.stopPollLoop()
+	store.setSpanRangeDatabase(db)
+	require.True(t, store.warmSpanRanges(t.Context()))
+
+	writeBlock := make(chan struct{})
+	writeEntered := db.blockNextPut(writeBlock)
+	store.setHeimdallClient(newCountingClient(ranges, 0))
+	require.NoError(t, store.updateLatestSpan(t.Context()))
+	select {
+	case <-writeEntered:
+	case <-time.After(time.Second):
+		t.Fatal("persistence worker did not start the database write")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	require.NoError(t, store.updateLatestSpan(ctx))
+	require.Less(t, time.Since(started), 100*time.Millisecond)
+	close(writeBlock)
+	require.Eventually(t, func() bool {
+		latest, _ := spanRangePersistenceState(store)
+		return latest == 5
+	}, time.Second, 10*time.Millisecond)
 	store.Close()
 }
 

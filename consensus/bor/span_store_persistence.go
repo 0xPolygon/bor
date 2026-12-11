@@ -229,10 +229,12 @@ func (s *SpanStore) persistSpanRangeSnapshot(latestID uint64) error {
 	}
 	if err := s.rangeDB.Put(s.rangeDBKey, blob); err != nil {
 		s.retryRangePersistence = true
+		s.rangePersistenceReady.Store(true)
 		return err
 	}
 	s.persistedRangeLatest = latestID
 	s.hasPersistedRanges = true
+	s.rangePersistenceReady.Store(true)
 	return nil
 }
 
@@ -245,6 +247,7 @@ func (s *SpanStore) persistLatestSpanRange(ctx context.Context, latestID uint64)
 		if err := s.fillSpanRangeGap(ctx, gapBase, latestID); err != nil {
 			s.rangePersistMu.Lock()
 			s.retryRangePersistence = true
+			s.rangePersistenceReady.Store(true)
 			s.rangePersistMu.Unlock()
 			return err
 		}
@@ -319,10 +322,7 @@ func (s *SpanStore) stopRangePersistence() {
 }
 
 func (s *SpanStore) enqueueRangePersistence(latestID uint64) {
-	s.rangePersistMu.Lock()
-	ready := s.hasPersistedRanges || s.retryRangePersistence
-	s.rangePersistMu.Unlock()
-	if !ready {
+	if !s.rangePersistenceReady.Load() {
 		return
 	}
 	s.rangeWorkerMu.Lock()
@@ -406,5 +406,6 @@ func (s *SpanStore) deleteSpanRangeSnapshot() error {
 	s.attemptedRangeLatest = 0
 	s.hasAttemptedRangeLatest = false
 	s.retryRangePersistence = false
+	s.rangePersistenceReady.Store(false)
 	return nil
 }
