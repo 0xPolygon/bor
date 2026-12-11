@@ -269,3 +269,15 @@ func (g *warmGate) onDeadlineHit(hw *heavyWarmer, number uint64, tx *types.Trans
 	log.Info("Warm gate deadline hit", "number", number, "hash", tx.Hash(), "ran", ran)
 	hw.reoffer(tx, baseFee, signer, minTip)
 }
+
+// logGateHitDetail (lab) splits a gate hit's run time into state reads and
+// the rest (EVM/CPU), and says how old the tx's last finished warm was.
+func (w *worker) logGateHitDetail(what string, env *environment, tx *types.Transaction, kind gateKind, ran, reads time.Duration) {
+	warmAge := time.Duration(-1)
+	if at, ok := w.heavyWarm.warmDoneAt(tx.Hash()); ok {
+		warmAge = time.Since(at)
+	}
+	q, r := w.heavyWarm.warmPending(tx.Hash())
+	log.Info("Warm gate hit detail", "what", what, "number", env.header.Number, "hash", tx.Hash(), "kind", kind,
+		"index", env.tcount, "ran", ran, "reads", reads, "other", ran-reads, "warmAge", warmAge, "queued", q, "running", r)
+}

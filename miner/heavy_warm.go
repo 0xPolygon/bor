@@ -5,6 +5,7 @@ import (
 	"math/big"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/holiman/uint256"
@@ -205,8 +206,12 @@ type heavyWarmer struct {
 	senders map[common.Address]int // queued + running per sender
 	seq     uint64
 
-	done      map[common.Hash]time.Time // finished warms (the tx's state is cached)
-	budgetHit map[common.Hash]time.Time // first per-tx budget interrupt
+	done map[common.Hash]time.Time // finished warms (the tx's state is cached)
+
+	// deferNoLimit (lab switch) makes shouldDefer follow the #2581 rule after
+	// the defermax removal: skip while the warm is queued or running, no limit.
+	deferNoLimit atomic.Bool
+	budgetHit    map[common.Hash]time.Time // first per-tx budget interrupt
 
 	txsCh chan core.NewTxsEvent
 	sub   event.Subscription
@@ -663,6 +668,13 @@ func (w *heavyWarmer) runningFor(hash common.Hash) (time.Duration, bool) {
 // its per-tx budget before, deferMax counts from that first interrupt, so the
 // two rules together never delay it for longer than deferMax.
 func (w *heavyWarmer) shouldDefer(tx *types.Transaction) bool {
+	if w != nil && w.deferNoLimit.Load() && tx.Gas() >= w.cfg.gas {
+		if q, r := w.warmPending(tx.Hash()); q || r {
+			heavyWarmDeferredMeter.Mark(1)
+			return true
+		}
+		return false
+	}
 	if w == nil || w.cfg.deferMax == 0 || tx.Gas() < w.cfg.gas {
 		return false
 	}

@@ -672,6 +672,21 @@ func (api *ShadowAPI) SetWarmGate(on bool, coldMs, warmMs, wcMs, wwMs int) (map[
 		"coldAllowMs": c.ColdAllow.Milliseconds(), "warmAllowMs": c.WarmAllow.Milliseconds()}, nil
 }
 
+// SetDeferNoLimit switches the #2581 rule without defermax (skip a heavy tx
+// while its warm is queued or running, no time limit). Lab only.
+func (api *ShadowAPI) SetDeferNoLimit(on bool) (bool, error) {
+	if api.n.miner == nil {
+		return false, errors.New("shadow: needs the producer role")
+	}
+	v, ok := api.n.miner.SetDeferNoLimit(on)
+	if !ok {
+		return false, errors.New("shadow: needs [miner] heavywarm = true")
+	}
+	log.Warn("Shadow deferNoLimit switch", "on", v)
+
+	return v, nil
+}
+
 // WarmGate returns the warm gate counters and setting.
 func (api *ShadowAPI) WarmGate() map[string]any {
 	if api.n.miner == nil {

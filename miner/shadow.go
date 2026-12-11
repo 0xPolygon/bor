@@ -646,6 +646,17 @@ func (m *Miner) SetWarmGate(on bool, coldBudget, warmBudget, coldAllow, warmAllo
 		ColdAllow: coldAllow, WarmAllow: warmAllow}), true
 }
 
+// SetDeferNoLimit (lab) switches the #2581 no-limit defer rule; returns the
+// applied value and false when the warmer is off.
+func (m *Miner) SetDeferNoLimit(on bool) (bool, bool) {
+	if m.worker.heavyWarm == nil {
+		return false, false
+	}
+	m.worker.heavyWarm.deferNoLimit.Store(on)
+
+	return on, true
+}
+
 // WarmGateStats returns the cumulative warm gate counters.
 func (m *Miner) WarmGateStats() (warmGateStats, warmGateConfig) {
 	if m.worker.warmGate == nil {

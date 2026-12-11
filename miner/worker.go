@@ -2129,8 +2129,10 @@ mainloop:
 		if env.shadowApply != nil {
 			probe = shadowProbe(env, tx, w.shadow.classify(tx, from))
 		}
+		readsBefore := env.state.AccountReads + env.state.StorageReads
 		logs, budgetFired, err := w.commitWithBudget(env, tx, txBudget)
 		txDuration := time.Since(lastCommitStart)
+		txReads := env.state.AccountReads + env.state.StorageReads - readsBefore
 		if env.shadowApply != nil {
 			env.shadowApply.record(env, probe, err)
 			env.shadowApply.noteRevert(env, probe, tx, err)
@@ -2196,6 +2198,7 @@ mainloop:
 		case budgetFired && gkind != gateNone:
 			// Warm gate: only this tx is reverted; charge the allowance, skip
 			// the sender for this block, re-offer the tx for a warm.
+			w.logGateHitDetail("budget", env, tx, gkind, txDuration, txReads)
 			w.warmGate.onBudgetHit(w.heavyWarm, env.header.Number.Uint64(), tx, from, gkind, txDuration,
 				env.header.BaseFee, env.signer, w.minerTip())
 			txs.Pop()
@@ -2224,6 +2227,7 @@ mainloop:
 			if gateOn && tx.Gas() > params.TxGas {
 				// The block deadline fired while this tx ran: revoke its
 				// fresh-warm and re-offer it (not charged to Wc/Ww).
+				w.logGateHitDetail("deadline", env, tx, gkind, txDuration, txReads)
 				w.warmGate.onDeadlineHit(w.heavyWarm, env.header.Number.Uint64(), tx, txDuration,
 					env.header.BaseFee, env.signer, w.minerTip())
 			}
