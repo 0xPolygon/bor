@@ -208,6 +208,7 @@ func (s *SpanStore) persistSpanRangeSnapshot(latestID uint64) error {
 	if s.hasPersistedRanges && latestID <= s.persistedRangeLatest {
 		return nil
 	}
+	s.retryRangePersistence = false
 	payload, err := s.snapshotPayload(latestID)
 	if err != nil {
 		return err
@@ -224,6 +225,7 @@ func (s *SpanStore) persistSpanRangeSnapshot(latestID uint64) error {
 		return fmt.Errorf("span range snapshot is too large")
 	}
 	if err := s.rangeDB.Put(s.rangeDBKey, blob); err != nil {
+		s.retryRangePersistence = true
 		return err
 	}
 	s.persistedRangeLatest = latestID
@@ -233,7 +235,7 @@ func (s *SpanStore) persistSpanRangeSnapshot(latestID uint64) error {
 
 func (s *SpanStore) persistLatestSpanRange(latestID uint64) {
 	s.rangePersistMu.Lock()
-	shouldPersist := s.hasPersistedRanges && latestID > s.persistedRangeLatest
+	shouldPersist := s.retryRangePersistence || s.hasPersistedRanges && latestID > s.persistedRangeLatest
 	s.rangePersistMu.Unlock()
 	if shouldPersist {
 		if err := s.persistSpanRangeSnapshot(latestID); err != nil {
@@ -298,5 +300,6 @@ func (s *SpanStore) deleteSpanRangeSnapshot() error {
 	}
 	s.persistedRangeLatest = 0
 	s.hasPersistedRanges = false
+	s.retryRangePersistence = false
 	return nil
 }

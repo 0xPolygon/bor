@@ -19,11 +19,17 @@ type getCountingDB struct {
 type instrumentedSpanRangeDB struct {
 	ethdb.KeyValueStore
 	puts      int
+	putErr    error
 	deleteErr error
 }
 
 func (db *instrumentedSpanRangeDB) Put(key, value []byte) error {
 	db.puts++
+	if db.putErr != nil {
+		err := db.putErr
+		db.putErr = nil
+		return err
+	}
 	return db.KeyValueStore.Put(key, value)
 }
 
@@ -131,6 +137,33 @@ func TestSpanRangePersistenceSkipsAlreadyPersistedLatest(t *testing.T) {
 	require.NoError(t, store.persistSpanRangeSnapshot(uint64(len(ranges)-1)))
 	require.Equal(t, 1, db.puts)
 	store.Close()
+}
+
+func TestSpanRangePersistenceRetriesFailedInitialWrite(t *testing.T) {
+	ranges := contiguousRanges(6, 64)
+	rio := ranges[3].start
+	db := &instrumentedSpanRangeDB{
+		KeyValueStore: rawdb.NewMemoryDatabase(),
+		putErr:        errors.New("transient write failure"),
+	}
+	store := NewSpanStore(newCountingClient(ranges[:5], 0), nil, "1337", new(big.Int).SetUint64(rio))
+	store.stopPollLoop()
+	store.setSpanRangeDatabase(db)
+	require.True(t, store.warmSpanRanges(t.Context()))
+	require.Equal(t, 1, db.puts)
+	require.True(t, store.retryRangePersistence)
+
+	store.setHeimdallClient(newCountingClient(ranges[:6], 0))
+	require.NoError(t, store.updateLatestSpan(t.Context()))
+	require.Equal(t, 2, db.puts, "the next latest-span refresh should retry the failed write")
+	store.Close()
+
+	restartClient := newCountingClient(ranges[:6], 0)
+	restarted := NewSpanStore(restartClient, nil, "1337", new(big.Int).SetUint64(rio))
+	restarted.setSpanRangeDatabase(db)
+	require.True(t, restarted.warmSpanRanges(t.Context()))
+	require.Zero(t, restartClient.totalCalls())
+	restarted.Close()
 }
 
 func TestSpanRangePersistenceIndexesCachedLatestDuringWarmup(t *testing.T) {

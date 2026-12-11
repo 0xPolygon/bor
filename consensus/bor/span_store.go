@@ -46,17 +46,18 @@ type SpanStore struct {
 	// for old blocks walk thousands of span ids without refetching them. spanRangesMu also guards
 	// rangeGen and the swap of store, so a fetch started before PurgeCache can't write into the
 	// caches that replace the purged ones.
-	spanRangesMu         sync.Mutex
-	spanRanges           map[uint64]spanRange
-	rangeGen             uint64
-	rangeFetches         singleflight.Group
-	rangeDB              ethdb.KeyValueStore
-	rangeDBKey           []byte
-	pendingRangeSnapshot *spanRangeSnapshot
-	rangePersistMu       sync.Mutex
-	persistedRangeLatest uint64
-	hasPersistedRanges   bool
-	rangePersistenceOn   atomic.Bool
+	spanRangesMu          sync.Mutex
+	spanRanges            map[uint64]spanRange
+	rangeGen              uint64
+	rangeFetches          singleflight.Group
+	rangeDB               ethdb.KeyValueStore
+	rangeDBKey            []byte
+	pendingRangeSnapshot  *spanRangeSnapshot
+	rangePersistMu        sync.Mutex
+	persistedRangeLatest  uint64
+	hasPersistedRanges    bool
+	retryRangePersistence bool
+	rangePersistenceOn    atomic.Bool
 
 	// lifetime bounds the span fetches shared by concurrent lookups; Close cancels it.
 	lifetime      context.Context
