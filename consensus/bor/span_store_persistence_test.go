@@ -486,6 +486,7 @@ func TestSpanRangePersistenceEncodeErrors(t *testing.T) {
 		}
 		return original(value)
 	}
+	store.hasAttemptedRangeLatest = false
 	require.ErrorIs(t, store.persistSpanRangeSnapshot(3), encodeErr)
 
 	calls = 0
@@ -496,6 +497,7 @@ func TestSpanRangePersistenceEncodeErrors(t *testing.T) {
 		}
 		return original(value)
 	}
+	store.hasAttemptedRangeLatest = false
 	require.ErrorIs(t, store.persistSpanRangeSnapshot(3), encodeErr)
 
 	calls = 0
@@ -506,5 +508,33 @@ func TestSpanRangePersistenceEncodeErrors(t *testing.T) {
 		}
 		return original(value)
 	}
+	store.hasAttemptedRangeLatest = false
 	require.NoError(t, store.persistSpanRangeSnapshot(3))
+}
+
+func TestSpanRangePersistenceDoesNotRepeatPermanentFailure(t *testing.T) {
+	original := encodeSpanRangeRLP
+	t.Cleanup(func() { encodeSpanRangeRLP = original })
+	store := NewSpanStore(nil, nil, "1337", big.NewInt(300))
+	defer store.Close()
+	store.rangeDB = rawdb.NewMemoryDatabase()
+	store.rangeDBKey = []byte("snapshot")
+	store.spanRanges = map[uint64]spanRange{
+		2: {start: 256, end: 319},
+		3: {start: 300, end: 363},
+	}
+	require.NoError(t, store.persistSpanRangeSnapshot(2))
+
+	calls := 0
+	encodeSpanRangeRLP = func(value any) ([]byte, error) {
+		calls++
+		if calls%2 == 0 {
+			return make([]byte, maxSpanRangeSnapshotSize+1), nil
+		}
+		return original(value)
+	}
+	store.persistLatestSpanRange(3)
+	require.Equal(t, 2, calls)
+	store.persistLatestSpanRange(3)
+	require.Equal(t, 2, calls, "a permanent failure should not retry for the same latest span")
 }

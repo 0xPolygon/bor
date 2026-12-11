@@ -205,10 +205,12 @@ func (s *SpanStore) persistSpanRangeSnapshot(latestID uint64) error {
 	}
 	s.rangePersistMu.Lock()
 	defer s.rangePersistMu.Unlock()
-	if s.hasPersistedRanges && latestID <= s.persistedRangeLatest {
+	if !s.retryRangePersistence && s.hasAttemptedRangeLatest && latestID <= s.attemptedRangeLatest {
 		return nil
 	}
 	s.retryRangePersistence = false
+	s.attemptedRangeLatest = latestID
+	s.hasAttemptedRangeLatest = true
 	payload, err := s.snapshotPayload(latestID)
 	if err != nil {
 		return err
@@ -235,7 +237,7 @@ func (s *SpanStore) persistSpanRangeSnapshot(latestID uint64) error {
 
 func (s *SpanStore) persistLatestSpanRange(latestID uint64) {
 	s.rangePersistMu.Lock()
-	shouldPersist := s.retryRangePersistence || s.hasPersistedRanges && latestID > s.persistedRangeLatest
+	shouldPersist := s.retryRangePersistence || s.hasPersistedRanges && (!s.hasAttemptedRangeLatest || latestID > s.attemptedRangeLatest)
 	s.rangePersistMu.Unlock()
 	if shouldPersist {
 		if err := s.persistSpanRangeSnapshot(latestID); err != nil {
@@ -300,6 +302,8 @@ func (s *SpanStore) deleteSpanRangeSnapshot() error {
 	}
 	s.persistedRangeLatest = 0
 	s.hasPersistedRanges = false
+	s.attemptedRangeLatest = 0
+	s.hasAttemptedRangeLatest = false
 	s.retryRangePersistence = false
 	return nil
 }
