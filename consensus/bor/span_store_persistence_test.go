@@ -216,6 +216,34 @@ func TestSpanRangePersistenceRetriesFailedInitialWrite(t *testing.T) {
 	restarted.Close()
 }
 
+func TestSpanRangePersistenceFillsGapAfterFailedInitialWrite(t *testing.T) {
+	ranges := contiguousRanges(6, 64)
+	rio := ranges[3].start
+	db := &instrumentedSpanRangeDB{
+		KeyValueStore: rawdb.NewMemoryDatabase(),
+		putErr:        errors.New("transient write failure"),
+	}
+	store := NewSpanStore(newCountingClient(ranges[:5], 0), nil, "1337", new(big.Int).SetUint64(rio))
+	store.stopPollLoop()
+	store.setSpanRangeDatabase(db)
+	require.True(t, store.warmSpanRanges(t.Context()))
+	require.True(t, store.retryRangePersistence)
+
+	advancedClient := newCountingClient(ranges, 0)
+	store.setHeimdallClient(advancedClient)
+	require.NoError(t, store.updateLatestSpan(t.Context()))
+	require.Equal(t, 1, advancedClient.callsFor(5))
+	require.Equal(t, 2, db.puts)
+	store.Close()
+
+	restartClient := newCountingClient(ranges, 0)
+	restarted := NewSpanStore(restartClient, nil, "1337", new(big.Int).SetUint64(rio))
+	restarted.setSpanRangeDatabase(db)
+	require.True(t, restarted.warmSpanRanges(t.Context()))
+	require.Zero(t, restartClient.totalCalls())
+	restarted.Close()
+}
+
 func TestSpanRangePersistenceIndexesCachedLatestDuringWarmup(t *testing.T) {
 	ranges := contiguousRanges(5, 64)
 	rio := ranges[3].start

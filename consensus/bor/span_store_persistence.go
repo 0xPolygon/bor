@@ -240,12 +240,21 @@ func (s *SpanStore) persistLatestSpanRange(ctx context.Context, latestID uint64)
 	shouldPersist := s.retryRangePersistence || s.hasPersistedRanges && (!s.hasAttemptedRangeLatest || latestID > s.attemptedRangeLatest)
 	persistedLatest := s.persistedRangeLatest
 	hasPersisted := s.hasPersistedRanges
+	retrying := s.retryRangePersistence
+	attemptedLatest := s.attemptedRangeLatest
+	hasAttempted := s.hasAttemptedRangeLatest
 	s.rangePersistMu.Unlock()
 	if !shouldPersist {
 		return nil
 	}
-	if hasPersisted {
-		for id := persistedLatest + 1; id != latestID; id++ {
+	gapBase := persistedLatest
+	fillGap := hasPersisted
+	if !hasPersisted && retrying && hasAttempted {
+		gapBase = attemptedLatest
+		fillGap = true
+	}
+	if fillGap {
+		for id := gapBase + 1; id < latestID; id++ {
 			if _, err := s.spanRangeById(ctx, id); err != nil {
 				s.rangePersistMu.Lock()
 				s.retryRangePersistence = true
