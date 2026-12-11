@@ -365,6 +365,13 @@ func (db *Database) StorageIterator(root common.Hash, account common.Hash, seek 
 	return pdb.StorageIterator(root, account, seek)
 }
 
+// StateHistoryEnabled reports whether historical states can be served from the
+// indexed state history. It is always false for the hash scheme.
+func (db *Database) StateHistoryEnabled() bool {
+	pdb, ok := db.backend.(*pathdb.Database)
+	return ok && pdb.StateHistoryEnabled()
+}
+
 // IndexProgress returns the indexing progress made so far. It provides the
 // number of states that remain unindexed.
 func (db *Database) IndexProgress() (uint64, error) {

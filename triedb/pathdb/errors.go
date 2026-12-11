@@ -32,6 +32,11 @@ var (
 	// to not maintain the layer's original state.
 	errSnapshotStale = errors.New("layer stale")
 
+	// errHistoryRewound is returned by a historical state reader if the state
+	// histories were truncated or reset (rewind, reorg, snap sync) after the
+	// reader was opened. Its state ID may then refer to another state.
+	errHistoryRewound = errors.New("state history rewound")
+
 	// errUnexpectedHistory is returned if an unmatched state history is applied
 	// to the database for state rollback.
 	errUnexpectedHistory = errors.New("unexpected state history")

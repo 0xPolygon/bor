@@ -607,16 +607,10 @@ func (api *API) IntermediateRoots(ctx context.Context, hash common.Hash, config 
 		}
 		msg, _ := core.TransactionToMessage(tx, signer, block.BaseFee())
 		statedb.SetTxContext(tx.Hash(), i)
-		var err error
-		if tx.Type() == types.StateSyncTxType && api.backend.ChainConfig().Bor != nil && api.backend.ChainConfig().Bor.IsMadhugiri(block.Number()) {
-			// State sync transactions are processed differently than normal transactions
-			stateReceiverAddress := api.backend.ChainConfig().Bor.StateReceiverContract
-			_, err = statefull.ApplyStateSyncEvents(ctx, evm, tx, msg, common.HexToAddress(stateReceiverAddress))
-		} else {
-			_, err = core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(msg.GasLimit))
-		}
-
-		if err != nil {
+		if err := replayTx(ctx, replayInput{evm: evm, statedb: statedb, tx: tx, msg: msg}); err != nil {
+			if errors.Is(err, errStateRead) {
+				return nil, fmt.Errorf("replaying tx %#x: %w", tx.Hash(), err)
+			}
 			log.Warn("Tracing intermediate roots did not complete", "txindex", i, "txhash", tx.Hash(), "err", err)
 			// We intentionally don't return the error here: if we do, then the RPC server will not
 			// return the roots. Most likely, the caller already knows that a certain transaction fails to
@@ -629,6 +623,9 @@ func (api *API) IntermediateRoots(ctx context.Context, hash common.Hash, config 
 		// calling IntermediateRoot will internally call Finalize on the state
 		// so any modifications are written to the trie
 		roots = append(roots, statedb.IntermediateRoot(deleteEmptyObjects))
+		if err := stateReadError(statedb, nil); err != nil {
+			return nil, fmt.Errorf("hashing state after tx %#x: %w", tx.Hash(), err)
+		}
 	}
 	return roots, nil
 }
@@ -795,7 +792,7 @@ txloop:
 		msg, _ := core.TransactionToMessage(tx, signer, block.BaseFee())
 		statedb.SetTxContext(tx.Hash(), i)
 		res, err := core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(msg.GasLimit))
-		if err != nil {
+		if err = stateReadError(statedb, err); err != nil {
 			failed = err
 			break txloop
 		}
@@ -907,14 +904,7 @@ func (api *API) standardTraceBlockToFile(ctx context.Context, block *types.Block
 		msg, _ := core.TransactionToMessage(tx, signer, block.BaseFee())
 		if txHash != (common.Hash{}) && tx.Hash() != txHash {
 			// Process the tx to update state, but don't trace it.
-			var err error
-			if tx.Type() == types.StateSyncTxType && chainConfig.Bor != nil && chainConfig.Bor.IsMadhugiri(block.Number()) {
-				stateReceiverAddress := chainConfig.Bor.StateReceiverContract
-				_, err = statefull.ApplyStateSyncEvents(ctx, evm, tx, msg, common.HexToAddress(stateReceiverAddress))
-			} else {
-				_, err = core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(msg.GasLimit))
-			}
-			if err != nil {
+			if err := replayTx(ctx, replayInput{evm: evm, statedb: statedb, tx: tx, msg: msg}); err != nil {
 				return dumps, err
 			}
 			// Finalize the state so any modifications are written to the trie
@@ -969,6 +959,7 @@ func (api *API) standardTraceBlockToFile(ctx context.Context, block *types.Block
 		} else {
 			vmResult, err = core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(msg.GasLimit))
 		}
+		err = stateReadError(statedb, err)
 		if hooks.OnTxEnd != nil {
 			var receipt *types.Receipt
 			if vmResult != nil {
@@ -1478,7 +1469,7 @@ func (api *API) traceTx(ctx context.Context, tx *types.Transaction, message *cor
 			hooks.OnTxStart(evm.GetVMContext(), tx, params.BorSystemAddress)
 		}
 		res, err := statefull.ApplyStateSyncEvents(deadlineCtx, evm, tx, message, stateReceiverAddress)
-		if err != nil {
+		if err = stateReadError(statedb, err); err != nil {
 			if hooks.OnTxEnd != nil {
 				hooks.OnTxEnd(nil, err)
 			}
@@ -1523,7 +1514,7 @@ func (api *API) traceTx(ctx context.Context, tx *types.Transaction, message *cor
 
 	// Handle normal transactions
 	_, err = core.ApplyTransactionWithEVM(message, new(core.GasPool).AddGas(message.GasLimit), statedb, vmctx.BlockNumber, txctx.BlockHash, vmctx.Time, tx, &usedGas, evm)
-	if err != nil {
+	if err = stateReadError(statedb, err); err != nil {
 		return nil, 0, fmt.Errorf("tracing failed: %w", err)
 	}
 	result, err := tracer.GetResult()
