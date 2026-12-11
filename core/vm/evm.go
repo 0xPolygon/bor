@@ -64,7 +64,16 @@ func (evm *EVM) runPrecompile(p PrecompiledContract, addr common.Address, input 
 		stateDB = evm.StateDB
 	}
 	cache := evm.Config.EcrecoverCache
-	if cache == nil || addr != ecrecoverAddr || len(input) > 128 {
+	// The cache is keyed only by address (0x01) + input, not by the concrete
+	// PrecompiledContract implementation. RPC/simulation/tracing paths can
+	// override the precompile set (SetPrecompiles), installing an arbitrary
+	// contract at 0x01. On such an EVM the cache must never be consulted or
+	// populated: a hit would silently return the *real* ecrecover result for
+	// a call that should have run the overridden contract, and a miss would
+	// poison the cache with the overridden contract's output for any other
+	// (non-overridden) EVM sharing it. opKeccak256 needs no equivalent guard:
+	// it is an opcode, not an overridable precompile.
+	if cache == nil || evm.precompilesOverridden || addr != ecrecoverAddr || len(input) > 128 {
 		return RunPrecompiledContract(stateDB, p, addr, input, gas, evm.Config.Tracer, evm.chainRules, evm.precompileCache)
 	}
 	return evm.runEcrecoverWithCache(stateDB, p, addr, input, gas, cache)
@@ -79,7 +88,9 @@ func (evm *EVM) runEcrecoverWithCache(stateDB StateDB, p PrecompiledContract, ad
 	// extra heap allocation. Caller already enforced len(input) <= 128.
 	var key [128]byte
 	copy(key[:], input)
+	meters := evm.Config.ResultCacheConsumer.ecrecoverMeters()
 	if cached, ok := cache.Load(key); ok {
+		meters.hit.Mark(1)
 		gasCost := p.RequiredGas(input)
 		prior, ok := gas.ChargeExecution(gasCost)
 		if !ok {
@@ -91,11 +102,26 @@ func (evm *EVM) runEcrecoverWithCache(stateDB StateDB, p PrecompiledContract, ad
 		if stateDB != nil {
 			stateDB.Touch(addr)
 		}
-		return cached, gas, nil
+		if cached == nil {
+			return nil, gas, nil
+		}
+		// Defensive clone: the cache stores/returns []byte by reference, and
+		// this same stored slice will be handed out to every future hit. If
+		// we returned it directly, a caller mutating its copy in place would
+		// corrupt the cached entry (and thus every other caller's result)
+		// without going through cache.Store again. Cloning here isolates
+		// this caller's copy from the cache and from every other hit.
+		out := append([]byte(nil), cached...)
+		return out, gas, nil
 	}
+	meters.miss.Mark(1)
 	ret, remainingGas, err := RunPrecompiledContract(stateDB, p, addr, input, gas, evm.Config.Tracer, evm.chainRules, evm.precompileCache)
 	if err == nil {
-		cache.Store(key, ret)
+		// Clone before storing: ret is also handed back to this (miss) caller
+		// below, so storing it as-is would let that caller's mutation reach
+		// straight into the cache, corrupting subsequent hits. Store an
+		// independent copy; the hit path above clones again on the way out.
+		cache.Store(key, append([]byte(nil), ret...))
 	}
 	return ret, remainingGas, err
 }
@@ -188,6 +214,13 @@ type EVM struct {
 	// precompiles holds the precompiled contracts for the current epoch
 	precompiles map[common.Address]PrecompiledContract
 
+	// precompilesOverridden is set once SetPrecompiles installs a custom
+	// precompile set (RPC eth_call/eth_simulateV1 state overrides, debug
+	// tracing "overrides" — see internal/ethapi/{simulate,api}.go and
+	// eth/tracers/api.go). Canonical block processing never calls
+	// SetPrecompiles; it only ever trips on these override paths.
+	precompilesOverridden bool
+
 	// jumpDests stores results of JUMPDEST analysis.
 	jumpDests JumpDestCache
 
@@ -196,6 +229,10 @@ type EVM struct {
 
 	readOnly   bool   // Whether to throw on stateful modifications
 	returnData []byte // Last CALL's return data for subsequent reuse
+
+	// mulmodMemo caches the reciprocal of the last full-width MULMOD modulus so
+	// that repeated moduli skip uint256.MulMod's internal Reciprocal recompute.
+	mulmodMemo modReciprocal
 
 	// interrupt is the block-building timeout flag. When set, the interpreter
 	// checks it on every opcode across all call depths (Call, DelegateCall,
@@ -295,6 +332,7 @@ func (evm *EVM) SetPrecompiles(precompiles PrecompiledContracts) {
 	evm.precompiles = precompiles
 	// Overridden precompiles no longer match the address keyed result cache.
 	evm.precompileCache = nil
+	evm.precompilesOverridden = true
 }
 
 // SetJumpDestCache configures the analysis cache.

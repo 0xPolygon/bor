@@ -103,6 +103,9 @@ var deprecatedConfigFields = map[string]bool{
 	"ethconfig.Config.LightNoPrune":            true,
 	"ethconfig.Config.LightNoSyncServe":        true,
 	"ethconfig.Config.EnableStateSizeTracking": true,
+	"legacypool.Config.ConditionalTxs":         true,
+	"legacypool.Config.ConditionalLifetime":    true,
+	"legacypool.Config.ConditionalSlots":       true,
 }
 
 type ethstatsConfig struct {

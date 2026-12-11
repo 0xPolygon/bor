@@ -351,6 +351,7 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 		StatelessSelfValidation: config.StatelessSelfValidation,
 		EnableWitnessStats:      config.EnableWitnessStats,
 		EnableEVMSwitchDispatch: config.EnableEVMSwitchDispatch,
+		EnablePrecompileCache:   config.EnablePrecompileCache,
 	}
 
 	// Setup live tracer if requested
@@ -886,7 +887,7 @@ func (s *Ethereum) Start() error {
 	s.shutdownTracker.Start()
 
 	// Start the networking layer
-	s.handler.Start(s.p2pServer.MaxPeers)
+	s.handler.Start(s.p2pServer.GetMaxPeers())
 
 	// Start the connection manager
 	s.dropper.Start(s.p2pServer, func() bool { return !s.Synced() })

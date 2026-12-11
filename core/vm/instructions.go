@@ -24,6 +24,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/holiman/uint256"
 )
 
 func opAdd(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
@@ -198,7 +199,7 @@ func opAddmod(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 
 func opMulmod(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	x, y, z := scope.Stack.pop2Peek1()
-	z.MulMod(x, y, z)
+	evm.mulmodMemo.mulmod(x, y, z)
 
 	return nil, nil
 }
@@ -255,6 +256,11 @@ func opSAR(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	return nil, nil
 }
 
+// cacheableKeccakLen reports whether a keccak input of length n is eligible for
+// the widened cache. Bounds retained memory (excludes adversarial large inputs)
+// and excludes the 0-length input, which is trivial to hash.
+func cacheableKeccakLen(n int) bool { return n > 0 && n <= 8192 }
+
 func opKeccak256(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	offset, size := scope.Stack.pop1Peek1()
 	data := scope.Memory.GetPtr(offset.Uint64(), size.Uint64())
@@ -271,6 +277,16 @@ func opKeccak256(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 			hash = crypto.Keccak256Hash(data)
 			evm.Config.Keccak256Cache.Store(key, hash)
 		}
+	} else if evm.Config.keccakCache != nil && cacheableKeccakLen(len(data)) {
+		// Widened path for variable-length inputs (every cacheable size except
+		// the legacy 64-byte case above). keccakCache is only set when
+		// EnablePrecompileCache is on. On a hit the helper writes the result
+		// into size and returns true. On a miss it computes and stores the
+		// hash and returns false, so we fall through below.
+		var hit bool
+		if hash, hit = evm.keccakLoadOrCompute(data, size); hit {
+			return nil, nil
+		}
 	} else {
 		hash = crypto.Keccak256Hash(data)
 	}
@@ -280,6 +296,28 @@ func opKeccak256(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	}
 	size.SetBytes(hash[:])
 	return nil, nil
+}
+
+// keccakLoadOrCompute serves opKeccak256's variable-length cache path. On a
+// hit it records the preimage (when enabled), writes the cached hash into
+// size, and returns true so the caller returns immediately. On a miss it
+// computes and stores the hash, then returns it with false so the caller does
+// the shared preimage record and size write. This is the same as the 64-byte
+// miss path.
+func (evm *EVM) keccakLoadOrCompute(data []byte, size *uint256.Int) (common.Hash, bool) {
+	meters := evm.Config.ResultCacheConsumer.keccakMeters()
+	if h, ok := evm.Config.keccakCache.Load(data); ok {
+		markSampled(meters.hit)
+		if evm.Config.EnablePreimageRecording {
+			evm.StateDB.AddPreimage(h, data)
+		}
+		size.SetBytes32(h[:])
+		return h, true
+	}
+	markSampled(meters.miss)
+	h := crypto.Keccak256Hash(data)
+	evm.Config.keccakCache.Store(data, h)
+	return h, false
 }
 
 func opAddress(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {

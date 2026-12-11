@@ -370,6 +370,14 @@ func (bc *BlockChain) GetBlock(hash common.Hash, number uint64) *types.Block {
 	// Cache the found block for next time and return
 	bc.blockCache.Add(block.Hash(), block)
 
+	// A rewind deletes blocks and then purges this cache, so a block read just
+	// before the delete can be added just after the purge. HasBlock and the
+	// import's known-block check trust the cache without asking the database:
+	// confirm the block is still stored, and drop the entry if it is not.
+	if !rawdb.HasBody(bc.db, hash, number) {
+		bc.blockCache.Remove(block.Hash())
+	}
+
 	return block
 }
 
@@ -752,7 +760,12 @@ func (bc *BlockChain) StateAt(root common.Hash) (*state.StateDB, error) {
 // back), the open fails and the caller skips the round; the corrective
 // head event retriggers work on the rolled-back parent.
 func (bc *BlockChain) SealingStateAt(root common.Hash) (*state.StateDB, error) {
-	if err := bc.WaitForPipelinedStateCommit(context.Background(), root); err != nil {
+	return bc.SealingStateAtContext(context.Background(), root)
+}
+
+// SealingStateAtContext is SealingStateAt with a cancellable commit wait.
+func (bc *BlockChain) SealingStateAtContext(ctx context.Context, root common.Hash) (*state.StateDB, error) {
+	if err := bc.WaitForPipelinedStateCommit(ctx, root); err != nil {
 		return nil, err
 	}
 	return state.New(root, bc.statedb)

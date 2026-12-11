@@ -5,6 +5,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/ethereum/go-ethereum/log"
 )
 
 const (
@@ -47,14 +48,44 @@ func (w *WitnessStrategy) WritePrunerHead(db ethdb.KeyValueWriter, cur uint64) {
 func (w *WitnessStrategy) FindEarliest(db ethdb.Database, cutoff uint64) (uint64, bool) {
 	return findEarliestWitness(db, w.witnessStore, cutoff)
 }
-func (w *WitnessStrategy) ReadNumberHashes(db ethdb.Iteratee, from, to uint64) []*NumberHash {
-	return ReadAllHashesInRange(db, from, to)
+func (w *WitnessStrategy) ReadNumberHashes(db ethdb.Database, from, to uint64) []*NumberHash {
+	nhs := ReadAllHashesInRange(db, from, to)
+
+	// Freezing a block removes its header key, and blocks freeze at finality,
+	// long before they leave the retention window. The frozen count is read
+	// after the scan so a block frozen in between is still covered.
+	frozen, err := db.Ancients()
+	if err != nil {
+		return nhs
+	}
+	for n := from; n <= to && n < frozen; n++ {
+		if hash := ReadCanonicalHash(db, n); hash != (common.Hash{}) {
+			nhs = append(nhs, &NumberHash{Number: n, Hash: hash})
+		}
+	}
+	return nhs
 }
 func (w *WitnessStrategy) DeletePerHash(batch ethdb.KeyValueWriter, number uint64, hash common.Hash) {
 	w.witnessStore.DeleteWitness(hash)
 }
 func (w *WitnessStrategy) DeletePerHeight(batch ethdb.KeyValueWriter, number uint64) {
 	// nothing per height for witnesses
+}
+
+// rewindWitnessCursor moves the prune cursor back to the earliest witness still
+// stored below it. Releases that looked up frozen blocks in the key-value store
+// advanced the cursor without deleting their witnesses.
+func rewindWitnessCursor(db ethdb.Database, ws WitnessStore) {
+	cur := ReadWitnessPruneCursor(db)
+	if cur == nil || *cur == 0 {
+		return
+	}
+	earliest, ok := findEarliestWitness(db, ws, *cur-1)
+	if !ok {
+		return
+	}
+	log.Info("witness pruner: rewinding cursor to leftover witnesses", "cursor", *cur, "earliest", earliest)
+	WriteWitnessPruneCursor(db, earliest)
 }
 
 // findEarliestWitness returns the smallest block number h in [0, hi] that has a witness.

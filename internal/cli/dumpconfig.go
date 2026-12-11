@@ -68,7 +68,6 @@ func (c *DumpconfigCommand) Run(args []string) int {
 	userConfig.TxPool.LifeTimeRaw = userConfig.TxPool.LifeTime.String()
 	userConfig.TxPool.StrandedLifetimeRaw = userConfig.TxPool.StrandedLifetime.String()
 	userConfig.TxPool.FilterReloadRaw = userConfig.TxPool.FilterReload.String()
-	userConfig.TxPool.ConditionalLifetimeRaw = userConfig.TxPool.ConditionalLifetime.String()
 	userConfig.TxPool.RebroadcastIntervalRaw = userConfig.TxPool.RebroadcastInterval.String()
 	userConfig.TxPool.RebroadcastMaxAgeRaw = userConfig.TxPool.RebroadcastMaxAge.String()
 	userConfig.Sealer.GasPriceRaw = userConfig.Sealer.GasPrice.String()
@@ -78,7 +77,10 @@ func (c *DumpconfigCommand) Run(args []string) int {
 	userConfig.Gpo.IgnorePriceRaw = userConfig.Gpo.IgnorePrice.String()
 	userConfig.Cache.TrieTimeoutRaw = userConfig.Cache.TrieTimeout.String()
 	userConfig.P2P.TxArrivalWaitRaw = userConfig.P2P.TxArrivalWait.String()
+	userConfig.P2P.PeerIdleGracePeriodRaw = userConfig.P2P.PeerIdleGracePeriod.String()
+	userConfig.P2P.PeerIdleReconnectCooldownRaw = userConfig.P2P.PeerIdleReconnectCooldown.String()
 	userConfig.Sequencer.PollRaw = userConfig.Sequencer.Poll.String()
+	userConfig.Health.MaxHeadAgeRaw = userConfig.Health.MaxHeadAge.String()
 
 	if err := toml.NewEncoder(os.Stdout).Encode(userConfig); err != nil {
 		c.UI.Error(err.Error())

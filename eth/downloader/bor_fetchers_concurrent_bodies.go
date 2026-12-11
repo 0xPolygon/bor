@@ -96,6 +96,9 @@ func (q *bodyQueue) deliver(peer *peerConnection, packet *eth.Response) (int, er
 	resp := packet.Res.(*eth.BlockBodiesResponse)
 	meta := packet.Meta.(eth.BlockBodyHashes)
 	accepted, err := q.queue.DeliverBodies(peer.id, meta, *resp)
+	if err == nil && accepted > 0 {
+		packet.ObserveUsefulBody()
+	}
 	switch {
 	case err == nil && len(*resp) == 0:
 		peer.log.Trace("Requested bodies delivered")

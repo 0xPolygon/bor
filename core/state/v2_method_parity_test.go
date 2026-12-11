@@ -118,17 +118,16 @@ var pdbExemptMethods = map[string]pdbExemptCategory{
 	"WasStorageSlotRead":         catPipelinedSRC,
 
 	// Low-level / utility — not part of the EVM-facing surface.
-	"Database":              catLowLevel,
-	"Error":                 catLowLevel,
-	"GetOrNewStateObject":   catLowLevel,
-	"GetTrie":               catLowLevel,
-	"LogCount":              catLowLevel,
-	"Preimages":             catLowLevel,
-	"Reader":                catLowLevel,
-	"SetStorage":            catLowLevel,
-	"StorageTrie":           catLowLevel,
-	"TxIndex":               catLowLevel,
-	"ValidateKnownAccounts": catLowLevel,
+	"Database":            catLowLevel,
+	"Error":               catLowLevel,
+	"GetOrNewStateObject": catLowLevel,
+	"GetTrie":             catLowLevel,
+	"LogCount":            catLowLevel,
+	"Preimages":           catLowLevel,
+	"Reader":              catLowLevel,
+	"SetStorage":          catLowLevel,
+	"StorageTrie":         catLowLevel,
+	"TxIndex":             catLowLevel,
 
 	// Debug / introspection — purely for tooling.
 	"Dump":              catDebug,

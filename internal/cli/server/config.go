@@ -24,6 +24,7 @@ import (
 	"github.com/ethereum/go-ethereum/cmd/utils"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/fdlimit"
+	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/txpool/legacypool"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/eth/downloader"
@@ -38,6 +39,7 @@ import (
 	"github.com/ethereum/go-ethereum/p2p/enode"
 	"github.com/ethereum/go-ethereum/p2p/nat"
 	"github.com/ethereum/go-ethereum/p2p/netutil"
+	"github.com/ethereum/go-ethereum/p2p/peerpolicy"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
 )
@@ -68,6 +70,12 @@ type Config struct {
 
 	// Use switch-based fast path EVM interpreter
 	EnableEVMSwitchDispatch bool `hcl:"evm-switch-dispatch,optional" toml:"evm-switch-dispatch,optional"`
+
+	// EnablePrecompileCache shares the per-block VM result caches with the
+	// serial import processor and the block builder, and widens keccak caching
+	// to variable-length inputs. The prefetcher and the parallel (V2) workers
+	// share the result caches whether or not this is set.
+	EnablePrecompileCache bool `hcl:"precompile-cache,optional" toml:"precompile-cache,optional"`
 
 	// StateSizeTracking is deprecated and ignored. State size tracking was removed
 	// upstream; the key stays so existing config files still parse.
@@ -210,6 +218,14 @@ type HealthConfig struct {
 
 	// WarnPeerThreshold is the minimum number of peers before bor health check warns.
 	WarnPeerThreshold int `hcl:"warn_peer_threshold,optional" toml:"warn_peer_threshold,optional"`
+
+	// MaxHeadAge is the maximum age of the latest block, while peers hold a newer one,
+	// before bor health check fails.
+	MaxHeadAge    time.Duration `hcl:"-,optional" toml:"-"`
+	MaxHeadAgeRaw string        `hcl:"max_head_age,optional" toml:"max_head_age,optional"`
+
+	// CriticalReturns503 makes /health answer HTTP 503 instead of 200 when the status is critical.
+	CriticalReturns503 bool `hcl:"critical_returns_503,optional" toml:"critical_returns_503,optional"`
 }
 
 type LoggingConfig struct {
@@ -251,8 +267,15 @@ type PprofConfig struct {
 }
 
 type P2PConfig struct {
-	PeerReputation               bool `hcl:"peer-reputation,optional" toml:"peer-reputation,optional"`
-	PeerReputationPerPeerMetrics bool `hcl:"peer-reputation-per-peer-metrics,optional" toml:"peer-reputation-per-peer-metrics,optional"`
+	PeerReputation               bool          `hcl:"peer-reputation,optional" toml:"peer-reputation,optional"`
+	PeerReputationPerPeerMetrics bool          `hcl:"peer-reputation-per-peer-metrics,optional" toml:"peer-reputation-per-peer-metrics,optional"`
+	PeerIdleEviction             bool          `hcl:"peer-idle-eviction,optional" toml:"peer-idle-eviction,optional"`
+	PeerIdleGracePeriod          time.Duration `hcl:"-,optional" toml:"-"`
+	PeerIdleGracePeriodRaw       string        `hcl:"peer-idle-grace-period,optional" toml:"peer-idle-grace-period,optional"`
+	PeerIdleMaxRemovals          int           `hcl:"peer-idle-max-removals,optional" toml:"peer-idle-max-removals,optional"`
+	PeerIdleReconnectCooldown    time.Duration `hcl:"-,optional" toml:"-"`
+	PeerIdleReconnectCooldownRaw string        `hcl:"peer-idle-reconnect-cooldown,optional" toml:"peer-idle-reconnect-cooldown,optional"`
+	PeerIdleOccupancyThreshold   int           `hcl:"peer-idle-occupancy-threshold,optional" toml:"peer-idle-occupancy-threshold,optional"`
 	// MaxPeers sets the maximum number of connected peers
 	MaxPeers uint64 `hcl:"maxpeers,optional" toml:"maxpeers,optional"`
 
@@ -393,16 +416,11 @@ type TxPoolConfig struct {
 	StrandedLifetime    time.Duration `hcl:"-,optional" toml:"-"`
 	StrandedLifetimeRaw string        `hcl:"strandedlifetime,optional" toml:"strandedlifetime,optional"`
 
-	// Conditional enables PIP-15 conditional transactions (bor_sendRawTransactionConditional).
-	// They are never gossiped, so only a block producer can include them
-	Conditional bool `hcl:"conditional,optional" toml:"conditional,optional"`
-
-	// ConditionalLifetime is the maximum amount of time a conditional transaction can stay in the pool
-	ConditionalLifetime    time.Duration `hcl:"-,optional" toml:"-"`
-	ConditionalLifetimeRaw string        `hcl:"conditionallifetime,optional" toml:"conditionallifetime,optional"`
-
-	// ConditionalSlots is the maximum number of known accounts and slots across all pooled conditional transactions
-	ConditionalSlots uint64 `hcl:"conditionalslots,optional" toml:"conditionalslots,optional"`
+	// Deprecated: PIP-15 conditional transactions were removed. These keys are
+	// still parsed so existing config files keep loading, and have no effect.
+	Conditional            bool   `hcl:"conditional,optional" toml:"conditional,omitempty"`
+	ConditionalLifetimeRaw string `hcl:"conditionallifetime,optional" toml:"conditionallifetime,omitempty"`
+	ConditionalSlots       uint64 `hcl:"conditionalslots,optional" toml:"conditionalslots,omitzero"`
 
 	// FilteredAddressesFile is the path to newline-separated list of addresses whose transactions will be filtered
 	FilteredAddressesFile string `hcl:"filtered-addresses,optional" toml:"filtered-addresses,optional"`
@@ -454,6 +472,12 @@ type SealerConfig struct {
 	EnableDynamicTargetGas bool   `hcl:"enableDynamicTargetGas,optional" toml:"enableDynamicTargetGas,optional"`
 	TargetGasMinPercentage uint64 `hcl:"targetGasMinPercentage,optional" toml:"targetGasMinPercentage,optional"`
 	TargetGasMaxPercentage uint64 `hcl:"targetGasMaxPercentage,optional" toml:"targetGasMaxPercentage,optional"`
+
+	// BaseFeeFloor is the base fee floor in wei this producer holds (post-Lisovo, producer
+	// policy only). 0 disables it. When set it is also the target base fee, so the floor
+	// and the gas target can never disagree. It has no default on purpose: the floor
+	// must always be set explicitly.
+	BaseFeeFloor uint64 `hcl:"baseFeeFloor,optional" toml:"baseFeeFloor,optional"`
 
 	// GasPrice is the minimum gas price for mining a transaction
 	GasPrice    *big.Int `hcl:"-,optional" toml:"-"`
@@ -942,6 +966,7 @@ func DefaultConfig() *Config {
 		Verbosity:                   3,
 		EnablePreimageRecording:     false,
 		EnableEVMSwitchDispatch:     false,
+		EnablePrecompileCache:       false,
 		DataDir:                     DefaultDataDir(),
 		Ancient:                     "",
 		DBEngine:                    "pebble",
@@ -968,6 +993,9 @@ func DefaultConfig() *Config {
 		},
 		P2P: &P2PConfig{
 			PeerReputation:       true,
+			PeerIdleEviction:     true,
+			PeerIdleGracePeriod:  peerpolicy.IdleTimeout,
+			PeerIdleMaxRemovals:  1,
 			MaxPeers:             50,
 			MaxPendPeers:         50,
 			Bind:                 "0.0.0.0",
@@ -989,6 +1017,8 @@ func DefaultConfig() *Config {
 				TrustedNodes: []string{},
 				DNS:          []string{},
 			},
+			PeerIdleReconnectCooldown:  p2p.DefaultPeerIdleReconnectCooldown,
+			PeerIdleOccupancyThreshold: p2p.DefaultPeerIdleOccupancyThreshold,
 		},
 		Heimdall: &HeimdallConfig{
 			URL:         "http://localhost:1317",
@@ -1010,9 +1040,6 @@ func DefaultConfig() *Config {
 			GlobalQueue:          131072,
 			LifeTime:             3 * time.Hour,
 			StrandedLifetime:     3 * time.Hour,
-			Conditional:          false,
-			ConditionalLifetime:  5 * time.Minute,
-			ConditionalSlots:     10000,
 			Rebroadcast:          true,
 			RebroadcastInterval:  30 * time.Second,
 			RebroadcastMaxAge:    10 * time.Minute,
@@ -1031,6 +1058,7 @@ func DefaultConfig() *Config {
 			TargetBaseFee:            miner.DefaultConfig.TargetBaseFee,
 			BaseFeeBuffer:            miner.DefaultConfig.BaseFeeBuffer,
 			EnableDynamicTargetGas:   false,
+			BaseFeeFloor:             0,
 			TargetGasMinPercentage:   50,                                         // 50% floor
 			TargetGasMaxPercentage:   80,                                         // 80% ceiling
 			GasPrice:                 big.NewInt(params.BorDefaultMinerGasPrice), // bor's default
@@ -1201,6 +1229,8 @@ func DefaultConfig() *Config {
 			WarnGoRoutineThreshold: 0,
 			MinPeerThreshold:       0,
 			WarnPeerThreshold:      0,
+			MaxHeadAge:             0,
+			CriticalReturns503:     false,
 		},
 		Relay: &RelayConfig{
 			EnablePreconfs:            false,
@@ -1256,12 +1286,15 @@ func (c *Config) fillBigInt() error {
 	return nil
 }
 
+// durationField pairs a parsed duration with the raw string it is read from.
+type durationField struct {
+	path string
+	td   *time.Duration
+	str  *string
+}
+
 func (c *Config) fillTimeDurations() error {
-	tds := []struct {
-		path string
-		td   *time.Duration
-		str  *string
-	}{
+	tds := []durationField{
 		{"jsonrpc.evmtimeout", &c.JsonRPC.RPCEVMTimeout, &c.JsonRPC.RPCEVMTimeoutRaw},
 		{"miner.recommit", &c.Sealer.Recommit, &c.Sealer.RecommitRaw},
 		{"miner.blocktime", &c.Sealer.BlockTime, &c.Sealer.BlockTimeRaw},
@@ -1274,22 +1307,24 @@ func (c *Config) fillTimeDurations() error {
 		{"txpool.lifetime", &c.TxPool.LifeTime, &c.TxPool.LifeTimeRaw},
 		{"txpool.strandedlifetime", &c.TxPool.StrandedLifetime, &c.TxPool.StrandedLifetimeRaw},
 		{"txpool.filter-reload", &c.TxPool.FilterReload, &c.TxPool.FilterReloadRaw},
-		{"txpool.conditionallifetime", &c.TxPool.ConditionalLifetime, &c.TxPool.ConditionalLifetimeRaw},
 		{"txpool.rejournal", &c.TxPool.Rejournal, &c.TxPool.RejournalRaw},
 		{"txpool.rebroadcast-interval", &c.TxPool.RebroadcastInterval, &c.TxPool.RebroadcastIntervalRaw},
 		{"txpool.rebroadcast-max-age", &c.TxPool.RebroadcastMaxAge, &c.TxPool.RebroadcastMaxAgeRaw},
 		{"cache.timeout", &c.Cache.TrieTimeout, &c.Cache.TrieTimeoutRaw},
 		{"p2p.txarrivalwait", &c.P2P.TxArrivalWait, &c.P2P.TxArrivalWaitRaw},
+		{"p2p.peer-idle-grace-period", &c.P2P.PeerIdleGracePeriod, &c.P2P.PeerIdleGracePeriodRaw},
+		{"p2p.peer-idle-reconnect-cooldown", &c.P2P.PeerIdleReconnectCooldown, &c.P2P.PeerIdleReconnectCooldownRaw},
 		{"rpc.txsync.defaulttimeout", &c.JsonRPC.TxSyncDefaultTimeout, &c.JsonRPC.TxSyncDefaultTimeoutRaw},
 		{"rpc.txsync.maxtimeout", &c.JsonRPC.TxSyncMaxTimeout, &c.JsonRPC.TxSyncMaxTimeoutRaw},
 	}
 
 	if c.Sequencer != nil {
-		tds = append(tds, struct {
-			path string
-			td   *time.Duration
-			str  *string
-		}{"sequencer.poll", &c.Sequencer.Poll, &c.Sequencer.PollRaw})
+		tds = append(tds, durationField{"sequencer.poll", &c.Sequencer.Poll, &c.Sequencer.PollRaw})
+	}
+
+	// HCL configs without a [health] block leave Health nil.
+	if c.Health != nil {
+		tds = append(tds, durationField{"health.max_head_age", &c.Health.MaxHeadAge, &c.Health.MaxHeadAgeRaw})
 	}
 
 	for _, x := range tds {
@@ -1307,6 +1342,12 @@ func (c *Config) fillTimeDurations() error {
 	return nil
 }
 
+// setsDeprecatedConditional reports whether any of the removed PIP-15
+// conditional transaction settings is set.
+func (t *TxPoolConfig) setsDeprecatedConditional() bool {
+	return t.Conditional || t.ConditionalLifetimeRaw != "" || t.ConditionalSlots != 0
+}
+
 func readConfigFile(path string) (*Config, error) {
 	ext := filepath.Ext(path)
 	if ext == ".toml" {
@@ -1314,7 +1355,7 @@ func readConfigFile(path string) (*Config, error) {
 	}
 
 	config := &Config{
-		P2P:    &P2PConfig{PeerReputation: true},
+		P2P:    &P2PConfig{PeerReputation: true, PeerIdleEviction: true, PeerIdleGracePeriod: peerpolicy.IdleTimeout, PeerIdleMaxRemovals: 1, PeerIdleReconnectCooldown: p2p.DefaultPeerIdleReconnectCooldown, PeerIdleOccupancyThreshold: p2p.DefaultPeerIdleOccupancyThreshold},
 		Cache:  &CacheConfig{},
 		Sealer: &SealerConfig{},
 		// HCL configs don't start from DefaultConfig, so an omitted
@@ -1348,6 +1389,51 @@ func readConfigFile(path string) (*Config, error) {
 	return config, nil
 }
 
+// useBaseFeeFloorAsTarget makes miner.baseFeeFloor the target base fee
+// everywhere it is read (miner config, validations, Bor config), so the floor
+// and the dynamic gas limit / gas target can never disagree. It must run
+// before any of them reads TargetBaseFee.
+func (s *SealerConfig) useBaseFeeFloorAsTarget() {
+	if s.BaseFeeFloor == 0 {
+		return
+	}
+	log.Info("Base fee floor enabled, it replaces miner.targetBaseFee", "floor", s.BaseFeeFloor, "targetBaseFee", s.TargetBaseFee)
+	s.TargetBaseFee = s.BaseFeeFloor
+}
+
+// applyBaseFeeFloor wires miner.baseFeeFloor into the Bor config. TargetBaseFee
+// already equals the floor (see useBaseFeeFloorAsTarget).
+func (s *SealerConfig) applyBaseFeeFloor(bor *params.BorConfig) {
+	if s.BaseFeeFloor == 0 {
+		return
+	}
+	enabled, floor := true, s.BaseFeeFloor
+	bor.BaseFeeFloor = &enabled
+	bor.TargetBaseFee = &floor
+}
+
+// copyGenesisForRuntime returns a copy of the genesis whose chain config and
+// Bor config can be changed without touching the shared chain preset.
+// buildEth writes runtime producer settings (target gas, base fee floor) into
+// them, and chains.GetChain returns the same preset to every caller, so
+// writing into it would leak one configuration into the next one built in
+// the same process.
+func copyGenesisForRuntime(genesis *core.Genesis) *core.Genesis {
+	if genesis == nil {
+		return nil
+	}
+	g := *genesis
+	if g.Config != nil {
+		cfg := *g.Config
+		if cfg.Bor != nil {
+			bor := *cfg.Bor
+			cfg.Bor = &bor
+		}
+		g.Config = &cfg
+	}
+	return &g
+}
+
 func (c *Config) loadChain() error {
 	chain, err := chains.GetChain(c.Chain)
 	if err != nil {
@@ -1379,7 +1465,7 @@ func (c *Config) buildEth(stack *node.Node, accountManager *accounts.Manager) (*
 	// have the chain object for it.
 	if !c.Developer.Enabled {
 		n.NetworkId = c.chain.NetworkId
-		n.Genesis = c.chain.Genesis
+		n.Genesis = copyGenesisForRuntime(c.chain.Genesis)
 	}
 
 	n.HeimdallURL = c.Heimdall.URL
@@ -1409,6 +1495,7 @@ func (c *Config) buildEth(stack *node.Node, accountManager *accounts.Manager) (*
 
 	n.EnablePreimageRecording = c.EnablePreimageRecording
 	n.EnableEVMSwitchDispatch = c.EnableEVMSwitchDispatch
+	n.EnablePrecompileCache = c.EnablePrecompileCache
 	n.VMTrace = c.VMTrace
 	n.VMTraceJsonConfig = c.VMTraceJsonConfig
 
@@ -1428,9 +1515,9 @@ func (c *Config) buildEth(stack *node.Node, accountManager *accounts.Manager) (*
 		n.TxPool.GlobalQueue = c.TxPool.GlobalQueue
 		n.TxPool.Lifetime = c.TxPool.LifeTime
 		n.TxPool.StrandedLifetime = c.TxPool.StrandedLifetime
-		n.TxPool.ConditionalTxs = c.TxPool.Conditional
-		n.TxPool.ConditionalLifetime = c.TxPool.ConditionalLifetime
-		n.TxPool.ConditionalSlots = c.TxPool.ConditionalSlots
+		if c.TxPool.setsDeprecatedConditional() {
+			log.Warn("txpool.conditional, txpool.conditionallifetime and txpool.conditionalslots are deprecated and have no effect: bor_sendRawTransactionConditional (PIP-15) was removed")
+		}
 
 		filteredAddrs, err := legacypool.LoadFilteredAddresses(c.TxPool.FilteredAddressesFile)
 		if err != nil {
@@ -1467,6 +1554,7 @@ func (c *Config) buildEth(stack *node.Node, accountManager *accounts.Manager) (*
 		}
 
 		// Dynamic gas limit configuration
+		c.Sealer.useBaseFeeFloorAsTarget()
 		n.Miner.EnableDynamicGasLimit = c.Sealer.EnableDynamicGasLimit
 		n.Miner.GasLimitMin = c.Sealer.GasLimitMin
 		n.Miner.GasLimitMax = c.Sealer.GasLimitMax
@@ -1556,6 +1644,8 @@ func (c *Config) buildEth(stack *node.Node, accountManager *accounts.Manager) (*
 			n.Genesis.Config.Bor.TargetBaseFee = &c.Sealer.TargetBaseFee
 			n.Genesis.Config.Bor.BaseFeeBuffer = &c.Sealer.BaseFeeBuffer
 		}
+
+		c.Sealer.applyBaseFeeFloor(n.Genesis.Config.Bor)
 	}
 
 	// unlock accounts
@@ -1622,7 +1712,7 @@ func (c *Config) buildEth(stack *node.Node, accountManager *accounts.Manager) (*
 
 		// update the parameters
 		n.NetworkId = c.chain.NetworkId
-		n.Genesis = c.chain.Genesis
+		n.Genesis = copyGenesisForRuntime(c.chain.Genesis)
 
 		// Set runtime miner gas parameters in BorConfig for developer mode
 		if n.Genesis != nil && n.Genesis.Config != nil && n.Genesis.Config.Bor != nil {
@@ -2131,6 +2221,7 @@ func (c *Config) buildNode(logger log.Logger) (*node.Config, error) {
 		EnablePersonal:        c.JsonRPC.EnablePersonal,
 		P2P: p2p.Config{
 			MaxPeers:             int(c.P2P.MaxPeers),
+			PeerIdleEviction:     c.P2P.PeerIdleEviction && c.P2P.PeerReputation,
 			MaxPendingPeers:      int(c.P2P.MaxPendPeers),
 			ListenAddr:           c.P2P.Bind + ":" + strconv.Itoa(int(c.P2P.Port)),
 			DiscoveryV4:          c.P2P.Discovery.DiscoveryV4,
@@ -2164,6 +2255,9 @@ func (c *Config) buildNode(logger log.Logger) (*node.Config, error) {
 		WSJsonRPCExecutionPoolRequestTimeout:   c.JsonRPC.Ws.ExecutionPoolRequestTimeout,
 		HTTPJsonRPCExecutionPoolSize:           c.JsonRPC.Http.ExecutionPoolSize,
 		HTTPJsonRPCExecutionPoolRequestTimeout: c.JsonRPC.Http.ExecutionPoolRequestTimeout,
+	}
+	if err := c.P2P.applyPeerIdle(&cfg.P2P); err != nil {
+		return nil, err
 	}
 
 	if c.P2P.NetRestrict != "" {
