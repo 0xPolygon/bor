@@ -154,12 +154,12 @@ func (s *SpanStore) validatePendingRangeSnapshot(ctx context.Context, latestID u
 	if snapshot == nil || snapshot.Payload.LatestID >= latestID {
 		return nil
 	}
-	span, err := s.rangeSpanAt(ctx, s.rangeGeneration(), snapshot.Payload.LatestID)
+	current, err := s.fetchSnapshotTipRange(ctx, snapshot.Payload.LatestID)
 	if err != nil {
 		return err
 	}
 	last := snapshot.Payload.Ranges[len(snapshot.Payload.Ranges)-1]
-	if last.Start == span.StartBlock && last.End == span.EndBlock {
+	if last.Start == current.start && last.End == current.end {
 		return nil
 	}
 	s.spanRangesMu.Lock()
@@ -168,6 +168,19 @@ func (s *SpanStore) validatePendingRangeSnapshot(ctx context.Context, latestID u
 	}
 	s.spanRangesMu.Unlock()
 	return nil
+}
+
+func (s *SpanStore) fetchSnapshotTipRange(ctx context.Context, id uint64) (current spanRange, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("fetching span %d: %v", id, recovered)
+		}
+	}()
+	span, err := s.rangeSpanAt(ctx, s.rangeGeneration(), id)
+	if err != nil {
+		return spanRange{}, err
+	}
+	return spanRange{start: span.StartBlock, end: span.EndBlock}, nil
 }
 
 func (s *SpanStore) snapshotMatchesLatest(snapshot *spanRangeSnapshot, latestID, latestStart, latestEnd uint64) bool {

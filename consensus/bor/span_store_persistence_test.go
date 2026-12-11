@@ -118,6 +118,24 @@ func TestSpanRangePersistenceRejectsStaleOlderSnapshot(t *testing.T) {
 	restarted.Close()
 }
 
+func TestSpanRangePersistenceRecoversSavedTipFetchPanic(t *testing.T) {
+	ranges := contiguousRanges(5, 64)
+	rio := ranges[3].start
+	db := rawdb.NewMemoryDatabase()
+	first := NewSpanStore(newCountingClient(ranges[:5], 0), nil, "1337", new(big.Int).SetUint64(rio))
+	first.setSpanRangeDatabase(db)
+	require.True(t, first.warmSpanRanges(t.Context()))
+	first.Close()
+
+	client := &faultyClient{dynamicHeimdallClient: newLookupClient(ranges), panics: true}
+	restarted := NewSpanStore(client, nil, "1337", new(big.Int).SetUint64(rio))
+	restarted.setSpanRangeDatabase(db)
+	var completed bool
+	require.NotPanics(t, func() { completed = restarted.warmSpanRanges(t.Context()) })
+	require.False(t, completed)
+	restarted.Close()
+}
+
 func TestSpanRangePersistenceFallsBackForCorruptSnapshot(t *testing.T) {
 	ranges := contiguousRanges(5, 64)
 	rio := ranges[3].start
