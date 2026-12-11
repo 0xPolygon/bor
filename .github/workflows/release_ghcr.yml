@@ -129,6 +129,40 @@ jobs:
               --output-certificate "${artifact}.pem"
           done
 
+      - name: Record registry image digests
+        shell: bash
+        env:
+          INDEX_DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$INDEX_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Invalid image index digest"
+            exit 1
+          fi
+
+          repo="${REGISTRY}/${IMAGE_NAME}"
+          out="bor-${RELEASE_TAG}-DOCKER-DIGESTS.txt"
+
+          {
+            echo "tag ${repo}:${RELEASE_TAG}"
+            echo "index ${repo}@${INDEX_DIGEST}"
+            docker buildx imagetools inspect "${repo}@${INDEX_DIGEST}" \
+              --format '{{range .Manifest.Manifests}}{{if .Platform}}{{.Platform.OS}}/{{.Platform.Architecture}} {{.Digest}}{{"\n"}}{{end}}{{end}}' |
+              awk -v repo="$repo" '$1 == "linux/amd64" || $1 == "linux/arm64" { print $1, repo "@" $2 }'
+          } > "$out"
+
+          # Both platform digests must be present, otherwise fail the release.
+          for arch in amd64 arm64; do
+            grep -q "^linux/${arch} .*@sha256:[0-9a-f]\{64\}$" "$out" || {
+              echo "Missing ${arch} digest"
+              cat "$out"
+              exit 1
+            }
+          done
+
+          cat "$out"
+
       - name: Create and sign Docker checksum manifest
         shell: bash
         env:
@@ -177,6 +211,7 @@ jobs:
           sha256sum \
             "bor-${RELEASE_TAG}-amd64.tar.gz" \
             "bor-${RELEASE_TAG}-arm64.tar.gz" \
+            "bor-${RELEASE_TAG}-DOCKER-DIGESTS.txt" \
             > "$manifest"
 
           printf '%s' "$GPG_PASSPHRASE" |
@@ -254,6 +289,7 @@ jobs:
             done
 
             gcloud storage cp \
+              "bor-${RELEASE_TAG}-DOCKER-DIGESTS.txt" \
               "$manifest" \
               "${manifest}.asc" \
               "$bucket"
