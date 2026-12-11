@@ -43,9 +43,9 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/diffguard-mutations
-          key: ${{ runner.os }}-diffguard-mutations-v1-${{ hashFiles('**/go.sum') }}-pr-${{ github.event.pull_request.number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ${{ runner.os }}-diffguard-mutations-v1-${{ hashFiles('**/go.sum', 'core/allocs/**', '**/testdata/**') }}-pr-${{ github.event.pull_request.number }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            ${{ runner.os }}-diffguard-mutations-v1-${{ hashFiles('**/go.sum') }}-pr-${{ github.event.pull_request.number }}-
+            ${{ runner.os }}-diffguard-mutations-v1-${{ hashFiles('**/go.sum', 'core/allocs/**', '**/testdata/**') }}-pr-${{ github.event.pull_request.number }}-
 
       - name: Install diffguard
         run: go install github.com/0xPolygon/diffguard/cmd/diffguard@835413b44e3820700cea0d5e391d1948b458f2e6
@@ -75,7 +75,7 @@ jobs:
             . | tee "$GITHUB_STEP_SUMMARY"
 
       - name: Save mutation results
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && (steps.diffguard.outcome == 'success' || steps.diffguard.outcome == 'failure') }}
         uses: actions/cache/save@v6
         with:
           path: ${{ runner.temp }}/diffguard-mutations
