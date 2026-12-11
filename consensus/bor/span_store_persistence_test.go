@@ -1,0 +1,290 @@
+package bor
+
+import (
+	"math/big"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/ethereum/go-ethereum/rlp"
+	"github.com/stretchr/testify/require"
+)
+
+type getCountingDB struct {
+	ethdb.KeyValueStore
+	gets int
+}
+
+func (db *getCountingDB) Get(key []byte) ([]byte, error) {
+	db.gets++
+	return db.KeyValueStore.Get(key)
+}
+
+func validTestSpanRangePayload() spanRangeSnapshotPayload {
+	return spanRangeSnapshotPayload{
+		Version:  spanRangeSnapshotVersion,
+		ChainID:  "1337",
+		RioBlock: "300",
+		LatestID: 3,
+		Ranges: []persistedSpanRange{
+			{ID: 2, Start: 256, End: 319},
+			{ID: 3, Start: 300, End: 363},
+		},
+	}
+}
+
+func encodeTestSpanRangeSnapshot(t *testing.T, payload spanRangeSnapshotPayload) []byte {
+	t.Helper()
+	checksum := spanRangeSnapshotChecksum(payload)
+	blob, err := rlp.EncodeToBytes(spanRangeSnapshot{Payload: payload, Checksum: checksum})
+	require.NoError(t, err)
+	return blob
+}
+
+func TestSpanRangePersistenceRestoresAndWarmsIncrementally(t *testing.T) {
+	ranges := contiguousRanges(5, 64)
+	rio := ranges[3].start
+	db := rawdb.NewMemoryDatabase()
+
+	firstClient := newCountingClient(ranges[:5], 0)
+	first := NewSpanStore(firstClient, nil, "1337", new(big.Int).SetUint64(rio))
+	first.setSpanRangeDatabase(db)
+	require.True(t, first.warmSpanRanges(t.Context()))
+	require.Positive(t, firstClient.totalCalls())
+	first.Close()
+
+	unchangedClient := newCountingClient(ranges[:5], 0)
+	unchanged := NewSpanStore(unchangedClient, nil, "1337", new(big.Int).SetUint64(rio))
+	unchanged.setSpanRangeDatabase(db)
+	require.True(t, unchanged.warmSpanRanges(t.Context()))
+	unchanged.Close()
+	require.Zero(t, unchangedClient.totalCalls(), "an unchanged restart should not refetch span ranges")
+
+	restartClient := newCountingClient(ranges, 0)
+	restarted := NewSpanStore(restartClient, nil, "1337", new(big.Int).SetUint64(rio))
+	restarted.setSpanRangeDatabase(db)
+	require.True(t, restarted.warmSpanRanges(t.Context()))
+	defer restarted.Close()
+	require.Equal(t, 1, restartClient.totalCalls(), "only the span created since the snapshot should be fetched")
+
+	latest, err := restarted.getLatestSpan(t.Context())
+	require.NoError(t, err)
+	for _, id := range []uint64{3, 4, 5} {
+		for _, block := range []uint64{ranges[id].start - 1, ranges[id].start, ranges[id].start + 1} {
+			want, ok := highestContaining(ranges, block)
+			require.True(t, ok)
+			got, err := restarted.spanIdContaining(t.Context(), block, latest)
+			require.NoError(t, err, "span %d block %d", id, block)
+			require.Equal(t, want, got, "span %d block %d", id, block)
+		}
+	}
+}
+
+func TestSpanRangePersistenceFallsBackForCorruptSnapshot(t *testing.T) {
+	ranges := contiguousRanges(5, 64)
+	rio := ranges[3].start
+	db := rawdb.NewMemoryDatabase()
+
+	first := NewSpanStore(newCountingClient(ranges, 0), nil, "1337", new(big.Int).SetUint64(rio))
+	first.setSpanRangeDatabase(db)
+	require.True(t, first.warmSpanRanges(t.Context()))
+	first.Close()
+	require.NoError(t, db.Put(spanRangeSnapshotKey("1337", new(big.Int).SetUint64(rio)), []byte("corrupt")))
+
+	client := newCountingClient(ranges, 0)
+	restarted := NewSpanStore(client, nil, "1337", new(big.Int).SetUint64(rio))
+	restarted.setSpanRangeDatabase(db)
+	require.True(t, restarted.warmSpanRanges(t.Context()))
+	restarted.Close()
+	require.Equal(t, 4, client.totalCalls(), "corrupt snapshot should fall back to the full post-Rio walk")
+}
+
+func TestSpanRangePersistenceRejectsNewerSnapshot(t *testing.T) {
+	ranges := contiguousRanges(5, 64)
+	rio := ranges[3].start
+	db := rawdb.NewMemoryDatabase()
+
+	first := NewSpanStore(newCountingClient(ranges, 0), nil, "1337", new(big.Int).SetUint64(rio))
+	first.setSpanRangeDatabase(db)
+	require.True(t, first.warmSpanRanges(t.Context()))
+	first.Close()
+
+	client := newCountingClient(ranges[:5], 0)
+	restarted := NewSpanStore(client, nil, "1337", new(big.Int).SetUint64(rio))
+	restarted.setSpanRangeDatabase(db)
+	require.True(t, restarted.warmSpanRanges(t.Context()))
+	restarted.Close()
+	require.Equal(t, 3, client.totalCalls(), "snapshot ahead of Heimdall should be ignored")
+}
+
+func TestSpanRangePersistenceIsKeyedByChainAndRio(t *testing.T) {
+	ranges := contiguousRanges(5, 64)
+	rio := ranges[3].start
+	db := rawdb.NewMemoryDatabase()
+
+	first := NewSpanStore(newCountingClient(ranges, 0), nil, "1337", new(big.Int).SetUint64(rio))
+	first.setSpanRangeDatabase(db)
+	require.True(t, first.warmSpanRanges(t.Context()))
+	first.Close()
+
+	tests := []struct {
+		name      string
+		chainID   string
+		rio       uint64
+		wantCalls int
+	}{
+		{name: "chain", chainID: "other-chain", rio: rio, wantCalls: 4},
+		{name: "Rio", chainID: "1337", rio: rio + 1, wantCalls: 3},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			client := newCountingClient(ranges, 0)
+			restarted := NewSpanStore(client, nil, test.chainID, new(big.Int).SetUint64(test.rio))
+			restarted.setSpanRangeDatabase(db)
+			require.True(t, restarted.warmSpanRanges(t.Context()))
+			restarted.Close()
+			require.Equal(t, test.wantCalls, client.totalCalls())
+		})
+	}
+}
+
+func TestSpanRangePersistencePurgeDeletesSnapshot(t *testing.T) {
+	ranges := contiguousRanges(5, 64)
+	rio := new(big.Int).SetUint64(ranges[3].start)
+	db := rawdb.NewMemoryDatabase()
+	store := NewSpanStore(newCountingClient(ranges, 0), nil, "1337", rio)
+	store.setSpanRangeDatabase(db)
+	require.True(t, store.warmSpanRanges(t.Context()))
+
+	key := spanRangeSnapshotKey("1337", rio)
+	present, err := db.Has(key)
+	require.NoError(t, err)
+	require.True(t, present)
+	store.PurgeCache()
+	present, err = db.Has(key)
+	require.NoError(t, err)
+	require.False(t, present)
+	store.Close()
+}
+
+func TestSpanRangePersistenceDecodeValidation(t *testing.T) {
+	rio := big.NewInt(300)
+	valid := validTestSpanRangePayload()
+	decoded, err := decodeSpanRangeSnapshot(encodeTestSpanRangeSnapshot(t, valid), "1337", rio)
+	require.NoError(t, err)
+	require.Equal(t, valid, decoded.Payload)
+	oneBlock := validTestSpanRangePayload()
+	oneBlock.Ranges[0].Start = oneBlock.Ranges[0].End
+	_, err = decodeSpanRangeSnapshot(encodeTestSpanRangeSnapshot(t, oneBlock), "1337", rio)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name   string
+		mutate func(*spanRangeSnapshotPayload)
+	}{
+		{name: "version", mutate: func(p *spanRangeSnapshotPayload) { p.Version++ }},
+		{name: "chain", mutate: func(p *spanRangeSnapshotPayload) { p.ChainID = "other" }},
+		{name: "Rio", mutate: func(p *spanRangeSnapshotPayload) { p.RioBlock = "301" }},
+		{name: "empty", mutate: func(p *spanRangeSnapshotPayload) { p.Ranges = nil }},
+		{name: "reversed range", mutate: func(p *spanRangeSnapshotPayload) { p.Ranges[0].Start = p.Ranges[0].End + 1 }},
+		{name: "non-consecutive", mutate: func(p *spanRangeSnapshotPayload) { p.Ranges[1].ID++ }},
+		{name: "latest mismatch", mutate: func(p *spanRangeSnapshotPayload) { p.LatestID++ }},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			payload := validTestSpanRangePayload()
+			test.mutate(&payload)
+			_, err := decodeSpanRangeSnapshot(encodeTestSpanRangeSnapshot(t, payload), "1337", rio)
+			require.Error(t, err)
+		})
+	}
+
+	_, err = decodeSpanRangeSnapshot([]byte("not RLP"), "1337", rio)
+	require.ErrorContains(t, err, "expected input list")
+	_, err = decodeSpanRangeSnapshot(make([]byte, maxSpanRangeSnapshotSize+1), "1337", rio)
+	require.EqualError(t, err, "span range snapshot is too large")
+	_, err = decodeSpanRangeSnapshot(make([]byte, maxSpanRangeSnapshotSize), "1337", rio)
+	require.Error(t, err)
+	require.NotEqual(t, "span range snapshot is too large", err.Error())
+	tooMany := validTestSpanRangePayload()
+	tooMany.Ranges = make([]persistedSpanRange, maxSpanRangeSnapshotItems+1)
+	require.EqualError(t, validateSpanRangeSnapshot(spanRangeSnapshot{Payload: tooMany}, "1337", rio), "invalid span range snapshot length")
+	maxItems := validTestSpanRangePayload()
+	maxItems.Ranges = make([]persistedSpanRange, maxSpanRangeSnapshotItems)
+	require.EqualError(t, validateSpanRangeSnapshot(spanRangeSnapshot{Payload: maxItems}, "1337", rio), "invalid span range snapshot checksum")
+	checksum := spanRangeSnapshotChecksum(valid)
+	checksum[0] ^= 0xff
+	blob, err := rlp.EncodeToBytes(spanRangeSnapshot{Payload: valid, Checksum: checksum})
+	require.NoError(t, err)
+	_, err = decodeSpanRangeSnapshot(blob, "1337", rio)
+	require.Error(t, err)
+}
+
+func TestSpanRangePersistenceRestoreValidation(t *testing.T) {
+	tests := []struct {
+		name        string
+		mutate      func(*spanRangeSnapshotPayload)
+		latestID    uint64
+		latestStart uint64
+		latestEnd   uint64
+		wantRanges  int
+	}{
+		{name: "valid", latestID: 3, latestStart: 300, latestEnd: 363, wantRanges: 2},
+		{name: "older snapshot", latestID: 4, latestStart: 364, latestEnd: 427, wantRanges: 2},
+		{name: "ahead", latestID: 2, latestStart: 256, latestEnd: 319},
+		{name: "first is post Rio", latestID: 3, latestStart: 300, latestEnd: 363, mutate: func(p *spanRangeSnapshotPayload) { p.Ranges[0].Start = 300 }},
+		{name: "later is pre Rio", latestID: 3, latestStart: 299, latestEnd: 363, mutate: func(p *spanRangeSnapshotPayload) { p.Ranges[1].Start = 299 }},
+		{name: "latest range mismatch", latestID: 3, latestStart: 301, latestEnd: 363},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			payload := validTestSpanRangePayload()
+			if test.mutate != nil {
+				test.mutate(&payload)
+			}
+			store := NewSpanStore(nil, nil, "1337", big.NewInt(300))
+			store.pendingRangeSnapshot = &spanRangeSnapshot{Payload: payload}
+			store.restoreSpanRangeSnapshot(test.latestID, test.latestStart, test.latestEnd)
+			require.Len(t, store.spanRanges, test.wantRanges)
+			require.Nil(t, store.pendingRangeSnapshot)
+			store.Close()
+		})
+	}
+
+	store := NewSpanStore(nil, nil, "1337", big.NewInt(300))
+	store.spanRanges = map[uint64]spanRange{2: {start: 1, end: 2}}
+	store.pendingRangeSnapshot = &spanRangeSnapshot{Payload: validTestSpanRangePayload()}
+	store.restoreSpanRangeSnapshot(3, 300, 363)
+	require.Equal(t, spanRange{start: 1, end: 2}, store.spanRanges[2], "a live range must not be overwritten")
+	require.Equal(t, spanRange{start: 300, end: 363}, store.spanRanges[3])
+	store.Close()
+}
+
+func TestSpanRangePersistenceSnapshotPayloadErrors(t *testing.T) {
+	store := NewSpanStore(nil, nil, "1337", big.NewInt(300))
+	defer store.Close()
+	require.NoError(t, store.persistSpanRangeSnapshot(0), "persistence without a database is a no-op")
+
+	store.spanRanges = map[uint64]spanRange{1: {start: 300, end: 363}}
+	_, err := store.snapshotPayload(2)
+	require.EqualError(t, err, "span range 2 is missing")
+	store.rangeDB = rawdb.NewMemoryDatabase()
+	store.rangeDBKey = []byte("snapshot")
+	require.EqualError(t, store.persistSpanRangeSnapshot(2), "span range 2 is missing")
+
+	store.spanRanges = map[uint64]spanRange{0: {start: 300, end: 363}}
+	_, err = store.snapshotPayload(0)
+	require.EqualError(t, err, "span range snapshot does not reach pre-Rio history")
+
+	require.Nil(t, spanRangeSnapshotKey("1337", nil))
+	nilRioStore := NewSpanStore(nil, nil, "1337", nil)
+	nilRioStore.setSpanRangeDatabase(rawdb.NewMemoryDatabase())
+	require.Nil(t, nilRioStore.rangeDB)
+	nilRioStore.Close()
+
+	emptyDB := &getCountingDB{KeyValueStore: rawdb.NewMemoryDatabase()}
+	emptyStore := NewSpanStore(nil, nil, "1337", big.NewInt(300))
+	emptyStore.setSpanRangeDatabase(emptyDB)
+	require.Zero(t, emptyDB.gets, "a missing snapshot should not be read")
+	emptyStore.Close()
+}

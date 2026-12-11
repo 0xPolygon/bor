@@ -1,0 +1,210 @@
+package bor
+
+import (
+	"bytes"
+	"fmt"
+	"math/big"
+
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/ethereum/go-ethereum/log"
+	"github.com/ethereum/go-ethereum/rlp"
+)
+
+const (
+	spanRangeSnapshotVersion  = uint64(1)
+	maxSpanRangeSnapshotSize  = 1024 * 1024
+	maxSpanRangeSnapshotItems = 50_000
+	spanRangeSnapshotPrefix   = "bor-span-ranges-"
+)
+
+type persistedSpanRange struct {
+	ID    uint64
+	Start uint64
+	End   uint64
+}
+
+type spanRangeSnapshotPayload struct {
+	Version  uint64
+	ChainID  string
+	RioBlock string
+	LatestID uint64
+	Ranges   []persistedSpanRange
+}
+
+type spanRangeSnapshot struct {
+	Payload  spanRangeSnapshotPayload
+	Checksum []byte
+}
+
+func spanRangeSnapshotKey(chainID string, rioBlock *big.Int) []byte {
+	if rioBlock == nil {
+		return nil
+	}
+	identity := []byte(chainID + ":" + rioBlock.String())
+	return append([]byte(spanRangeSnapshotPrefix), crypto.Keccak256(identity)...)
+}
+
+func (s *SpanStore) setSpanRangeDatabase(db ethdb.KeyValueStore) {
+	key := spanRangeSnapshotKey(s.chainId, s.rioBlock)
+	if db == nil || key == nil {
+		return
+	}
+	s.rangeDB = db
+	s.rangeDBKey = key
+
+	present, err := db.Has(key)
+	if err != nil {
+		log.Warn("Failed to check span range snapshot", "err", err)
+		return
+	}
+	if !present {
+		return
+	}
+	blob, err := db.Get(key)
+	if err != nil {
+		log.Warn("Failed to read span range snapshot", "err", err)
+		return
+	}
+	snapshot, err := decodeSpanRangeSnapshot(blob, s.chainId, s.rioBlock)
+	if err != nil {
+		log.Warn("Ignoring invalid span range snapshot", "err", err)
+		return
+	}
+	s.spanRangesMu.Lock()
+	s.pendingRangeSnapshot = snapshot
+	s.spanRangesMu.Unlock()
+}
+
+func decodeSpanRangeSnapshot(blob []byte, chainID string, rioBlock *big.Int) (*spanRangeSnapshot, error) {
+	if len(blob) > maxSpanRangeSnapshotSize {
+		return nil, fmt.Errorf("span range snapshot is too large")
+	}
+	var snapshot spanRangeSnapshot
+	if err := rlp.DecodeBytes(blob, &snapshot); err != nil {
+		return nil, err
+	}
+	if err := validateSpanRangeSnapshot(snapshot, chainID, rioBlock); err != nil {
+		return nil, err
+	}
+	return &snapshot, nil
+}
+
+func validateSpanRangeSnapshot(snapshot spanRangeSnapshot, chainID string, rioBlock *big.Int) error {
+	payload := snapshot.Payload
+	if payload.Version != spanRangeSnapshotVersion || payload.ChainID != chainID || payload.RioBlock != rioBlock.String() {
+		return fmt.Errorf("span range snapshot identity mismatch")
+	}
+	if len(payload.Ranges) == 0 || len(payload.Ranges) > maxSpanRangeSnapshotItems {
+		return fmt.Errorf("invalid span range snapshot length")
+	}
+	if !bytes.Equal(snapshot.Checksum, spanRangeSnapshotChecksum(payload)) {
+		return fmt.Errorf("invalid span range snapshot checksum")
+	}
+	return validatePersistedSpanRanges(payload)
+}
+
+func validatePersistedSpanRanges(payload spanRangeSnapshotPayload) error {
+	for i, item := range payload.Ranges {
+		if item.Start > item.End || i > 0 && item.ID != payload.Ranges[i-1].ID+1 {
+			return fmt.Errorf("invalid span range snapshot entry")
+		}
+	}
+	if payload.Ranges[len(payload.Ranges)-1].ID != payload.LatestID {
+		return fmt.Errorf("span range snapshot latest id mismatch")
+	}
+	return nil
+}
+
+func spanRangeSnapshotChecksum(payload spanRangeSnapshotPayload) []byte {
+	blob, _ := rlp.EncodeToBytes(payload)
+	return crypto.Keccak256(blob)
+}
+
+func (s *SpanStore) restoreSpanRangeSnapshot(latestID, latestStart, latestEnd uint64) {
+	s.spanRangesMu.Lock()
+	defer s.spanRangesMu.Unlock()
+
+	snapshot := s.pendingRangeSnapshot
+	s.pendingRangeSnapshot = nil
+	if !s.snapshotMatchesLatest(snapshot, latestID, latestStart, latestEnd) {
+		return
+	}
+	if s.spanRanges == nil {
+		s.spanRanges = make(map[uint64]spanRange, len(snapshot.Payload.Ranges))
+	}
+	for _, item := range snapshot.Payload.Ranges {
+		if _, exists := s.spanRanges[item.ID]; !exists {
+			s.spanRanges[item.ID] = spanRange{start: item.Start, end: item.End}
+		}
+	}
+}
+
+func (s *SpanStore) snapshotMatchesLatest(snapshot *spanRangeSnapshot, latestID, latestStart, latestEnd uint64) bool {
+	if snapshot == nil || snapshot.Payload.LatestID > latestID || !s.beforeRio(snapshot.Payload.Ranges[0].Start) {
+		return false
+	}
+	for _, item := range snapshot.Payload.Ranges[1:] {
+		if s.beforeRio(item.Start) {
+			return false
+		}
+	}
+	last := snapshot.Payload.Ranges[len(snapshot.Payload.Ranges)-1]
+	return snapshot.Payload.LatestID != latestID || (last.Start == latestStart && last.End == latestEnd)
+}
+
+func (s *SpanStore) persistSpanRangeSnapshot(latestID uint64) error {
+	if s.rangeDB == nil || len(s.rangeDBKey) == 0 {
+		return nil
+	}
+	payload, err := s.snapshotPayload(latestID)
+	if err != nil {
+		return err
+	}
+	checksum := spanRangeSnapshotChecksum(payload)
+	blob, _ := rlp.EncodeToBytes(spanRangeSnapshot{Payload: payload, Checksum: checksum})
+	if len(blob) > maxSpanRangeSnapshotSize {
+		return fmt.Errorf("span range snapshot is too large")
+	}
+	return s.rangeDB.Put(s.rangeDBKey, blob)
+}
+
+func (s *SpanStore) snapshotPayload(latestID uint64) (spanRangeSnapshotPayload, error) {
+	s.spanRangesMu.Lock()
+	defer s.spanRangesMu.Unlock()
+
+	ranges := make([]persistedSpanRange, 0)
+	for id := latestID; ; id-- {
+		if len(ranges) == maxSpanRangeSnapshotItems {
+			return spanRangeSnapshotPayload{}, fmt.Errorf("span range snapshot has too many entries")
+		}
+		r, ok := s.spanRanges[id]
+		if !ok {
+			return spanRangeSnapshotPayload{}, fmt.Errorf("span range %d is missing", id)
+		}
+		ranges = append(ranges, persistedSpanRange{ID: id, Start: r.start, End: r.end})
+		if s.beforeRio(r.start) {
+			break
+		}
+		if id == 0 {
+			return spanRangeSnapshotPayload{}, fmt.Errorf("span range snapshot does not reach pre-Rio history")
+		}
+	}
+	for left, right := 0, len(ranges)-1; left < right; left, right = left+1, right-1 {
+		ranges[left], ranges[right] = ranges[right], ranges[left]
+	}
+	return spanRangeSnapshotPayload{
+		Version:  spanRangeSnapshotVersion,
+		ChainID:  s.chainId,
+		RioBlock: s.rioBlock.String(),
+		LatestID: latestID,
+		Ranges:   ranges,
+	}, nil
+}
+
+func (s *SpanStore) deleteSpanRangeSnapshot() error {
+	if s.rangeDB != nil && len(s.rangeDBKey) != 0 {
+		return s.rangeDB.Delete(s.rangeDBKey)
+	}
+	return nil
+}

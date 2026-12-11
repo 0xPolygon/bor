@@ -14,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus/bor/heimdall/span"
 	"github.com/ethereum/go-ethereum/consensus/bor/valset"
+	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/rpc"
 
@@ -45,10 +46,13 @@ type SpanStore struct {
 	// for old blocks walk thousands of span ids without refetching them. spanRangesMu also guards
 	// rangeGen and the swap of store, so a fetch started before PurgeCache can't write into the
 	// caches that replace the purged ones.
-	spanRangesMu sync.Mutex
-	spanRanges   map[uint64]spanRange
-	rangeGen     uint64
-	rangeFetches singleflight.Group
+	spanRangesMu         sync.Mutex
+	spanRanges           map[uint64]spanRange
+	rangeGen             uint64
+	rangeFetches         singleflight.Group
+	rangeDB              ethdb.KeyValueStore
+	rangeDBKey           []byte
+	pendingRangeSnapshot *spanRangeSnapshot
 
 	// lifetime bounds the span fetches shared by concurrent lookups; Close cancels it.
 	lifetime      context.Context
@@ -375,6 +379,9 @@ func (s *SpanStore) setHeimdallClient(client IHeimdallClient) {
 func (s *SpanStore) PurgeCache() {
 	s.stopPollLoop()
 	s.stopRangeWarmup()
+	if err := s.deleteSpanRangeSnapshot(); err != nil {
+		log.Warn("Failed to delete span range snapshot", "err", err)
+	}
 
 	// Create a new cache to replace the old one. Bumping the generation keeps fetches still in
 	// flight from the purged state out of the new caches, and out of lookups started from now on.
@@ -382,6 +389,7 @@ func (s *SpanStore) PurgeCache() {
 	s.spanRangesMu.Lock()
 	s.store = newCache
 	s.spanRanges = nil
+	s.pendingRangeSnapshot = nil
 	s.rangeGen++
 	s.spanRangesMu.Unlock()
 	// Clear the latest span cache
