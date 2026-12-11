@@ -278,8 +278,11 @@ func (bc *BlockChain) pollWitnessCache(hash common.Hash, timeout, interval time.
 			if w, ok := bc.witnessCache.Peek(hash); ok {
 				return w
 			}
+			if w := bc.witnessStore.ReadWitness(hash); len(w) > 0 {
+				return w
+			}
 		case <-deadline.C:
-			return nil
+			return bc.witnessStore.ReadWitness(hash)
 		}
 	}
 }

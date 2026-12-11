@@ -35,15 +35,12 @@ func (c *witnessCache) Add(hash common.Hash, witness []byte) {
 	defer c.lock.Unlock()
 
 	previous, replaced := c.cache.Peek(hash)
-	if uint64(len(witness)) > c.maxBytes {
-		if replaced {
-			c.cache.Remove(hash)
-			c.usedBytes -= uint64(len(previous))
-		}
-		return
-	}
 	if replaced {
+		c.cache.Remove(hash)
 		c.usedBytes -= uint64(len(previous))
+	}
+	if uint64(len(witness)) > c.maxBytes {
+		return
 	}
 	for c.usedBytes+uint64(len(witness)) > c.maxBytes {
 		_, oldest, ok := c.cache.RemoveOldest()

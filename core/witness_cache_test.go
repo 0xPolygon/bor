@@ -10,8 +10,10 @@ package core
 
 import (
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/stretchr/testify/require"
 )
 
@@ -58,6 +60,41 @@ func TestWitnessCacheReplacementUpdatesSize(t *testing.T) {
 	require.Equal(t, 1, cache.Len())
 }
 
+func TestWitnessCacheReplacingOldestPreservesByteLimit(t *testing.T) {
+	cache := newWitnessCache(3, 10)
+	first := common.HexToHash("0x01")
+	second := common.HexToHash("0x02")
+	cache.Add(first, []byte("1234"))
+	cache.Add(second, []byte("1234"))
+
+	cache.Add(first, []byte("1234567"))
+	require.True(t, cache.Contains(first))
+	require.False(t, cache.Contains(second))
+	require.Equal(t, uint64(7), cache.usedBytes)
+}
+
+func TestWitnessCachePollReadsDelayedStoreWrite(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	chain := &BlockChain{
+		witnessCache: newWitnessCache(3, 1),
+		witnessStore: rawdb.GetWitnessStore(db),
+	}
+	hash := common.HexToHash("0x01")
+	witness := []byte("oversized")
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		chain.witnessStore.WriteWitness(hash, witness)
+	}()
+
+	start := time.Now()
+	require.Equal(t, witness, chain.pollWitnessCache(hash, 250*time.Millisecond, time.Millisecond))
+	require.Less(t, time.Since(start), 100*time.Millisecond)
+
+	storedHash := common.HexToHash("0x02")
+	chain.witnessStore.WriteWitness(storedHash, witness)
+	require.Equal(t, witness, chain.pollWitnessCache(storedHash, time.Millisecond, time.Second))
+}
+
 func TestWitnessCacheAllowsExactByteLimit(t *testing.T) {
 	cache := newWitnessCache(3, 10)
 	first := common.HexToHash("0x01")
@@ -67,6 +104,11 @@ func TestWitnessCacheAllowsExactByteLimit(t *testing.T) {
 	cache.Add(second, []byte("12345"))
 	require.True(t, cache.Contains(first))
 	require.True(t, cache.Contains(second))
+	require.Equal(t, uint64(10), cache.usedBytes)
+
+	cache.Purge()
+	cache.Add(first, []byte("1234567890"))
+	require.True(t, cache.Contains(first))
 	require.Equal(t, uint64(10), cache.usedBytes)
 }
 
