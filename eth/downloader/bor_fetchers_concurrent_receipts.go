@@ -17,6 +17,7 @@
 package downloader
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -83,12 +84,18 @@ func (q *receiptQueue) request(peer *peerConnection, req *fetchRequest, resCh ch
 		q.receiptFetchHook(req.Headers)
 	}
 
-	hashes := make([]common.Hash, 0, len(req.Headers))
+	var (
+		hashes  = make([]common.Hash, 0, len(req.Headers))
+		gasUsed = make([]uint64, 0, len(req.Headers))
+		numbers = make([]uint64, 0, len(req.Headers))
+	)
 	for _, header := range req.Headers {
 		hashes = append(hashes, header.Hash())
+		gasUsed = append(gasUsed, header.GasUsed)
+		numbers = append(numbers, header.Number.Uint64())
 	}
 
-	return peer.peer.RequestReceipts(hashes, resCh)
+	return peer.peer.RequestReceipts(hashes, gasUsed, numbers, resCh)
 }
 
 // deliver is responsible for taking a generic response packet from the concurrent
@@ -96,7 +103,14 @@ func (q *receiptQueue) request(peer *peerConnection, req *fetchRequest, resCh ch
 func (q *receiptQueue) deliver(peer *peerConnection, packet *eth.Response) (int, error) {
 	// We're expecting a full decoded receipt list instead of encoded receipts for storage
 	// we used to have earlier.
-	receipts, getReceiptListHashes := eth.EncodeReceiptsAndPrepareHasher(packet.Res, q.queue.borConfig)
+	receipts, getReceiptListHashes, err := eth.EncodeReceiptsAndPrepareHasher(packet.Res, q.queue.borConfig)
+	if err != nil {
+		peer.log.Debug("Failed to deliver retrieved receipts", "err", err)
+		// The queue never saw this delivery, so hand the reserved headers back
+		// before the peer is dropped.
+		q.unreserve(peer.id)
+		return 0, fmt.Errorf("%w: %w: %v", errInvalidReceipt, errUndecodableResponse, err)
+	}
 	if receipts == nil || getReceiptListHashes == nil {
 		peer.log.Warn("Unknown receipt list type, discarding packet")
 		return 0, nil

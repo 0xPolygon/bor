@@ -19,6 +19,7 @@ import (
 	"github.com/ethereum/go-ethereum/p2p"
 	"github.com/ethereum/go-ethereum/p2p/enode"
 	"github.com/ethereum/go-ethereum/p2p/peerpolicy"
+	"github.com/ethereum/go-ethereum/rlp"
 )
 
 type observedImport struct {
@@ -37,7 +38,7 @@ func TestBlockContributionRequiresNewImport(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, _ := invalidHeaderFetcher(func(*types.Header) error { return nil }, nil)
-			peer := eth.NewPeer(eth.ETH69, p2p.NewPeer(enode.ID{1}, "", nil), nil, nil)
+			peer := eth.NewPeer(eth.ETH69, p2p.NewPeer(enode.ID{1}, "", nil), nil, nil, nil)
 			t.Cleanup(peer.Close)
 			var useful bool
 			peer.SetObserver(func(event peerpolicy.Evidence) { useful = event.Activity.UsefulBlock })
@@ -68,7 +69,7 @@ func TestFetchedBlockCreditsSupplier(t *testing.T) {
 	t.Cleanup(tester.fetcher.Stop)
 	local, remote := p2p.MsgPipe()
 	t.Cleanup(func() { local.Close(); remote.Close() })
-	peer := eth.NewPeer(eth.ETH69, p2p.NewPeer(enode.ID{1}, "", nil), local, nil)
+	peer := eth.NewPeer(eth.ETH69, p2p.NewPeer(enode.ID{1}, "", nil), local, nil, nil)
 	t.Cleanup(peer.Close)
 	credited := make(chan struct{}, 2)
 	peer.SetObserver(func(event peerpolicy.Evidence) {
@@ -89,18 +90,30 @@ func TestFetchedBlockCreditsSupplier(t *testing.T) {
 			if err := msg.Decode(&req); err != nil {
 				return err
 			}
-			return p2p.Send(remote, eth.BlockHeadersMsg, &eth.BlockHeadersPacket{
-				RequestId: req.RequestId, BlockHeadersRequest: eth.BlockHeadersRequest{blocks[req.Origin.Hash].Header()},
-			})
+			headers, err := rlp.EncodeToRawList([]*types.Header{blocks[req.Origin.Hash].Header()})
+			if err != nil {
+				return err
+			}
+			return p2p.Send(remote, eth.BlockHeadersMsg, &eth.BlockHeadersPacket{RequestId: req.RequestId, List: headers})
 		case eth.GetBlockBodiesMsg:
 			var req eth.GetBlockBodiesPacket
 			if err := msg.Decode(&req); err != nil {
 				return err
 			}
 			body := blocks[req.GetBlockBodiesRequest[0]].Body()
-			return p2p.Send(remote, eth.BlockBodiesMsg, &eth.BlockBodiesPacket{
-				RequestId: req.RequestId, BlockBodiesResponse: eth.BlockBodiesResponse{{Transactions: body.Transactions, Uncles: body.Uncles}},
-			})
+			txs, err := rlp.EncodeToRawList(body.Transactions)
+			if err != nil {
+				return err
+			}
+			uncles, err := rlp.EncodeToRawList(body.Uncles)
+			if err != nil {
+				return err
+			}
+			bodies, err := rlp.EncodeToRawList([]eth.BlockBody{{Transactions: txs, Uncles: uncles}})
+			if err != nil {
+				return err
+			}
+			return p2p.Send(remote, eth.BlockBodiesMsg, &eth.BlockBodiesPacket{RequestId: req.RequestId, List: bodies})
 		default:
 			return fmt.Errorf("unexpected request code %d", msg.Code)
 		}
@@ -228,5 +241,56 @@ func TestBlockFetcherInvalidHeaderObserverOptional(t *testing.T) {
 
 	if dropped != "supplier" {
 		t.Fatalf("existing drop changed: %q", dropped)
+	}
+}
+
+func TestBlockFetcherUndecodableBodyObservation(t *testing.T) {
+	hashes, blocks := makeChain(1, 0, genesis)
+	header := blocks[hashes[0]].Header()
+	if header.TxHash == types.EmptyTxsHash {
+		t.Fatal("test block needs a body to fetch")
+	}
+	tester := newTester(false)
+	defer tester.fetcher.Stop()
+	observed := make(chan string, 1)
+	tester.fetcher.SetInvalidBodyObserver(func(peer string) { observed <- peer })
+
+	undecodableBodies := func(_ []common.Hash, sink chan *eth.Response) (*eth.Request, error) {
+		var body eth.BlockBody
+		if err := rlp.DecodeBytes([]byte{0xc3, 0xc1, 0x80, 0xc0}, &body); err != nil {
+			return nil, err
+		}
+		bodies := eth.BlockBodiesResponse{body}
+		req := &eth.Request{Peer: "bad"}
+		// The roots match the requested header, so the body is decoded.
+		meta := eth.BlockBodyHashes{TransactionRoots: []common.Hash{header.TxHash}, UncleHashes: []common.Hash{header.UncleHash}, WithdrawalRoots: []common.Hash{{}}}
+		go func() { sink <- &eth.Response{Req: req, Res: &bodies, Meta: meta, Done: make(chan error, 1)} }()
+		return req, nil
+	}
+	tester.fetcher.Notify("bad", hashes[0], 1, time.Now().Add(-arriveTimeout), tester.makeHeaderFetcher("bad", blocks, -gatherSlack), undecodableBodies, tester.makeWitnessFetcher("bad", blocks, 0))
+
+	select {
+	case peer := <-observed:
+		if peer != "bad" {
+			t.Fatalf("observed %q, want the body supplier", peer)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("undecodable body was not observed")
+	}
+}
+
+func TestRequestedBodies(t *testing.T) {
+	requested := &types.Header{TxHash: common.Hash{1}, UncleHash: common.Hash{2}}
+	bodies := eth.BlockBodiesResponse{{}, {}, {}}
+	hashes := eth.BlockBodyHashes{
+		TransactionRoots: []common.Hash{{1}, {1}, {3}},
+		UncleHashes:      []common.Hash{{2}, {3}, {2}},
+	}
+	got := requestedBodies(bodies, hashes, []*types.Header{requested})
+	if len(got) != 1 {
+		t.Fatalf("kept %d bodies, want only the one matching both roots", len(got))
+	}
+	if got := requestedBodies(bodies, eth.BlockBodyHashes{}, []*types.Header{requested}); len(got) != 0 {
+		t.Fatalf("kept %d bodies without hashes", len(got))
 	}
 }

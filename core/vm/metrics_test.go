@@ -91,7 +91,7 @@ func TestEcrecoverCacheMetrics(t *testing.T) {
 	p := &stubPrecompile{gasCost: 3000}
 	input := []byte{0x01, 0x02, 0x03}
 
-	if _, _, err := evm.runPrecompile(p, ecrecoverAddr, input, 100000); err != nil {
+	if _, _, err := evm.runPrecompile(p, ecrecoverAddr, input, NewGasBudget(100000, 0)); err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
 	if got := meters.miss.Snapshot().Count() - missBefore; got != 1 {
@@ -101,7 +101,7 @@ func TestEcrecoverCacheMetrics(t *testing.T) {
 		t.Fatalf("hit delta after miss = %d, want 0", got)
 	}
 
-	if _, _, err := evm.runPrecompile(p, ecrecoverAddr, input, 100000); err != nil {
+	if _, _, err := evm.runPrecompile(p, ecrecoverAddr, input, NewGasBudget(100000, 0)); err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
 	if got := meters.hit.Snapshot().Count() - hitBefore; got != 1 {

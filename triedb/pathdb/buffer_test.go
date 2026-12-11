@@ -39,7 +39,7 @@ func (s *blockingAncientStore) Ancients() (uint64, error) {
 	return 0, nil
 }
 
-func (s *blockingAncientStore) Tail() (uint64, error) {
+func (s *blockingAncientStore) Tail(string) (uint64, error) {
 	return 0, nil
 }
 
@@ -73,7 +73,7 @@ func (s *blockingAncientStore) TruncateHead(uint64) (uint64, error) {
 	return 0, nil
 }
 
-func (s *blockingAncientStore) TruncateTail(uint64) (uint64, error) {
+func (s *blockingAncientStore) TruncateTail(string, uint64) (uint64, error) {
 	return 0, nil
 }
 
@@ -489,6 +489,7 @@ func TestDiskLayerCommitForceFlushDoesNotCarryStates(t *testing.T) {
 			NoAsyncFlush:     true,
 		},
 		diskdb: diskdb,
+		writer: newAsyncWriter(),
 	}
 
 	addrHash := common.HexToHash("0x01")
@@ -541,6 +542,7 @@ func TestDiskLayerCommitHistoryFlushDoesNotCarryStates(t *testing.T) {
 		},
 		diskdb:       diskdb,
 		stateFreezer: freezer,
+		writer:       newAsyncWriter(),
 	}
 
 	addrHash1 := common.HexToHash("0x01")
@@ -611,6 +613,7 @@ func TestDiskLayerCommitCarryOverIsolation(t *testing.T) {
 		},
 		diskdb:       diskdb,
 		stateFreezer: freezer,
+		writer:       newAsyncWriter(),
 	}
 
 	addrHash := common.HexToHash("0x01")

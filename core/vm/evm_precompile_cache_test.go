@@ -32,14 +32,14 @@ func TestRunEcrecoverWithCache_NilCached(t *testing.T) {
 	evm.Config.EcrecoverCache = cache
 	p := &stubPrecompile{gasCost: 3000}
 
-	ret, remaining, err := evm.runPrecompile(p, ecrecoverAddr, input, 10000)
+	ret, remaining, err := evm.runPrecompile(p, ecrecoverAddr, input, NewGasBudget(10000, 0))
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
 	if ret != nil {
 		t.Fatalf("expected nil return (cached nil), got %x", ret)
 	}
-	if remaining != 10000-3000 {
+	if remaining.ExecutionGas != 10000-3000 {
 		t.Fatalf("expected gas=%d, got %d", 10000-3000, remaining)
 	}
 }
@@ -57,14 +57,14 @@ func TestRunEcrecoverWithCache_BytesCached(t *testing.T) {
 	evm.Config.EcrecoverCache = cache
 	p := &stubPrecompile{gasCost: 3000}
 
-	ret, remaining, err := evm.runPrecompile(p, ecrecoverAddr, input, 10000)
+	ret, remaining, err := evm.runPrecompile(p, ecrecoverAddr, input, NewGasBudget(10000, 0))
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
 	if len(ret) != 4 || ret[0] != 0xde {
 		t.Fatalf("expected cached bytes, got %x", ret)
 	}
-	if remaining != 7000 {
+	if remaining.ExecutionGas != 7000 {
 		t.Fatalf("expected gas=7000, got %d", remaining)
 	}
 }
@@ -81,7 +81,7 @@ func TestRunEcrecoverWithCache_OOG(t *testing.T) {
 	evm.Config.EcrecoverCache = cache
 	p := &stubPrecompile{gasCost: 3000}
 
-	_, _, err := evm.runPrecompile(p, ecrecoverAddr, input, 1000)
+	_, _, err := evm.runPrecompile(p, ecrecoverAddr, input, NewGasBudget(1000, 0))
 	if err != ErrOutOfGas {
 		t.Fatalf("expected ErrOutOfGas, got %v", err)
 	}
@@ -104,7 +104,7 @@ func TestEcrecoverCache_NotUsedWhenPrecompilesOverridden(t *testing.T) {
 	evm.SetPrecompiles(PrecompiledContracts{ecrecoverAddr: custom})
 
 	input := make([]byte, 128)
-	ret, _, err := evm.runPrecompile(custom, ecrecoverAddr, input, 100000)
+	ret, _, err := evm.runPrecompile(custom, ecrecoverAddr, input, NewGasBudget(100000, 0))
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
@@ -131,7 +131,7 @@ func TestEcrecoverCache_HitNotAliased(t *testing.T) {
 	evm.Config.EcrecoverCache = cache
 	p := &stubPrecompile{gasCost: 3000}
 
-	ret1, _, err := evm.runPrecompile(p, ecrecoverAddr, input, 100000)
+	ret1, _, err := evm.runPrecompile(p, ecrecoverAddr, input, NewGasBudget(100000, 0))
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
@@ -142,7 +142,7 @@ func TestEcrecoverCache_HitNotAliased(t *testing.T) {
 	// Mutate the slice returned to the first caller.
 	ret1[0] = 0xff
 
-	ret2, _, err := evm.runPrecompile(p, ecrecoverAddr, input, 100000)
+	ret2, _, err := evm.runPrecompile(p, ecrecoverAddr, input, NewGasBudget(100000, 0))
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
@@ -194,7 +194,7 @@ func TestEcrecoverCache_HitPathCloneNotAliased(t *testing.T) {
 	p := &ecrecover{}
 
 	// Call 1: MISS — populates the cache with the real recovered address.
-	ret1, _, err := evm.runPrecompile(p, ecrecoverAddr, input, 100000)
+	ret1, _, err := evm.runPrecompile(p, ecrecoverAddr, input, NewGasBudget(100000, 0))
 	if err != nil {
 		t.Fatalf("unexpected err on miss: %v", err)
 	}
@@ -205,7 +205,7 @@ func TestEcrecoverCache_HitPathCloneNotAliased(t *testing.T) {
 
 	// Call 2: HIT — mutate the returned slice in place. If runEcrecoverWithCache
 	// did not clone on the hit path, this corrupts the cache's backing array.
-	ret2, _, err := evm.runPrecompile(p, ecrecoverAddr, input, 100000)
+	ret2, _, err := evm.runPrecompile(p, ecrecoverAddr, input, NewGasBudget(100000, 0))
 	if err != nil {
 		t.Fatalf("unexpected err on hit: %v", err)
 	}
@@ -219,7 +219,7 @@ func TestEcrecoverCache_HitPathCloneNotAliased(t *testing.T) {
 	// Call 3: HIT again — must return the correct, unmutated ecrecover
 	// result. If the hit-path clone were removed, this would observe the
 	// mutation from call 2 and fail.
-	ret3, _, err := evm.runPrecompile(p, ecrecoverAddr, input, 100000)
+	ret3, _, err := evm.runPrecompile(p, ecrecoverAddr, input, NewGasBudget(100000, 0))
 	if err != nil {
 		t.Fatalf("unexpected err on final hit: %v", err)
 	}

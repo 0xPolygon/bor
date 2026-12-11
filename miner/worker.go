@@ -113,6 +113,7 @@ var (
 	errBlockInterruptedByRecommit = errors.New("recommit interrupt while building block")
 	errRebuildForSequence         = errors.New("competing producer holds this height; rebuild on the store's sequence")
 	errBlockInterruptedByTimeout  = errors.New("timeout while building block")
+	errStateReadFailure           = errors.New("state read failed while building block")
 
 	// metrics gauge to track total and empty blocks sealed by a miner
 	sealedBlocksCounter      = metrics.NewRegisteredCounter("worker/sealedBlocks", nil)
@@ -427,7 +428,7 @@ func stateSyncReserveFor(config *params.ChainConfig, number *big.Int) uint64 {
 	return params.MaxStateSyncBytesPerBlock
 }
 
-// txFits reports whether the transaction fits into the block size limit.
+// txFitsSize reports whether the transaction fits into the block size limit.
 func (env *environment) txFitsSize(tx *types.Transaction) bool {
 	return env.size+tx.Size() < params.MaxBlockSize-maxBlockSizeBufferZone-env.stateSyncReserve
 }
@@ -466,6 +467,11 @@ type newPayloadResult struct {
 	receipts []*types.Receipt       // Receipts collected during construction
 	requests [][]byte               // Consensus layer requests collected during block construction
 	witness  *stateless.Witness     // Witness is an optional stateless proof
+
+	// revertedTxs and revertedIdx record the transactions tried-and-reverted
+	// during construction and the index each was assigned.
+	revertedTxs []*types.Transaction
+	revertedIdx []uint32
 }
 
 // getWorkReq represents a request for getting a new sealing work with provided parameters.
@@ -1256,7 +1262,8 @@ func (w *worker) mainLoop() {
 			// nolint : nestif
 			if !w.IsRunning() && !w.config.DisablePendingBlock && w.current != nil {
 				// If block is already full, abort
-				if gp := w.current.gasPool; gp != nil && gp.Gas() < params.TxGas {
+				isAmsterdam := w.chainConfig.IsAmsterdam(w.current.header.Number)
+				if gp := w.current.gasPool; gp != nil && gp.Available(isAmsterdam) < minTxGas(isAmsterdam) {
 					continue
 				}
 				// If we don't have time to execute (i.e. we're past header timestamp), abort
@@ -1681,14 +1688,14 @@ func (w *worker) makeEnv(header *types.Header, coinbase common.Address, witness 
 	}
 
 	if witness {
-		bundle, err := stateless.NewWitness(header, w.chain)
+		bundle, err := stateless.NewWitness(header, w.chain, false)
 		if err != nil {
 			return nil, err
 		}
-		state.StartPrefetcher("miner", bundle, nil)
+		state.StartPrefetcher("miner", bundle)
 	} else {
 		// todo: @anshalshukla - check if witness is required
-		state.StartPrefetcher("miner", nil, nil)
+		state.StartPrefetcher("miner", nil)
 	}
 
 	// Apply the per-building-cycle shared VM result caches to the sealing EVM's
@@ -1743,16 +1750,18 @@ func (w *worker) updateSnapshot(env *environment) {
 func (w *worker) commitTransaction(env *environment, tx *types.Transaction) ([]*types.Log, error) {
 	var (
 		snap = env.state.Snapshot()
-		gp   = env.gasPool.Gas()
+		gp   = env.gasPool.Snapshot()
 	)
 
-	receipt, err := core.ApplyTransaction(env.evm, env.gasPool, env.state, env.header, tx, &env.header.GasUsed)
+	receipt, err := core.ApplyTransaction(env.evm, env.gasPool, env.state, env.header, tx)
 	if err != nil {
 		env.state.RevertToSnapshot(snap)
-		env.gasPool.SetGas(gp)
+		env.gasPool.Set(gp)
 
 		return nil, err
 	}
+
+	env.header.GasUsed = env.gasPool.Used()
 	env.txs = append(env.txs, tx)
 	env.receipts = append(env.receipts, receipt)
 	env.tcount++
@@ -1776,7 +1785,7 @@ func (w *worker) commitTransactions(env *environment, plainTxs, blobTxs *transac
 
 	gasLimit := env.header.GasLimit
 	if env.gasPool == nil {
-		env.gasPool = new(core.GasPool).AddGas(gasLimit)
+		env.gasPool = core.NewGasPool(gasLimit)
 	}
 
 	var coalescedLogs []*types.Log
@@ -1791,6 +1800,9 @@ func (w *worker) commitTransactions(env *environment, plainTxs, blobTxs *transac
 		hasTxInterruptDelay    bool
 	)
 	lastTxIndex = -1
+
+	isAmsterdam := w.chainConfig.IsAmsterdam(env.header.Number)
+	minGas := minTxGas(isAmsterdam)
 
 mainloop:
 	for {
@@ -1839,8 +1851,8 @@ mainloop:
 		}
 
 		// If we don't have enough gas for any further transactions then we're done.
-		if env.gasPool.Gas() < params.TxGas {
-			log.Trace("Not enough gas for further transactions", "have", env.gasPool, "want", params.TxGas)
+		if env.gasPool.Available(isAmsterdam) < minGas {
+			log.Trace("Not enough gas for further transactions", "have", env.gasPool, "want", minGas)
 			break
 		}
 		// If we don't have enough blob space for any further blob transactions,
@@ -1875,8 +1887,8 @@ mainloop:
 			break
 		}
 		// If we don't have enough space for the next transaction, skip the account.
-		if env.gasPool.Gas() < ltx.Gas {
-			log.Trace("Not enough gas left for transaction", "hash", ltx.Hash, "left", env.gasPool.Gas(), "needed", ltx.Gas)
+		if env.gasPool.Available(isAmsterdam) < ltx.Gas {
+			log.Trace("Not enough gas left for transaction", "hash", ltx.Hash, "have", env.gasPool, "needed", ltx.Gas)
 			txs.Pop()
 			continue
 		}
@@ -1926,10 +1938,10 @@ mainloop:
 		lastTxHash = tx.Hash()
 		lastTxIndex = env.tcount
 		lastTxSender = from
-		env.state.SetTxContext(tx.Hash(), env.tcount)
+		env.state.SetTxContext(tx.Hash(), env.tcount, uint32(env.tcount+1))
 
 		// Capture gas pool before execution so we can compute freed gas afterwards.
-		gasPoolBefore := env.gasPool.Gas()
+		gasUsedBefore := env.gasPool.Used()
 		logs, err := w.commitTransaction(env, tx)
 		txDuration := time.Since(lastCommitStart)
 
@@ -1976,8 +1988,10 @@ mainloop:
 			// freed = declared gas limit − actual gas used; non-zero means the block
 			// has more capacity than the plan assumed, enabling extra txs to fit.
 			if builderGasFreedCh != nil && ltx.Gas > 0 {
-				actualUsed := gasPoolBefore - env.gasPool.Gas()
-				if freed := ltx.Gas - actualUsed; freed > 0 {
+				// Used is the block gas consumed so far and never decreases. Available
+				// can't be diffed here: after Amsterdam it steps down when the
+				// execution dimension falls below MaxTxGas.
+				if freed := freedGas(ltx.Gas, env.gasPool.Used()-gasUsedBefore); freed > 0 {
 					select {
 					case builderGasFreedCh <- freed:
 					default:
@@ -2037,6 +2051,7 @@ type generateParams struct {
 	random                    common.Hash             // The randomness generated by beacon chain, empty before the merge
 	withdrawals               types.Withdrawals       // List of withdrawals to include in block.
 	beaconRoot                *common.Hash            // The beacon root (cancun field).
+	slotNum                   *uint64                 // The slot number (EIP-7843 SLOTNUM, amsterdam field). Dormant on Bor — never populated, so header.SlotNumber stays nil.
 	noTxs                     bool                    // Flag whether an empty block without any transaction is expected
 	statedb                   *state.StateDB          // The statedb to use for block generation
 	prefetchReader            state.ReaderWithStats   // The prefetch reader to use for statistics
@@ -2133,6 +2148,15 @@ func (w *worker) makeHeader(genParams *generateParams, waitOnPrepare bool) (*typ
 		return nil, common.Address{}, err
 	}
 
+	// EIP-7843 SLOTNUM. Amsterdam is dormant on Bor (AmsterdamBlock nil), so this
+	// never fires; when Amsterdam is scheduled, Bor's producer must supply slotNum.
+	if w.chainConfig.IsAmsterdam(header.Number) {
+		if genParams.slotNum == nil {
+			return nil, common.Address{}, errors.New("no slot number set post-amsterdam")
+		}
+		header.SlotNumber = genParams.slotNum
+	}
+
 	return header, coinbase, nil
 }
 
@@ -2208,8 +2232,9 @@ func (w *worker) buildDefaultFilter(BaseFee *big.Int, Number *big.Int) (txpool.P
 
 	isOsaka := w.chainConfig.IsOsaka(Number)
 	isMadhugiri := w.chainConfig.Bor != nil && w.chainConfig.Bor.IsMadhugiri(Number)
-	// Verify tx gas limit does not exceed EIP-7825 cap.
-	if isOsaka || isMadhugiri {
+	isAmsterdam := w.chainConfig.IsAmsterdam(Number)
+	// Verify tx gas limit does not exceed EIP-7825 cap, which Amsterdam lifts.
+	if (isOsaka || isMadhugiri) && !isAmsterdam {
 		filter.GasLimitCap = params.MaxTxGas
 	}
 
@@ -2446,7 +2471,7 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, gen
 		if env.gasPool == nil {
 			return env.header.GasLimit
 		}
-		return env.gasPool.Gas()
+		return env.gasPool.Available(w.chainConfig.IsAmsterdam(env.header.Number))
 	}
 
 	// Fill the block with all available pending transactions.
@@ -2512,10 +2537,11 @@ func (w *worker) generateWork(params *generateParams, witness bool) *newPayloadR
 		// create EVM for system calls
 		blockContext := core.NewEVMBlockContext(work.header, w.chain, &work.header.Coinbase)
 		vmenv := vm.NewEVM(blockContext, work.state, w.chainConfig, w.vmConfig())
+		blockAccessIndex := uint32(work.tcount + 1)
 		// EIP-7002 withdrawals
-		core.ProcessWithdrawalQueue(&requests, vmenv)
+		core.ProcessWithdrawalQueue(&requests, vmenv, blockAccessIndex)
 		// EIP-7251 consolidations
-		core.ProcessConsolidationQueue(&requests, vmenv)
+		core.ProcessConsolidationQueue(&requests, vmenv, blockAccessIndex)
 	}
 	if requests != nil {
 		reqHash := types.CalcRequestsHash(requests)
@@ -2526,6 +2552,11 @@ func (w *worker) generateWork(params *generateParams, witness bool) *newPayloadR
 	block, work.receipts, _, err = w.engine.FinalizeAndAssemble(w.chain, work.header, work.state, &body, work.receipts)
 	if err != nil {
 		return &newPayloadResult{err: err}
+	}
+	// A database or trie-node read failure during execution or IntermediateRoot
+	// leaves the block built over incomplete state, so it must not be sealed.
+	if dbErr := work.state.Error(); dbErr != nil {
+		return &newPayloadResult{err: fmt.Errorf("%w: %v", errStateReadFailure, dbErr)}
 	}
 	return &newPayloadResult{
 		block:    block,
@@ -2825,7 +2856,7 @@ func (w *worker) buildAndCommitBlock(interrupt *atomic.Int32, noempty bool, genP
 		// interruption is due to frequent commits.
 		gaslimit := work.header.GasLimit
 
-		ratio := float64(gaslimit-work.gasPool.Gas()) / float64(gaslimit)
+		ratio := float64(gaslimit-work.gasPool.Available(w.chainConfig.IsAmsterdam(work.header.Number))) / float64(gaslimit)
 		if ratio < 0.1 {
 			ratio = 0.1
 		}
@@ -2982,13 +3013,13 @@ func (w *worker) adoptionReject(a *AdoptedWindow, header *types.Header) string {
 // one into the over-sealed fallback.
 func (w *worker) seedAdopted(work *environment, adoption *AdoptedWindow) {
 	if work.gasPool == nil {
-		work.gasPool = new(core.GasPool).AddGas(work.header.GasLimit)
+		work.gasPool = core.NewGasPool(work.header.GasLimit)
 	}
 
 	applied := 0
 
 	for _, tx := range adoption.Txs {
-		work.state.SetTxContext(tx.Hash(), work.tcount)
+		work.state.SetTxContext(tx.Hash(), work.tcount, uint32(work.tcount+1))
 
 		if _, err := w.commitTransaction(work, tx); err != nil {
 			log.Debug("Adopted transaction dropped", "hash", tx.Hash(), "err", err)
@@ -3140,13 +3171,13 @@ func (w *worker) runIdleTxProvider(txsCh chan<- *types.Transaction, header *type
 	}
 	filter.BlobTxs = false
 
-	totalGasPool := new(core.GasPool).AddGas(header.GasLimit * idleGasLimitPercent(w.config) / 100)
+	totalGasPool := core.NewGasPool(header.GasLimit * idleGasLimitPercent(w.config) / 100)
 	localPrefetched := make(map[common.Hash]struct{})
 
 	shouldExit := func() bool {
 		return interrupt.Load() ||
 			(genParams.builderStarted != nil && genParams.builderStarted.Load()) ||
-			totalGasPool.Gas() == 0
+			totalGasPool.Available(false) == 0
 	}
 
 	for !shouldExit() {
@@ -3189,11 +3220,11 @@ func (w *worker) streamIdleBatch(
 	localPrefetched map[common.Hash]struct{},
 	headerGasLimit uint64,
 ) {
-	loopGasLimit := totalGasPool.Gas()
+	loopGasLimit := totalGasPool.Available(false)
 	if loopGasLimit > headerGasLimit {
 		loopGasLimit = headerGasLimit
 	}
-	gaspool := new(core.GasPool).AddGas(loopGasLimit)
+	gaspool := core.NewGasPool(loopGasLimit)
 
 	for {
 		ltx, tx := nextViableIdleTx(txs, gaspool, localPrefetched)
@@ -3203,8 +3234,8 @@ func (w *worker) streamIdleBatch(
 		select {
 		case txsCh <- tx:
 			localPrefetched[ltx.Hash] = struct{}{}
-			gaspool.SubGas(ltx.Gas)
-			totalGasPool.SubGas(ltx.Gas)
+			gaspool.CheckGasLegacy(ltx.Gas)
+			totalGasPool.CheckGasLegacy(ltx.Gas)
 		default:
 			// Channel full — stop this batch. The tx we failed to send will
 			// reappear in the next iteration's pool snapshot.
@@ -3227,7 +3258,7 @@ func nextViableIdleTx(
 		if ltx == nil {
 			return nil, nil
 		}
-		if gaspool.Gas() < ltx.Gas {
+		if gaspool.Available(false) < ltx.Gas {
 			txs.Pop()
 			continue
 		}
@@ -3527,6 +3558,11 @@ func (w *worker) commit(env *environment, interval func(), update bool, start ti
 		if err != nil {
 			return err
 		}
+		// Callers discard commit's error, so log it here.
+		if dbErr := env.state.Error(); dbErr != nil {
+			log.Error("State read failed, not sealing", "number", env.header.Number, "err", dbErr)
+			return fmt.Errorf("%w: %v", errStateReadFailure, dbErr)
+		}
 
 		productionStart := firstNonZeroTime(productionStartFrom(genParams), start)
 		announceStart := w.buildToAnnounceStart(block.Header(), firstNonZeroTime(buildStartFrom(genParams), productionStart))
@@ -3652,6 +3688,24 @@ func (w *worker) vmConfig() vm.Config {
 	return cfg
 }
 
+// minTxGas returns the smallest gas limit a transaction may carry: EIP-2780
+// lowers the intrinsic floor after Amsterdam.
+func minTxGas(amsterdam bool) uint64 {
+	if amsterdam {
+		return params.TxBaseCost2780
+	}
+	return params.TxGas
+}
+
+// freedGas returns the part of a transaction's gas limit it left unused in the
+// block, given the block gas it consumed.
+func freedGas(gasLimit, consumed uint64) uint64 {
+	if consumed >= gasLimit {
+		return 0
+	}
+	return gasLimit - consumed
+}
+
 // copyReceipts makes a deep copy of the given receipts.
 func copyReceipts(receipts []*types.Receipt) []*types.Receipt {
 	result := make([]*types.Receipt, len(receipts))
@@ -3666,11 +3720,14 @@ func copyReceipts(receipts []*types.Receipt) []*types.Receipt {
 
 // totalFees computes total consumed miner fees in Wei. Block transactions and receipts have to have the same order.
 func totalFees(block *types.Block, receipts []*types.Receipt) *big.Int {
+	baseFee := block.BaseFee()
 	feesWei := new(big.Int)
-
+	var gasUsed, product big.Int
 	for i, tx := range block.Transactions() {
-		minerFee, _ := tx.EffectiveGasTip(block.BaseFee())
-		feesWei.Add(feesWei, new(big.Int).Mul(new(big.Int).SetUint64(receipts[i].GasUsed), minerFee))
+		minerFee, _ := tx.EffectiveGasTip(baseFee)
+		gasUsed.SetUint64(receipts[i].GasUsed)
+		product.Mul(&gasUsed, minerFee)
+		feesWei.Add(feesWei, &product)
 	}
 
 	return feesWei

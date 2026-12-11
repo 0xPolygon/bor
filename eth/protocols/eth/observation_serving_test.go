@@ -67,7 +67,7 @@ func TestPeerPolicyBodyManifestSkipsMissingObjects(t *testing.T) {
 	backend := newTestBackend(2)
 	defer backend.close()
 	hash := backend.chain.GetBlockByNumber(1).Hash()
-	query := GetBlockBodiesRequest{{}, hash, {}}
+	query := GetBlockBodiesRequest{hash, {}}
 	var recorded []common.Hash
 	var bytes int
 	response := serviceGetBlockBodiesQuery(backend.chain, query, func(hash common.Hash, size int) {
@@ -90,7 +90,7 @@ func TestPeerPolicyBodyServingAdapter(t *testing.T) {
 		if enabled {
 			p.SetObserver(func(e peerpolicy.Evidence) { got = e })
 		}
-		query := GetBlockBodiesPacket{RequestId: 7, GetBlockBodiesRequest: GetBlockBodiesRequest{{}, hash}}
+		query := GetBlockBodiesPacket{RequestId: 7, GetBlockBodiesRequest: GetBlockBodiesRequest{hash, {}}}
 		if err := observedBodyReply(backend, p, query); err != nil {
 			t.Fatal(err)
 		}
@@ -269,7 +269,7 @@ func TestHandleTemporaryReplyPressure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				local, remote := p2p.MsgPipe()
-				peer := NewPeer(ETH69, p2p.NewPeer(enode.ID{1}, "", nil), local, nil)
+				peer := NewPeer(ETH69, p2p.NewPeer(enode.ID{1}, "", nil), local, nil, nil)
 				defer peer.Close()
 				defer remote.Close()
 				tracker := peerpolicy.New(new(mclock.Simulated))
@@ -331,7 +331,7 @@ func TestHandlePersistentReplyPressure(t *testing.T) {
 	for _, shutdown := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
 			local, remote := p2p.MsgPipe()
-			peer := NewPeer(ETH68, p2p.NewPeer(enode.ID{1}, "", nil), local, nil)
+			peer := NewPeer(ETH68, p2p.NewPeer(enode.ID{1}, "", nil), local, nil, nil)
 			defer remote.Close()
 			if !shutdown {
 				defer peer.Close()
@@ -364,7 +364,7 @@ func TestPeerReplyWaiterReleased(t *testing.T) {
 	for _, writeFails := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
 			local, remote := p2p.MsgPipe()
-			peer := NewPeer(ETH69, p2p.NewPeer(enode.ID{1}, "", nil), local, nil)
+			peer := NewPeer(ETH69, p2p.NewPeer(enode.ID{1}, "", nil), local, nil, nil)
 			defer peer.Close()
 			defer remote.Close()
 			require.NoError(t, peer.ReplyPooledTransactionsRLP(1, nil, nil))

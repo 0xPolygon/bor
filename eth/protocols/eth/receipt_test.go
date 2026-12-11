@@ -65,6 +65,18 @@ var receiptsTests = []struct {
 		input: []types.ReceiptForStorage{{CumulativeGasUsed: 555, Status: 1, Logs: receiptsTestLogs2}},
 		txs:   []*types.Transaction{types.NewTx(&types.AccessListTx{})},
 	},
+	{
+		input: []types.ReceiptForStorage{
+			{CumulativeGasUsed: 111, PostState: common.HexToHash("0x1111").Bytes(), Logs: receiptsTestLogs1},
+			{CumulativeGasUsed: 222, Status: 0, Logs: receiptsTestLogs2},
+			{CumulativeGasUsed: 333, Status: 1, Logs: nil},
+		},
+		txs: []*types.Transaction{
+			types.NewTx(&types.LegacyTx{}),
+			types.NewTx(&types.AccessListTx{}),
+			types.NewTx(&types.DynamicFeeTx{}),
+		},
+	},
 }
 
 var stateSyncReceiptsTests = []struct {
@@ -157,7 +169,7 @@ func TestReceiptList69(t *testing.T) {
 		canonBody, _ := rlp.EncodeToBytes(blockBody)
 
 		// convert from storage encoding to network encoding
-		network, err := blockReceiptsToNetwork69(canonDB, canonBody, isStateSyncReceipt)
+		network, _, err := blockReceiptsToNetwork69(canonDB, canonBody, isStateSyncReceipt, receiptQueryParams{})
 		if err != nil {
 			t.Fatalf("test[%d]: blockReceiptsToNetwork69 error: %v", i, err)
 		}
@@ -167,7 +179,10 @@ func TestReceiptList69(t *testing.T) {
 		if err := rlp.DecodeBytes(network, &rl); err != nil {
 			t.Fatalf("test[%d]: can't decode network receipts: %v", i, err)
 		}
-		rlStorageEnc := rl.EncodeForStorage()
+		rlStorageEnc, err := rl.EncodeForStorage()
+		if err != nil {
+			t.Fatalf("test[%d]: error from EncodeForStorage: %v", i, err)
+		}
 		if !bytes.Equal(rlStorageEnc, canonDB) {
 			t.Fatalf("test[%d]: re-encoded receipts not equal\nhave: %x\nwant: %x", i, rlStorageEnc, canonDB)
 		}
@@ -177,7 +192,7 @@ func TestReceiptList69(t *testing.T) {
 		}
 
 		// compute root hash from ReceiptList69 and compare.
-		responseHash := types.DeriveSha(&rl, trie.NewStackTrie(nil))
+		responseHash := types.DeriveSha(rl.Derivable(), trie.NewStackTrie(nil))
 		if responseHash != test.root {
 			t.Fatalf("test[%d]: wrong root hash from ReceiptList69\nhave: %v\nwant: %v", i, responseHash, test.root)
 		}
@@ -225,7 +240,7 @@ func TestReceiptList69_WithStateSync(t *testing.T) {
 		canonBody, _ := rlp.EncodeToBytes(blockBody)
 
 		// convert from storage encoding to network encoding
-		network, err := blockReceiptsToNetwork69(canonDB, canonBody, isStateSyncReceipt)
+		network, _, err := blockReceiptsToNetwork69(canonDB, canonBody, isStateSyncReceipt, receiptQueryParams{})
 		if err != nil {
 			t.Fatalf("test[%d]: blockReceiptsToNetwork69 error: %v", i, err)
 		}
@@ -235,7 +250,10 @@ func TestReceiptList69_WithStateSync(t *testing.T) {
 		if err := rlp.DecodeBytes(network, &rl); err != nil {
 			t.Fatalf("test[%d]: can't decode network receipts: %v", i, err)
 		}
-		rlStorageEnc := rl.EncodeForStorage()
+		rlStorageEnc, err := rl.EncodeForStorage()
+		if err != nil {
+			t.Fatalf("test[%d]: can't encode for storage: %v", i, err)
+		}
 		if !bytes.Equal(rlStorageEnc, canonDB) {
 			t.Fatalf("test[%d]: re-encoded receipts not equal\nhave: %x\nwant: %x", i, rlStorageEnc, canonDB)
 		}
@@ -248,7 +266,7 @@ func TestReceiptList69_WithStateSync(t *testing.T) {
 		rl.ExcludeStateSyncReceipt()
 
 		// compute root hash from ReceiptList69 and compare.
-		responseHash := types.DeriveSha(&rl, trie.NewStackTrie(nil))
+		responseHash := types.DeriveSha(rl.Derivable(), trie.NewStackTrie(nil))
 		if responseHash != test.rootWithoutStateSync {
 			t.Fatalf("test[%d]: wrong root hash from ReceiptList69\nhave: %v\nwant: %v", i, responseHash, test.rootWithoutStateSync)
 		}
@@ -298,7 +316,7 @@ func TestReceiptList69_WithStateSync_e2e(t *testing.T) {
 		canonBody, _ := rlp.EncodeToBytes(blockBody)
 
 		// convert from storage encoding to network encoding
-		network, err := blockReceiptsToNetwork69(canonDB, canonBody, isStateSyncReceipt)
+		network, _, err := blockReceiptsToNetwork69(canonDB, canonBody, isStateSyncReceipt, receiptQueryParams{})
 		if err != nil {
 			t.Fatalf("test[%d]: blockReceiptsToNetwork69 error: %v", i, err)
 		}
@@ -323,9 +341,13 @@ func TestReceiptList69_WithStateSync_e2e(t *testing.T) {
 	// Borrowed from `handleReceipts`
 	// Assign temporary hashing buffer to each list item, the same buffer is shared
 	// between all receipt list instances.
+	receiptLists, err := res.List.Items()
+	if err != nil {
+		t.Fatalf("can't decode receipt lists: %v", err)
+	}
 	buffers := new(receiptListBuffers)
-	for i := range res.List {
-		res.List[i].setBuffers(buffers)
+	for i := range receiptLists {
+		receiptLists[i].setBuffers(buffers)
 	}
 
 	// For 8 cases, test 4 pre hardfork and 4 post hardfork scenarios
@@ -333,11 +355,10 @@ func TestReceiptList69_WithStateSync_e2e(t *testing.T) {
 		MadhugiriBlock: big.NewInt(4),
 	}
 	// Simulating the way packet is delivered to the receipt queue
-	deliver := func(packet interface{}) (ReceiptsRLPResponse, func(int, *big.Int) common.Hash) {
-		return EncodeReceiptsAndPrepareHasher(packet, borCfg)
+	receipts, getReceiptListHashes, err := EncodeReceiptsAndPrepareHasher(&receiptLists, borCfg)
+	if err != nil {
+		t.Fatalf("EncodeReceiptsAndPrepareHasher failed: %v", err)
 	}
-
-	receipts, getReceiptListHashes := deliver(res.List)
 	if receipts == nil || getReceiptListHashes == nil {
 		t.Fatalf("EncodeReceiptsAndPrepareHasher failed, invalid packet")
 	}
@@ -382,7 +403,10 @@ func TestReceiptList68(t *testing.T) {
 		if err := rlp.DecodeBytes(network, &rl); err != nil {
 			t.Fatalf("test[%d]: can't decode network receipts: %v", i, err)
 		}
-		rlStorageEnc := rl.EncodeForStorage()
+		rlStorageEnc, err := rl.EncodeForStorage()
+		if err != nil {
+			t.Fatalf("test[%d]: error from EncodeForStorage: %v", i, err)
+		}
 		if !bytes.Equal(rlStorageEnc, canonDB) {
 			t.Fatalf("test[%d]: re-encoded receipts not equal\nhave: %x\nwant: %x", i, rlStorageEnc, canonDB)
 		}
@@ -392,7 +416,7 @@ func TestReceiptList68(t *testing.T) {
 		}
 
 		// compute root hash from ReceiptList68 and compare.
-		responseHash := types.DeriveSha(&rl, trie.NewStackTrie(nil))
+		responseHash := types.DeriveSha(rl.Derivable(), trie.NewStackTrie(nil))
 		if responseHash != test.root {
 			t.Fatalf("test[%d]: wrong root hash from ReceiptList68\nhave: %v\nwant: %v", i, responseHash, test.root)
 		}
@@ -456,7 +480,7 @@ func TestBlockReceiptsToNetwork69_EmptyReceipts(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			out, err := blockReceiptsToNetwork69(tc.input, body, noStateSync)
+			out, _, err := blockReceiptsToNetwork69(tc.input, body, noStateSync, receiptQueryParams{})
 			if err != nil {
 				t.Fatalf("expected fallback to canonical empty list, got err: %v", err)
 			}
@@ -472,8 +496,77 @@ func TestBlockReceiptsToNetwork69_EmptyReceipts(t *testing.T) {
 func TestBlockReceiptsToNetwork69_MalformedInput_ReturnsError(t *testing.T) {
 	body := emptyBodyRLP()
 	noStateSync := func(int) bool { return false }
-	_, err := blockReceiptsToNetwork69(rlp.RawValue{0x81, 0x02}, body, noStateSync)
+	_, _, err := blockReceiptsToNetwork69(rlp.RawValue{0x81, 0x02}, body, noStateSync, receiptQueryParams{})
 	if err == nil {
 		t.Fatalf("expected error for malformed (non-list) receipts blob, got nil")
+	}
+}
+
+// TestBlockReceiptsToNetwork69_MoreReceiptsThanTxs pins the eth/69 behaviour for a
+// block whose stored receipts outnumber its body transactions: the block is refused
+// rather than served with a made-up type-0 receipt. A trailing pre-Madhugiri
+// state-sync receipt, which has no body transaction by design, is still served.
+func TestBlockReceiptsToNetwork69_MoreReceiptsThanTxs(t *testing.T) {
+	tx := types.NewTx(&types.LegacyTx{Nonce: 0, Gas: 21000, GasPrice: big.NewInt(1)})
+	body, err := rlp.EncodeToBytes(types.Body{Transactions: []*types.Transaction{tx}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := []*types.ReceiptForStorage{
+		{Status: types.ReceiptStatusSuccessful, CumulativeGasUsed: 21000, Logs: []*types.Log{}},
+		{Status: types.ReceiptStatusSuccessful, CumulativeGasUsed: 21000, Logs: []*types.Log{}},
+	}
+	receipts, err := rlp.EncodeToBytes(stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	noStateSync := func(int) bool { return false }
+	if _, _, err := blockReceiptsToNetwork69(receipts, body, noStateSync, receiptQueryParams{}); err == nil {
+		t.Fatal("expected an error for a block with more receipts than transactions")
+	}
+
+	lastIsStateSync := func(i int) bool { return i == 1 }
+	if _, _, err := blockReceiptsToNetwork69(receipts, body, lastIsStateSync, receiptQueryParams{}); err != nil {
+		t.Fatalf("state-sync receipt without a body transaction must still be served: %v", err)
+	}
+}
+
+// TestReceiptListInvalidTrailing checks that an undecodable receipt changes the
+// derived root, so it can't sneak into the database via EncodeForStorage.
+func TestReceiptListInvalidTrailing(t *testing.T) {
+	test := receiptsTests[len(receiptsTests)-1]
+	canonDB, _ := rlp.EncodeToBytes(test.input)
+	canonBody, _ := rlp.EncodeToBytes(types.Body{Transactions: test.txs})
+	bad, _ := rlp.EncodeToBytes([]byte{0x01})
+
+	network68, err := blockReceiptsToNetwork68(canonDB, canonBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rl68 ReceiptList68
+	if err := rlp.DecodeBytes(network68, &rl68); err != nil {
+		t.Fatal(err)
+	}
+	if err := rl68.items.AppendRaw(bad); err != nil {
+		t.Fatal(err)
+	}
+	if hash := types.DeriveSha(rl68.Derivable(), trie.NewStackTrie(nil)); hash == test.root {
+		t.Fatal("eth/68: invalid trailing receipt did not change the derived root")
+	}
+
+	network69, _, err := blockReceiptsToNetwork69(canonDB, canonBody, func(int) bool { return false }, receiptQueryParams{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rl69 ReceiptList69
+	if err := rlp.DecodeBytes(network69, &rl69); err != nil {
+		t.Fatal(err)
+	}
+	if err := rl69.items.AppendRaw(bad); err != nil {
+		t.Fatal(err)
+	}
+	if hash := types.DeriveSha(rl69.Derivable(), trie.NewStackTrie(nil)); hash == test.root {
+		t.Fatal("eth/69: invalid trailing receipt did not change the derived root")
 	}
 }

@@ -32,6 +32,7 @@ import (
 const (
 	ETH68 = 68
 	ETH69 = 69
+	ETH70 = 70
 )
 
 // ProtocolName is the official short name of the `eth` protocol used during
@@ -39,15 +40,24 @@ const (
 const ProtocolName = "eth"
 
 // ProtocolVersions are the supported versions of the `eth` protocol (first
-// is primary).
+// is primary). ETH70 is implemented but not advertised yet, so it is never
+// negotiated with a peer.
 var ProtocolVersions = []uint{ETH69, ETH68}
 
 // protocolLengths are the number of implemented message corresponding to
 // different protocol versions.
-var protocolLengths = map[uint]uint64{ETH68: 17, ETH69: 18}
+var protocolLengths = map[uint]uint64{ETH68: 17, ETH69: 18, ETH70: 18}
 
 // maxMessageSize is the maximum cap on the size of a protocol message.
 const maxMessageSize = 10 * 1024 * 1024
+
+// receiptsPacketOverhead is reserved out of maxMessageSize when truncating an eth/70
+// receipts response, since the size limit only budgets the receipt lists: the outer
+// list header, request ID, truncation flag and inner list header must fit too.
+const receiptsPacketOverhead = 64
+
+// This is the maximum number of transactions in a Transactions message.
+const maxTransactionAnnouncements = 5000
 
 const (
 	StatusMsg                     = 0x00
@@ -131,7 +141,20 @@ func (p *NewBlockHashesPacket) Unpack() ([]common.Hash, []uint64) {
 }
 
 // TransactionsPacket is the network packet for broadcasting new transactions.
-type TransactionsPacket []*types.Transaction
+type TransactionsPacket struct {
+	rlp.RawList[*types.Transaction]
+
+	decoded []*types.Transaction // set by the protocol handler after validation
+}
+
+// Transactions returns the decoded transactions, decoding them only if the
+// protocol handler has not already done so.
+func (p *TransactionsPacket) Transactions() ([]*types.Transaction, error) {
+	if p.decoded != nil {
+		return p.decoded, nil
+	}
+	return p.Items()
+}
 
 // GetBlockHeadersRequest represents a block header query.
 type GetBlockHeadersRequest struct {
@@ -192,7 +215,7 @@ type BlockHeadersRequest []*types.Header
 // BlockHeadersPacket represents a block header response over with request ID wrapping.
 type BlockHeadersPacket struct {
 	RequestId uint64
-	BlockHeadersRequest
+	List      rlp.RawList[*types.Header]
 }
 
 // BlockHeadersRLPResponse represents a block header response, to use when we already
@@ -234,14 +257,11 @@ type GetBlockBodiesPacket struct {
 	GetBlockBodiesRequest
 }
 
-// BlockBodiesResponse is the network packet for block content distribution.
-type BlockBodiesResponse []*BlockBody
-
 // BlockBodiesPacket is the network packet for block content distribution with
 // request ID wrapping.
 type BlockBodiesPacket struct {
 	RequestId uint64
-	BlockBodiesResponse
+	List      rlp.RawList[BlockBody]
 }
 
 // BlockBodiesRLPResponse is used for replying to block body requests, in cases
@@ -255,26 +275,14 @@ type BlockBodiesRLPPacket struct {
 	BlockBodiesRLPResponse
 }
 
+// BlockBodiesResponse is the network packet for block content distribution.
+type BlockBodiesResponse []BlockBody
+
 // BlockBody represents the data content of a single block.
 type BlockBody struct {
-	Transactions []*types.Transaction // Transactions contained within a block
-	Uncles       []*types.Header      // Uncles contained within a block
-	Withdrawals  []*types.Withdrawal  `rlp:"optional"` // Withdrawals contained within a block
-}
-
-// Unpack retrieves the transactions and uncles from the range packet and returns
-// them in a split flat format that's more consistent with the internal data structures.
-func (p *BlockBodiesResponse) Unpack() ([][]*types.Transaction, [][]*types.Header, [][]*types.Withdrawal) {
-	var (
-		txset         = make([][]*types.Transaction, len(*p))
-		uncleset      = make([][]*types.Header, len(*p))
-		withdrawalset = make([][]*types.Withdrawal, len(*p))
-	)
-
-	for i, body := range *p {
-		txset[i], uncleset[i], withdrawalset[i] = body.Transactions, body.Uncles, body.Withdrawals
-	}
-	return txset, uncleset, withdrawalset
+	Transactions rlp.RawList[*types.Transaction]
+	Uncles       rlp.RawList[*types.Header]
+	Withdrawals  *rlp.RawList[*types.Withdrawal] `rlp:"optional"`
 }
 
 // GetReceiptsRequest represents a block receipts query.
@@ -293,16 +301,34 @@ type ReceiptsResponse []types.Receipts
 type ReceiptsList interface {
 	*ReceiptList68 | *ReceiptList69
 	setBuffers(*receiptListBuffers)
-	EncodeForStorage() rlp.RawValue
+	rawItems() *rlp.RawList[Receipt]
+	EncodeForStorage() (rlp.RawValue, error)
+	Derivable() types.DerivableList
 	ExcludeStateSyncReceipt()
-	types.DerivableList
 }
 
 // ReceiptsPacket is the network packet for block receipts distribution with
 // request ID wrapping.
 type ReceiptsPacket[L ReceiptsList] struct {
 	RequestId uint64
-	List      []L
+	List      rlp.RawList[L]
+}
+
+// GetReceiptsPacket70 represents a block receipts query on eth/70. FirstBlockReceiptIndex
+// resumes a block whose receipts did not fit into a previous response.
+type GetReceiptsPacket70 struct {
+	RequestId              uint64
+	FirstBlockReceiptIndex uint64
+	GetReceiptsRequest
+}
+
+// ReceiptsPacket70 is the network packet for block receipts distribution on eth/70.
+// EIP-7975 leaves the receipt list encoding untouched, so the list items are the
+// eth/69 ones; only the packet envelope gains the truncation flag.
+type ReceiptsPacket70 struct {
+	RequestId           uint64
+	LastBlockIncomplete bool
+	List                rlp.RawList[*ReceiptList69]
 }
 
 // ReceiptsRLPResponse is used for receipts, when we already have it encoded
@@ -311,6 +337,14 @@ type ReceiptsRLPResponse []rlp.RawValue
 // ReceiptsRLPPacket is ReceiptsRLPResponse with request ID wrapping.
 type ReceiptsRLPPacket struct {
 	RequestId uint64
+	ReceiptsRLPResponse
+}
+
+// ReceiptsRLPPacket70 is ReceiptsRLPResponse with request ID and truncation-flag
+// wrapping, matching the field order of ReceiptsPacket70 on the wire.
+type ReceiptsRLPPacket70 struct {
+	RequestId           uint64
+	LastBlockIncomplete bool
 	ReceiptsRLPResponse
 }
 
@@ -337,7 +371,18 @@ type PooledTransactionsResponse []*types.Transaction
 // with request ID wrapping.
 type PooledTransactionsPacket struct {
 	RequestId uint64
-	PooledTransactionsResponse
+	List      rlp.RawList[*types.Transaction]
+
+	decoded []*types.Transaction // set by the protocol handler after validation
+}
+
+// Transactions returns the decoded transactions, decoding them only if the
+// protocol handler has not already done so.
+func (p *PooledTransactionsPacket) Transactions() ([]*types.Transaction, error) {
+	if p.decoded != nil {
+		return p.decoded, nil
+	}
+	return p.List.Items()
 }
 
 // PooledTransactionsRLPResponse is the network packet for transaction distribution, used
@@ -390,8 +435,8 @@ func (*NewPooledTransactionHashesPacket) Kind() byte   { return NewPooledTransac
 func (*GetPooledTransactionsRequest) Name() string { return "GetPooledTransactions" }
 func (*GetPooledTransactionsRequest) Kind() byte   { return GetPooledTransactionsMsg }
 
-func (*PooledTransactionsResponse) Name() string { return "PooledTransactions" }
-func (*PooledTransactionsResponse) Kind() byte   { return PooledTransactionsMsg }
+func (*PooledTransactionsPacket) Name() string { return "PooledTransactions" }
+func (*PooledTransactionsPacket) Kind() byte   { return PooledTransactionsMsg }
 
 func (*GetReceiptsRequest) Name() string { return "GetReceipts" }
 func (*GetReceiptsRequest) Kind() byte   { return GetReceiptsMsg }

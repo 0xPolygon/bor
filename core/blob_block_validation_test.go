@@ -178,7 +178,7 @@ func TestCheckBlobFeeCap(t *testing.T) {
 		return vm.NewEVM(ctx, sdb, cfg, vm.Config{NoBaseFee: noBaseFee})
 	}
 	msg := func(feeCap *big.Int, blob bool) *Message {
-		m := &Message{From: from, BlobGasFeeCap: feeCap}
+		m := &Message{From: from, BlobGasFeeCap: uint256.MustFromBig(feeCap)}
 		if blob {
 			m.BlobHashes = []common.Hash{{0x01}}
 		}
@@ -204,7 +204,8 @@ func TestCheckBlobFeeCap(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			st := &stateTransition{evm: tt.evm, msg: tt.msg, state: tt.evm.StateDB}
-			err := st.checkBlobFeeCap()
+			ctx := tt.evm.Context
+			err := st.checkBlobFeeCap(tt.evm.ChainConfig().Rules(ctx.BlockNumber, ctx.Random != nil, ctx.Time))
 			if tt.wantErr == nil {
 				require.NoError(t, err)
 				return
@@ -231,10 +232,10 @@ func TestPreCheckReportsMissingBlobBaseFee(t *testing.T) {
 	to := common.Address{1}
 	m := &Message{
 		From: common.Address{0xaa}, To: &to,
-		GasFeeCap: big.NewInt(0), GasTipCap: big.NewInt(0),
-		BlobGasFeeCap: big.NewInt(1), BlobHashes: []common.Hash{{0x01}},
-		SkipNonceChecks: true, SkipTransactionChecks: true,
+		GasFeeCap: uint256.NewInt(0), GasTipCap: uint256.NewInt(0),
+		BlobGasFeeCap: uint256.NewInt(1), BlobHashes: []common.Hash{{0x01}},
 	}
-	st := newStateTransition(evm, m, new(GasPool).AddGas(m.GasLimit))
-	require.ErrorIs(t, st.preCheck(), ErrNoBlobBaseFee)
+	m.SkipNonceCheck().SkipEOACheck().SkipGasLimitCapCheck()
+	st := newStateTransition(evm, m, NewGasPool(m.GasLimit))
+	require.ErrorIs(t, st.preCheck(cfg.Rules(ctx.BlockNumber, ctx.Random != nil, ctx.Time)), ErrNoBlobBaseFee)
 }
