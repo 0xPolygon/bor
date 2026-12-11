@@ -202,6 +202,11 @@ func Commands() map[string]MarkDownCommandFactory {
 				Meta: meta,
 			}, nil
 		},
+		"snapshot prune-history": func() (MarkDownCommand, error) {
+			return &PruneHistoryCommand{
+				Meta: meta,
+			}, nil
+		},
 		"snapshot inspect-ancient-db": func() (MarkDownCommand, error) {
 			return &InspectAncientDbCommand{
 				Meta: meta,

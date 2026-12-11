@@ -38,6 +38,7 @@ func (c *SnapshotCommand) MarkDown() string {
 		"The ```snapshot``` command groups snapshot related actions:",
 		"- [```snapshot prune-state```](./snapshot_prune-state.md): Prune state databases at the given datadir location.",
 		"- [```snapshot prune-block```](./snapshot_prune-block.md): Prune ancient chaindata at the given datadir location.",
+		"- [```snapshot prune-history```](./snapshot_prune-history.md): Prune old block bodies and receipts at the given datadir location.",
 		"- [```snapshot inspect-ancient-db```](./snapshot_inspect-ancient-db.md): Inspect few fields in ancient datastore.",
 	}
 
@@ -57,6 +58,10 @@ func (c *SnapshotCommand) Help() string {
   Prune the ancient data:
 
     $ bor snapshot prune-block
+
+  Prune old block bodies and receipts:
+
+    $ bor snapshot prune-history --datadir <datadir> --keep <blocks>
 
   Inspect ancient DB pruning related fields:
 

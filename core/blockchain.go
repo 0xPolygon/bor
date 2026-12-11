@@ -1976,7 +1976,7 @@ func (bc *BlockChain) initializeHistoryPruning(latest uint64) error {
 func (bc *BlockChain) historyPruningRequired(policy history.HistoryPolicy, tail, frozen, latest uint64) error {
 	log.Error(fmt.Sprintf("Chain history mode is configured as %q, but database is not pruned to the target block.", policy.Mode.String()),
 		"tail", tail, "frozen", frozen, "latest", latest, "target", policy.Target.BlockNumber)
-	log.Error(fmt.Sprintf("Run 'bor snapshot prune-history --history.chain %s' to prune history.", policy.String()))
+	log.Error("Unset history.chain, or prune with 'bor snapshot prune-history --keep <blocks>' and set history.chain to the cutoff it prints.")
 	return errors.New("history pruning required")
 }
 
@@ -2669,10 +2669,14 @@ func (bc *BlockChain) Stop() {
 			triesInMemory := bc.cfg.GetTriesInMemory()
 			for _, offset := range []uint64{0, 1, triesInMemory - 1} {
 				if number := bc.CurrentBlock().Number.Uint64(); number > offset {
-					recent := bc.GetBlockByNumber(number - offset)
+					// Headers, as bodies below the history cutoff are pruned.
+					recent := bc.GetHeaderByNumber(number - offset)
+					if recent == nil {
+						continue
+					}
 
-					log.Info("Writing cached state to disk", "block", recent.Number(), "hash", recent.Hash(), "root", recent.Root())
-					if err := triedb.Commit(recent.Root(), true); err != nil {
+					log.Info("Writing cached state to disk", "block", recent.Number, "hash", recent.Hash(), "root", recent.Root)
+					if err := triedb.Commit(recent.Root, true); err != nil {
 						log.Error("Failed to commit recent state trie", "err", err)
 					}
 				}
