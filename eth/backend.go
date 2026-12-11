@@ -38,6 +38,7 @@ import (
 	"github.com/ethereum/go-ethereum/consensus/clique"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/filtermaps"
+	"github.com/ethereum/go-ethereum/core/history"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/state/pruner"
@@ -248,8 +249,8 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	if !config.SyncMode.IsValid() {
 		return nil, fmt.Errorf("invalid sync mode %d", config.SyncMode)
 	}
-	if !config.HistoryMode.IsValid() {
-		return nil, fmt.Errorf("invalid history mode %d", config.HistoryMode)
+	if !config.HistoryMode.Mode.IsValid() {
+		return nil, fmt.Errorf("invalid history mode %d", config.HistoryMode.Mode)
 	}
 
 	if config.Miner.GasPrice == nil {
@@ -401,6 +402,11 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 			rawdb.WriteDatabaseVersion(chainDb, core.BlockChainVersion)
 		}
 	}
+	histPolicy, err := resolveHistoryPolicy(config.HistoryMode, chainDb, config.Genesis)
+	if err != nil {
+		return nil, err
+	}
+
 	trieJournalDirectory := config.TrieJournalDirectory
 	if trieJournalDirectory == "" {
 		trieJournalDirectory = stack.ResolvePath("triedb")
@@ -421,7 +427,7 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 			BinTrieGroupDepth:        config.BinTrieGroupDepth,
 			StateScheme:              scheme,
 			TriesInMemory:            config.TriesInMemory,
-			ChainHistoryMode:         config.HistoryMode,
+			HistoryPolicy:            histPolicy,
 			TxLookupLimit:            int64(min(config.TransactionHistory, math.MaxInt64)),
 			AddressCacheSizes:        config.AddressCacheSizes,
 			PreloadRateLimit:         config.PreloadRateLimit,
@@ -1296,4 +1302,16 @@ func (s *Ethereum) SyncMode() downloader.SyncMode {
 	} else {
 		return downloader.FullSync
 	}
+}
+
+// resolveHistoryPolicy resolves the configured history policy against the
+// network's genesis hash: the stored one, or the configured genesis for a fresh
+// database. Only the fork-based modes look the hash up; Polygon networks have
+// no built-in prune points, so they use "all" or a custom "<number>:<hash>".
+func resolveHistoryPolicy(policy history.HistoryPolicy, db ethdb.Database, genesis *core.Genesis) (history.HistoryPolicy, error) {
+	genesisHash := rawdb.ReadCanonicalHash(db, 0)
+	if genesisHash == (common.Hash{}) && genesis != nil {
+		genesisHash = genesis.ToBlock().Hash()
+	}
+	return policy.Resolve(genesisHash)
 }

@@ -693,10 +693,11 @@ func pruneHistory(ctx *cli.Context) error {
 	if !ctx.IsSet(utils.ChainHistoryFlag.Name) {
 		return errors.New("--history.chain flag is required")
 	}
-	var mode history.HistoryMode
-	if err := mode.UnmarshalText([]byte(ctx.String(utils.ChainHistoryFlag.Name))); err != nil {
+	var retention history.HistoryPolicy
+	if err := retention.UnmarshalText([]byte(ctx.String(utils.ChainHistoryFlag.Name))); err != nil {
 		return err
 	}
+	mode := retention.Mode
 	if mode == history.KeepAll {
 		return errors.New("--history.chain=all is not valid for pruning. To restore history, use 'geth import-history'")
 	}
@@ -710,14 +711,16 @@ func pruneHistory(ctx *cli.Context) error {
 	defer chain.Stop()
 
 	// Determine the prune point based on the history mode.
-	genesisHash := chain.Genesis().Hash()
-	prunePoint := history.GetPrunePoint(genesisHash, mode)
-	if prunePoint == nil {
+	policy, err := retention.Resolve(chain.Genesis().Hash())
+	if err != nil {
+		return err
+	}
+	if policy.Target == nil {
 		return fmt.Errorf("prune point for %q not found for this network", mode.String())
 	}
 	var (
-		targetBlock     = prunePoint.BlockNumber
-		targetBlockHash = prunePoint.BlockHash
+		targetBlock     = policy.Target.BlockNumber
+		targetBlockHash = policy.Target.BlockHash
 	)
 
 	// Check the current freezer tail to see if pruning is needed/possible.

@@ -84,7 +84,7 @@ var FullNodeGPO = gasprice.Config{
 var Defaults = Config{
 	PeerReputation:          true,
 	SyncMode:                downloader.SnapSync,
-	HistoryMode:             history.KeepAll,
+	HistoryMode:             history.HistoryPolicy{Mode: history.KeepAll},
 	NetworkId:               0, // enable auto configuration of networkID == chainID
 	TxLookupLimit:           2350000,
 	TransactionHistory:      2350000, // Note: used in bor cli
@@ -135,7 +135,7 @@ type Config struct {
 	SyncMode  downloader.SyncMode
 
 	// HistoryMode configures chain history retention.
-	HistoryMode history.HistoryMode
+	HistoryMode history.HistoryPolicy
 
 	// This can be set to list of enrtree:// URLs which will be queried for
 	// nodes to connect to.
