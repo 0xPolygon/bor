@@ -368,3 +368,16 @@ func TestStopSkipsMissingRecentHeader(t *testing.T) {
 	require.NotPanics(t, chain.Stop)
 	require.True(t, rawdb.HasLegacyTrieNode(db, blocks[head-1].Root()))
 }
+
+func TestReadGenesisHistoryPruned(t *testing.T) {
+	t.Parallel()
+
+	chain := newFrozenHistoryChain(t)
+	chain.prune(t, historyCutoff)
+	genesis := chain.gspec.ToBlock()
+	require.Nil(t, rawdb.ReadBlock(chain.db, genesis.Hash(), 0))
+
+	stored, err := ReadGenesis(chain.db)
+	require.NoError(t, err)
+	require.Equal(t, genesis.Hash(), stored.ToBlock().Hash())
+}
