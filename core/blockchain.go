@@ -297,6 +297,8 @@ const (
 	txLookupCacheLimit = 1024
 	// Cover the head plus every predecessor in the recent in-flight import window.
 	witnessCacheLimit = witnessWaitRecencyWindow + 1
+	// Permit an average just under 4 MiB across the full window while bounding retained payloads.
+	witnessCacheByteLimit = 256 * 1024 * 1024
 
 	slowImportBlockThreshold    = time.Second
 	slowImportPostExecThreshold = 500 * time.Millisecond
@@ -634,7 +636,7 @@ type BlockChain struct {
 	bodyRLPCache  *lru.Cache[common.Hash, rlp.RawValue]
 	receiptsCache *lru.Cache[common.Hash, []*types.Receipt] // Receipts cache with all fields derived
 	blockCache    *lru.Cache[common.Hash, *types.Block]
-	witnessCache  *lru.Cache[common.Hash, []byte] // Witness cache for RLP-encoded witnesses
+	witnessCache  *witnessCache // Witness cache for RLP-encoded witnesses
 	witnessStore  rawdb.WitnessStore
 
 	txLookupLock  sync.RWMutex
@@ -761,7 +763,7 @@ func NewBlockChain(db ethdb.Database, genesis *Genesis, engine consensus.Engine,
 		receiptsCache:       lru.NewCache[common.Hash, []*types.Receipt](receiptsCacheLimit),
 		blockCache:          lru.NewCache[common.Hash, *types.Block](blockCacheLimit),
 		txLookupCache:       lru.NewCache[common.Hash, txLookup](txLookupCacheLimit),
-		witnessCache:        lru.NewCache[common.Hash, []byte](witnessCacheLimit),
+		witnessCache:        newWitnessCache(witnessCacheLimit, witnessCacheByteLimit),
 		witnessStore:        rawdb.GetWitnessStore(db),
 		engine:              engine,
 		borReceiptsCache:    lru.NewCache[common.Hash, *types.Receipt](receiptsCacheLimit),
