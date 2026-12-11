@@ -105,6 +105,30 @@ jobs:
             sha256sum "$file" > "$file.checksum"
           done
 
+      - name: Install cosign
+        uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.7.0
+
+      - name: Sign Docker image tarballs with cosign
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          artifacts=(
+            "bor-${RELEASE_TAG}-amd64.tar.gz"
+            "bor-${RELEASE_TAG}-arm64.tar.gz"
+          )
+
+          for artifact in "${artifacts[@]}"; do
+            if [[ ! -f "$artifact" ]]; then
+              echo "Missing artifact: $artifact"
+              exit 1
+            fi
+
+            cosign sign-blob --yes --oidc-provider=github-actions "$artifact" \
+              --output-signature "${artifact}.sig" \
+              --output-certificate "${artifact}.pem"
+          done
+
       - name: Create and sign Docker checksum manifest
         shell: bash
         env:
@@ -224,6 +248,8 @@ jobs:
               gcloud storage cp \
                 "$file" \
                 "${file}.checksum" \
+                "${file}.sig" \
+                "${file}.pem" \
                 "$bucket"
             done
 
