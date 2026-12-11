@@ -274,6 +274,22 @@ func TestHistoryPruningSnapSyncWithBodies(t *testing.T) {
 	require.Zero(t, tail)
 }
 
+// Bodies between the tail and the ancient head mean the store isn't header-only
+// there, so the tail isn't moved over them.
+func TestHistoryPruningSnapSyncBodiesBelowCutoff(t *testing.T) {
+	t.Parallel()
+
+	db, gspec, _ := newSnapSyncHistoryDB(t, historyCutoff-8, 4)
+
+	target := &history.PrunePoint{BlockNumber: historyCutoff, BlockHash: common.Hash{3}}
+	_, err := newHistoryBlockChain(db, gspec, custom(target))
+	require.ErrorContains(t, err, "history pruning required")
+
+	tail, err := db.Tail(rawdb.ChainFreezerBlockDataGroup)
+	require.NoError(t, err)
+	require.Zero(t, tail)
+}
+
 // The head snap block is a header without a body below the cutoff, and is
 // only accepted as such there.
 func TestHistoryPruningSnapHeadBelowCutoff(t *testing.T) {

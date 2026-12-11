@@ -2,10 +2,12 @@ package rawdb
 
 import (
 	"errors"
+	"math/big"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/ethdb/memorydb"
 )
@@ -54,4 +56,37 @@ func TestWriteFullBatch(t *testing.T) {
 	require.NoError(t, batch.Put([]byte("k"), make([]byte, ethdb.IdealBatchSize)))
 	require.NoError(t, writeFullBatch(batch))
 	require.Zero(t, batch.ValueSize())
+}
+
+type batchDB struct {
+	ethdb.Database
+	batch ethdb.Batch
+}
+
+func (db batchDB) NewBatch() ethdb.Batch { return db.batch }
+
+type deleteFailingBatch struct{ ethdb.Batch }
+
+func (deleteFailingBatch) Delete([]byte) error { return errTestWrite }
+
+func TestPruneBorTxLookupEntriesErrors(t *testing.T) {
+	t.Parallel()
+
+	db := NewMemoryDatabase()
+	for number := uint64(1); number <= 3; number++ {
+		WriteBorTxLookupEntry(db, common.BigToHash(new(big.Int).SetUint64(number)), number)
+	}
+
+	deleted, err := PruneBorTxLookupEntries(batchDB{db, deleteFailingBatch{db.NewBatch()}}, 3)
+	require.ErrorIs(t, err, errTestWrite)
+	require.Zero(t, deleted)
+
+	full := &failingBatch{Batch: db.NewBatch(), size: ethdb.IdealBatchSize}
+	deleted, err = PruneBorTxLookupEntries(batchDB{db, full}, 3)
+	require.ErrorIs(t, err, errTestWrite)
+	require.Equal(t, 1, deleted)
+
+	deleted, err = PruneBorTxLookupEntries(batchDB{db, &failingBatch{Batch: db.NewBatch()}}, 3)
+	require.ErrorIs(t, err, errTestWrite)
+	require.Equal(t, 2, deleted)
 }

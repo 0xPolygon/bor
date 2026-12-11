@@ -79,17 +79,22 @@ func TestFinalizedTagWithoutBody(t *testing.T) {
 	end := head - 2
 	header := ethBackend.BlockChain().GetHeaderByNumber(end)
 	require.NotNil(t, header)
-	rawdb.DeleteBody(ethBackend.ChainDb(), header.Hash(), end)
-	require.NoError(t, ethBackend.BlockChain().SetHead(head))
-	require.Nil(t, ethBackend.BlockChain().GetBlockByNumber(end))
 	ethBackend.handler.downloader.ProcessMilestone(end, header.Hash())
 
 	ctx := context.Background()
+	block, err := ethBackend.APIBackend.BlockByNumber(ctx, rpc.FinalizedBlockNumber)
+	require.NoError(t, err)
+	require.Equal(t, header.Hash(), block.Hash())
+
+	rawdb.DeleteBody(ethBackend.ChainDb(), header.Hash(), end)
+	require.NoError(t, ethBackend.BlockChain().SetHead(head))
+	require.Nil(t, ethBackend.BlockChain().GetBlockByNumber(end))
+
 	finalized, err := ethBackend.APIBackend.HeaderByNumber(ctx, rpc.FinalizedBlockNumber)
 	require.NoError(t, err)
 	require.Equal(t, header.Hash(), finalized.Hash())
 
-	block, err := ethBackend.APIBackend.BlockByNumber(ctx, rpc.FinalizedBlockNumber)
+	block, err = ethBackend.APIBackend.BlockByNumber(ctx, rpc.FinalizedBlockNumber)
 	require.NoError(t, err)
 	require.Nil(t, block)
 
