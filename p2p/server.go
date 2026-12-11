@@ -120,6 +120,8 @@ type Server struct {
 	// State of run loop and listenLoop.
 	inboundHistory expHeap
 
+	inboundHistoryLock sync.Mutex
+
 	// Peer jailing: tracks temporarily banned peers
 	peerJail *peerJail
 }
@@ -1004,6 +1006,10 @@ func (srv *Server) listenLoop() {
 	}
 }
 
+func (srv *Server) TempDisableInbound(remoteIP netip.Addr) error {
+	return srv.checkInboundConn(remoteIP)
+}
+
 func (srv *Server) checkInboundConn(remoteIP netip.Addr) error {
 	if !remoteIP.IsValid() {
 		// This case happens for internal test connections without remote address.
@@ -1013,6 +1019,10 @@ func (srv *Server) checkInboundConn(remoteIP netip.Addr) error {
 	if srv.NetRestrict != nil && !srv.NetRestrict.ContainsAddr(remoteIP) {
 		return errors.New("not in netrestrict list")
 	}
+
+	srv.inboundHistoryLock.Lock()
+	defer srv.inboundHistoryLock.Unlock()
+
 	// Reject Internet peers that try too often.
 	now := srv.clock.Now()
 	srv.inboundHistory.expire(now, nil)
