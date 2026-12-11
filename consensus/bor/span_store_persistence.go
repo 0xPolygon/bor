@@ -236,34 +236,47 @@ func (s *SpanStore) persistSpanRangeSnapshot(latestID uint64) error {
 }
 
 func (s *SpanStore) persistLatestSpanRange(ctx context.Context, latestID uint64) error {
-	s.rangePersistMu.Lock()
-	shouldPersist := s.retryRangePersistence || s.hasPersistedRanges && (!s.hasAttemptedRangeLatest || latestID > s.attemptedRangeLatest)
-	persistedLatest := s.persistedRangeLatest
-	hasPersisted := s.hasPersistedRanges
-	retrying := s.retryRangePersistence
-	attemptedLatest := s.attemptedRangeLatest
-	hasAttempted := s.hasAttemptedRangeLatest
-	s.rangePersistMu.Unlock()
+	shouldPersist, gapBase, fillGap := s.latestRangePersistencePlan(latestID)
 	if !shouldPersist {
 		return nil
 	}
-	gapBase := persistedLatest
-	fillGap := hasPersisted
-	if !hasPersisted && retrying && hasAttempted {
-		gapBase = attemptedLatest
-		fillGap = true
-	}
 	if fillGap {
-		for id := gapBase + 1; id < latestID; id++ {
-			if _, err := s.spanRangeById(ctx, id); err != nil {
-				s.rangePersistMu.Lock()
-				s.retryRangePersistence = true
-				s.rangePersistMu.Unlock()
-				return err
-			}
+		if err := s.fillSpanRangeGap(ctx, gapBase, latestID); err != nil {
+			s.rangePersistMu.Lock()
+			s.retryRangePersistence = true
+			s.rangePersistMu.Unlock()
+			return err
 		}
 	}
 	return s.persistSpanRangeSnapshot(latestID)
+}
+
+func (s *SpanStore) latestRangePersistencePlan(latestID uint64) (bool, uint64, bool) {
+	s.rangePersistMu.Lock()
+	defer s.rangePersistMu.Unlock()
+	if s.hasPersistedRanges && latestID <= s.persistedRangeLatest {
+		return false, 0, false
+	}
+	shouldPersist := s.retryRangePersistence || s.hasPersistedRanges && (!s.hasAttemptedRangeLatest || latestID > s.attemptedRangeLatest)
+	if !shouldPersist {
+		return false, 0, false
+	}
+	if s.hasPersistedRanges {
+		return true, s.persistedRangeLatest, true
+	}
+	if s.retryRangePersistence && s.hasAttemptedRangeLatest {
+		return true, s.attemptedRangeLatest, true
+	}
+	return true, 0, false
+}
+
+func (s *SpanStore) fillSpanRangeGap(ctx context.Context, gapBase, latestID uint64) error {
+	for id := gapBase + 1; id < latestID; id++ {
+		if _, err := s.spanRangeById(ctx, id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *SpanStore) indexLatestSpanRange(ctx context.Context, latest *borTypes.Span) error {

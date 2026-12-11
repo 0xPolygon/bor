@@ -162,7 +162,9 @@ func TestSpanRangePersistenceRetriesLatestSpanGap(t *testing.T) {
 	advancedClient := newCountingClient(ranges, 0)
 	advancedClient.fail = map[uint64]bool{5: true}
 	store.setHeimdallClient(advancedClient)
-	require.ErrorIs(t, store.updateLatestSpan(t.Context()), errSpanFetch)
+	require.NoError(t, store.updateLatestSpan(t.Context()))
+	require.True(t, store.retryRangePersistence)
+	require.False(t, store.lastRangePersistLog.IsZero())
 	advancedClient.fail[5] = false
 	require.NoError(t, store.updateLatestSpan(t.Context()))
 	require.Equal(t, 2, advancedClient.callsFor(5))
@@ -174,6 +176,80 @@ func TestSpanRangePersistenceRetriesLatestSpanGap(t *testing.T) {
 	require.True(t, restarted.warmSpanRanges(t.Context()))
 	require.Zero(t, restartClient.totalCalls())
 	restarted.Close()
+}
+
+func TestSpanRangePersistenceRateLimitsErrors(t *testing.T) {
+	store := NewSpanStore(nil, nil, "1337", big.NewInt(300))
+	defer store.Close()
+	store.logRangePersistenceError(errors.New("first"))
+	firstLog := store.lastRangePersistLog
+	require.False(t, firstLog.IsZero())
+	store.logRangePersistenceError(errors.New("second"))
+	require.Equal(t, firstLog, store.lastRangePersistLog)
+}
+
+func TestSpanRangePersistenceKeepsRetryAcrossLaggingLatest(t *testing.T) {
+	ranges := contiguousRanges(5, 64)
+	rio := ranges[3].start
+	db := &instrumentedSpanRangeDB{KeyValueStore: rawdb.NewMemoryDatabase()}
+	store := NewSpanStore(newCountingClient(ranges[:5], 0), nil, "1337", new(big.Int).SetUint64(rio))
+	store.stopPollLoop()
+	store.setSpanRangeDatabase(db)
+	require.True(t, store.warmSpanRanges(t.Context()))
+
+	db.putErr = errors.New("transient write failure")
+	store.setHeimdallClient(newCountingClient(ranges, 0))
+	require.NoError(t, store.updateLatestSpan(t.Context()))
+	require.True(t, store.retryRangePersistence)
+	require.Equal(t, 2, db.puts)
+
+	store.setHeimdallClient(newCountingClient(ranges[:5], 0))
+	require.NoError(t, store.updateLatestSpan(t.Context()))
+	require.True(t, store.retryRangePersistence)
+	require.Equal(t, 2, db.puts, "a lagging latest response must not consume the retry")
+
+	store.setHeimdallClient(newCountingClient(ranges, 0))
+	require.NoError(t, store.updateLatestSpan(t.Context()))
+	require.False(t, store.retryRangePersistence)
+	require.Equal(t, 3, db.puts)
+	store.Close()
+}
+
+func TestSpanRangePersistencePlan(t *testing.T) {
+	tests := []struct {
+		name         string
+		latestID     uint64
+		persisted    uint64
+		attempted    uint64
+		hasPersisted bool
+		hasAttempted bool
+		retrying     bool
+		wantPersist  bool
+		wantGapBase  uint64
+		wantFillGap  bool
+	}{
+		{name: "disabled", latestID: 5},
+		{name: "at persisted tip", latestID: 4, persisted: 4, hasPersisted: true, retrying: true},
+		{name: "already attempted latest", latestID: 5, persisted: 4, attempted: 5, hasPersisted: true, hasAttempted: true},
+		{name: "new persisted range", latestID: 5, persisted: 4, attempted: 4, hasPersisted: true, hasAttempted: true, wantPersist: true, wantGapBase: 4, wantFillGap: true},
+		{name: "retry initial write", latestID: 6, attempted: 4, hasAttempted: true, retrying: true, wantPersist: true, wantGapBase: 4, wantFillGap: true},
+		{name: "retry without attempt", latestID: 1, retrying: true, wantPersist: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			store := NewSpanStore(nil, nil, "1337", big.NewInt(300))
+			defer store.Close()
+			store.persistedRangeLatest = test.persisted
+			store.attemptedRangeLatest = test.attempted
+			store.hasPersistedRanges = test.hasPersisted
+			store.hasAttemptedRangeLatest = test.hasAttempted
+			store.retryRangePersistence = test.retrying
+			persist, gapBase, fillGap := store.latestRangePersistencePlan(test.latestID)
+			require.Equal(t, test.wantPersist, persist)
+			require.Equal(t, test.wantGapBase, gapBase)
+			require.Equal(t, test.wantFillGap, fillGap)
+		})
+	}
 }
 
 func TestSpanRangePersistenceSkipsAlreadyPersistedLatest(t *testing.T) {

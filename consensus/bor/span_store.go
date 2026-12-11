@@ -60,6 +60,8 @@ type SpanStore struct {
 	hasAttemptedRangeLatest bool
 	retryRangePersistence   bool
 	rangePersistenceOn      atomic.Bool
+	rangePersistLogMu       sync.Mutex
+	lastRangePersistLog     time.Time
 
 	// lifetime bounds the span fetches shared by concurrent lookups; Close cancels it.
 	lifetime      context.Context
@@ -251,7 +253,19 @@ func (s *SpanStore) updateLatestSpan(ctx context.Context) error {
 	}
 	s.storeLatestSpan(latest)
 	s.latestSpanAt.Store(time.Now().UnixNano())
-	return s.indexLatestSpanRange(ctx, latest)
+	if err := s.indexLatestSpanRange(ctx, latest); err != nil {
+		s.logRangePersistenceError(err)
+	}
+	return nil
+}
+
+func (s *SpanStore) logRangePersistenceError(err error) {
+	s.rangePersistLogMu.Lock()
+	defer s.rangePersistLogMu.Unlock()
+	if time.Since(s.lastRangePersistLog) >= 10*time.Second {
+		log.Warn("Failed to persist latest span range", "err", err)
+		s.lastRangePersistLog = time.Now()
+	}
 }
 
 // storeLatestSpan keeps latestSpanCache from going back to a lower span id. Heimdall never
