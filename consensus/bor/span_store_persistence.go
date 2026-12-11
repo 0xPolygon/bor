@@ -235,23 +235,34 @@ func (s *SpanStore) persistSpanRangeSnapshot(latestID uint64) error {
 	return nil
 }
 
-func (s *SpanStore) persistLatestSpanRange(latestID uint64) {
+func (s *SpanStore) persistLatestSpanRange(ctx context.Context, latestID uint64) error {
 	s.rangePersistMu.Lock()
 	shouldPersist := s.retryRangePersistence || s.hasPersistedRanges && (!s.hasAttemptedRangeLatest || latestID > s.attemptedRangeLatest)
+	persistedLatest := s.persistedRangeLatest
+	hasPersisted := s.hasPersistedRanges
 	s.rangePersistMu.Unlock()
-	if shouldPersist {
-		if err := s.persistSpanRangeSnapshot(latestID); err != nil {
-			log.Warn("Failed to persist latest span range", "err", err)
+	if !shouldPersist {
+		return nil
+	}
+	if hasPersisted {
+		for id := persistedLatest + 1; id != latestID; id++ {
+			if _, err := s.spanRangeById(ctx, id); err != nil {
+				s.rangePersistMu.Lock()
+				s.retryRangePersistence = true
+				s.rangePersistMu.Unlock()
+				return err
+			}
 		}
 	}
+	return s.persistSpanRangeSnapshot(latestID)
 }
 
-func (s *SpanStore) indexLatestSpanRange(latest *borTypes.Span) {
+func (s *SpanStore) indexLatestSpanRange(ctx context.Context, latest *borTypes.Span) error {
 	if !s.rangePersistenceOn.Load() {
-		return
+		return nil
 	}
 	s.recordSpanRange(s.rangeGeneration(), latest.Id, latest)
-	s.persistLatestSpanRange(latest.Id)
+	return s.persistLatestSpanRange(ctx, latest.Id)
 }
 
 func (s *SpanStore) snapshotPayload(latestID uint64) (spanRangeSnapshotPayload, error) {

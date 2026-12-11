@@ -250,9 +250,8 @@ func (s *SpanStore) updateLatestSpan(ctx context.Context) error {
 		BorChainId:        s.chainId,
 	}
 	s.storeLatestSpan(latest)
-	s.indexLatestSpanRange(latest)
 	s.latestSpanAt.Store(time.Now().UnixNano())
-	return nil
+	return s.indexLatestSpanRange(ctx, latest)
 }
 
 // storeLatestSpan keeps latestSpanCache from going back to a lower span id. Heimdall never

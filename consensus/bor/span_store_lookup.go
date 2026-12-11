@@ -296,7 +296,9 @@ func (s *SpanStore) warmSpanRanges(ctx context.Context) bool {
 	if err != nil {
 		return false
 	}
-	s.indexLatestSpanRange(latest)
+	if err := s.indexLatestSpanRange(ctx, latest); err != nil {
+		log.Warn("Failed to persist latest span range", "err", err)
+	}
 	if err := s.validatePendingRangeSnapshot(ctx, latest.Id); err != nil {
 		return false
 	}

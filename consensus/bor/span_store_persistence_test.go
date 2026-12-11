@@ -126,6 +126,56 @@ func TestSpanRangePersistenceSavesRangesLearnedAfterWarmup(t *testing.T) {
 	restarted.Close()
 }
 
+func TestSpanRangePersistenceFillsLatestSpanGap(t *testing.T) {
+	ranges := contiguousRanges(6, 64)
+	rio := ranges[3].start
+	db := rawdb.NewMemoryDatabase()
+	store := NewSpanStore(newCountingClient(ranges[:5], 0), nil, "1337", new(big.Int).SetUint64(rio))
+	store.stopPollLoop()
+	store.setSpanRangeDatabase(db)
+	require.True(t, store.warmSpanRanges(t.Context()))
+
+	advancedClient := newCountingClient(ranges, 0)
+	store.setHeimdallClient(advancedClient)
+	require.NoError(t, store.updateLatestSpan(t.Context()))
+	require.Equal(t, 1, advancedClient.callsFor(5), "the skipped range should be indexed before persistence")
+	require.Equal(t, 1, advancedClient.totalCalls(), "only skipped ranges should be fetched")
+	store.Close()
+
+	restartClient := newCountingClient(ranges, 0)
+	restarted := NewSpanStore(restartClient, nil, "1337", new(big.Int).SetUint64(rio))
+	restarted.setSpanRangeDatabase(db)
+	require.True(t, restarted.warmSpanRanges(t.Context()))
+	require.Zero(t, restartClient.totalCalls())
+	restarted.Close()
+}
+
+func TestSpanRangePersistenceRetriesLatestSpanGap(t *testing.T) {
+	ranges := contiguousRanges(6, 64)
+	rio := ranges[3].start
+	db := rawdb.NewMemoryDatabase()
+	store := NewSpanStore(newCountingClient(ranges[:5], 0), nil, "1337", new(big.Int).SetUint64(rio))
+	store.stopPollLoop()
+	store.setSpanRangeDatabase(db)
+	require.True(t, store.warmSpanRanges(t.Context()))
+
+	advancedClient := newCountingClient(ranges, 0)
+	advancedClient.fail = map[uint64]bool{5: true}
+	store.setHeimdallClient(advancedClient)
+	require.ErrorIs(t, store.updateLatestSpan(t.Context()), errSpanFetch)
+	advancedClient.fail[5] = false
+	require.NoError(t, store.updateLatestSpan(t.Context()))
+	require.Equal(t, 2, advancedClient.callsFor(5))
+	store.Close()
+
+	restartClient := newCountingClient(ranges, 0)
+	restarted := NewSpanStore(restartClient, nil, "1337", new(big.Int).SetUint64(rio))
+	restarted.setSpanRangeDatabase(db)
+	require.True(t, restarted.warmSpanRanges(t.Context()))
+	require.Zero(t, restartClient.totalCalls())
+	restarted.Close()
+}
+
 func TestSpanRangePersistenceSkipsAlreadyPersistedLatest(t *testing.T) {
 	ranges := contiguousRanges(5, 64)
 	rio := ranges[3].start
@@ -181,7 +231,7 @@ func TestSpanRangePersistenceIndexesCachedLatestDuringWarmup(t *testing.T) {
 
 func TestSpanRangePersistenceStaysDisabledWithoutDatabase(t *testing.T) {
 	store := NewSpanStore(nil, nil, "1337", big.NewInt(300))
-	store.indexLatestSpanRange(makeTestSpan(3, 300, 363, "0x0000000000000000000000000000000000001003"))
+	require.NoError(t, store.indexLatestSpanRange(t.Context(), makeTestSpan(3, 300, 363, "0x0000000000000000000000000000000000001003")))
 	require.Empty(t, store.spanRanges)
 	store.Close()
 }
@@ -533,8 +583,8 @@ func TestSpanRangePersistenceDoesNotRepeatPermanentFailure(t *testing.T) {
 		}
 		return original(value)
 	}
-	store.persistLatestSpanRange(3)
+	require.Error(t, store.persistLatestSpanRange(t.Context(), 3))
 	require.Equal(t, 2, calls)
-	store.persistLatestSpanRange(3)
+	require.NoError(t, store.persistLatestSpanRange(t.Context(), 3))
 	require.Equal(t, 2, calls, "a permanent failure should not retry for the same latest span")
 }
