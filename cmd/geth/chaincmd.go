@@ -756,6 +756,9 @@ func pruneHistory(ctx *cli.Context) error {
 	log.Info("Starting history pruning", "head", currentHeader.Number, "target", targetBlock, "targetHash", targetBlockHash.Hex())
 	start := time.Now()
 	rawdb.PruneTransactionIndex(chaindb, targetBlock)
+	if _, err := rawdb.PruneBorTxLookupEntries(chaindb, targetBlock); err != nil {
+		return fmt.Errorf("failed to prune bor transaction lookups: %v", err)
+	}
 	if _, err := chaindb.TruncateTail(rawdb.ChainFreezerBlockDataGroup, targetBlock); err != nil {
 		return fmt.Errorf("failed to truncate ancient data: %v", err)
 	}

@@ -13,6 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state/pruner"
 	"github.com/ethereum/go-ethereum/core/state/snapshot"
+	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/internal/cli/flagset"
 	"github.com/ethereum/go-ethereum/internal/cli/server"
 	"github.com/ethereum/go-ethereum/log"
@@ -363,14 +364,8 @@ func (c *PruneBlockCommand) validateAgainstSnapshot(stack *node.Node, dbHandles 
 		return errPbssNotSupported
 	}
 
-	// Copying a tail-pruned ancient store would stop at the first block without
-	// data, after the new freezer offsets are already written.
-	tail, err := chaindb.Tail(rawdb.ChainFreezerBlockDataGroup)
-	if err != nil {
-		return fmt.Errorf("failed to read the ancient tail: %w", err)
-	}
-	if tail > 0 {
-		return fmt.Errorf("%w (tail %d)", errHistoryPrunedDB, tail)
+	if err := requireUnprunedHistory(chaindb); err != nil {
+		return err
 	}
 
 	if !c.checkSnapshotWithMPT {
@@ -674,4 +669,18 @@ func (c *InspectAncientDbCommand) inspectAncientDb(stack *node.Node, dbHandles i
 	defer chaindb.Close()
 
 	return rawdb.AncientInspect(chaindb)
+}
+
+// requireUnprunedHistory refuses a database with a pruned history: copying a
+// tail-pruned ancient store would stop at the first block without data, after
+// the new freezer offsets are already written.
+func requireUnprunedHistory(db ethdb.AncientReader) error {
+	tail, err := db.Tail(rawdb.ChainFreezerBlockDataGroup)
+	if err != nil {
+		return fmt.Errorf("failed to read the ancient tail: %w", err)
+	}
+	if tail > 0 {
+		return fmt.Errorf("%w (tail %d)", errHistoryPrunedDB, tail)
+	}
+	return nil
 }

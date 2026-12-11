@@ -2,11 +2,13 @@ package eth
 
 import (
 	"context"
+	"math/big"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/types"
 )
 
 // Milestone votes and verification only need the end block's hash, so they keep
@@ -35,4 +37,32 @@ func TestMilestoneChecksWithoutBody(t *testing.T) {
 	voted, err := ethBackend.APIBackend.GetVoteOnHash(ctx, end-4, end, header.Hash().String(), "milestone-1")
 	require.NoError(t, err)
 	require.True(t, voted)
+}
+
+// Snap sync writes canonical headers ahead of the imported blocks, which aren't
+// voted on until they are imported.
+func TestMilestoneVoteHeadersAheadOfBlocks(t *testing.T) {
+	t.Parallel()
+
+	stack, ethBackend, head := startMinedBorNode(t, 8)
+	defer stack.Close()
+
+	db := ethBackend.ChainDb()
+	parent := ethBackend.BlockChain().GetHeaderByNumber(head)
+	require.NotNil(t, parent)
+	for number := head + 1; number <= head+tipConfirmationOffset+8; number++ {
+		header := types.CopyHeader(parent)
+		header.Number = new(big.Int).SetUint64(number)
+		header.ParentHash = parent.Hash()
+		rawdb.WriteHeader(db, header)
+		rawdb.WriteCanonicalHash(db, header.Hash(), number)
+		parent = header
+	}
+	end := head + 4
+	endHeader := ethBackend.BlockChain().GetHeaderByNumber(end)
+	require.NotNil(t, endHeader)
+
+	voted, err := ethBackend.APIBackend.GetVoteOnHash(context.Background(), end-4, end, endHeader.Hash().String(), "milestone-1")
+	require.ErrorIs(t, err, errTipConfirmationBlock)
+	require.False(t, voted)
 }

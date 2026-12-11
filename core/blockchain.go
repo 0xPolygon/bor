@@ -1918,6 +1918,10 @@ func (bc *BlockChain) initializeHistoryPruning(latest uint64) error {
 func (bc *BlockChain) checkHistoryPrunePoint(policy history.HistoryPolicy, freezerTail, latest uint64) error {
 	target := policy.Target
 
+	// Database is pruned beyond the target.
+	if freezerTail > target.BlockNumber {
+		return fmt.Errorf("database pruned beyond requested history (tail=%d, target=%d)", freezerTail, target.BlockNumber)
+	}
 	// Already at the target.
 	if freezerTail == target.BlockNumber {
 		// Absent while snap sync has yet to write the cutoff block itself.
@@ -1927,16 +1931,12 @@ func (bc *BlockChain) checkHistoryPrunePoint(policy history.HistoryPolicy, freez
 		bc.historyPrunePoint.Store(target)
 		return nil
 	}
-	// Database is pruned beyond the target.
-	if freezerTail > target.BlockNumber {
-		return fmt.Errorf("database pruned beyond requested history (tail=%d, target=%d)", freezerTail, target.BlockNumber)
-	}
 	frozen, _ := bc.db.Ancients()
 
 	// Snap sync still inserting the headers before the target: the whole
 	// chain is in the ancient store, which holds headers only (its block
 	// data is empty up to the head), so there is nothing to prune.
-	if frozen > 0 && latest < frozen {
+	if latest < frozen && frozen <= target.BlockNumber {
 		if err := bc.repairHeaderOnlyTail(policy, freezerTail, frozen, latest); err != nil {
 			return err
 		}
@@ -1958,9 +1958,6 @@ func (bc *BlockChain) checkHistoryPrunePoint(policy history.HistoryPolicy, freez
 // of headers interrupted between its ancient write and its tail truncation leaves
 // the tail behind, at most a batch away, and no later insertion moves it.
 func (bc *BlockChain) repairHeaderOnlyTail(policy history.HistoryPolicy, freezerTail, frozen, latest uint64) error {
-	if freezerTail >= frozen {
-		return nil
-	}
 	for number := max(freezerTail, 1); number < frozen; number++ {
 		empty, err := bc.blockDataEmpty(number)
 		if err != nil {
@@ -1970,7 +1967,9 @@ func (bc *BlockChain) repairHeaderOnlyTail(policy history.HistoryPolicy, freezer
 			return bc.historyPruningRequired(policy, freezerTail, frozen, latest)
 		}
 	}
-	log.Warn("Repairing chain history tail", "tail", freezerTail, "frozen", frozen)
+	if freezerTail < frozen {
+		log.Warn("Repairing chain history tail", "tail", freezerTail, "frozen", frozen)
+	}
 	if _, err := bc.db.TruncateTail(rawdb.ChainFreezerBlockDataGroup, frozen); err != nil {
 		return fmt.Errorf("failed to repair chain history tail: %w", err)
 	}

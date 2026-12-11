@@ -348,18 +348,32 @@ func (f *Freezer) TruncateHead(items uint64) (uint64, error) {
 	return oitems, nil
 }
 
-// lowestTail returns the smallest tail among the tail groups.
+// lowestTail returns the smallest tail among the prunable tail groups.
 func (f *Freezer) lowestTail() uint64 {
 	var (
 		lowest uint64
 		first  = true
 	)
-	for _, tail := range f.tails {
+	for group, tail := range f.tails {
+		if f.keptTail(group) {
+			continue
+		}
 		if v := tail.Load(); first || v < lowest {
 			lowest, first = v, false
 		}
 	}
 	return lowest
+}
+
+// keptTail reports whether the tail group holds tables that are never
+// truncated, whose tail only reflects an older layout.
+func (f *Freezer) keptTail(group string) bool {
+	for _, table := range f.tables {
+		if table.config.tailGroup == group && table.config.keepTail {
+			return true
+		}
+	}
+	return false
 }
 
 // TruncateTail discards all data below the specified threshold across every
@@ -372,6 +386,9 @@ func (f *Freezer) TruncateTail(group string, tail uint64) (uint64, error) {
 	}
 	if group == "" {
 		return 0, errors.New("empty tail group")
+	}
+	if f.keptTail(group) {
+		return 0, fmt.Errorf("tail group %q isn't prunable", group)
 	}
 	cached, ok := f.tails[group]
 	if !ok {

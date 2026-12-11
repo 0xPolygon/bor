@@ -42,3 +42,23 @@ func TestPruneBorTxLookupEntries(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, has)
 }
+
+func TestBorTxLookupBelow(t *testing.T) {
+	t.Parallel()
+
+	key := borTxLookupKey(common.Hash{1})
+	for _, tt := range []struct {
+		key   []byte
+		value uint64
+		want  bool
+	}{
+		{key: key, value: 9, want: true},
+		{key: key, value: 10, want: false},
+		{key: key, value: 11, want: false},
+		{key: key[:len(key)-1], value: 9, want: false},
+		{key: append(append([]byte{}, key...), 0), value: 9, want: false},
+	} {
+		value := new(big.Int).SetUint64(tt.value).Bytes()
+		require.Equal(t, tt.want, borTxLookupBelow(tt.key, value, 10), "key %x value %d", tt.key, tt.value)
+	}
+}

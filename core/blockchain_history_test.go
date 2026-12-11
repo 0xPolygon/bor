@@ -237,6 +237,27 @@ func TestHistoryPruningSnapSyncRepairsTail(t *testing.T) {
 	tail, err := db.Tail(rawdb.ChainFreezerBlockDataGroup)
 	require.NoError(t, err)
 	require.Equal(t, frozen, tail)
+
+	chain, err = newHistoryBlockChain(db, gspec, custom(target))
+	require.NoError(t, err)
+	require.Equal(t, target, chain.historyPrunePoint.Load())
+	chain.Stop()
+}
+
+// Header-only data reaching the cutoff means the cutoff block lacks its body,
+// so the tail can't be moved past it.
+func TestHistoryPruningSnapSyncHeadersPastCutoff(t *testing.T) {
+	t.Parallel()
+
+	db, gspec, _ := newSnapSyncHistoryDB(t, historyCutoff, 0)
+
+	target := &history.PrunePoint{BlockNumber: historyCutoff, BlockHash: common.Hash{3}}
+	_, err := newHistoryBlockChain(db, gspec, custom(target))
+	require.ErrorContains(t, err, "history pruning required")
+
+	tail, err := db.Tail(rawdb.ChainFreezerBlockDataGroup)
+	require.NoError(t, err)
+	require.Zero(t, tail)
 }
 
 func TestHistoryPruningSnapSyncWithBodies(t *testing.T) {
@@ -262,8 +283,8 @@ func TestHistoryPruningSnapHeadBelowCutoff(t *testing.T) {
 		head uint64
 		want uint64
 	}{
+		{head: historyCutoff - 2, want: historyCutoff - 2},
 		{head: historyCutoff - 1, want: historyCutoff - 1},
-		{head: historyCutoff, want: 0},
 	} {
 		db, gspec, _ := newSnapSyncHistoryDB(t, int(tt.head), 0)
 

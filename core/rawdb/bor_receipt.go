@@ -220,25 +220,40 @@ func PruneBorTxLookupEntries(db ethdb.Database, below uint64) (int, error) {
 	batch := db.NewBatch()
 	deleted := 0
 	for it.Next() {
-		if len(it.Key()) != len(borTxLookupPrefix)+common.HashLength {
-			continue
-		}
-		if new(big.Int).SetBytes(it.Value()).Uint64() >= below {
+		if !borTxLookupBelow(it.Key(), it.Value(), below) {
 			continue
 		}
 		if err := batch.Delete(it.Key()); err != nil {
 			return deleted, err
 		}
 		deleted++
-		if batch.ValueSize() >= ethdb.IdealBatchSize {
-			if err := batch.Write(); err != nil {
-				return deleted, err
-			}
-			batch.Reset()
+		if err := writeFullBatch(batch); err != nil {
+			return deleted, err
 		}
 	}
 	if err := it.Error(); err != nil {
 		return deleted, err
 	}
 	return deleted, batch.Write()
+}
+
+// borTxLookupBelow reports whether a bor transaction lookup entry points to a
+// block below the given number. Longer keys sharing the prefix are skipped.
+func borTxLookupBelow(key, value []byte, below uint64) bool {
+	if len(key) != len(borTxLookupPrefix)+common.HashLength {
+		return false
+	}
+	return new(big.Int).SetBytes(value).Uint64() < below
+}
+
+// writeFullBatch writes and resets the batch once it reaches the ideal size.
+func writeFullBatch(batch ethdb.Batch) error {
+	if batch.ValueSize() < ethdb.IdealBatchSize {
+		return nil
+	}
+	if err := batch.Write(); err != nil {
+		return err
+	}
+	batch.Reset()
+	return nil
 }
