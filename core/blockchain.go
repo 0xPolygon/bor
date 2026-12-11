@@ -1846,13 +1846,14 @@ func (bc *BlockChain) loadLastState() error {
 	// known finalized block on startup. Bor never tracks a safe block (milestones
 	// only advance finalized), so seeding it here would leave it frozen at the
 	// restart-time block forever.
+	// The header is read as the body may be below the history cutoff.
 	if head := rawdb.ReadFinalizedBlockHash(bc.db); head != (common.Hash{}) {
-		if block := bc.GetBlockByHash(head); block != nil {
-			bc.currentFinalBlock.Store(block.Header())
-			headFinalizedBlockGauge.Update(int64(block.NumberU64()))
+		if header := bc.GetHeaderByHash(head); header != nil {
+			bc.currentFinalBlock.Store(header)
+			headFinalizedBlockGauge.Update(header.Number.Int64())
 			if bc.chainConfig.Bor == nil {
-				bc.currentSafeBlock.Store(block.Header())
-				headSafeBlockGauge.Update(int64(block.NumberU64()))
+				bc.currentSafeBlock.Store(header)
+				headSafeBlockGauge.Update(header.Number.Int64())
 			}
 		}
 	}

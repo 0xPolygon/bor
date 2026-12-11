@@ -747,6 +747,10 @@ func pruneHistory(ctx *cli.Context) error {
 			targetBlock, targetBlock+params.FullImmutabilityThreshold-currentHeader.Number.Uint64())
 	}
 
+	if err := requireFrozen(chaindb, targetBlock); err != nil {
+		return err
+	}
+
 	// Double-check the target block in db has the expected hash.
 	hash := rawdb.ReadCanonicalHash(chaindb, targetBlock)
 	if hash != targetBlockHash {
@@ -766,6 +770,19 @@ func pruneHistory(ctx *cli.Context) error {
 
 	// TODO(s1na): what if there is a crash between the two prune operations?
 
+	return nil
+}
+
+// requireFrozen checks that the target block is in the ancient store, which can
+// trail the header chain, during snap sync above all.
+func requireFrozen(db ethdb.AncientReader, target uint64) error {
+	frozen, err := db.Ancients()
+	if err != nil {
+		return fmt.Errorf("failed to read the ancient head: %v", err)
+	}
+	if target >= frozen {
+		return fmt.Errorf("target block %d is not in the ancient store yet (frozen %d)", target, frozen)
+	}
 	return nil
 }
 

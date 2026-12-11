@@ -159,6 +159,23 @@ func TestPruneChainHistory(t *testing.T) {
 	chain.Stop()
 }
 
+// A finalized block below the cutoff keeps its header, which restores it.
+func TestPruneChainHistoryFinalizedBelowCutoff(t *testing.T) {
+	t.Parallel()
+
+	f := newHistoryFixture(t)
+	finalized := f.block(historyTestTarget / 2)
+	rawdb.WriteFinalizedBlockHash(f.db, finalized.Hash())
+
+	_, err := pruneChainHistoryBelow(f.db, historyTestKeep)
+	require.NoError(t, err)
+
+	chain := openHistoryChain(t, f.db, f.gspec, history.HistoryPolicy{Mode: history.KeepAll})
+	defer chain.Stop()
+	require.NotNil(t, chain.CurrentFinalBlock())
+	require.Equal(t, finalized.Hash(), chain.CurrentFinalBlock().Hash())
+}
+
 func TestPruneChainHistoryCustomCutoffMismatch(t *testing.T) {
 	t.Parallel()
 
@@ -247,6 +264,7 @@ func TestPruneHistoryCommandRun(t *testing.T) {
 		{name: "no datadir", args: []string{"--keep", "90000"}, want: "datadir is required"},
 		{name: "keep below bound", args: []string{"--datadir", "", "--keep", "89999"}, want: errKeepTooSmall.Error()},
 		{name: "empty datadir", args: []string{"--datadir", "", "--keep", "90000"}, want: errNoHeadBlock.Error()},
+		{name: "unopenable ancient dir", args: []string{"--datadir", "", "--datadir.ancient", "/dev/null/ancient", "--keep", "90000"}, want: "lstat failed"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -263,6 +281,15 @@ func TestPruneHistoryCommandRun(t *testing.T) {
 			require.Contains(t, ui.ErrorWriter.String(), tt.want)
 		})
 	}
+}
+
+func TestPruneHistoryCommandText(t *testing.T) {
+	t.Parallel()
+
+	cmd := &PruneHistoryCommand{Meta: &Meta{UI: cli.NewMockUi()}}
+	require.Equal(t, "Prune old block bodies and receipts", cmd.Synopsis())
+	require.Contains(t, cmd.Help(), "--keep <blocks>")
+	require.Contains(t, cmd.MarkDown(), "prune-history")
 }
 
 func TestPruneBlockRefusesHistoryPrunedDatabase(t *testing.T) {
