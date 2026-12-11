@@ -268,23 +268,36 @@ func (bc *BlockChain) waitForPendingSRCWitness(hash common.Hash) ([]byte, bool) 
 // the current pending SRC (may be in an earlier import batch, or SRC just
 // finished and the cache insert is racing with our read).
 func (bc *BlockChain) pollWitnessCache(hash common.Hash, timeout, interval time.Duration) []byte {
+	const storePollInterval = 100 * time.Millisecond
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	nextStoreRead := time.Now().Add(storePollInterval)
 	for {
 		select {
 		case <-ticker.C:
-			if w, ok := bc.witnessCache.Peek(hash); ok {
-				return w
+			witness, storeRead := bc.pollWitnessOnce(hash, nextStoreRead)
+			if len(witness) > 0 {
+				return witness
 			}
-			if w := bc.witnessStore.ReadWitness(hash); len(w) > 0 {
-				return w
+			if storeRead {
+				nextStoreRead = time.Now().Add(storePollInterval)
 			}
 		case <-deadline.C:
 			return bc.witnessStore.ReadWitness(hash)
 		}
 	}
+}
+
+func (bc *BlockChain) pollWitnessOnce(hash common.Hash, nextStoreRead time.Time) ([]byte, bool) {
+	if witness, ok := bc.witnessCache.Peek(hash); ok {
+		return witness, false
+	}
+	if time.Now().Before(nextStoreRead) {
+		return nil, false
+	}
+	return bc.witnessStore.ReadWitness(hash), true
 }
 
 // GetWitnessUncached retrieves a witness by hash without inserting it into the

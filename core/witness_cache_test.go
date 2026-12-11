@@ -17,6 +17,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type countingWitnessStore struct {
+	reads int
+}
+
+func (s *countingWitnessStore) ReadWitness(common.Hash) []byte {
+	s.reads++
+	return nil
+}
+
+func (*countingWitnessStore) WriteWitness(common.Hash, []byte) {}
+func (*countingWitnessStore) HasWitness(common.Hash) bool      { return false }
+func (*countingWitnessStore) DeleteWitness(common.Hash)        {}
+func (*countingWitnessStore) Close() error                     { return nil }
+
 func TestWitnessCacheBoundsEntriesAndBytes(t *testing.T) {
 	cache := newWitnessCache(3, 10)
 	first := common.HexToHash("0x01")
@@ -88,11 +102,22 @@ func TestWitnessCachePollReadsDelayedStoreWrite(t *testing.T) {
 
 	start := time.Now()
 	require.Equal(t, witness, chain.pollWitnessCache(hash, 250*time.Millisecond, time.Millisecond))
-	require.Less(t, time.Since(start), 100*time.Millisecond)
+	require.Less(t, time.Since(start), 200*time.Millisecond)
 
 	storedHash := common.HexToHash("0x02")
 	chain.witnessStore.WriteWitness(storedHash, witness)
 	require.Equal(t, witness, chain.pollWitnessCache(storedHash, time.Millisecond, time.Second))
+}
+
+func TestWitnessCachePollThrottlesStoreMisses(t *testing.T) {
+	store := new(countingWitnessStore)
+	chain := &BlockChain{
+		witnessCache: newWitnessCache(3, 10),
+		witnessStore: store,
+	}
+
+	require.Nil(t, chain.pollWitnessCache(common.Hash{}, 250*time.Millisecond, 10*time.Millisecond))
+	require.LessOrEqual(t, store.reads, 3)
 }
 
 func TestWitnessCacheAllowsExactByteLimit(t *testing.T) {
