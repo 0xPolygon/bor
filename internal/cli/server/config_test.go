@@ -1145,3 +1145,19 @@ func TestConfigHistoryChain(t *testing.T) {
 		})
 	}
 }
+
+func TestHistoryChainFlag(t *testing.T) {
+	t.Parallel()
+
+	const cutoff = "1000:0x0000000000000000000000000000000000000000000000000000000000000001"
+
+	cmd := &Command{}
+	require.NoError(t, cmd.Flags(DefaultConfig()).Parse([]string{"--history.chain", cutoff}))
+	require.Equal(t, cutoff, cmd.cliConfig.History.Chain)
+
+	path := filepath.Join(t.TempDir(), "config.toml")
+	require.NoError(t, os.WriteFile(path, []byte("[history]\nchain = \""+cutoff+"\"\n"), 0600))
+	config, err := readConfigFile(path)
+	require.NoError(t, err)
+	require.Equal(t, cutoff, config.History.Chain)
+}

@@ -24,7 +24,10 @@ import (
 	"github.com/mitchellh/cli"
 )
 
-var errPbssNotSupported = errors.New("ancient block pruning is not supporeted on path based storage scheme")
+var (
+	errPbssNotSupported = errors.New("ancient block pruning is not supporeted on path based storage scheme")
+	errHistoryPrunedDB  = errors.New("database was pruned with 'bor snapshot prune-history', which prune-block doesn't support")
+)
 
 // SnapshotCommand is the command to group the snapshot commands
 type SnapshotCommand struct {
@@ -358,6 +361,16 @@ func (c *PruneBlockCommand) validateAgainstSnapshot(stack *node.Node, dbHandles 
 	// Check if we're using hash based scheme and not path based
 	if rawdb.ReadStateScheme(chaindb) != rawdb.HashScheme {
 		return errPbssNotSupported
+	}
+
+	// Copying a tail-pruned ancient store would stop at the first block without
+	// data, after the new freezer offsets are already written.
+	tail, err := chaindb.Tail(rawdb.ChainFreezerBlockDataGroup)
+	if err != nil {
+		return fmt.Errorf("failed to read the ancient tail: %w", err)
+	}
+	if tail > 0 {
+		return fmt.Errorf("%w (tail %d)", errHistoryPrunedDB, tail)
 	}
 
 	if !c.checkSnapshotWithMPT {

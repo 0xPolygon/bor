@@ -209,3 +209,36 @@ func DeleteBorTxLookupEntryByTxHash(db ethdb.KeyValueWriter, txHash common.Hash)
 		log.Crit("Failed to delete bor transaction lookup entry", "err", err)
 	}
 }
+
+// PruneBorTxLookupEntries deletes the bor transaction lookup entries of blocks
+// below the given number, whose state-sync receipts are pruned with them. The
+// entries are keyed by transaction hash, so every one of them is visited.
+func PruneBorTxLookupEntries(db ethdb.Database, below uint64) (int, error) {
+	it := db.NewIterator(borTxLookupPrefix, nil)
+	defer it.Release()
+
+	batch := db.NewBatch()
+	deleted := 0
+	for it.Next() {
+		if len(it.Key()) != len(borTxLookupPrefix)+common.HashLength {
+			continue
+		}
+		if new(big.Int).SetBytes(it.Value()).Uint64() >= below {
+			continue
+		}
+		if err := batch.Delete(it.Key()); err != nil {
+			return deleted, err
+		}
+		deleted++
+		if batch.ValueSize() >= ethdb.IdealBatchSize {
+			if err := batch.Write(); err != nil {
+				return deleted, err
+			}
+			batch.Reset()
+		}
+	}
+	if err := it.Error(); err != nil {
+		return deleted, err
+	}
+	return deleted, batch.Write()
+}

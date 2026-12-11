@@ -2,8 +2,11 @@ package cli
 
 import (
 	"math/big"
+	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/mitchellh/cli"
 	"github.com/stretchr/testify/require"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -15,6 +18,8 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/ethdb/memorydb"
+	"github.com/ethereum/go-ethereum/ethdb/pebble"
+	"github.com/ethereum/go-ethereum/node"
 	"github.com/ethereum/go-ethereum/params"
 )
 
@@ -36,6 +41,20 @@ type historyFixture struct {
 func newHistoryFixture(t *testing.T) *historyFixture {
 	t.Helper()
 
+	gspec, blocks := newHistoryTestChain(t)
+
+	db, err := rawdb.Open(memorydb.New(), rawdb.OpenOptions{Ancient: t.TempDir(), Ephemeral: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { db.Close() })
+
+	fillHistoryFixture(t, db, gspec, blocks)
+
+	return &historyFixture{db: db, gspec: gspec, blocks: blocks}
+}
+
+func newHistoryTestChain(t *testing.T) (*core.Genesis, []*types.Block) {
+	t.Helper()
+
 	key, _ := crypto.GenerateKey()
 	addr := crypto.PubkeyToAddress(key.PublicKey)
 	gspec := &core.Genesis{
@@ -50,13 +69,21 @@ func newHistoryFixture(t *testing.T) *historyFixture {
 		b.AddTx(tx)
 	})
 
-	db, err := rawdb.Open(memorydb.New(), rawdb.OpenOptions{Ancient: t.TempDir(), Ephemeral: true})
-	require.NoError(t, err)
-	t.Cleanup(func() { db.Close() })
+	return gspec, blocks
+}
+
+func fillHistoryFixture(t *testing.T, db ethdb.Database, gspec *core.Genesis, blocks []*types.Block) {
+	t.Helper()
 
 	chain := openHistoryChain(t, db, gspec, history.HistoryPolicy{Mode: history.KeepAll})
-	_, err = chain.InsertChain(blocks, false)
+	_, err := chain.InsertChain(blocks, false)
 	require.NoError(t, err)
+	// Transactions are indexed in the background: wait, as the prune only
+	// drops lookups below an indexed tail.
+	require.Eventually(t, func() bool {
+		tail := rawdb.ReadTxIndexTail(db)
+		return tail != nil && *tail == 0
+	}, 10*time.Second, 10*time.Millisecond)
 	chain.SetFinalized(blocks[historyTestFrozen-2].Header())
 	require.NoError(t, db.(interface{ Freeze() error }).Freeze())
 	chain.Stop()
@@ -64,8 +91,6 @@ func newHistoryFixture(t *testing.T) *historyFixture {
 	frozen, err := db.Ancients()
 	require.NoError(t, err)
 	require.Equal(t, uint64(historyTestFrozen), frozen)
-
-	return &historyFixture{db: db, gspec: gspec, blocks: blocks}
 }
 
 func openHistoryChain(t *testing.T, db ethdb.Database, gspec *core.Genesis, policy history.HistoryPolicy) *core.BlockChain {
@@ -93,6 +118,9 @@ func TestPruneChainHistory(t *testing.T) {
 	t.Parallel()
 
 	f := newHistoryFixture(t)
+	below, at := f.block(historyTestTarget-1), f.block(historyTestTarget)
+	rawdb.WriteBorTxLookupEntry(f.db, below.Hash(), below.NumberU64())
+	rawdb.WriteBorTxLookupEntry(f.db, at.Hash(), at.NumberU64())
 
 	point, err := pruneChainHistoryBelow(f.db, historyTestKeep)
 	require.NoError(t, err)
@@ -102,7 +130,8 @@ func TestPruneChainHistory(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(historyTestTarget), tail)
 
-	below, at := f.block(historyTestTarget-1), f.block(historyTestTarget)
+	require.Nil(t, rawdb.ReadBorTxLookupEntry(f.db, types.GetDerivedBorTxHash(types.BorReceiptKey(below.NumberU64(), below.Hash()))))
+	require.NotNil(t, rawdb.ReadBorTxLookupEntry(f.db, types.GetDerivedBorTxHash(types.BorReceiptKey(at.NumberU64(), at.Hash()))))
 	require.Nil(t, rawdb.ReadTxLookupEntry(f.db, below.Transactions()[0].Hash()))
 	require.NotNil(t, rawdb.ReadTxLookupEntry(f.db, at.Transactions()[0].Hash()))
 
@@ -116,6 +145,7 @@ func TestPruneChainHistory(t *testing.T) {
 	require.Equal(t, point.BlockHash, hash)
 	require.Equal(t, uint64(historyTestBlocks), chain.CurrentBlock().Number.Uint64())
 	require.NotNil(t, chain.GetHeaderByNumber(1))
+	require.NotNil(t, chain.GetTd(below.Hash(), below.NumberU64()))
 	require.Nil(t, chain.GetBlock(below.Hash(), below.NumberU64()))
 	require.Nil(t, chain.GetReceiptsByHash(below.Hash()))
 	require.NotNil(t, chain.GetBlock(at.Hash(), at.NumberU64()))
@@ -203,4 +233,66 @@ func TestPruneChainHistoryLastFrozenTarget(t *testing.T) {
 	point, err := pruneChainHistoryBelow(f.db, historyTestBlocks-historyTestFrozen+1)
 	require.NoError(t, err)
 	require.Equal(t, uint64(historyTestFrozen-1), point.BlockNumber)
+}
+
+func TestPruneHistoryCommandRun(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "unknown flag", args: []string{"--bogus"}, want: "bogus"},
+		{name: "no datadir", args: []string{"--keep", "90000"}, want: "datadir is required"},
+		{name: "keep below bound", args: []string{"--datadir", "", "--keep", "89999"}, want: errKeepTooSmall.Error()},
+		{name: "empty datadir", args: []string{"--datadir", "", "--keep", "90000"}, want: errNoHeadBlock.Error()},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			args := tt.args
+			if len(args) > 1 && args[0] == "--datadir" {
+				args = append([]string{"--datadir", t.TempDir()}, args[2:]...)
+			}
+
+			ui := cli.NewMockUi()
+			cmd := &PruneHistoryCommand{Meta: &Meta{UI: ui}}
+			require.Equal(t, 1, cmd.Run(args))
+			require.Contains(t, ui.ErrorWriter.String(), tt.want)
+		})
+	}
+}
+
+func TestPruneBlockRefusesHistoryPrunedDatabase(t *testing.T) {
+	t.Parallel()
+
+	stack, err := node.New(&node.Config{DataDir: t.TempDir()})
+	require.NoError(t, err)
+	defer stack.Close()
+
+	path := stack.ResolvePath(chaindataPath)
+	open := func() ethdb.Database {
+		kv, err := pebble.New(path, 16, 16, "", false)
+		require.NoError(t, err)
+		db, err := rawdb.Open(kv, rawdb.OpenOptions{Ancient: filepath.Join(path, "ancient")})
+		require.NoError(t, err)
+		return db
+	}
+
+	db := open()
+	gspec, blocks := newHistoryTestChain(t)
+	fillHistoryFixture(t, db, gspec, blocks)
+	require.NoError(t, db.Close())
+
+	cmd := &PruneBlockCommand{Meta: &Meta{UI: cli.NewMockUi()}}
+	require.NoError(t, cmd.validateAgainstSnapshot(stack, 0))
+
+	db = open()
+	_, err = pruneChainHistoryBelow(db, historyTestKeep)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+
+	require.ErrorIs(t, cmd.validateAgainstSnapshot(stack, 0), errHistoryPrunedDB)
 }

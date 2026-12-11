@@ -49,7 +49,9 @@ func (c *PruneHistoryCommand) MarkDown() string {
 func (c *PruneHistoryCommand) Help() string {
 	return `Usage: bor snapshot prune-history --datadir <datadir> --keep <blocks>
 
-  Removes block bodies and receipts older than the most recent <blocks> blocks` + c.Flags().Help()
+  Removes block bodies and receipts older than the most recent <blocks> blocks.
+
+` + c.Flags().Help()
 }
 
 // Synopsis implements the cli.Command interface
@@ -137,55 +139,69 @@ func pruneChainHistory(db ethdb.Database, keep uint64) (*history.PrunePoint, err
 }
 
 func pruneChainHistoryBelow(db ethdb.Database, keep uint64) (*history.PrunePoint, error) {
-	if rawdb.ReadOffsetOfCurrentAncientFreezer(db) > 0 {
-		return nil, errOffsetPrunedDB
+	target, err := historyPruneTarget(db, keep)
+	if err != nil {
+		return nil, err
 	}
 
-	head := rawdb.ReadHeadBlockHash(db)
+	// Frozen, so the hash comes from the ancient store.
+	hash := rawdb.ReadCanonicalHash(db, target)
 
-	number, ok := rawdb.ReadHeaderNumber(db, head)
-	if !ok || head == (common.Hash{}) {
-		return nil, errNoHeadBlock
+	log.Info("Pruning chain history", "keep", keep, "target", target, "hash", hash)
+
+	start := time.Now()
+
+	rawdb.PruneTransactionIndex(db, target)
+
+	borLookups, err := rawdb.PruneBorTxLookupEntries(db, target)
+	if err != nil {
+		return nil, fmt.Errorf("failed to prune bor transaction lookups: %w", err)
+	}
+
+	if _, err := db.TruncateTail(rawdb.ChainFreezerBlockDataGroup, target); err != nil {
+		return nil, fmt.Errorf("failed to truncate ancient block data: %w", err)
+	}
+
+	log.Info("Chain history pruned", "tail", target, "borLookups", borLookups, "elapsed", common.PrettyDuration(time.Since(start)))
+
+	return &history.PrunePoint{BlockNumber: target, BlockHash: hash}, nil
+}
+
+// historyPruneTarget returns head-keep once it's checked that the block data
+// below it can be truncated.
+func historyPruneTarget(db ethdb.Database, keep uint64) (uint64, error) {
+	if rawdb.ReadOffsetOfCurrentAncientFreezer(db) > 0 {
+		return 0, errOffsetPrunedDB
+	}
+
+	number, ok := rawdb.ReadHeaderNumber(db, rawdb.ReadHeadBlockHash(db))
+	if !ok {
+		return 0, errNoHeadBlock
 	}
 
 	if number <= keep {
-		return nil, fmt.Errorf("chain head %d is not past --keep %d, nothing to prune", number, keep)
+		return 0, fmt.Errorf("chain head %d is not past --keep %d, nothing to prune", number, keep)
 	}
 
 	target := number - keep
 
 	tail, err := db.Tail(rawdb.ChainFreezerBlockDataGroup)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read the ancient tail: %w", err)
+		return 0, fmt.Errorf("failed to read the ancient tail: %w", err)
 	}
 
 	if tail >= target {
-		return nil, fmt.Errorf("database is already pruned to block %d, at or past target %d", tail, target)
+		return 0, fmt.Errorf("database is already pruned to block %d, at or past target %d", tail, target)
 	}
 
 	frozen, err := db.Ancients()
 	if err != nil {
-		return nil, fmt.Errorf("failed to read the ancient head: %w", err)
+		return 0, fmt.Errorf("failed to read the ancient head: %w", err)
 	}
 
 	if target >= frozen {
-		return nil, fmt.Errorf("%w: target %d, frozen %d", errTargetNotFrozen, target, frozen)
+		return 0, fmt.Errorf("%w: target %d, frozen %d", errTargetNotFrozen, target, frozen)
 	}
 
-	// Frozen, so the hash comes from the ancient store.
-	hash := rawdb.ReadCanonicalHash(db, target)
-
-	log.Info("Pruning chain history", "head", number, "keep", keep, "target", target, "hash", hash)
-
-	start := time.Now()
-
-	rawdb.PruneTransactionIndex(db, target)
-
-	if _, err := db.TruncateTail(rawdb.ChainFreezerBlockDataGroup, target); err != nil {
-		return nil, fmt.Errorf("failed to truncate ancient block data: %w", err)
-	}
-
-	log.Info("Chain history pruned", "tail", target, "elapsed", common.PrettyDuration(time.Since(start)))
-
-	return &history.PrunePoint{BlockNumber: target, BlockHash: hash}, nil
+	return target, nil
 }

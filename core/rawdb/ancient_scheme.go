@@ -46,9 +46,9 @@ const (
 
 // Identifiers of tail groups used by the chain freezer.
 const (
-	// ChainFreezerBlockDataGroup is the tail group shared by the body, receipt,
-	// total difficulty and bor receipt tables. They are pruned together and
-	// therefore have the same tail position.
+	// ChainFreezerBlockDataGroup is the tail group shared by the body, receipt
+	// and bor receipt tables. They are pruned together and therefore have the
+	// same tail position. Total difficulties stay, like headers and hashes.
 	ChainFreezerBlockDataGroup = "blockdata"
 
 	// ChainFreezerBALGroup is the tail group for the block access list table.
@@ -66,7 +66,7 @@ var chainFreezerTableConfigs = map[string]freezerTableConfig{
 	ChainFreezerHashTable:       {noSnappy: true},
 	ChainFreezerBodiesTable:     {noSnappy: false, tailGroup: ChainFreezerBlockDataGroup},
 	ChainFreezerReceiptTable:    {noSnappy: false, tailGroup: ChainFreezerBlockDataGroup},
-	ChainFreezerDifficultyTable: {noSnappy: true, tailGroup: ChainFreezerBlockDataGroup},
+	ChainFreezerDifficultyTable: {noSnappy: true},
 	freezerBorReceiptTable:      {noSnappy: false, tailGroup: ChainFreezerBlockDataGroup},
 	// Every block before EIP-7928 stores an empty access list, and a binary
 	// that predates this table cannot follow the chain past that fork, so the

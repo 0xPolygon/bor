@@ -69,13 +69,13 @@ func (b *EthAPIBackend) GetVoteOnHash(ctx context.Context, _ uint64, endBlockNr 
 	tipConfirmationBlockNr := endBlockNr + tipConfirmationOffset
 
 	// Check if the tipConfirmation block exists
-	tipBlock, err := b.BlockByNumber(ctx, rpc.BlockNumber(tipConfirmationBlockNr))
+	tipBlock, err := b.HeaderByNumber(ctx, rpc.BlockNumber(tipConfirmationBlockNr))
 	if err != nil || tipBlock == nil {
 		return false, errTipConfirmationBlock
 	}
 
 	// Check if the end block exists
-	localEndBlock, err := b.BlockByNumber(ctx, rpc.BlockNumber(endBlockNr))
+	localEndBlock, err := b.HeaderByNumber(ctx, rpc.BlockNumber(endBlockNr))
 	if err != nil || localEndBlock == nil {
 		return false, errEndBlock
 	}
