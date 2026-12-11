@@ -296,6 +296,9 @@ func (s *SpanStore) warmSpanRanges(ctx context.Context) bool {
 	if err != nil {
 		return false
 	}
+	if err := s.validatePendingRangeSnapshot(ctx, latest.Id); err != nil {
+		return false
+	}
 	s.restoreSpanRangeSnapshot(latest.Id, latest.StartBlock, latest.EndBlock)
 	// No span ends at the last block number, so the walk covers every id down to the first
 	// pre-Rio span, or to span 0.

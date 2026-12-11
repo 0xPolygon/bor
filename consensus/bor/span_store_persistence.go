@@ -2,6 +2,7 @@ package bor
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"math/big"
 
@@ -144,6 +145,29 @@ func (s *SpanStore) restoreSpanRangeSnapshot(latestID, latestStart, latestEnd ui
 			s.spanRanges[item.ID] = spanRange{start: item.Start, end: item.End}
 		}
 	}
+}
+
+func (s *SpanStore) validatePendingRangeSnapshot(ctx context.Context, latestID uint64) error {
+	s.spanRangesMu.Lock()
+	snapshot := s.pendingRangeSnapshot
+	s.spanRangesMu.Unlock()
+	if snapshot == nil || snapshot.Payload.LatestID >= latestID {
+		return nil
+	}
+	span, err := s.rangeSpanAt(ctx, s.rangeGeneration(), snapshot.Payload.LatestID)
+	if err != nil {
+		return err
+	}
+	last := snapshot.Payload.Ranges[len(snapshot.Payload.Ranges)-1]
+	if last.Start == span.StartBlock && last.End == span.EndBlock {
+		return nil
+	}
+	s.spanRangesMu.Lock()
+	if s.pendingRangeSnapshot == snapshot {
+		s.pendingRangeSnapshot = nil
+	}
+	s.spanRangesMu.Unlock()
+	return nil
 }
 
 func (s *SpanStore) snapshotMatchesLatest(snapshot *spanRangeSnapshot, latestID, latestStart, latestEnd uint64) bool {

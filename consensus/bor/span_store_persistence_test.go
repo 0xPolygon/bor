@@ -67,7 +67,7 @@ func TestSpanRangePersistenceRestoresAndWarmsIncrementally(t *testing.T) {
 	restarted.setSpanRangeDatabase(db)
 	require.True(t, restarted.warmSpanRanges(t.Context()))
 	defer restarted.Close()
-	require.Equal(t, 1, restartClient.totalCalls(), "only the span created since the snapshot should be fetched")
+	require.Equal(t, 2, restartClient.totalCalls(), "only the saved tip validation and new span should be fetched")
 
 	latest, err := restarted.getLatestSpan(t.Context())
 	require.NoError(t, err)
@@ -97,6 +97,24 @@ func TestSpanRangePersistenceRestoresWithRioAtGenesis(t *testing.T) {
 	restarted.setSpanRangeDatabase(db)
 	require.True(t, restarted.warmSpanRanges(t.Context()))
 	require.Zero(t, restartClient.totalCalls())
+	restarted.Close()
+}
+
+func TestSpanRangePersistenceRejectsStaleOlderSnapshot(t *testing.T) {
+	ranges := contiguousRanges(5, 64)
+	rio := ranges[3].start
+	db := rawdb.NewMemoryDatabase()
+	first := NewSpanStore(newCountingClient(ranges[:5], 0), nil, "1337", new(big.Int).SetUint64(rio))
+	first.setSpanRangeDatabase(db)
+	require.True(t, first.warmSpanRanges(t.Context()))
+	first.Close()
+
+	changed := append([]testSpanRange(nil), ranges...)
+	changed[4] = testSpanRange{start: ranges[4].start + 1, end: ranges[4].end + 1}
+	restarted := NewSpanStore(newCountingClient(changed, 0), nil, "1337", new(big.Int).SetUint64(rio))
+	restarted.setSpanRangeDatabase(db)
+	require.True(t, restarted.warmSpanRanges(t.Context()))
+	require.Equal(t, spanRange{start: changed[4].start, end: changed[4].end}, restarted.spanRanges[4])
 	restarted.Close()
 }
 
