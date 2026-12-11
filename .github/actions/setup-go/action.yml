@@ -1,0 +1,56 @@
+name: Setup Go
+description: >-
+  Install Go and restore the module cache and, optionally, a build cache. Only
+  pushes to develop/master save these caches; pull request jobs only restore.
+
+inputs:
+  build-cache:
+    description: >-
+      Name of the build cache to restore (for example unit-0 or lint), or empty
+      for none. The saved key is <os>-gobuild-<name>-<sha>.
+    default: ''
+
+outputs:
+  gomod-hit:
+    description: Whether the module cache matched go.sum exactly.
+    value: ${{ steps.gomod.outputs.cache-hit }}
+  build-cache-key:
+    description: The key to save the build cache under.
+    value: ${{ runner.os }}-gobuild-${{ inputs.build-cache }}-${{ github.sha }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@v7
+      with:
+        go-version-file: go.mod
+        cache: false
+
+    - id: gomod
+      uses: actions/cache/restore@v5
+      with:
+        path: ~/go/pkg/mod
+        key: ${{ runner.os }}-gomod-${{ hashFiles('**/go.sum') }}
+        restore-keys: ${{ runner.os }}-gomod-
+
+    - if: inputs.build-cache != ''
+      uses: actions/cache/restore@v5
+      with:
+        path: ~/.cache/go-build
+        key: ${{ runner.os }}-gobuild-${{ inputs.build-cache }}-${{ github.sha }}
+        restore-keys: ${{ runner.os }}-gobuild-${{ inputs.build-cache }}-
+
+    # Go refreshes a cache entry's mtime when it is used and the mtime is over
+    # an hour old, so after the job every entry it used is newer than this
+    # marker. The prune before each save drops the rest, keeping develop's
+    # caches from growing with every push.
+    - if: inputs.build-cache != ''
+      shell: bash
+      run: touch -d '-1 hour' "$RUNNER_TEMP/gobuild-used-since"
+
+    # A fresh checkout stamps every file with the current time, and go test keys
+    # cached results on the mtimes of the files a test opens. Content-derived
+    # mtimes let restored results match only for identical file contents.
+    - if: inputs.build-cache != ''
+      shell: bash
+      run: python3 "$GITHUB_ACTION_PATH/pin-mtimes.py" .
