@@ -49,8 +49,9 @@ var protocolLengths = map[uint]uint64{ETH68: 17, ETH69: 18}
 const (
 	maxMessageSize = 10 * 1024 * 1024
 
-	// maxReceiptsMessageSize is the maximum decoded payload accepted by RLPx.
-	maxReceiptsMessageSize = (1 << 24) - 1
+	// maxReceiptsMessageSize is the largest receipts payload an RLPx frame can
+	// carry: the frame size field is 24 bits and also covers the message code.
+	maxReceiptsMessageSize = (1 << 24) - 2
 )
 
 func maxMessageSizeFor(code uint64) uint64 {

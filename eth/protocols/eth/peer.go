@@ -81,6 +81,8 @@ type Peer struct {
 	limits    peerLimits
 	lastRange atomic.Pointer[BlockRangeUpdatePacket]
 
+	receiptRequests atomic.Int32 // In-flight receipt requests, gating oversized receipt responses
+
 	head common.Hash // Latest advertised head block hash
 	td   *big.Int    // Latest advertised head block total difficulty
 
@@ -343,7 +345,7 @@ func (p *Peer) ReplyBlockBodiesRLP(id uint64, bodies []rlp.RawValue) error {
 func (p *Peer) ReplyReceiptsRLP(id uint64, receipts []rlp.RawValue) error {
 	return p.queueReply(ReceiptsMsg, &ReceiptsRLPPacket{
 		RequestId:           id,
-		ReceiptsRLPResponse: receipts,
+		ReceiptsRLPResponse: fitReceiptsReply(id, receipts),
 	})
 }
 
