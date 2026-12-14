@@ -97,7 +97,7 @@ func TestRecordRebroadcastPendingRetainsOutstandingEntries(t *testing.T) {
 		}
 		pool := new(LegacyPool)
 
-		pool.recordRebroadcastPending(pending, []*types.Transaction{current}, make([]time.Time, 1), now)
+		pool.recordRebroadcastPending(pending, []*types.Transaction{current}, now)
 
 		require.Equal(t, now.Add(-interval), pending[due.Hash()].published)
 		require.Equal(t, now.Add(-interval+time.Nanosecond), pending[fresh.Hash()].published)
@@ -105,17 +105,17 @@ func TestRecordRebroadcastPendingRetainsOutstandingEntries(t *testing.T) {
 	})
 }
 
-func TestRecordRebroadcastPendingDoesNotOverwriteCallback(t *testing.T) {
+func TestRecordRebroadcastPendingRetainsCurrentBatchAfterDelayedCallback(t *testing.T) {
 	tx := types.NewTx(&types.LegacyTx{Nonce: 1})
 	pool := &LegacyPool{lastRebroadcastAttempt: make(map[common.Hash]time.Time)}
-	previous := pool.rebroadcastActivities([]*types.Transaction{tx})
 	pool.lastRebroadcastAttempt[tx.Hash()] = time.Now()
 	pending := map[common.Hash]rebroadcastPublication{
 		tx.Hash(): {tx: tx, published: time.Now().Add(-time.Hour)},
 	}
+	published := time.Now().Add(time.Hour)
 
-	pool.recordRebroadcastPending(pending, []*types.Transaction{tx}, previous, time.Now().Add(time.Hour))
-	require.Empty(t, pending)
+	pool.recordRebroadcastPending(pending, []*types.Transaction{tx}, published)
+	require.Equal(t, rebroadcastPublication{tx: tx, published: published}, pending[tx.Hash()])
 }
 
 func TestPruneRebroadcastPendingAfterCallbackOrRemoval(t *testing.T) {
@@ -137,7 +137,21 @@ func TestPruneRebroadcastPendingAfterCallbackOrRemoval(t *testing.T) {
 	pool.lastRebroadcastAttempt[tx.Hash()] = published
 	pool.pruneRebroadcastPending(pending)
 	pool.mu.Unlock()
+	require.Equal(t, published, pending[tx.Hash()].published)
+	pool.mu.Lock()
+	pool.removeTx(tx.Hash(), true, true)
+	pool.pruneRebroadcastPending(pending)
+	pool.mu.Unlock()
 	require.Empty(t, pending)
+}
+
+func TestRebroadcastTimeAtUsesPublicationTick(t *testing.T) {
+	interval := 30 * time.Second
+	tick := time.Unix(1_000, 0)
+	published := tick.Add(interval - time.Nanosecond)
+
+	require.Equal(t, tick, rebroadcastTimeAt(published, tick, interval))
+	require.Equal(t, tick.Add(interval), rebroadcastTimeAt(published.Add(time.Nanosecond), tick, interval))
 }
 
 func TestPruneRebroadcastPendingAfterSameHashReadd(t *testing.T) {

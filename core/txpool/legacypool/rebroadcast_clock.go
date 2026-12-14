@@ -28,9 +28,12 @@ func (pool *LegacyPool) setRebroadcastTick(tick time.Time) {
 // selection cannot postpone retries by a whole interval. Advance past missed
 // ticks as well, since a slow subscriber can block the pool's publishing loop.
 func (pool *LegacyPool) rebroadcastTime() time.Time {
-	now := time.Now()
-	if pool.rebroadcastTick.IsZero() {
+	return rebroadcastTimeAt(time.Now(), pool.rebroadcastTick, pool.config.RebroadcastInterval)
+}
+
+func rebroadcastTimeAt(now, tick time.Time, interval time.Duration) time.Time {
+	if tick.IsZero() {
 		return now
 	}
-	return now.Add(-now.Sub(pool.rebroadcastTick) % pool.config.RebroadcastInterval)
+	return now.Add(-now.Sub(tick) % interval)
 }
