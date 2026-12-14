@@ -147,19 +147,19 @@ func borAmsterdamInstructionSet(rules params.Rules) *JumpTable {
 
 func newLisovoAmsterdamInstructionSet() JumpTable {
 	instructionSet := newLisovoInstructionSet()
-	enableAmsterdam(&instructionSet)
+	enableBorAmsterdam(&instructionSet)
 	return validate(instructionSet)
 }
 
 func newLisovoProAmsterdamInstructionSet() JumpTable {
 	instructionSet := newLisovoProInstructionSet()
-	enableAmsterdam(&instructionSet)
+	enableBorAmsterdam(&instructionSet)
 	return validate(instructionSet)
 }
 
 func newChicagoAmsterdamInstructionSet() JumpTable {
 	instructionSet := newChicagoInstructionSet()
-	enableAmsterdam(&instructionSet)
+	enableBorAmsterdam(&instructionSet)
 	enablePIP88Amsterdam(&instructionSet)
 	return validate(instructionSet)
 }
@@ -171,7 +171,13 @@ func newAmsterdamInstructionSet() JumpTable {
 }
 
 func enableAmsterdam(jt *JumpTable) {
-	enable7843(jt)        // EIP-7843 (SLOTNUM opcode)
+	enable7843(jt) // EIP-7843 (SLOTNUM opcode)
+	enableBorAmsterdam(jt)
+}
+
+// enableBorAmsterdam is Amsterdam on a Bor VM fork. SLOTNUM (EIP-7843) is left
+// out: Bor has no slot number to return, and its producer doesn't set one.
+func enableBorAmsterdam(jt *JumpTable) {
 	enable8024(jt)        // EIP-8024 (Backward compatible SWAPN, DUPN, EXCHANGE)
 	enable8037And8038(jt) // EIP-8037 (state-gas metering) + EIP-8038 (state-access repricing)
 }

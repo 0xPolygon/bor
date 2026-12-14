@@ -211,12 +211,11 @@ func newTestEVMAt(config *params.ChainConfig, block *big.Int) *EVM {
 	return NewEVM(BlockContext{BlockNumber: block, Time: 1, Random: &common.Hash{}}, statedb, config, Config{})
 }
 
-// withAmsterdam returns base with Amsterdam's opcodes and gas handlers on top.
-// On a PIP-88 table, SLOAD and SSTORE keep PIP-88's pricing, with SSTORE also
+// withAmsterdam returns base with Amsterdam's opcodes and gas handlers on top,
+// without SLOTNUM (Bor has no slot number). On a PIP-88 table, SLOAD and SSTORE keep PIP-88's pricing, with SSTORE also
 // charging EIP-8037 state gas.
 func withAmsterdam(base JumpTable, pip88 bool) JumpTable {
 	jt := copyJumpTable(&base)
-	enable7843(jt)
 	enable8024(jt)
 	enable8037And8038(jt)
 	if pip88 {
@@ -312,8 +311,8 @@ func assertStateGasHandlers(t *testing.T, jt *JumpTable, amsterdam, pip88 bool) 
 			t.Errorf("%s: Amsterdam state-gas handler active=%v, want %v (have %s)", op, got, amsterdam, funcName(jt[op].dynamicGas))
 		}
 	}
-	if jt[SLOTNUM].undefined == amsterdam {
-		t.Errorf("SLOTNUM defined=%v, want %v", !jt[SLOTNUM].undefined, amsterdam)
+	if !jt[SLOTNUM].undefined {
+		t.Errorf("SLOTNUM defined on a Bor fork table")
 	}
 	if jt[CLZ].undefined {
 		t.Errorf("CLZ undefined on a Bor fork table")
