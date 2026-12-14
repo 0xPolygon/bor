@@ -86,7 +86,7 @@ type stEnv struct {
 	Random                *big.Int                            `json:"currentRandom"`
 	ParentDifficulty      *big.Int                            `json:"parentDifficulty"`
 	ParentBaseFee         *big.Int                            `json:"parentBaseFee,omitempty"`
-	ParentGasUsed         uint64                              `json:"parentGasUsed,omitempty"`
+	ParentGasUsed         *uint64                             `json:"parentGasUsed,omitempty"`
 	ParentGasLimit        uint64                              `json:"parentGasLimit,omitempty"`
 	GasLimit              uint64                              `json:"currentGasLimit"   gencodec:"required"`
 	Number                uint64                              `json:"currentNumber"     gencodec:"required"`
@@ -109,7 +109,7 @@ type stEnvMarshaling struct {
 	Random              *math.HexOrDecimal256
 	ParentDifficulty    *math.HexOrDecimal256
 	ParentBaseFee       *math.HexOrDecimal256
-	ParentGasUsed       math.HexOrDecimal64
+	ParentGasUsed       *math.HexOrDecimal64
 	ParentGasLimit      math.HexOrDecimal64
 	GasLimit            math.HexOrDecimal64
 	Number              math.HexOrDecimal64
@@ -130,13 +130,13 @@ type rejectedTx struct {
 // derived from the parent gas the env carries, so t8n prices a payment as an
 // importing node would. 0 when the lane is not active, or when the env omits
 // the parent gas: without it the gate cannot be evaluated, and full price is
-// the fail-safe answer.
+// the fail-safe answer. An omitted parentGasUsed is not an empty parent.
 func (env *stEnv) paymentLaneScale(cfg *params.ChainConfig) uint64 {
-	if env.ParentGasLimit == 0 {
+	if env.ParentGasLimit == 0 || env.ParentGasUsed == nil {
 		return 0
 	}
 
-	parent := &types.Header{GasUsed: env.ParentGasUsed, GasLimit: env.ParentGasLimit}
+	parent := &types.Header{GasUsed: *env.ParentGasUsed, GasLimit: env.ParentGasLimit}
 
 	return core.PaymentLaneScaleFor(cfg, new(big.Int).SetUint64(env.Number), parent)
 }

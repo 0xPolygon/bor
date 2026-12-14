@@ -26,16 +26,19 @@ func TestStEnvPaymentLaneScale(t *testing.T) {
 	t.Parallel()
 
 	cfg := laneTestConfig()
+	u := func(v uint64) *uint64 { return &v }
 
 	tests := []struct {
 		name string
 		env  stEnv
 		want uint64
 	}{
-		{"quiet parent", stEnv{Number: 11, ParentGasLimit: 1_000, ParentGasUsed: 100}, params.PaymentLaneMaxBps},
-		{"busy parent", stEnv{Number: 11, ParentGasLimit: 1_000, ParentGasUsed: 900}, 0},
-		{"before the fork", stEnv{Number: 9, ParentGasLimit: 1_000, ParentGasUsed: 100}, 0},
+		{"quiet parent", stEnv{Number: 11, ParentGasLimit: 1_000, ParentGasUsed: u(100)}, params.PaymentLaneMaxBps},
+		{"empty parent", stEnv{Number: 11, ParentGasLimit: 1_000, ParentGasUsed: u(0)}, params.PaymentLaneMaxBps},
+		{"busy parent", stEnv{Number: 11, ParentGasLimit: 1_000, ParentGasUsed: u(900)}, 0},
+		{"before the fork", stEnv{Number: 9, ParentGasLimit: 1_000, ParentGasUsed: u(100)}, 0},
 		{"parent gas omitted", stEnv{Number: 11}, 0},
+		{"parent gas used omitted", stEnv{Number: 11, ParentGasLimit: 1_000}, 0},
 	}
 
 	for _, tt := range tests {
