@@ -196,3 +196,27 @@ func TestGetWitnessUncachedWaitSkipsOversizedWitness(t *testing.T) {
 	require.EqualValues(t, len(witness), size)
 	require.Equal(t, 1, store.reads)
 }
+
+type unsizedWitnessStore struct {
+	rawdb.WitnessStore
+	witness []byte
+	reads   int
+}
+
+func (s *unsizedWitnessStore) ReadWitness(common.Hash) []byte {
+	s.reads++
+	return s.witness
+}
+
+// The bytes land before the size, so a witness without a size isn't read: it
+// may be one over the limit that's still being written.
+func TestGetWitnessUncachedWaitSkipsUnsizedWitness(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	store := &unsizedWitnessStore{WitnessStore: rawdb.GetWitnessStore(db), witness: []byte("oversized")}
+	chain := &BlockChain{db: db, cfg: &BlockChainConfig{}, witnessCache: newWitnessCache(3, 4), witnessStore: store}
+
+	got, size := chain.GetWitnessUncachedWait(common.HexToHash("0x01"), 4)
+	require.Nil(t, got)
+	require.Zero(t, size)
+	require.Zero(t, store.reads)
+}

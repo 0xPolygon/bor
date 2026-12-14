@@ -318,9 +318,8 @@ func (bc *BlockChain) GetWitnessUncached(hash common.Hash) []byte {
 // in-flight pipelined SRC witness, returning the witness and its size. Peer-serving
 // paths use it to pick up the tip witness the pipeline is still producing without
 // inserting peer-driven reads into the witness cache (which would let remote
-// requests evict import-critical entries). A stored witness larger than maxBytes
-// isn't read, only its size is returned: the cache doesn't hold one, so every
-// waiting peer would otherwise load its own copy.
+// requests evict import-critical entries). Only the size of a witness over
+// maxBytes is returned: the cache doesn't hold one, so each peer would read it.
 func (bc *BlockChain) GetWitnessUncachedWait(hash common.Hash, maxBytes uint64) ([]byte, uint64) {
 	if w, ok := bc.witnessCache.Peek(hash); ok {
 		return w, uint64(len(w))
@@ -347,11 +346,12 @@ func (bc *BlockChain) readStoredWitness(hash common.Hash) ([]byte, bool) {
 	return w, len(w) > 0
 }
 
-// readWitnessUpTo skips a stored witness whose recorded size exceeds maxBytes.
-// Both stores record the size after the bytes, so one without it is read in full.
+// readWitnessUpTo reads a stored witness only once its size is recorded and
+// within maxBytes: the size lands after the bytes, so it may still be written.
 func (bc *BlockChain) readWitnessUpTo(hash common.Hash, maxBytes uint64) ([]byte, bool) {
-	if size := rawdb.ReadWitnessSize(bc.db, hash); size != nil && *size > maxBytes {
-		return nil, true
+	size := rawdb.ReadWitnessSize(bc.db, hash)
+	if size == nil || *size > maxBytes {
+		return nil, size != nil
 	}
 	return bc.readStoredWitness(hash)
 }
