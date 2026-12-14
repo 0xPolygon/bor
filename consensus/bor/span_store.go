@@ -247,7 +247,7 @@ func (s *SpanStore) fetchLatestSpan(ctx context.Context) error {
 		}
 	}
 
-	s.storeLatestSpan(&borTypes.Span{
+	stored := s.storeLatestSpan(&borTypes.Span{
 		Id:                latestSpan.Id,
 		StartBlock:        latestSpan.StartBlock,
 		EndBlock:          latestSpan.EndBlock,
@@ -255,6 +255,9 @@ func (s *SpanStore) fetchLatestSpan(ctx context.Context) error {
 		ValidatorSet:      span.ConvertBorValSetToHeimdallValSet(valset.NewValidatorSet(validators)),
 		BorChainId:        s.chainId,
 	})
+	if !stored {
+		return errStaleLatestSpan
+	}
 	s.latestSpanAt.Store(time.Now().UnixNano())
 	return nil
 }
@@ -263,15 +266,16 @@ func (s *SpanStore) fetchLatestSpan(ctx context.Context) error {
 // removes a span, so a lower latest id only comes from a lagging endpoint (e.g. a failover
 // secondary one span behind), and walking from it would resolve blocks of the newer span to an
 // older one. PurgeCache resets the cache to nil, so any id is accepted after it.
-func (s *SpanStore) storeLatestSpan(latest *borTypes.Span) {
+// It reports whether latest was stored.
+func (s *SpanStore) storeLatestSpan(latest *borTypes.Span) bool {
 	for {
 		cur := s.latestSpanCache.Load()
 		if cur != nil && cur.Id > latest.Id {
 			log.Debug("Ignoring stale latest span", "cached", cur.Id, "received", latest.Id)
-			return
+			return false
 		}
 		if s.latestSpanCache.CompareAndSwap(cur, latest) {
-			return
+			return true
 		}
 	}
 }

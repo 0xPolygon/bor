@@ -755,3 +755,28 @@ func TestVeBlopSnapshotCarriesSpanSettledness(t *testing.T) {
 		})
 	}
 }
+
+func TestAuthorizationRefreshIgnoresStaleLatestSpan(t *testing.T) {
+	oldSigner := common.HexToAddress("0x0000000000000000000000000000000000000001")
+	newSigner := common.HexToAddress("0x0000000000000000000000000000000000000002")
+	spans := rotatedSpans()
+	client := newDynamicHeimdallClient()
+	client.setSpans(map[uint64]*borTypes.Span{0: spans[0], 1: spans[1]}, spans[1])
+	borCfg := &params.BorConfig{Sprint: map[string]uint64{"0": 64}, Period: map[string]uint64{"0": 2}, RioBlock: big.NewInt(0)}
+	_, b := newChainAndBorForTest(t, &fakeSpanner{}, borCfg, false, common.Address{}, uint64(time.Now().Unix()))
+	b.spanStore = newSettledTestStore(t, client, time.Millisecond)
+	generation := b.spanStore.latestSpanSuccessGen.Load()
+
+	// Span 2 rotated in, but a lagging endpoint answers with span 0.
+	client.setSpans(spans, spans[0])
+	header := &types.Header{Number: big.NewInt(400), Extra: []byte{1}}
+	b.refreshAuthorization(t.Context(), header, newSigner, generation)
+
+	require.Equal(t, generation, b.spanStore.latestSpanSuccessGen.Load())
+	require.Nil(t, b.authorizationResults.Get(header.Hash()))
+	require.Equal(t, uint64(1), b.spanStore.latestSpanCache.Load().Id)
+	snap := newSnapshot(b.chainConfig, b.signatures, 400, header.Hash(), []*valset.Validator{valset.NewValidator(oldSigner, 100)})
+	_, err := b.authorizedSnapshot(header, snap, newSigner)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, consensus.ErrUnauthorizedSigner)
+}
