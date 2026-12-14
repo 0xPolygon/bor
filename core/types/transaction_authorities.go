@@ -14,7 +14,7 @@ func (tx *Transaction) SetCodeAuthorities() []common.Address {
 	}
 	var (
 		marks = make(map[common.Address]bool)
-		auths = make([]common.Address, 0, len(setcodetx.AuthList))
+		auths = make([]common.Address, 0)
 	)
 	for _, auth := range setcodetx.AuthList {
 		if addr, err := auth.Authority(); err == nil {
