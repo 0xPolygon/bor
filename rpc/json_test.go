@@ -76,6 +76,7 @@ func TestResponseCompactsMarshalerOutputLikeMarshal(t *testing.T) {
 
 func TestNormalizeMarshalerJSON(t *testing.T) {
 	for _, input := range []string{
+		" {\"value\":1}",
 		"{\n  \"value\": \"<\"\n}",
 		"{\"value\":\"escaped \\\" quote and \\\\ slash\"}",
 	} {
@@ -102,6 +103,7 @@ func TestHasInsignificantJSONWhitespace(t *testing.T) {
 		"{\"value\":1}\t",
 		"{\"value\":1}\r",
 		"{\"value\":1}\n",
+		"{\"value\":\"escaped \\\" quote\"} ",
 	} {
 		if !hasInsignificantJSONWhitespace([]byte(input)) {
 			t.Fatalf("whitespace not detected in %q", input)
@@ -114,5 +116,16 @@ func TestHasInsignificantJSONWhitespace(t *testing.T) {
 		if hasInsignificantJSONWhitespace([]byte(input)) {
 			t.Fatalf("string whitespace treated as insignificant in %q", input)
 		}
+	}
+}
+
+func TestNeedsHTMLEscape(t *testing.T) {
+	for _, input := range []string{"<", "\"<\"", "\">\"", "\"&\"", "\"\u2028\"", "\"\u2029\""} {
+		if !needsHTMLEscape([]byte(input)) {
+			t.Fatalf("escape not detected in %q", input)
+		}
+	}
+	if needsHTMLEscape([]byte(`{"value":"plain ASCII"}`)) {
+		t.Fatal("plain ASCII does not need HTML escaping")
 	}
 }

@@ -143,7 +143,14 @@ func (msg *jsonrpcMessage) response(result interface{}) *jsonrpcMessage {
 
 // Preserve json.Marshal's wire size for batch response accounting.
 func normalizeMarshalerJSON(enc []byte) ([]byte, error) {
-	compact := hasInsignificantJSONWhitespace(enc)
+	if bytes.IndexAny(enc, " \t\r\n<>&\xe2") >= 0 {
+		return normalizeSpecialMarshalerJSON(enc)
+	}
+	return enc, nil
+}
+
+func normalizeSpecialMarshalerJSON(enc []byte) ([]byte, error) {
+	compact := bytes.IndexAny(enc, " \t\r\n") >= 0 && hasInsignificantJSONWhitespace(enc)
 	if compact {
 		var buf bytes.Buffer
 		if err := json.Compact(&buf, enc); err != nil {
@@ -151,12 +158,17 @@ func normalizeMarshalerJSON(enc []byte) ([]byte, error) {
 		}
 		enc = buf.Bytes()
 	}
-	if !bytes.ContainsAny(enc, "<>&\u2028\u2029") {
+	if !needsHTMLEscape(enc) {
 		return enc, nil
 	}
 	var buf bytes.Buffer
 	json.HTMLEscape(&buf, enc)
 	return buf.Bytes(), nil
+}
+
+func needsHTMLEscape(enc []byte) bool {
+	return bytes.IndexAny(enc, "<>&") >= 0 ||
+		bytes.Contains(enc, []byte("\u2028")) || bytes.Contains(enc, []byte("\u2029"))
 }
 
 func hasInsignificantJSONWhitespace(enc []byte) bool {
