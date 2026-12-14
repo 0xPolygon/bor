@@ -67,6 +67,10 @@ const (
 	peerFailureWhitelistMismatch peerFailureReason = "whitelist-mismatch"
 	peerFailureDisconnected      peerFailureReason = "disconnected"
 	peerFailureNoRemote          peerFailureReason = "whitelist-no-remote"
+	// The engine couldn't yet decide the signer from its cached span. The block
+	// may be valid, so the peer is only backed off, which still bounds a peer
+	// that keeps serving freshly signed unknown-signer blocks.
+	peerFailureAuthorizationPending peerFailureReason = "authorization-pending"
 )
 
 type peerResponseAction uint8
@@ -110,10 +114,8 @@ func classifySyncFailure(err error) (peerFailureReason, bool) {
 	switch {
 	case errors.Is(err, core.ErrStateSyncProcessing):
 		return "", false
-	// The engine couldn't yet decide the signer from its cached span: the block
-	// may be valid, so retry without blaming the peer.
 	case errors.Is(err, consensus.ErrAuthorizationPending):
-		return "", false
+		return peerFailureAuthorizationPending, true
 	case isPrunedSidechainMismatch(err):
 		return peerFailurePrunedSidechain, true
 	case isTransientFailure(err):
@@ -257,7 +259,7 @@ func (p *peerConnection) responseDecision(reason peerFailureReason) peerResponse
 	case peerFailureWhitelistMismatch:
 		decision.action = peerResponseMismatch
 		decision.backoff = peerSoftBackoff
-	case peerFailureTimeout, peerFailureStalling, peerFailureUnsynced, peerFailureEmptyHeaderSet, peerFailureTooOld, peerFailureDisconnected:
+	case peerFailureTimeout, peerFailureStalling, peerFailureUnsynced, peerFailureEmptyHeaderSet, peerFailureTooOld, peerFailureDisconnected, peerFailureAuthorizationPending:
 		decision.action = peerResponseBackoff
 		decision.backoff = peerSoftBackoff
 	default:

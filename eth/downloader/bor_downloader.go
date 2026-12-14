@@ -1783,7 +1783,7 @@ func (d *Downloader) processHeaders(origin uint64, td, ttd *big.Int, beaconMode 
 						if n, err := d.lightchain.InsertHeaderChain(chunkHeaders); err != nil {
 							log.Warn("Invalid header encountered", "number", chunkHeaders[n].Number, "hash", chunkHashes[n], "parent", chunkHeaders[n].ParentHash, "err", err)
 
-							return fmt.Errorf("%w: %v", errInvalidChain, err)
+							return fmt.Errorf("%w: %w", errInvalidChain, err)
 						}
 					}
 

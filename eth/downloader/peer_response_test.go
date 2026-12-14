@@ -47,7 +47,7 @@ func TestClassifySyncFailureReasons(t *testing.T) {
 		{name: "unavailable witnesses", err: fmt.Errorf("fetch: %w", ErrWitnessUnavailable)},
 		{name: "wrapped local state sync failure", err: fmt.Errorf("%w: %w", errInvalidChain, core.ErrStateSyncProcessing)},
 		{name: "local state sync deadline", err: fmt.Errorf("%w: %w: %w", errInvalidChain, core.ErrStateSyncProcessing, context.DeadlineExceeded)},
-		{name: "pending signer authorization", err: fmt.Errorf("%w: %w", errInvalidChain, consensus.ErrAuthorizationPending)},
+		{name: "pending signer authorization", err: fmt.Errorf("%w: %w", errInvalidChain, consensus.ErrAuthorizationPending), reason: peerFailureAuthorizationPending, ok: true},
 		{name: "settled unauthorized signer", err: fmt.Errorf("%w: %w", errInvalidChain, consensus.ErrUnauthorizedSigner), reason: peerFailureInvalidChain, ok: true},
 		{name: "state sync mismatch", err: fmt.Errorf("%w: %w", errInvalidChain, core.ErrStateSyncMismatch), reason: peerFailureInvalidChain, ok: true},
 		{name: "invalid chain", err: errInvalidChain, reason: peerFailureInvalidChain, ok: true},
