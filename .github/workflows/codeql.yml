@@ -60,8 +60,13 @@ jobs:
           LIVE_BASE: ${{ needs.scope.outputs.base }}
           EVENT_BASE: ${{ github.event.pull_request.base.ref }}
           ATTEMPT: ${{ github.run_attempt }}
+          MERGE: ${{ needs.scope.outputs.merge }}
+          EVENT_SHA: ${{ github.sha }}
         run: |
-          if [ -z "$LIVE_BASE" ] && [ "$ATTEMPT" = 1 ]; then
+          # No live base but the event's commit: a first attempt's scope job
+          # couldn't read the pull request, and a failed-jobs re-run keeps its
+          # outputs, so it analyzes what that first attempt did.
+          if [ -z "$LIVE_BASE" ] && { [ "$ATTEMPT" = 1 ] || [ "$MERGE" = "$EVENT_SHA" ]; }; then
             exit 0
           fi
           if [ "$LIVE_BASE" != "$EVENT_BASE" ]; then
