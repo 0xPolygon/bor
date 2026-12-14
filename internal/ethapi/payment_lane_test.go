@@ -3,12 +3,15 @@ package ethapi
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math"
 	"math/big"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/consensus/ethash"
+	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -248,6 +251,7 @@ func TestPaymentLaneQuoteErrors(t *testing.T) {
 		withData  = common.HexToAddress("0x7e80")
 		clock     = common.HexToAddress("0x7e81")
 		prevHash  = common.HexToAddress("0x7e82")
+		feeProbe  = common.HexToAddress("0x7e83")
 	)
 
 	cfg := *params.BorUnittestChainConfig
@@ -263,6 +267,8 @@ func TestPaymentLaneQuoteErrors(t *testing.T) {
 			// mstore(0, timestamp); revert(0, 32)
 			clock: {Code: []byte{byte(vm.TIMESTAMP), byte(vm.PUSH1), 0, byte(vm.MSTORE), byte(vm.PUSH1), 32, byte(vm.PUSH1), 0, byte(vm.REVERT)}},
 			// mstore(0, blockhash(number - 1)); revert(0, 32)
+			// mstore(0, basefee); mstore(32, gasprice); revert(0, 64)
+			feeProbe: {Code: []byte{byte(vm.BASEFEE), byte(vm.PUSH1), 0, byte(vm.MSTORE), byte(vm.GASPRICE), byte(vm.PUSH1), 32, byte(vm.MSTORE), byte(vm.PUSH1), 64, byte(vm.PUSH1), 0, byte(vm.REVERT)}},
 			prevHash: {Code: []byte{byte(vm.PUSH1), 1, byte(vm.NUMBER), byte(vm.SUB), byte(vm.BLOCKHASH), byte(vm.PUSH1), 0, byte(vm.MSTORE), byte(vm.PUSH1), 32, byte(vm.PUSH1), 0, byte(vm.REVERT)}},
 		},
 	}
@@ -319,8 +325,22 @@ func TestPaymentLaneQuoteErrors(t *testing.T) {
 	require.EqualError(t, err, "both gasPrice and (maxFeePerGas or maxPriorityFeePerGas) specified")
 	_, err = NewBorAPI(backend).PaymentLaneQuote(context.Background(), TransactionArgs{From: &sender, To: &sender, MaxFeePerGas: one, MaxPriorityFeePerGas: two})
 	require.EqualError(t, err, "maxFeePerGas (0x1) < maxPriorityFeePerGas (0x2)")
-	_, err = NewBorAPI(backend).PaymentLaneQuote(context.Background(), TransactionArgs{From: &sender, To: &sender, MaxFeePerGas: two, MaxPriorityFeePerGas: two})
+	nextBase := eip1559.CalcBaseFee(&cfg, backend.CurrentHeader())
+	_, err = NewBorAPI(backend).PaymentLaneQuote(context.Background(), TransactionArgs{From: &sender, To: &sender, MaxFeePerGas: (*hexutil.Big)(nextBase), MaxPriorityFeePerGas: two})
 	require.NoError(t, err)
+
+	// The call sees the base fee and gas price the quoted transaction pays.
+	_, err = NewBorAPI(backend).PaymentLaneQuote(context.Background(), TransactionArgs{From: &sender, To: &feeProbe, MaxPriorityFeePerGas: two})
+	require.ErrorAs(t, err, &revErr)
+	wantFees := append(common.BigToHash(nextBase).Bytes(), common.BigToHash(new(big.Int).Add(nextBase, two.ToInt())).Bytes()...)
+	require.Equal(t, hexutil.Encode(wantFees), revErr.ErrorData())
+
+	// A fee cap the next block would not include has no fee to quote.
+	below := (*hexutil.Big)(new(big.Int).Sub(nextBase, common.Big1))
+	_, err = NewBorAPI(backend).PaymentLaneQuote(context.Background(), TransactionArgs{From: &sender, To: &sender, MaxFeePerGas: below})
+	require.EqualError(t, err, fmt.Sprintf("fee cap %v below the estimated next base fee %v", below.ToInt(), nextBase))
+	_, err = NewBorAPI(backend).PaymentLaneQuote(context.Background(), TransactionArgs{From: &sender, To: &sender, GasPrice: below})
+	require.EqualError(t, err, fmt.Sprintf("fee cap %v below the estimated next base fee %v", below.ToInt(), nextBase))
 
 	_, err = NewBorAPI(noTipBackend{backend}).PaymentLaneQuote(context.Background(), TransactionArgs{From: &sender, To: &sender})
 	require.EqualError(t, err, "no tip suggestion")
@@ -437,6 +457,39 @@ func TestChainContextGetHeader(t *testing.T) {
 			t.Parallel()
 
 			require.Equal(t, tt.want, cc.GetHeader(tt.hash, tt.number))
+		})
+	}
+}
+
+func TestAffordableGas(t *testing.T) {
+	t.Parallel()
+
+	h := func(v int64) *hexutil.Big { return (*hexutil.Big)(big.NewInt(v)) }
+	huge := new(big.Int).Lsh(common.Big1, 200)
+
+	tests := []struct {
+		name    string
+		balance *big.Int
+		value   *hexutil.Big
+		price   int64
+		gasCap  uint64
+		want    uint64
+	}{
+		{"under the cap", big.NewInt(1_000), nil, 10, 500, 100},
+		{"capped", big.NewInt(1_000), nil, 1, 500, 500},
+		{"value first", big.NewInt(1_000), h(400), 10, 500, 60},
+		{"value takes it all", big.NewInt(1_000), h(1_000), 10, 500, 0},
+		{"value above balance", big.NewInt(1_000), h(1_001), 10, 500, 0},
+		{"free", big.NewInt(0), nil, 0, 500, 500},
+		{"uncapped", big.NewInt(1_000), nil, 10, 0, 100},
+		{"beyond uint64", huge, nil, 1, 0, math.MaxUint64},
+		{"beyond uint64 capped", huge, nil, 1, 500, 500},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tt.want, affordableGas(tt.balance, tt.value, big.NewInt(tt.price), tt.gasCap))
 		})
 	}
 }

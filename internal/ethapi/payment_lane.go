@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -70,13 +71,16 @@ func (api *BorAPI) PaymentLaneQuote(ctx context.Context, args TransactionArgs) (
 	// setpoint), so a node without that config is typically ~1% and up to a
 	// few percent off the produced value.
 	baseFee := eip1559.CalcBaseFee(api.b.ChainConfig(), header)
-
-	res, err := api.simulateNextBlock(ctx, args, header, baseFee)
-	if err != nil {
+	if err := checkQuoteFeeCap(args, baseFee); err != nil {
 		return nil, err
 	}
 
 	tip, err := api.quoteTip(ctx, args, baseFee)
+	if err != nil {
+		return nil, err
+	}
+
+	res, err := api.simulateNextBlock(ctx, args, header, baseFee, tip)
 	if err != nil {
 		return nil, err
 	}
@@ -98,12 +102,16 @@ func (api *BorAPI) PaymentLaneQuote(ctx context.Context, args TransactionArgs) (
 }
 
 // simulateNextBlock runs args on header's state as the block after it (its
-// number, so the lane fork rules apply at the activation boundary) and
-// without fee fields: pricing is done by the caller, and the call must not
-// fail on a fee cap meant for that block.
-func (api *BorAPI) simulateNextBlock(ctx context.Context, args TransactionArgs, header *types.Header, baseFee *big.Int) (*core.ExecutionResult, error) {
+// number, so the lane fork rules apply at the activation boundary), paying
+// the quoted price: GASPRICE and BASEFEE read what the submitted transaction
+// will see. Without a gas limit, the call gets what the sender can pay for
+// at that price, up to the RPC gas cap, as in eth_estimateGas.
+func (api *BorAPI) simulateNextBlock(ctx context.Context, args TransactionArgs, header *types.Header, baseFee, tip *big.Int) (*core.ExecutionResult, error) {
+	price := new(big.Int).Add(baseFee, tip)
+
 	sim := args
-	sim.GasPrice, sim.MaxFeePerGas, sim.MaxPriorityFeePerGas = nil, nil, nil
+	sim.GasPrice = nil
+	sim.MaxFeePerGas, sim.MaxPriorityFeePerGas = (*hexutil.Big)(price), (*hexutil.Big)(new(big.Int).Set(tip))
 
 	state, parent, err := api.b.StateAndHeaderByNumberOrHash(ctx, rpc.BlockNumberOrHashWithHash(header.Hash(), false))
 	if err != nil {
@@ -112,6 +120,11 @@ func (api *BorAPI) simulateNextBlock(ctx context.Context, args TransactionArgs, 
 
 	if state == nil {
 		return nil, errors.New("latest state unavailable")
+	}
+
+	if sim.Gas == nil {
+		gas := hexutil.Uint64(affordableGas(state.GetBalance(sim.from()).ToBig(), sim.Value, price, api.b.RPCGasCap()))
+		sim.Gas = &gas
 	}
 
 	res, err := doCall(ctx, api.b, sim, state, nextHeader(api.b.ChainConfig(), parent, baseFee), nil, nil, api.b.RPCEVMTimeout(), api.b.RPCGasCap())
@@ -178,6 +191,50 @@ func checkQuoteFees(args TransactionArgs) error {
 	}
 
 	return nil
+}
+
+// checkQuoteFeeCap refuses a fee cap below the estimated next base fee: a
+// transaction carrying it could not be included in that block, so there is
+// no fee to quote.
+func checkQuoteFeeCap(args TransactionArgs, baseFee *big.Int) error {
+	feeCap := args.MaxFeePerGas
+	if args.GasPrice != nil {
+		feeCap = args.GasPrice
+	}
+
+	if feeCap != nil && feeCap.ToInt().Cmp(baseFee) < 0 {
+		return fmt.Errorf("fee cap %v below the estimated next base fee %v", feeCap.ToInt(), baseFee)
+	}
+
+	return nil
+}
+
+// affordableGas is the gas balance pays for at price after value, capped at
+// gasCap (0 = uncapped).
+func affordableGas(balance *big.Int, value *hexutil.Big, price *big.Int, gasCap uint64) uint64 {
+	limit := gasCap
+	if limit == 0 {
+		limit = math.MaxUint64
+	}
+
+	if price.Sign() == 0 {
+		return limit
+	}
+
+	avail := new(big.Int).Set(balance)
+	if value != nil {
+		avail.Sub(avail, value.ToInt())
+	}
+
+	if avail.Sign() <= 0 {
+		return 0
+	}
+
+	if gas := avail.Div(avail, price); gas.IsUint64() {
+		return min(gas.Uint64(), limit)
+	}
+
+	return limit
 }
 
 func (api *BorAPI) quoteTip(ctx context.Context, args TransactionArgs, baseFee *big.Int) (*big.Int, error) {
