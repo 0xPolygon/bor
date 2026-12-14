@@ -143,7 +143,7 @@ func (msg *jsonrpcMessage) response(result interface{}) *jsonrpcMessage {
 
 // Preserve json.Marshal's wire size for batch response accounting.
 func normalizeMarshalerJSON(enc []byte) ([]byte, error) {
-	if bytes.IndexAny(enc, " \t\r\n<>&\xe2") >= 0 {
+	if bytes.IndexAny(enc, " \t\r\n<>&") >= 0 || bytes.Contains(enc, []byte{0xe2}) {
 		return normalizeSpecialMarshalerJSON(enc)
 	}
 	return enc, nil

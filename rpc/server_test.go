@@ -236,6 +236,7 @@ func TestServerBatchResponseSizeLimitUsesWireSize(t *testing.T) {
 	for _, value := range []responseMarshaler{
 		"{\n  \"value\": \"encoded\"\n}",
 		`{"value":"<"}`,
+		responseMarshaler("\"\u2028\u2029\""),
 	} {
 		t.Run(string(value), func(t *testing.T) {
 			server := newTestServer()

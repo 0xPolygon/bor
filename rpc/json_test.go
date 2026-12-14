@@ -49,15 +49,19 @@ func BenchmarkResponseRawMessage(b *testing.B) {
 }
 
 func TestResponseEscapesMarshalerOutputLikeMarshal(t *testing.T) {
-	raw := json.RawMessage("\"\u003c\u003e\u0026\u2028\u2029\"")
-	want, err := json.Marshal(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
+	for _, raw := range []json.RawMessage{
+		json.RawMessage("\"\u003c\u003e\u0026\u2028\u2029\""),
+		json.RawMessage("\"\u2028\u2029\""),
+	} {
+		want, err := json.Marshal(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
 
-	response := new(jsonrpcMessage).response(raw)
-	if response.Error != nil || !bytes.Equal(response.Result, want) {
-		t.Fatalf("result %s, want %s (error %v)", response.Result, want, response.Error)
+		response := new(jsonrpcMessage).response(raw)
+		if response.Error != nil || !bytes.Equal(response.Result, want) {
+			t.Fatalf("result %s, want %s (error %v)", response.Result, want, response.Error)
+		}
 	}
 }
 
@@ -78,6 +82,7 @@ func TestNormalizeMarshalerJSON(t *testing.T) {
 	for _, input := range []string{
 		" {\"value\":1}",
 		"{\n  \"value\": \"<\"\n}",
+		"\"\u2028\u2029\"",
 		"{\"value\":\"escaped \\\" quote and \\\\ slash\"}",
 	} {
 		want, err := json.Marshal(responseMarshaler(input))
