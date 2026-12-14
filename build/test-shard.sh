@@ -9,7 +9,8 @@
 # package keeps the shard it has in the full split, so it finds its results in
 # that shard's build cache. Such a shard may be empty.
 #
-# Exits non-zero if package discovery fails or a full shard comes out empty:
+# Exits non-zero if package discovery fails, PKGS_FILE lists a path that isn't a
+# package, or a full shard comes out empty:
 # go test given no packages would silently test only the repository root.
 set -euo pipefail
 
@@ -33,6 +34,16 @@ if ! [ "$shard" -ge 0 ] 2>/dev/null || ! [ "$shard" -lt "$shards" ]; then
 fi
 
 all=$(go list ./...)
+# A listed path no package matches would be filtered out below, and a list of
+# only such paths would leave every shard empty and passing.
+if [ -n "$pkgs_file" ]; then
+	unknown=$(grep -Fvxf <(echo "$all") "$pkgs_file" || true)
+	if [ -n "$unknown" ]; then
+		echo "$pkgs_file lists unknown packages:" >&2
+		echo "$unknown" >&2
+		exit 1
+	fi
+fi
 selected=$(grep -v 'go-ethereum/cmd/' <<<"$all" | awk -v durations="$durations" '
 	BEGIN {
 		while ((getline line < durations) > 0) {
