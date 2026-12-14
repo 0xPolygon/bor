@@ -517,7 +517,7 @@ func (pool *LegacyPool) loop() {
 				pool.mu.RLock()
 				published := pool.rebroadcastTime()
 				pool.mu.RUnlock()
-				recordRebroadcastPending(rebroadcastPending, stuckTxs, published, pool.config.RebroadcastInterval)
+				recordRebroadcastPending(rebroadcastPending, stuckTxs, published)
 				log.Debug("Identified stuck transactions for rebroadcast", "count", len(stuckTxs))
 			}
 

@@ -38,6 +38,7 @@ func (pool *LegacyPool) identifyStuckTransactionsPending(pending map[common.Hash
 	if head == nil || pool.config.RebroadcastBatchSize <= 0 {
 		return nil
 	}
+	pool.pruneRebroadcastPending(pending)
 	var baseFee *big.Int
 	if pool.chainconfig.IsLondon(head.Number) && head.BaseFee != nil {
 		baseFee = eip1559.CalcBaseFee(pool.chainconfig, head)
@@ -54,6 +55,14 @@ func (pool *LegacyPool) identifyStuckTransactionsPending(pending map[common.Hash
 		}
 	}
 	return candidates.popTransactions()
+}
+
+func (pool *LegacyPool) pruneRebroadcastPending(pending map[common.Hash]time.Time) {
+	for hash, published := range pending {
+		if pool.all.Get(hash) == nil || !pool.rebroadcastLastActivity(hash).Before(published) {
+			delete(pending, hash)
+		}
+	}
 }
 
 func (pool *LegacyPool) rebroadcastLastActivityPending(hash common.Hash, pending map[common.Hash]time.Time) time.Time {

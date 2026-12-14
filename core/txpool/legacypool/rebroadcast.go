@@ -54,12 +54,7 @@ func (pool *LegacyPool) publishRebroadcastTransactions(txs []*types.Transaction)
 	}
 }
 
-func recordRebroadcastPending(pending map[common.Hash]time.Time, txs []*types.Transaction, published time.Time, interval time.Duration) {
-	for hash, published := range pending {
-		if time.Since(published) >= interval {
-			delete(pending, hash)
-		}
-	}
+func recordRebroadcastPending(pending map[common.Hash]time.Time, txs []*types.Transaction, published time.Time) {
 	for _, tx := range txs {
 		pending[tx.Hash()] = published
 	}

@@ -47,6 +47,8 @@ func TestRebroadcastMissedTickPublishesOverflow(t *testing.T) {
 		defer pool.Close()
 		second := pricedTransaction(1, 100000, first.GasPrice(), key)
 		require.NoError(t, pool.addRemoteSync(second))
+		third := pricedTransaction(2, 100000, first.GasPrice(), key)
+		require.NoError(t, pool.addRemoteSync(third))
 
 		ch := make(chan core.StuckTxsEvent)
 		sub := pool.SubscribeRebroadcastTransactionsWithAcknowledgement(ch)
@@ -75,14 +77,14 @@ func TestRebroadcastMissedTickPublishesOverflow(t *testing.T) {
 		pool.mu.RUnlock()
 		select {
 		case thirdBatch := <-ch:
-			require.Equal(t, []*types.Transaction{first}, thirdBatch.Txs)
+			require.Equal(t, []*types.Transaction{third}, thirdBatch.Txs)
 		default:
-			t.Fatal("earlier batch did not retry on the next due tick")
+			t.Fatal("remaining overflow transaction was not published")
 		}
 	})
 }
 
-func TestRecordRebroadcastPendingPrunesDueEntries(t *testing.T) {
+func TestRecordRebroadcastPendingRetainsOutstandingEntries(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		interval := 30 * time.Second
 		now := time.Now()
@@ -94,12 +96,34 @@ func TestRecordRebroadcastPendingPrunesDueEntries(t *testing.T) {
 			fresh.Hash(): now.Add(-interval + time.Nanosecond),
 		}
 
-		recordRebroadcastPending(pending, []*types.Transaction{current}, now, interval)
+		recordRebroadcastPending(pending, []*types.Transaction{current}, now)
 
-		require.NotContains(t, pending, due.Hash())
+		require.Equal(t, now.Add(-interval), pending[due.Hash()])
 		require.Equal(t, now.Add(-interval+time.Nanosecond), pending[fresh.Hash()])
 		require.Equal(t, now, pending[current.Hash()])
 	})
+}
+
+func TestPruneRebroadcastPendingAfterCallbackOrRemoval(t *testing.T) {
+	pool, _, _, tx := setupRebroadcastTest(t, time.Hour, 2*time.Hour, 1)
+	defer pool.Close()
+	published := time.Now()
+	removed := types.NewTx(&types.LegacyTx{Nonce: 2})
+	pending := map[common.Hash]time.Time{
+		tx.Hash():      published,
+		removed.Hash(): published,
+	}
+
+	pool.mu.Lock()
+	pool.pruneRebroadcastPending(pending)
+	pool.mu.Unlock()
+	require.Equal(t, published, pending[tx.Hash()])
+	require.NotContains(t, pending, removed.Hash())
+	pool.mu.Lock()
+	pool.lastRebroadcastAttempt[tx.Hash()] = published
+	pool.pruneRebroadcastPending(pending)
+	pool.mu.Unlock()
+	require.Empty(t, pending)
 }
 
 func testRebroadcastTick(t *testing.T, mode string, delay time.Duration) {
