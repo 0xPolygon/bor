@@ -280,15 +280,15 @@ func TestPipelinedWitnessWaitAndReaderOverlays(t *testing.T) {
 	block := blocks[0]
 	chain.pipelinedMakeWitness.Store(true)
 
-	require.Nil(t, chain.waitForPipelinedWitness(common.HexToHash("0xdead"), chain.witnessStore.ReadWitness))
-	require.Nil(t, chain.pollWitnessCache(common.HexToHash("0xbeef"), time.Millisecond, time.Millisecond, chain.witnessStore.ReadWitness))
+	require.Nil(t, chain.waitForPipelinedWitness(common.HexToHash("0xdead"), chain.readStoredWitness))
+	require.Nil(t, chain.pollWitnessCache(common.HexToHash("0xbeef"), time.Millisecond, time.Millisecond, chain.readStoredWitness))
 
 	pollHash := chain.CurrentBlock().Hash()
 	go func() {
 		time.Sleep(5 * time.Millisecond)
 		chain.CacheWitness(pollHash, []byte{1, 2})
 	}()
-	require.Equal(t, []byte{1, 2}, chain.waitForPipelinedWitness(pollHash, chain.witnessStore.ReadWitness))
+	require.Equal(t, []byte{1, 2}, chain.waitForPipelinedWitness(pollHash, chain.readStoredWitness))
 	witness, size := chain.GetWitnessUncachedWait(pollHash, 2)
 	require.Equal(t, []byte{1, 2}, witness)
 	require.EqualValues(t, 2, size)
@@ -306,12 +306,12 @@ func TestPipelinedWitnessWaitAndReaderOverlays(t *testing.T) {
 	}
 	chain.WriteWitness(block.Hash(), []byte{3, 4})
 	chain.witnessCache.Purge()
-	witness, matched := chain.waitForPendingSRCWitness(block.Hash(), chain.witnessStore.ReadWitness)
+	witness, matched := chain.waitForPendingSRCWitness(block.Hash(), chain.readStoredWitness)
 	require.True(t, matched)
 	require.Equal(t, []byte{3, 4}, witness)
 
 	chain.pendingImportSRC.makeWitness = false
-	witness, matched = chain.waitForPendingSRCWitness(block.Hash(), chain.witnessStore.ReadWitness)
+	witness, matched = chain.waitForPendingSRCWitness(block.Hash(), chain.readStoredWitness)
 	require.True(t, matched)
 	require.Nil(t, witness)
 	chain.pendingImportSRC = nil
@@ -558,4 +558,21 @@ func TestPipelinedSRCReaderAndPreloadBranches(t *testing.T) {
 	chain.encodePendingWitness(pending, &stateless.Witness{}, blocks[0])
 	require.NotEmpty(t, pending.witness)
 	require.False(t, chain.witnessCache.Contains(blocks[0].Hash()), "pre-seal hash should not enter witness cache")
+}
+
+// A recent witness stored over the limit ends the wait at once: it's never
+// cached, so polling for it would hold the peer handler until the deadline.
+func TestGetWitnessUncachedWaitReturnsStoredOversizedWitness(t *testing.T) {
+	chain, _, _ := newPipelineHelperChain(t)
+	chain.pipelinedMakeWitness.Store(true)
+	hash := chain.CurrentBlock().Hash()
+	witness := []byte("oversized")
+	chain.WriteWitness(hash, witness)
+	chain.witnessCache.Remove(hash)
+
+	start := time.Now()
+	got, size := chain.GetWitnessUncachedWait(hash, 4)
+	require.Nil(t, got)
+	require.EqualValues(t, len(witness), size)
+	require.Less(t, time.Since(start), time.Second)
 }

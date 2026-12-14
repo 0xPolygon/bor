@@ -103,12 +103,12 @@ func TestWitnessCachePollReadsDelayedStoreWrite(t *testing.T) {
 	}()
 
 	start := time.Now()
-	require.Equal(t, witness, chain.pollWitnessCache(hash, 250*time.Millisecond, time.Millisecond, chain.witnessStore.ReadWitness))
+	require.Equal(t, witness, chain.pollWitnessCache(hash, 250*time.Millisecond, time.Millisecond, chain.readStoredWitness))
 	require.Less(t, time.Since(start), 200*time.Millisecond)
 
 	storedHash := common.HexToHash("0x02")
 	chain.witnessStore.WriteWitness(storedHash, witness)
-	require.Equal(t, witness, chain.pollWitnessCache(storedHash, time.Millisecond, time.Second, chain.witnessStore.ReadWitness))
+	require.Equal(t, witness, chain.pollWitnessCache(storedHash, time.Millisecond, time.Second, chain.readStoredWitness))
 }
 
 func TestWitnessCachePollThrottlesStoreMisses(t *testing.T) {
@@ -118,7 +118,7 @@ func TestWitnessCachePollThrottlesStoreMisses(t *testing.T) {
 		witnessStore: store,
 	}
 
-	require.Nil(t, chain.pollWitnessCache(common.Hash{}, 250*time.Millisecond, 10*time.Millisecond, chain.witnessStore.ReadWitness))
+	require.Nil(t, chain.pollWitnessCache(common.Hash{}, 250*time.Millisecond, 10*time.Millisecond, chain.readStoredWitness))
 	require.LessOrEqual(t, store.reads, 3)
 }
 
