@@ -602,12 +602,11 @@ func (h *witHandler) resolveWitnessBytes(pages []wit.WitnessPageRequest) (map[co
 		if h.Chain().GetHeaderByHash(blockHash) == nil {
 			continue
 		}
-		if w := h.Chain().GetWitnessUncachedWait(blockHash); len(w) > 0 {
-			sizeByHash[blockHash] = uint64(len(w))
-			if prefetchedBytes+uint64(len(w)) <= MaximumResponseSize {
-				bytesByHash[blockHash] = w
-				prefetchedBytes += uint64(len(w))
-			}
+		w, size := h.Chain().GetWitnessUncachedWait(blockHash, MaximumResponseSize)
+		sizeByHash[blockHash] = size
+		if len(w) > 0 && prefetchedBytes+size <= MaximumResponseSize {
+			bytesByHash[blockHash] = w
+			prefetchedBytes += size
 		}
 	}
 	return bytesByHash, sizeByHash
