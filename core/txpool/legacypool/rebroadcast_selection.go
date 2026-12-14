@@ -33,7 +33,7 @@ func (pool *LegacyPool) identifyStuckTransactions() []*types.Transaction {
 	return pool.identifyStuckTransactionsPending(nil)
 }
 
-func (pool *LegacyPool) identifyStuckTransactionsPending(pending map[common.Hash]time.Time) []*types.Transaction {
+func (pool *LegacyPool) identifyStuckTransactionsPending(pending map[common.Hash]rebroadcastPublication) []*types.Transaction {
 	head := pool.currentHead.Load()
 	if head == nil || pool.config.RebroadcastBatchSize <= 0 {
 		return nil
@@ -57,17 +57,17 @@ func (pool *LegacyPool) identifyStuckTransactionsPending(pending map[common.Hash
 	return candidates.popTransactions()
 }
 
-func (pool *LegacyPool) pruneRebroadcastPending(pending map[common.Hash]time.Time) {
-	for hash, published := range pending {
-		if pool.all.Get(hash) == nil || !pool.rebroadcastLastActivity(hash).Before(published) {
+func (pool *LegacyPool) pruneRebroadcastPending(pending map[common.Hash]rebroadcastPublication) {
+	for hash, publication := range pending {
+		if pool.all.Get(hash) != publication.tx || !pool.rebroadcastLastActivity(hash).Before(publication.published) {
 			delete(pending, hash)
 		}
 	}
 }
 
-func (pool *LegacyPool) rebroadcastLastActivityPending(hash common.Hash, pending map[common.Hash]time.Time) time.Time {
+func (pool *LegacyPool) rebroadcastLastActivityPending(hash common.Hash, pending map[common.Hash]rebroadcastPublication) time.Time {
 	last := pool.rebroadcastLastActivity(hash)
-	if published := pending[hash]; published.After(last) {
+	if published := pending[hash].published; published.After(last) {
 		return published
 	}
 	return last

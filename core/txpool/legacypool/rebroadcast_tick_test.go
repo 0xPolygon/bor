@@ -91,17 +91,31 @@ func TestRecordRebroadcastPendingRetainsOutstandingEntries(t *testing.T) {
 		due := types.NewTx(&types.LegacyTx{Nonce: 1})
 		fresh := types.NewTx(&types.LegacyTx{Nonce: 2})
 		current := types.NewTx(&types.LegacyTx{Nonce: 3})
-		pending := map[common.Hash]time.Time{
-			due.Hash():   now.Add(-interval),
-			fresh.Hash(): now.Add(-interval + time.Nanosecond),
+		pending := map[common.Hash]rebroadcastPublication{
+			due.Hash():   {tx: due, published: now.Add(-interval)},
+			fresh.Hash(): {tx: fresh, published: now.Add(-interval + time.Nanosecond)},
 		}
+		pool := new(LegacyPool)
 
-		recordRebroadcastPending(pending, []*types.Transaction{current}, now)
+		pool.recordRebroadcastPending(pending, []*types.Transaction{current}, make([]time.Time, 1), now)
 
-		require.Equal(t, now.Add(-interval), pending[due.Hash()])
-		require.Equal(t, now.Add(-interval+time.Nanosecond), pending[fresh.Hash()])
-		require.Equal(t, now, pending[current.Hash()])
+		require.Equal(t, now.Add(-interval), pending[due.Hash()].published)
+		require.Equal(t, now.Add(-interval+time.Nanosecond), pending[fresh.Hash()].published)
+		require.Equal(t, now, pending[current.Hash()].published)
 	})
+}
+
+func TestRecordRebroadcastPendingDoesNotOverwriteCallback(t *testing.T) {
+	tx := types.NewTx(&types.LegacyTx{Nonce: 1})
+	pool := &LegacyPool{lastRebroadcastAttempt: make(map[common.Hash]time.Time)}
+	previous := pool.rebroadcastActivities([]*types.Transaction{tx})
+	pool.lastRebroadcastAttempt[tx.Hash()] = time.Now()
+	pending := map[common.Hash]rebroadcastPublication{
+		tx.Hash(): {tx: tx, published: time.Now().Add(-time.Hour)},
+	}
+
+	pool.recordRebroadcastPending(pending, []*types.Transaction{tx}, previous, time.Now().Add(time.Hour))
+	require.Empty(t, pending)
 }
 
 func TestPruneRebroadcastPendingAfterCallbackOrRemoval(t *testing.T) {
@@ -109,21 +123,44 @@ func TestPruneRebroadcastPendingAfterCallbackOrRemoval(t *testing.T) {
 	defer pool.Close()
 	published := time.Now()
 	removed := types.NewTx(&types.LegacyTx{Nonce: 2})
-	pending := map[common.Hash]time.Time{
-		tx.Hash():      published,
-		removed.Hash(): published,
+	pending := map[common.Hash]rebroadcastPublication{
+		tx.Hash():      {tx: tx, published: published},
+		removed.Hash(): {tx: removed, published: published},
 	}
 
 	pool.mu.Lock()
 	pool.pruneRebroadcastPending(pending)
 	pool.mu.Unlock()
-	require.Equal(t, published, pending[tx.Hash()])
+	require.Equal(t, published, pending[tx.Hash()].published)
 	require.NotContains(t, pending, removed.Hash())
 	pool.mu.Lock()
 	pool.lastRebroadcastAttempt[tx.Hash()] = published
 	pool.pruneRebroadcastPending(pending)
 	pool.mu.Unlock()
 	require.Empty(t, pending)
+}
+
+func TestPruneRebroadcastPendingAfterSameHashReadd(t *testing.T) {
+	pool, _, from, tx := setupRebroadcastTest(t, time.Hour, 2*time.Hour, 1)
+	defer pool.Close()
+	pending := map[common.Hash]rebroadcastPublication{
+		tx.Hash(): {tx: tx, published: time.Now()},
+	}
+	encoded, err := tx.MarshalBinary()
+	require.NoError(t, err)
+	readded := new(types.Transaction)
+	require.NoError(t, readded.UnmarshalBinary(encoded))
+	require.NotSame(t, tx, readded)
+
+	pool.mu.Lock()
+	pool.removeTx(tx.Hash(), true, true)
+	pool.mu.Unlock()
+	require.NoError(t, pool.addRemoteSync(readded))
+	pool.mu.Lock()
+	setTxAge(pool, from, 2*time.Hour)
+	pool.identifyStuckTransactionsPending(pending)
+	pool.mu.Unlock()
+	require.NotContains(t, pending, tx.Hash())
 }
 
 func testRebroadcastTick(t *testing.T, mode string, delay time.Duration) {

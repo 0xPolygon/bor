@@ -54,9 +54,36 @@ func (pool *LegacyPool) publishRebroadcastTransactions(txs []*types.Transaction)
 	}
 }
 
-func recordRebroadcastPending(pending map[common.Hash]time.Time, txs []*types.Transaction, published time.Time) {
-	for _, tx := range txs {
-		pending[tx.Hash()] = published
+type rebroadcastPublication struct {
+	tx        *types.Transaction
+	published time.Time
+}
+
+func (pool *LegacyPool) publishTrackedRebroadcast(txs []*types.Transaction, pending map[common.Hash]rebroadcastPublication) {
+	pool.mu.RLock()
+	previous := pool.rebroadcastActivities(txs)
+	pool.mu.RUnlock()
+	pool.publishRebroadcastTransactions(txs)
+	pool.mu.RLock()
+	pool.recordRebroadcastPending(pending, txs, previous, pool.rebroadcastTime())
+	pool.mu.RUnlock()
+}
+
+func (pool *LegacyPool) rebroadcastActivities(txs []*types.Transaction) []time.Time {
+	activities := make([]time.Time, len(txs))
+	for i, tx := range txs {
+		activities[i] = pool.rebroadcastLastActivity(tx.Hash())
+	}
+	return activities
+}
+
+func (pool *LegacyPool) recordRebroadcastPending(pending map[common.Hash]rebroadcastPublication, txs []*types.Transaction, previous []time.Time, published time.Time) {
+	for i, tx := range txs {
+		if pool.rebroadcastLastActivity(tx.Hash()).After(previous[i]) {
+			delete(pending, tx.Hash())
+			continue
+		}
+		pending[tx.Hash()] = rebroadcastPublication{tx: tx, published: published}
 	}
 }
 
