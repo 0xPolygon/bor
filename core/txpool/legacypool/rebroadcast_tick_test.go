@@ -63,6 +63,7 @@ func TestRebroadcastMissedTickPublishesOverflow(t *testing.T) {
 		pool.mu.RUnlock()
 		firstBatch := <-ch
 		require.Equal(t, []*types.Transaction{first}, firstBatch.Txs)
+		pool.RebroadcastAttempt(firstBatch.Txs)([]common.Hash{first.Hash()})
 		synctest.Wait()
 		pool.mu.RLock()
 		require.Equal(t, firstTick.Add(interval), pool.rebroadcastTick)
@@ -71,6 +72,7 @@ func TestRebroadcastMissedTickPublishesOverflow(t *testing.T) {
 		time.Sleep(interval + 5*time.Millisecond)
 		secondBatch := <-ch
 		require.Equal(t, []*types.Transaction{second}, secondBatch.Txs)
+		pool.RebroadcastAttempt(secondBatch.Txs)([]common.Hash{second.Hash()})
 		synctest.Wait()
 		pool.mu.RLock()
 		require.Equal(t, firstTick.Add(2*interval), pool.rebroadcastTick)
@@ -82,6 +84,24 @@ func TestRebroadcastMissedTickPublishesOverflow(t *testing.T) {
 			t.Fatal("remaining overflow transaction was not published")
 		}
 	})
+}
+
+func TestRebroadcastUnacknowledgedPublicationKeepsPriority(t *testing.T) {
+	pool, key, from, first := setupRebroadcastTest(t, 30*time.Second, 10*time.Minute, 1)
+	defer pool.Close()
+	second := pricedTransaction(1, 100000, first.GasPrice(), key)
+	require.NoError(t, pool.addRemoteSync(second))
+	third := pricedTransaction(2, 100000, first.GasPrice(), key)
+	require.NoError(t, pool.addRemoteSync(third))
+	pending := map[common.Hash]rebroadcastPublication{
+		first.Hash(): {tx: first, published: time.Now().Add(-31 * time.Second)},
+	}
+
+	pool.mu.Lock()
+	setTxAge(pool, from, time.Minute)
+	selected := pool.identifyStuckTransactionsPending(pending)
+	pool.mu.Unlock()
+	require.Equal(t, []*types.Transaction{first}, selected)
 }
 
 func TestRecordRebroadcastPendingRetainsOutstandingEntries(t *testing.T) {
