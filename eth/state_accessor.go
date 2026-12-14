@@ -288,6 +288,10 @@ func (eth *Ethereum) stateAtTransaction(ctx context.Context, block *types.Block,
 		// Ensure any modifications are committed to the state
 		// Only delete empty objects if EIP158/161 (a.k.a Spurious Dragon) is in effect
 		statedb.Finalise(evm.ChainConfig().IsEIP158(block.Number()))
+		if dbErr := statedb.Error(); dbErr != nil {
+			release()
+			return nil, vm.BlockContext{}, nil, nil, fmt.Errorf("transaction %#x failed: %v", tx.Hash(), dbErr)
+		}
 	}
 
 	release()
@@ -295,14 +299,17 @@ func (eth *Ethereum) stateAtTransaction(ctx context.Context, block *types.Block,
 }
 
 // applyMessageForReplay applies a historical transaction while preparing state
-// for a later transaction in the same block. A state read error is recorded as
-// a missing account, so nonce or balance checks can fail with a misleading
-// error. Prefer the recorded read error when it is set.
+// for a later transaction in the same block. A state read error is recorded on
+// the statedb and the read returns a zero value, so nonce or balance checks can
+// fail with a misleading error, or the transaction can succeed on wrong state.
+// Prefer the recorded read error when it is set, whether or not ApplyMessage
+// failed.
 func applyMessageForReplay(statedb *state.StateDB, evm *vm.EVM, msg *core.Message, tx *types.Transaction) error {
-	if _, err := core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(tx.Gas())); err != nil {
-		if dbErr := statedb.Error(); dbErr != nil {
-			return fmt.Errorf("transaction %#x failed: %v", tx.Hash(), dbErr)
-		}
+	_, err := core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(tx.Gas()))
+	if dbErr := statedb.Error(); dbErr != nil {
+		return fmt.Errorf("transaction %#x failed: %v", tx.Hash(), dbErr)
+	}
+	if err != nil {
 		return fmt.Errorf("transaction %#x failed: %v", tx.Hash(), err)
 	}
 	return nil

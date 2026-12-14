@@ -17,13 +17,16 @@
 package eth
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"math/big"
 	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
@@ -187,5 +190,154 @@ func TestApplyMessageForReplayKeepsNonceErrorWithoutStateError(t *testing.T) {
 	}
 	if statedb.Error() != nil {
 		t.Fatalf("unexpected state read error: %v", statedb.Error())
+	}
+}
+
+// failingStorageReader fails storage reads for failAddr.
+type failingStorageReader struct {
+	state.Reader
+	failAddr common.Address
+	err      error
+}
+
+func (r *failingStorageReader) Storage(addr common.Address, slot common.Hash) (common.Hash, error) {
+	if addr == r.failAddr {
+		return common.Hash{}, r.err
+	}
+	return r.Reader.Storage(addr, slot)
+}
+
+// newReplayFixture builds a chain where accounts[1] is a contract that stores
+// the calldata word at slot 0. Block 1 calls it with 1, block 2 calls it with 2
+// and then sends a plain transfer.
+func newReplayFixture(t *testing.T) (*core.BlockChain, []Account) {
+	t.Helper()
+	accounts := newAccounts(2)
+	// PUSH1 0 CALLDATALOAD PUSH1 0 SSTORE STOP
+	code := common.FromHex("0x60003560005500")
+	gspec := &core.Genesis{
+		Config: params.TestChainConfig,
+		Alloc: types.GenesisAlloc{
+			accounts[0].addr: {Balance: big.NewInt(params.Ether)},
+			accounts[1].addr: {Code: code},
+		},
+	}
+	signer := types.HomesteadSigner{}
+	call := func(b *core.BlockGen, nonce uint64, to *common.Address, data []byte, gas uint64) {
+		tx, err := types.SignTx(types.NewTx(&types.LegacyTx{
+			Nonce: nonce, To: to, Data: data, Gas: gas, GasPrice: b.BaseFee(),
+		}), signer, accounts[0].key)
+		if err != nil {
+			t.Fatalf("sign tx: %v", err)
+		}
+		b.AddTx(tx)
+	}
+	chain := newTestBlockChain(t, 2, gspec, func(i int, b *core.BlockGen) {
+		switch i {
+		case 0:
+			call(b, 0, &accounts[1].addr, common.BigToHash(big.NewInt(1)).Bytes(), 100000)
+		case 1:
+			call(b, 1, &accounts[1].addr, common.BigToHash(big.NewInt(2)).Bytes(), 100000)
+			call(b, 2, &accounts[0].addr, nil, params.TxGas)
+		}
+	})
+	return chain, accounts
+}
+
+func TestApplyMessageForReplayReportsStateReadErrorOnSuccess(t *testing.T) {
+	t.Parallel()
+
+	chain, accounts := newReplayFixture(t)
+	defer chain.Stop()
+
+	block := chain.GetBlockByNumber(2)
+	parent := chain.GetBlock(block.ParentHash(), block.NumberU64()-1)
+	parentState, err := chain.StateAt(parent.Root())
+	if err != nil {
+		t.Fatalf("parent state: %v", err)
+	}
+	contract := accounts[1].addr
+	if got := parentState.GetState(contract, common.Hash{}); got != common.BigToHash(big.NewInt(1)) {
+		t.Fatalf("slot 0 = %x, want 1", got)
+	}
+
+	readErr := errors.New("unexpected node")
+	newState := func() *state.StateDB {
+		reader, err := chain.StateCache().Reader(parent.Root())
+		if err != nil {
+			t.Fatalf("reader: %v", err)
+		}
+		statedb, err := state.NewWithReader(parent.Root(), chain.StateCache(), &failingStorageReader{
+			Reader: reader, failAddr: contract, err: readErr,
+		})
+		if err != nil {
+			t.Fatalf("statedb: %v", err)
+		}
+		return statedb
+	}
+
+	tx := block.Transactions()[0]
+	msg, err := core.TransactionToMessage(tx, types.MakeSigner(chain.Config(), block.Number(), block.Time()), block.BaseFee())
+	if err != nil {
+		t.Fatalf("message: %v", err)
+	}
+
+	// The failed storage read returns zero, so the contract stores the new
+	// value and ApplyMessage succeeds with the error only recorded on the statedb.
+	statedb := newState()
+	statedb.SetTxContext(tx.Hash(), 0)
+	if _, applyErr := core.ApplyMessage(vm.NewEVM(core.NewEVMBlockContext(block.Header(), chain, nil), statedb, chain.Config(), vm.Config{}), msg, new(core.GasPool).AddGas(tx.Gas())); applyErr != nil {
+		t.Fatalf("expected ApplyMessage to succeed despite the state read error, got %v", applyErr)
+	}
+	if statedb.Error() == nil {
+		t.Fatal("expected the failed storage read to be recorded")
+	}
+
+	statedb = newState()
+	statedb.SetTxContext(tx.Hash(), 0)
+	err = applyMessageForReplay(statedb, vm.NewEVM(core.NewEVMBlockContext(block.Header(), chain, nil), statedb, chain.Config(), vm.Config{}), msg, tx)
+	if err == nil {
+		t.Fatal("expected replay to fail on the recorded state read error")
+	}
+	if !strings.Contains(err.Error(), readErr.Error()) || !strings.Contains(err.Error(), fmt.Sprintf("%#x", tx.Hash())) {
+		t.Fatalf("error %q does not report the state read error with the tx hash", err)
+	}
+}
+
+func TestStateAtTransactionReportsStateReadErrorOnSuccessfulReplay(t *testing.T) {
+	t.Parallel()
+
+	chain, accounts := newReplayFixture(t)
+	defer chain.Stop()
+
+	contract := accounts[1].addr
+	block := chain.GetBlockByNumber(2)
+	parent := chain.GetBlock(block.ParentHash(), block.NumberU64()-1)
+	eth := &Ethereum{blockchain: chain}
+
+	_, _, _, release, err := eth.stateAtTransaction(context.Background(), block, 1, 0)
+	if release != nil {
+		release()
+	}
+	if err != nil {
+		t.Fatalf("replay without read errors failed: %v", err)
+	}
+
+	// Drop the contract's storage root node so storage reads during replay fail.
+	parentState, err := chain.StateAt(parent.Root())
+	if err != nil {
+		t.Fatalf("parent state: %v", err)
+	}
+	rawdb.DeleteLegacyTrieNode(chain.DB(), parentState.GetStorageRoot(contract))
+
+	_, _, _, release, err = eth.stateAtTransaction(context.Background(), block, 1, 0)
+	if release != nil {
+		release()
+	}
+	if err == nil {
+		t.Fatal("expected replay to fail on the state read error")
+	}
+	if !strings.Contains(err.Error(), "missing trie node") || !strings.Contains(err.Error(), fmt.Sprintf("%#x", block.Transactions()[0].Hash())) {
+		t.Fatalf("error %q does not report the state read error with the tx hash", err)
 	}
 }
