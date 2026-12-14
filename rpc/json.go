@@ -129,7 +129,7 @@ func (msg *jsonrpcMessage) response(result interface{}) *jsonrpcMessage {
 			err = fmt.Errorf("marshaler returned invalid JSON")
 		}
 		if err == nil {
-			enc = escapeHTML(enc)
+			enc, err = normalizeMarshalerJSON(enc)
 		}
 	} else {
 		enc, err = json.Marshal(result)
@@ -142,13 +142,44 @@ func (msg *jsonrpcMessage) response(result interface{}) *jsonrpcMessage {
 }
 
 // Preserve json.Marshal's wire size for batch response accounting.
-func escapeHTML(enc []byte) []byte {
+func normalizeMarshalerJSON(enc []byte) ([]byte, error) {
+	compact := hasInsignificantJSONWhitespace(enc)
+	if compact {
+		var buf bytes.Buffer
+		if err := json.Compact(&buf, enc); err != nil {
+			return nil, err
+		}
+		enc = buf.Bytes()
+	}
 	if !bytes.ContainsAny(enc, "<>&\u2028\u2029") {
-		return enc
+		return enc, nil
 	}
 	var buf bytes.Buffer
 	json.HTMLEscape(&buf, enc)
-	return buf.Bytes()
+	return buf.Bytes(), nil
+}
+
+func hasInsignificantJSONWhitespace(enc []byte) bool {
+	var inString, escaped bool
+	for _, char := range enc {
+		if inString {
+			switch {
+			case escaped:
+				escaped = false
+			case char == '\\':
+				escaped = true
+			case char == '"':
+				inString = false
+			}
+			continue
+		}
+		if char == '"' {
+			inString = true
+		} else if char == ' ' || char == '\t' || char == '\r' || char == '\n' {
+			return true
+		}
+	}
+	return false
 }
 
 func errorMessage(err error) *jsonrpcMessage {

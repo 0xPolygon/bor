@@ -60,3 +60,59 @@ func TestResponseEscapesMarshalerOutputLikeMarshal(t *testing.T) {
 		t.Fatalf("result %s, want %s (error %v)", response.Result, want, response.Error)
 	}
 }
+
+func TestResponseCompactsMarshalerOutputLikeMarshal(t *testing.T) {
+	result := responseMarshaler("{\n  \"value\": \"encoded\"\n}")
+	want, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	response := new(jsonrpcMessage).response(result)
+	if response.Error != nil || !bytes.Equal(response.Result, want) {
+		t.Fatalf("result %s, want %s (error %v)", response.Result, want, response.Error)
+	}
+}
+
+func TestNormalizeMarshalerJSON(t *testing.T) {
+	for _, input := range []string{
+		"{\n  \"value\": \"<\"\n}",
+		"{\"value\":\"escaped \\\" quote and \\\\ slash\"}",
+	} {
+		want, err := json.Marshal(responseMarshaler(input))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := normalizeMarshalerJSON([]byte(input))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("normalize %q: got %s, want %s", input, got, want)
+		}
+	}
+	if _, err := normalizeMarshalerJSON([]byte("{ ")); err == nil {
+		t.Fatal("invalid JSON must fail compaction")
+	}
+}
+
+func TestHasInsignificantJSONWhitespace(t *testing.T) {
+	for _, input := range []string{
+		"{\"value\":1} ",
+		"{\"value\":1}\t",
+		"{\"value\":1}\r",
+		"{\"value\":1}\n",
+	} {
+		if !hasInsignificantJSONWhitespace([]byte(input)) {
+			t.Fatalf("whitespace not detected in %q", input)
+		}
+	}
+	for _, input := range []string{
+		"{\"value\":\"a b\\t\\r\\n\"}",
+		"{\"value\":\"escaped \\\" quote and \\\\ slash\"}",
+	} {
+		if hasInsignificantJSONWhitespace([]byte(input)) {
+			t.Fatalf("string whitespace treated as insignificant in %q", input)
+		}
+	}
+}
