@@ -14,6 +14,12 @@ jobs:
   diffguard:
     name: Quality metrics
     if: (github.event.action != 'closed' || github.event.pull_request.merged == true)
+    env:
+      DIFFGUARD_VERSION: 835413b44e3820700cea0d5e391d1948b458f2e6
+      MUTATION_SAMPLE_RATE: '20'
+      MUTATION_TEST_TIMEOUT: 5m
+      TIER1_THRESHOLD: '80'
+      TIER2_THRESHOLD: '60'
     # Mutation testing is CPU-heavy (one `go test` invocation per mutant,
     # parallelized across cores). The 16-core runner matches the one used
     # by govulncheck and keeps PR turnaround under ~10 min on typical diffs.
@@ -45,6 +51,12 @@ jobs:
           set -o pipefail
           digest="$(
             {
+              printf '%s\n' \
+                "diffguard=$DIFFGUARD_VERSION" \
+                "sample-rate=$MUTATION_SAMPLE_RATE" \
+                "test-timeout=$MUTATION_TEST_TIMEOUT" \
+                "tier1-threshold=$TIER1_THRESHOLD" \
+                "tier2-threshold=$TIER2_THRESHOLD"
               git ls-files -z -- \
                 ':(glob)**/go.sum' \
                 'core/allocs/**' \
@@ -53,16 +65,9 @@ jobs:
                 'internal/cli/server/chains/allocs/**' \
                 'internal/cli/server/chains/test_files/**' \
                 'crypto/secp256k1/libsecp256k1/**' \
-                'cmd/workload/queries/**'
-              go list -deps -f '{{if not .Standard}}{{.Dir}}{{end}}' ./eth ./eth/protocols/eth |
-                while IFS= read -r dir; do
-                  case "$dir" in
-                    "$PWD"/*) git ls-files -z -- "${dir#"$PWD"/}/**" ;;
-                  esac
-                done
+                'cmd/workload/queries/**' |
+                xargs -0 -r sha256sum
             } |
-              sort -zu |
-              xargs -0 -r sha256sum |
               sha256sum |
               cut -d ' ' -f 1
           )"
@@ -77,8 +82,20 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-diffguard-mutations-v1-${{ steps.mutation_inputs.outputs.hash }}-pr-${{ github.event.pull_request.number }}-
 
+      - name: Drop runtime-loaded package results
+        if: github.run_attempt == 1
+        shell: bash
+        run: |
+          [[ -d "$RUNNER_TEMP/diffguard-mutations" ]] || exit 0
+          find "$RUNNER_TEMP/diffguard-mutations" -type f -name '*.json' -print0 |
+            while IFS= read -r -d '' file; do
+              if jq -e 'type == "object" and (keys | any(startswith("rlp/rlpgen/")))' "$file" > /dev/null; then
+                rm -f "$file"
+              fi
+            done
+
       - name: Install diffguard
-        run: go install github.com/0xPolygon/diffguard/cmd/diffguard@835413b44e3820700cea0d5e391d1948b458f2e6
+        run: go install github.com/0xPolygon/diffguard/cmd/diffguard@"$DIFFGUARD_VERSION"
 
       - name: Run diffguard
         id: diffguard
@@ -95,11 +112,11 @@ jobs:
             --file-size-threshold 800 \
             --file-size-delta-tolerance-pct 10 \
             --file-size-delta-tolerance-floor 20 \
-            --tier1-threshold 80 \
-            --tier2-threshold 60 \
-            --mutation-sample-rate 20 \
+            --tier1-threshold "$TIER1_THRESHOLD" \
+            --tier2-threshold "$TIER2_THRESHOLD" \
+            --mutation-sample-rate "$MUTATION_SAMPLE_RATE" \
             --mutation-cache-dir "$RUNNER_TEMP/diffguard-mutations" \
-            --test-timeout 5m \
+            --test-timeout "$MUTATION_TEST_TIMEOUT" \
             --output text \
             --fail-on error \
             . | tee "$GITHUB_STEP_SUMMARY"
@@ -112,7 +129,8 @@ jobs:
           find "$RUNNER_TEMP/diffguard-mutations" -type f -name '*.json' -print0 |
             while IFS= read -r -d '' file; do
               tmp="$file.tmp"
-              if jq -c 'with_entries(select(.value != "not_applied"))' "$file" > "$tmp"; then
+              if jq -e 'type == "object" and all(.[]; type == "string")' "$file" > /dev/null &&
+                jq -c 'with_entries(select(.value != "not_applied"))' "$file" > "$tmp"; then
                 mv "$tmp" "$file"
               else
                 rm -f "$tmp" "$file"
