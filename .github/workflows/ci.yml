@@ -181,6 +181,13 @@ jobs:
       - name: Select affected packages
         if: env.CI_SCOPE == 'fast'
         run: |
+          # A change to the selector or the sharding would otherwise decide its
+          # own tests: one that selects nothing would pass every shard. Decided
+          # here, outside the code under test.
+          if ! git diff --quiet HEAD^1 HEAD -- build/ci/affectedpkgs build/test-shard.sh Makefile; then
+            echo "::notice::the pull request changes test selection or sharding, running every package"
+            exit 0
+          fi
           go run ./build/ci/affectedpkgs -base HEAD^1 > "$RUNNER_TEMP/affected-pkgs.txt"
           echo "TEST_PKGS=$RUNNER_TEMP/affected-pkgs.txt" >> "$GITHUB_ENV"
 
