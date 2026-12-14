@@ -68,10 +68,13 @@ jobs:
             echo "::error::this run compares with $EVENT_BASE, but the base is now ${LIVE_BASE:-unknown}; push a commit to analyze against it"
             exit 1
           fi
+      # analyze ignores its ref and sha inputs for fork pull requests and files
+      # the results under the event's commit, so a fork's run analyzes that
+      # commit rather than a newer live merge.
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.scope.outputs.merge || ((github.event_name != 'pull_request' || github.run_attempt == '1') && github.sha) || 'refs/heads/no-verified-merge-commit-on-rerun' }}
+          ref: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && github.sha) || needs.scope.outputs.merge || ((github.event_name != 'pull_request' || github.run_attempt == '1') && github.sha) || 'refs/heads/no-verified-merge-commit-on-rerun' }}
 
       - name: Install Go
         uses: actions/setup-go@v7
