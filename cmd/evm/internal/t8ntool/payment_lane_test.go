@@ -48,3 +48,11 @@ func TestStEnvPaymentLaneScale(t *testing.T) {
 		})
 	}
 }
+
+func TestParentGasUsed(t *testing.T) {
+	t.Parallel()
+
+	used := uint64(42)
+	require.Zero(t, parentGasUsed(&stEnv{}))
+	require.Equal(t, used, parentGasUsed(&stEnv{ParentGasUsed: &used}))
+}
