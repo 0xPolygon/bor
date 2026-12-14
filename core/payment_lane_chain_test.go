@@ -280,7 +280,7 @@ func laneCapChain(t *testing.T, burnBlock uint64, burnGas uint64) (*Genesis, []*
 	bor := *cfg.Bor
 	bor.PaymentLaneBlock = big.NewInt(2)
 	bor.PaymentLane = map[string]*params.PaymentLaneConfig{bor.PaymentLaneBlock.String(): {
-		Assets: []common.Address{token}, BaseFeeDiscountBps: 5000, ActiveGasPercentage: 70, NonPaymentGasCapPercentage: 70,
+		Assets: []common.Address{token}, BaseFeeDiscountBps: 5000, ActiveGasPercentage: 60, NonPaymentGasCapPercentage: 70,
 	}}
 	cfg.Bor = &bor
 
@@ -594,7 +594,7 @@ func TestPaymentLaneActiveGateOnImport(t *testing.T) {
 func TestPaymentLaneFailedPaymentOnImport(t *testing.T) {
 	t.Parallel()
 
-	for _, capPct := range []uint64{0, 70} {
+	for _, capPct := range []uint64{0, 71} {
 		t.Run(fmt.Sprintf("cap %d", capPct), func(t *testing.T) {
 			t.Parallel()
 

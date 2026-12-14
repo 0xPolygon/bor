@@ -54,25 +54,25 @@ func TestSetupGenesisRefusesTargetAtOrAboveCap(t *testing.T) {
 
 	newGenesis := func(target uint64) *Genesis {
 		cfg := laneChainConfig(t)
-		cfg.Bor.PaymentLaneAt(cfg.Bor.PaymentLaneBlock).NonPaymentGasCapPercentage = 70
+		cfg.Bor.PaymentLaneAt(cfg.Bor.PaymentLaneBlock).NonPaymentGasCapPercentage = 71
 		cfg.Bor.TargetGasPercentage = &target
 
 		return &Genesis{Config: cfg, BaseFee: big.NewInt(params.InitialBaseFee)}
 	}
 
 	db := rawdb.NewMemoryDatabase()
-	_, err := newGenesis(70).Commit(db, triedb.NewDatabase(db, nil))
-	require.ErrorContains(t, err, "target 70% not below the non-payment gas cap 70%")
+	_, err := newGenesis(71).Commit(db, triedb.NewDatabase(db, nil))
+	require.ErrorContains(t, err, "target 71% not below the non-payment gas cap 71%")
 
 	db = rawdb.NewMemoryDatabase()
-	_, _, _, err = SetupGenesisBlock(db, triedb.NewDatabase(db, nil), newGenesis(69))
+	_, _, _, err = SetupGenesisBlock(db, triedb.NewDatabase(db, nil), newGenesis(70))
 	require.NoError(t, err)
 
-	_, _, _, err = SetupGenesisBlock(db, triedb.NewDatabase(db, nil), newGenesis(70))
-	require.ErrorContains(t, err, "target 70% not below the non-payment gas cap 70%")
+	_, _, _, err = SetupGenesisBlock(db, triedb.NewDatabase(db, nil), newGenesis(71))
+	require.ErrorContains(t, err, "target 71% not below the non-payment gas cap 71%")
 
 	_, _, _, err = SetupGenesisBlock(db, triedb.NewDatabase(db, nil), newGenesis(80))
-	require.ErrorContains(t, err, "target 80% not below the non-payment gas cap 70%")
+	require.ErrorContains(t, err, "target 80% not below the non-payment gas cap 71%")
 }
 
 func TestCheckChainConfigWithoutBor(t *testing.T) {

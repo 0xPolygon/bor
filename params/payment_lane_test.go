@@ -88,8 +88,9 @@ func TestPaymentLaneConfigValidate(t *testing.T) {
 		{"ramp below gate", func(c *PaymentLaneConfig) { c.RampEndGasPercentage = 60 }, "ramp end 60, want 71..100"},
 		{"ramp above 100", func(c *PaymentLaneConfig) { c.RampEndGasPercentage = 101 }, "ramp end 101"},
 		{"non-payment cap", func(c *PaymentLaneConfig) { c.NonPaymentGasCapPercentage = 90 }, ""},
-		{"non-payment cap at gate", func(c *PaymentLaneConfig) { c.NonPaymentGasCapPercentage = 70 }, ""},
-		{"non-payment cap below gate", func(c *PaymentLaneConfig) { c.NonPaymentGasCapPercentage = 69 }, "non-payment gas cap 69, want 0 or 70..99"},
+		{"non-payment cap just above gate", func(c *PaymentLaneConfig) { c.NonPaymentGasCapPercentage = 71 }, ""},
+		{"non-payment cap at gate", func(c *PaymentLaneConfig) { c.NonPaymentGasCapPercentage = 70 }, "non-payment gas cap 70, want 0 or 71..99"},
+		{"non-payment cap below gate", func(c *PaymentLaneConfig) { c.NonPaymentGasCapPercentage = 69 }, "non-payment gas cap 69, want 0 or 71..99"},
 		{"non-payment cap below the default target", func(c *PaymentLaneConfig) {
 			c.ActiveGasPercentage, c.NonPaymentGasCapPercentage = 50, 60
 		}, "non-payment gas cap 60, want 0 or 66..99"},
@@ -367,6 +368,14 @@ func TestCheckPaymentLaneTarget(t *testing.T) {
 
 		return map[string]*PaymentLaneConfig{"0": validLaneConfig(), "100": c}
 	}
+	withBaseDiscount := func(bps, gate uint64) map[string]*PaymentLaneConfig {
+		c := validLaneConfig()
+		c.BaseFeeDiscountBps, c.ActiveGasPercentage = bps, gate
+
+		return map[string]*PaymentLaneConfig{"0": validLaneConfig(), "100": c}
+	}
+	free := func(gate uint64) map[string]*PaymentLaneConfig { return withBaseDiscount(PaymentLaneMaxBps, gate) }
+	halfOff := func(gate uint64) map[string]*PaymentLaneConfig { return withBaseDiscount(PaymentLaneMaxBps/2, gate) }
 
 	tests := []struct {
 		name    string
@@ -385,6 +394,11 @@ func TestCheckPaymentLaneTarget(t *testing.T) {
 		{"dynamic max at cap", BorConfig{PaymentLane: capped(70), EnableDynamicTargetGas: &on, TargetGasMinPercentage: u(15), TargetGasMaxPercentage: u(70)}, "target 70% not below"},
 		{"dynamic max just below cap", BorConfig{PaymentLane: capped(71), EnableDynamicTargetGas: &on, TargetGasMinPercentage: u(15), TargetGasMaxPercentage: u(70)}, ""},
 		{"dynamic max ignored when disabled", BorConfig{PaymentLane: capped(70), TargetGasMaxPercentage: u(80)}, ""},
+		{"free base fee within the static target", BorConfig{PaymentLane: free(60), TargetGasPercentage: u(60)}, ""},
+		{"free base fee past the static target", BorConfig{PaymentLane: free(60), TargetGasPercentage: u(50)}, "free base fee up to 60% parent usage, above the miner EIP-1559 target 50%, in force from block 100"},
+		{"free base fee within the default target", BorConfig{PaymentLane: free(65)}, ""},
+		{"free base fee with a dynamic target", BorConfig{PaymentLane: free(60), EnableDynamicTargetGas: &on, TargetGasMinPercentage: u(15), TargetGasMaxPercentage: u(50)}, ""},
+		{"discounted base fee past the static target", BorConfig{PaymentLane: halfOff(60), TargetGasPercentage: u(50)}, ""},
 	}
 
 	for _, tt := range tests {

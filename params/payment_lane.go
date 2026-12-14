@@ -132,11 +132,11 @@ func (c *PaymentLaneConfig) validateGate() error {
 		return fmt.Errorf("%w: ramp end %d, want %d..100", errPaymentLaneConfig, c.RampEndGasPercentage, c.ActiveGasPercentage+1)
 	}
 
-	// Below the gate, blocks without payments could never reach the usage
-	// that turns the lane off; at or below the default EIP-1559 target they
-	// could never go above the target either, and nodes running it would not
-	// start.
-	lowest := max(c.ActiveGasPercentage, paymentLaneMinCapPercentage)
+	// At or below the gate, blocks without payments could never go past the
+	// usage that turns the lane off (the gate itself still gets the full
+	// discount); at or below the default EIP-1559 target they could never go
+	// above the target either, and nodes running it would not start.
+	lowest := max(c.ActiveGasPercentage+1, paymentLaneMinCapPercentage)
 	if c.NonPaymentGasCapPercentage != 0 && (c.NonPaymentGasCapPercentage < lowest || c.NonPaymentGasCapPercentage >= 100) {
 		return fmt.Errorf("%w: non-payment gas cap %d, want 0 or %d..99", errPaymentLaneConfig, c.NonPaymentGasCapPercentage, lowest)
 	}
@@ -390,10 +390,21 @@ func (c *BorConfig) CheckPaymentLaneTarget(head *big.Int) error {
 		}
 	}
 
+	dynamic := c.EnableDynamicTargetGas != nil && *c.EnableDynamicTargetGas
+
 	for _, at := range blocks[first:] {
-		if cap := versions[at].NonPaymentGasCapPercentage; cap != 0 && target >= cap {
+		v := versions[at]
+		if cap := v.NonPaymentGasCapPercentage; cap != 0 && target >= cap {
 			return fmt.Errorf("%w: miner EIP-1559 target %d%% not below the non-payment gas cap %d%% in force from block %d",
 				errPaymentLaneConfig, target, cap, at)
+		}
+
+		// Validate only knows the default target. A lower static one would
+		// let free payments sit above it and push the base fee up; a dynamic
+		// target steers the base fee to its setpoint instead.
+		if !dynamic && v.BaseFeeDiscountBps == PaymentLaneMaxBps && v.discountEndPercentage() > target {
+			return fmt.Errorf("%w: free base fee up to %d%% parent usage, above the miner EIP-1559 target %d%%, in force from block %d",
+				errPaymentLaneConfig, v.discountEndPercentage(), target, at)
 		}
 	}
 
