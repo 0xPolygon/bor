@@ -706,4 +706,5 @@ func TestPaymentLaneExtraIntrinsicGas(t *testing.T) {
 	require.Zero(t, PaymentLaneExtraIntrinsicGas(lane, laneSender, &lanePayee, trailing, nil, nil))
 	require.Zero(t, PaymentLaneExtraIntrinsicGas(nil, laneSender, &laneToken, trailing, nil, nil))
 	require.Zero(t, PaymentLaneExtraIntrinsicGas(lane, laneSender, nil, trailing, nil, nil))
+	require.Equal(t, listed, PaymentLaneExtraIntrinsicGas(lane, laneSender, nil, trailing, al, auths), "a creation still pays for its list")
 }
