@@ -670,3 +670,23 @@ func TestSettlePaymentLaneAppliesCut(t *testing.T) {
 		})
 	}
 }
+
+func TestPaymentLaneExtraIntrinsicGas(t *testing.T) {
+	t.Parallel()
+
+	al := types.AccessList{
+		{Address: lanePayee, StorageKeys: []common.Hash{{1}, {2}}},
+		{Address: laneSender, StorageKeys: []common.Hash{{3}}},
+	}
+	auths := []types.SetCodeAuthorization{{}}
+	data := transferInput(lanePayee, 1)
+
+	all, err := IntrinsicGas(data, al, auths, false, true, true, false)
+	require.NoError(t, err)
+	bare, err := IntrinsicGas(data, nil, nil, false, true, true, false)
+	require.NoError(t, err)
+
+	require.Equal(t, all-bare, PaymentLaneExtraIntrinsicGas(al, auths))
+	require.Equal(t, 2*params.TxAccessListAddressGas+3*params.TxAccessListStorageKeyGas+params.CallNewAccountGas, PaymentLaneExtraIntrinsicGas(al, auths))
+	require.Zero(t, PaymentLaneExtraIntrinsicGas(nil, nil))
+}

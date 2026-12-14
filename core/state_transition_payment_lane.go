@@ -212,28 +212,17 @@ func (st *stateTransition) paymentLaneCapacity(laneGas uint64) uint64 {
 }
 
 func (st *stateTransition) attemptExtraIntrinsic() uint64 {
-	return PaymentLaneExtraIntrinsicGas(st.msg.Data, st.msg.AccessList, st.msg.SetCodeAuthorizations)
+	return PaymentLaneExtraIntrinsicGas(st.msg.AccessList, st.msg.SetCodeAuthorizations)
 }
 
 // PaymentLaneExtraIntrinsicGas is the intrinsic gas a transaction pays for
-// its access list and authorizations, which never counts toward the payment
-// share of a block.
-func PaymentLaneExtraIntrinsicGas(data []byte, accessList types.AccessList, auths []types.SetCodeAuthorization) uint64 {
-	if len(accessList) == 0 && len(auths) == 0 {
-		return 0
-	}
-
-	all, err := IntrinsicGas(data, accessList, auths, false, true, true, false)
-	if err != nil {
-		return 0
-	}
-
-	bare, err := IntrinsicGas(data, nil, nil, false, true, true, false)
-	if err != nil {
-		return 0
-	}
-
-	return all - min(bare, all)
+// its access list and authorizations (as in IntrinsicGas), which never counts
+// toward the payment share of a block. Both are bounded by the tx size, so the
+// sum cannot overflow.
+func PaymentLaneExtraIntrinsicGas(accessList types.AccessList, auths []types.SetCodeAuthorization) uint64 {
+	return uint64(len(accessList))*params.TxAccessListAddressGas +
+		uint64(accessList.StorageKeys())*params.TxAccessListStorageKeyGas +
+		uint64(len(auths))*params.CallNewAccountGas
 }
 
 // PaymentLaneDiscountFor returns what a transaction with laneGas payment gas
