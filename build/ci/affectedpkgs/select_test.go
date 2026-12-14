@@ -321,3 +321,14 @@ func TestDecodePackages(t *testing.T) {
 		}
 	}
 }
+
+func TestImportPathRefToRootPackage(t *testing.T) {
+	root := &Package{ImportPath: "m", Dir: "."}
+	reader := &Package{ImportPath: "m/r", Dir: "r"}
+	mod := module{byImport: map[string]string{"m": ".", "m/r": "r"}}
+	refs := importPathRefs("package r\n\nvar target = \"m\"\n", reader, mod)
+	got := Select([]*Package{root, reader}, refs, []Change{{Path: "root_test.go"}})
+	if want := []string{"m", "m/r"}; got.All || !reflect.DeepEqual(got.Packages, want) {
+		t.Fatalf("got %+v, want %v", got, want)
+	}
+}

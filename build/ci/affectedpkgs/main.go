@@ -291,6 +291,10 @@ func importPathRefs(src string, p *Package, mod module) []relRef {
 	var refs []relRef
 	for _, q := range quotedRe.FindAllStringSubmatch(importDeclRe.ReplaceAllString(src, ""), -1) {
 		if dir, ok := mod.byImport[q[1]]; ok && dir != p.Dir {
+			// Package dirs name the root ".", ref prefixes "" (see resolve).
+			if dir == "." {
+				dir = ""
+			}
 			refs = append(refs, relRef{prefix: dir, pkg: p, broad: true, flat: true})
 		}
 	}
