@@ -391,7 +391,8 @@ type BlockChainConfig struct {
 
 	// This defines the cutoff block for history expiry.
 	// Blocks before this number may be unavailable in the chain database.
-	ChainHistoryMode history.HistoryMode
+	// HistoryPolicy defines the chain history pruning intent.
+	HistoryPolicy history.HistoryPolicy
 
 	// Misc options
 	NoPrefetch bool            // Whether to disable heuristic state prefetching when processing blocks
@@ -460,14 +461,14 @@ const (
 // Note the returned object is safe to modify!
 func DefaultConfig() *BlockChainConfig {
 	return &BlockChainConfig{
-		TrieCleanLimit:   256,
-		TrieDirtyLimit:   256,
-		TrieTimeLimit:    5 * time.Minute,
-		TriesInMemory:    state.TriesInMemory,
-		StateScheme:      rawdb.HashScheme,
-		SnapshotLimit:    256,
-		SnapshotWait:     true,
-		ChainHistoryMode: history.KeepAll,
+		TrieCleanLimit: 256,
+		TrieDirtyLimit: 256,
+		TrieTimeLimit:  5 * time.Minute,
+		TriesInMemory:  state.TriesInMemory,
+		StateScheme:    rawdb.HashScheme,
+		SnapshotLimit:  256,
+		SnapshotWait:   true,
+		HistoryPolicy:  history.HistoryPolicy{Mode: history.KeepAll},
 		// Transaction indexing is disabled by default.
 		// This is appropriate for most unit tests.
 		TxLookupLimit: -1,
@@ -1830,6 +1831,13 @@ func (bc *BlockChain) loadLastState() error {
 		if block := bc.GetBlockByHash(head); block != nil {
 			bc.currentSnapBlock.Store(block.Header())
 			headFastBlockGauge.Update(int64(block.NumberU64()))
+		} else if header := bc.GetHeaderByHash(head); header != nil {
+			// Blocks before the history cutoff have no body: while snap sync
+			// inserts the headers before the cutoff, the head snap block is one.
+			if cutoff, _ := bc.HistoryPruningCutoff(); header.Number.Uint64() < cutoff {
+				bc.currentSnapBlock.Store(header)
+				headFastBlockGauge.Update(header.Number.Int64())
+			}
 		}
 	}
 
@@ -1838,13 +1846,14 @@ func (bc *BlockChain) loadLastState() error {
 	// known finalized block on startup. Bor never tracks a safe block (milestones
 	// only advance finalized), so seeding it here would leave it frozen at the
 	// restart-time block forever.
+	// The header is read as the body may be below the history cutoff.
 	if head := rawdb.ReadFinalizedBlockHash(bc.db); head != (common.Hash{}) {
-		if block := bc.GetBlockByHash(head); block != nil {
-			bc.currentFinalBlock.Store(block.Header())
-			headFinalizedBlockGauge.Update(int64(block.NumberU64()))
+		if header := bc.GetHeaderByHash(head); header != nil {
+			bc.currentFinalBlock.Store(header)
+			headFinalizedBlockGauge.Update(header.Number.Int64())
 			if bc.chainConfig.Bor == nil {
-				bc.currentSafeBlock.Store(block.Header())
-				headSafeBlockGauge.Update(int64(block.NumberU64()))
+				bc.currentSafeBlock.Store(header)
+				headSafeBlockGauge.Update(header.Number.Int64())
 			}
 		}
 	}
@@ -1881,86 +1890,115 @@ func (bc *BlockChain) loadLastState() error {
 	return nil
 }
 
-// initializeHistoryPruning sets bc.historyPrunePoint.
+// initializeHistoryPruning sets bc.historyPrunePoint from the configured policy
+// and the block data tail of the ancient store.
 func (bc *BlockChain) initializeHistoryPruning(latest uint64) error {
-	var (
-		freezerTail, _ = bc.db.Tail(rawdb.ChainFreezerBlockDataGroup)
-		genesisHash    = bc.genesisBlock.Hash()
-		mergePoint     = history.MergePrunePoints[genesisHash]
-		praguePoint    = history.PraguePrunePoints[genesisHash]
-	)
-	switch bc.cfg.ChainHistoryMode {
-	case history.KeepAll:
-		if freezerTail == 0 {
-			return nil
-		}
-		// The database was pruned somehow, so we need to figure out if it's a known
-		// configuration or an error.
-		if mergePoint != nil && freezerTail == mergePoint.BlockNumber {
-			bc.historyPrunePoint.Store(mergePoint)
-			return nil
-		}
-		if praguePoint != nil && freezerTail == praguePoint.BlockNumber {
-			bc.historyPrunePoint.Store(praguePoint)
-			return nil
-		}
-		log.Error("Chain history database is pruned with unknown configuration", "tail", freezerTail)
-		return errors.New("unexpected database tail")
+	freezerTail, _ := bc.db.Tail(rawdb.ChainFreezerBlockDataGroup)
 
-	// nolint:staticcheck
-	case history.KeepPostMerge:
-		if mergePoint == nil {
-			return errors.New("history pruning requested for unknown network")
-		}
-		if freezerTail == 0 && latest != 0 {
-			log.Error(fmt.Sprintf("Chain history mode is configured as %q, but database is not pruned.", bc.cfg.ChainHistoryMode.String()))
-			log.Error("Run 'geth prune-history --history.chain postmerge' to prune pre-merge history.")
-			return errors.New("history pruning requested via configuration")
-		}
-		// Check if DB is pruned further than requested (to Prague).
-		if praguePoint != nil && freezerTail == praguePoint.BlockNumber {
-			log.Error("Chain history database is pruned to Prague block, but postmerge mode was requested.")
-			log.Error("History cannot be unpruned. To restore history, use 'geth import-history'.")
-			log.Error("If you intended to keep post-Prague history, use '--history.chain postprague' instead.")
-			return errors.New("database pruned beyond requested history mode")
-		}
-		if freezerTail > 0 && freezerTail != mergePoint.BlockNumber {
-			return errors.New("chain history database pruned to unknown block")
-		}
-		bc.historyPrunePoint.Store(mergePoint)
-		return nil
-
-	case history.KeepPostPrague:
-		if praguePoint == nil {
-			return errors.New("history pruning requested for unknown network")
-		}
-		// Check if already at the prague prune point.
-		if freezerTail == praguePoint.BlockNumber {
-			bc.historyPrunePoint.Store(praguePoint)
-			return nil
-		}
-		// Check if database needs pruning.
-		if latest != 0 {
-			if freezerTail == 0 {
-				log.Error(fmt.Sprintf("Chain history mode is configured as %q, but database is not pruned.", bc.cfg.ChainHistoryMode.String()))
-				log.Error("Run 'geth prune-history --history.chain postprague' to prune pre-Prague history.")
-				return errors.New("history pruning requested via configuration")
-			}
-			if mergePoint != nil && freezerTail == mergePoint.BlockNumber {
-				log.Error(fmt.Sprintf("Chain history mode is configured as %q, but database is only pruned to merge block.", bc.cfg.ChainHistoryMode.String()))
-				log.Error("Run 'geth prune-history --history.chain postprague' to prune pre-Prague history.")
-				return errors.New("history pruning requested via configuration")
-			}
-			log.Error("Chain history database is pruned to unknown block", "tail", freezerTail)
-			return errors.New("unexpected database tail")
-		}
-		// Fresh database (latest == 0), will sync from prague point.
-		bc.historyPrunePoint.Store(praguePoint)
-		return nil
-
-	default:
-		return fmt.Errorf("invalid history mode: %d", bc.cfg.ChainHistoryMode)
+	policy, err := bc.cfg.HistoryPolicy.Resolve(bc.genesisBlock.Hash())
+	if err != nil {
+		return err
 	}
+
+	if policy.Mode == history.KeepAll {
+		if freezerTail > 0 {
+			// Database was pruned externally. Record the actual state.
+			log.Warn("Chain history database is pruned", "tail", freezerTail, "mode", policy.Mode)
+			bc.historyPrunePoint.Store(&history.PrunePoint{
+				BlockNumber: freezerTail,
+				BlockHash:   bc.GetCanonicalHash(freezerTail),
+			})
+		}
+		return nil
+	}
+	return bc.checkHistoryPrunePoint(policy, freezerTail, latest)
+}
+
+// checkHistoryPrunePoint accepts a prune point the block data tail is already at,
+// or one snap sync is still inserting the headers below.
+func (bc *BlockChain) checkHistoryPrunePoint(policy history.HistoryPolicy, freezerTail, latest uint64) error {
+	target := policy.Target
+
+	// Database is pruned beyond the target.
+	if freezerTail > target.BlockNumber {
+		return fmt.Errorf("database pruned beyond requested history (tail=%d, target=%d)", freezerTail, target.BlockNumber)
+	}
+	// Already at the target.
+	if freezerTail == target.BlockNumber {
+		// Absent while snap sync has yet to write the cutoff block itself.
+		if hash := bc.GetCanonicalHash(freezerTail); hash != (common.Hash{}) && hash != target.BlockHash {
+			return fmt.Errorf("database tail %d has hash %s, want %s", freezerTail, hash, target.BlockHash)
+		}
+		bc.historyPrunePoint.Store(target)
+		return nil
+	}
+	frozen, _ := bc.db.Ancients()
+
+	// Snap sync still inserting the headers before the target: the whole
+	// chain is in the ancient store, which holds headers only (its block
+	// data is empty up to the head), so there is nothing to prune.
+	if latest < frozen && frozen <= target.BlockNumber {
+		if err := bc.repairHeaderOnlyTail(policy, freezerTail, frozen, latest); err != nil {
+			return err
+		}
+		bc.historyPrunePoint.Store(target)
+		return nil
+	}
+	if latest != 0 {
+		return bc.historyPruningRequired(policy, freezerTail, frozen, latest)
+	}
+	// Bor's sync keeps every body and receipt it downloads, so a fresh database
+	// would end up unpruned and refuse to restart under the same policy.
+	log.Error(fmt.Sprintf("Chain history mode %q needs a database already pruned to it.", policy.String()))
+	log.Error("Sync with history.chain set to \"all\", then prune with 'bor snapshot prune-history --keep <blocks>'.")
+	return errors.New("history pruning requires a synced database")
+}
+
+// repairHeaderOnlyTail moves the block data tail up to the ancient head when the
+// entries in between are the nil placeholders written alongside headers. A batch
+// of headers interrupted between its ancient write and its tail truncation leaves
+// the tail behind, at most a batch away, and no later insertion moves it.
+func (bc *BlockChain) repairHeaderOnlyTail(policy history.HistoryPolicy, freezerTail, frozen, latest uint64) error {
+	for number := max(freezerTail, 1); number < frozen; number++ {
+		empty, err := bc.blockDataEmpty(number)
+		if err != nil {
+			return err
+		}
+		if !empty {
+			return bc.historyPruningRequired(policy, freezerTail, frozen, latest)
+		}
+	}
+	if freezerTail < frozen {
+		log.Warn("Repairing chain history tail", "tail", freezerTail, "frozen", frozen)
+	}
+	if _, err := bc.db.TruncateTail(rawdb.ChainFreezerBlockDataGroup, frozen); err != nil {
+		return fmt.Errorf("failed to repair chain history tail: %w", err)
+	}
+	return nil
+}
+
+// blockDataEmpty reports whether the ancient body and receipts of a block are
+// empty placeholders.
+func (bc *BlockChain) blockDataEmpty(number uint64) (bool, error) {
+	for _, table := range []string{rawdb.ChainFreezerBodiesTable, rawdb.ChainFreezerReceiptTable} {
+		data, err := bc.db.Ancient(table, number)
+		if err != nil {
+			return false, fmt.Errorf("failed to read %s of block %d: %w", table, number, err)
+		}
+		if len(data) != 0 {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// historyPruningRequired logs the instructions for pruning the chain history to
+// the configured target and returns the error refusing to start without it.
+func (bc *BlockChain) historyPruningRequired(policy history.HistoryPolicy, tail, frozen, latest uint64) error {
+	log.Error(fmt.Sprintf("Chain history mode is configured as %q, but database is not pruned to the target block.", policy.Mode.String()),
+		"tail", tail, "frozen", frozen, "latest", latest, "target", policy.Target.BlockNumber)
+	log.Error("Unset history.chain, or prune with 'bor snapshot prune-history --keep <blocks>' and set history.chain to the cutoff it prints.")
+	return errors.New("history pruning required")
 }
 
 // SetHead rewinds the local chain to a new head. Depending on whether the node
@@ -2652,10 +2690,14 @@ func (bc *BlockChain) Stop() {
 			triesInMemory := bc.cfg.GetTriesInMemory()
 			for _, offset := range []uint64{0, 1, triesInMemory - 1} {
 				if number := bc.CurrentBlock().Number.Uint64(); number > offset {
-					recent := bc.GetBlockByNumber(number - offset)
-
-					log.Info("Writing cached state to disk", "block", recent.Number(), "hash", recent.Hash(), "root", recent.Root())
-					if err := triedb.Commit(recent.Root(), true); err != nil {
+					// Headers are never pruned, bodies below the history cutoff are.
+					recent := bc.GetHeaderByNumber(number - offset)
+					if recent == nil {
+						log.Warn("Missing header for cached state", "number", number-offset)
+						continue
+					}
+					log.Info("Writing cached state to disk", "block", recent.Number, "hash", recent.Hash(), "root", recent.Root)
+					if err := triedb.Commit(recent.Root, true); err != nil {
 						log.Error("Failed to commit recent state trie", "err", err)
 					}
 				}

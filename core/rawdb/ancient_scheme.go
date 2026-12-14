@@ -46,10 +46,15 @@ const (
 
 // Identifiers of tail groups used by the chain freezer.
 const (
-	// ChainFreezerBlockDataGroup is the tail group shared by the body, receipt,
-	// total difficulty and bor receipt tables. They are pruned together and
-	// therefore have the same tail position.
+	// ChainFreezerBlockDataGroup is the tail group shared by the body, receipt
+	// and bor receipt tables. They are pruned together and therefore have the
+	// same tail position. Total difficulties stay, like headers and hashes.
 	ChainFreezerBlockDataGroup = "blockdata"
+
+	// ChainFreezerDifficultyGroup is the tail group of the total difficulty
+	// table, which is never truncated. Older builds pruned it with the block
+	// data, so its tail may be non-zero on disk.
+	ChainFreezerDifficultyGroup = "difficulty"
 
 	// ChainFreezerBALGroup is the tail group for the block access list table.
 	// BAL is only populated after EIP-7928 activates, so it generally has a
@@ -66,7 +71,7 @@ var chainFreezerTableConfigs = map[string]freezerTableConfig{
 	ChainFreezerHashTable:       {noSnappy: true},
 	ChainFreezerBodiesTable:     {noSnappy: false, tailGroup: ChainFreezerBlockDataGroup},
 	ChainFreezerReceiptTable:    {noSnappy: false, tailGroup: ChainFreezerBlockDataGroup},
-	ChainFreezerDifficultyTable: {noSnappy: true, tailGroup: ChainFreezerBlockDataGroup},
+	ChainFreezerDifficultyTable: {noSnappy: true, tailGroup: ChainFreezerDifficultyGroup, keepTail: true},
 	freezerBorReceiptTable:      {noSnappy: false, tailGroup: ChainFreezerBlockDataGroup},
 	// Every block before EIP-7928 stores an empty access list, and a binary
 	// that predates this table cannot follow the chain past that fork, so the
@@ -84,6 +89,10 @@ type freezerTableConfig struct {
 	// on their tail. An empty value means the table is not prunable; its
 	// tail is always 0.
 	tailGroup string
+
+	// keepTail marks a tail group that is never truncated. Its tail is only
+	// non-zero where an older layout pruned the tables with another group.
+	keepTail bool
 
 	// fillEmpty lets repair restore items missing at the head of this table
 	// as empty entries instead of truncating every other table down to it.

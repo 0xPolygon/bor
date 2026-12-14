@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/ethereum/go-ethereum/core/history"
 	"github.com/ethereum/go-ethereum/eth/ethconfig"
 	"github.com/ethereum/go-ethereum/internal/cli/server/chains"
 	"github.com/ethereum/go-ethereum/log"
@@ -1103,4 +1104,60 @@ func TestHealthHeadAgeFlags(t *testing.T) {
 	require.NoError(t, c.extractFlags([]string{"--health.max-head-age", "7s", "--health.critical-returns-503"}))
 	require.Equal(t, 7*time.Second, c.config.Health.MaxHeadAge)
 	require.True(t, c.config.Health.CriticalReturns503)
+}
+
+func TestConfigHistoryChain(t *testing.T) {
+	t.Parallel()
+
+	const cutoff = "1000:0x0000000000000000000000000000000000000000000000000000000000000001"
+
+	tests := []struct {
+		chain string
+		mode  history.HistoryMode
+		block uint64
+		err   bool
+	}{
+		{chain: "", mode: history.KeepAll},
+		{chain: "all", mode: history.KeepAll},
+		{chain: cutoff, mode: history.KeepCustom, block: 1000},
+		{chain: "1000", err: true},
+		{chain: "bogus", err: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.chain, func(t *testing.T) {
+			t.Parallel()
+
+			config := DefaultConfig()
+			require.Equal(t, "all", config.History.Chain)
+			config.History.Chain = tt.chain
+			require.NoError(t, config.loadChain())
+
+			ethConfig, err := config.buildEth(nil, nil)
+			if tt.err {
+				require.ErrorContains(t, err, "history.chain")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.mode, ethConfig.HistoryMode.Mode)
+			if tt.block != 0 {
+				require.Equal(t, tt.block, ethConfig.HistoryMode.Target.BlockNumber)
+			}
+		})
+	}
+}
+
+func TestHistoryChainFlag(t *testing.T) {
+	t.Parallel()
+
+	const cutoff = "1000:0x0000000000000000000000000000000000000000000000000000000000000001"
+
+	cmd := &Command{}
+	require.NoError(t, cmd.Flags(DefaultConfig()).Parse([]string{"--history.chain", cutoff}))
+	require.Equal(t, cutoff, cmd.cliConfig.History.Chain)
+
+	path := filepath.Join(t.TempDir(), "config.toml")
+	require.NoError(t, os.WriteFile(path, []byte("[history]\nchain = \""+cutoff+"\"\n"), 0600))
+	config, err := readConfigFile(path)
+	require.NoError(t, err)
+	require.Equal(t, cutoff, config.History.Chain)
 }

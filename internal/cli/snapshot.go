@@ -13,6 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state/pruner"
 	"github.com/ethereum/go-ethereum/core/state/snapshot"
+	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/internal/cli/flagset"
 	"github.com/ethereum/go-ethereum/internal/cli/server"
 	"github.com/ethereum/go-ethereum/log"
@@ -24,7 +25,10 @@ import (
 	"github.com/mitchellh/cli"
 )
 
-var errPbssNotSupported = errors.New("ancient block pruning is not supporeted on path based storage scheme")
+var (
+	errPbssNotSupported = errors.New("ancient block pruning is not supporeted on path based storage scheme")
+	errHistoryPrunedDB  = errors.New("database was pruned with 'bor snapshot prune-history', which prune-block doesn't support")
+)
 
 // SnapshotCommand is the command to group the snapshot commands
 type SnapshotCommand struct {
@@ -38,6 +42,7 @@ func (c *SnapshotCommand) MarkDown() string {
 		"The ```snapshot``` command groups snapshot related actions:",
 		"- [```snapshot prune-state```](./snapshot_prune-state.md): Prune state databases at the given datadir location.",
 		"- [```snapshot prune-block```](./snapshot_prune-block.md): Prune ancient chaindata at the given datadir location.",
+		"- [```snapshot prune-history```](./snapshot_prune-history.md): Prune old block bodies and receipts at the given datadir location.",
 		"- [```snapshot inspect-ancient-db```](./snapshot_inspect-ancient-db.md): Inspect few fields in ancient datastore.",
 	}
 
@@ -57,6 +62,10 @@ func (c *SnapshotCommand) Help() string {
   Prune the ancient data:
 
     $ bor snapshot prune-block
+
+  Prune old block bodies and receipts:
+
+    $ bor snapshot prune-history --datadir <datadir> --keep <blocks>
 
   Inspect ancient DB pruning related fields:
 
@@ -353,6 +362,10 @@ func (c *PruneBlockCommand) validateAgainstSnapshot(stack *node.Node, dbHandles 
 	// Check if we're using hash based scheme and not path based
 	if rawdb.ReadStateScheme(chaindb) != rawdb.HashScheme {
 		return errPbssNotSupported
+	}
+
+	if err := requireUnprunedHistory(chaindb); err != nil {
+		return err
 	}
 
 	if !c.checkSnapshotWithMPT {
@@ -656,4 +669,18 @@ func (c *InspectAncientDbCommand) inspectAncientDb(stack *node.Node, dbHandles i
 	defer chaindb.Close()
 
 	return rawdb.AncientInspect(chaindb)
+}
+
+// requireUnprunedHistory refuses a database with a pruned history: copying a
+// tail-pruned ancient store would stop at the first block without data, after
+// the new freezer offsets are already written.
+func requireUnprunedHistory(db ethdb.AncientReader) error {
+	tail, err := db.Tail(rawdb.ChainFreezerBlockDataGroup)
+	if err != nil {
+		return fmt.Errorf("failed to read the ancient tail: %w", err)
+	}
+	if tail > 0 {
+		return fmt.Errorf("%w (tail %d)", errHistoryPrunedDB, tail)
+	}
+	return nil
 }

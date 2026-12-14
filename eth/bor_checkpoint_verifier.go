@@ -86,7 +86,7 @@ func borVerify(ctx context.Context, eth *Ethereum, handler *ethHandler, start ui
 		}
 	} else {
 		// in case of milestone(isCheckpoint==false) get the hash of endBlock
-		block, err := handler.ethAPI.GetBlockByNumber(ctx, rpc.BlockNumber(end), false, nil)
+		block, err := handler.ethAPI.GetHeaderByNumber(ctx, rpc.BlockNumber(end))
 		if err != nil || block == nil || block["hash"] == nil {
 			log.Debug("Failed to get end block hash while whitelisting milestone", "number", end, "err", err)
 			return hash, fmt.Errorf("%w: %v", errEndBlock, err)
@@ -218,7 +218,7 @@ func borVerify(ctx context.Context, eth *Ethereum, handler *ethHandler, start ui
 	}
 
 	// fetch the end block hash
-	block, err := handler.ethAPI.GetBlockByNumber(ctx, rpc.BlockNumber(end), false, nil)
+	block, err := handler.ethAPI.GetHeaderByNumber(ctx, rpc.BlockNumber(end))
 	if err != nil {
 		log.Debug("Failed to get end block hash while whitelisting", "err", err)
 		return hash, fmt.Errorf("%w: %v", errEndBlock, err)
@@ -286,7 +286,7 @@ func findCommonAncestorWithFutureMilestones(eth *Ethereum, start uint64, end uin
 	db := eth.ChainDb()
 
 	// First, check if we have the correct milestone end block
-	localBlock := blockchain.GetBlockByNumber(end)
+	localBlock := blockchain.GetHeaderByNumber(end)
 	if localBlock != nil {
 		localHash := localBlock.Hash().Hex()[2:]
 		if localHash == milestoneEndHash {
@@ -310,7 +310,7 @@ func findCommonAncestorWithFutureMilestones(eth *Ethereum, start uint64, end uin
 			}
 
 			milestoneHash := futureMilestoneList[milestoneNum]
-			localBlock := blockchain.GetBlockByNumber(milestoneNum)
+			localBlock := blockchain.GetHeaderByNumber(milestoneNum)
 			if localBlock != nil && localBlock.Hash() == milestoneHash {
 				log.Info("Found matching future milestone", "block", milestoneNum, "hash", milestoneHash)
 				return milestoneNum, true

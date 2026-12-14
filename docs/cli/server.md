@@ -68,6 +68,8 @@ The ```bor server``` command runs the Bor client.
 
 - ```grpc.token```: Raw token expected in the `authorization: Bearer <token>` header of incoming gRPC calls (empty disables auth; the `Bearer ` prefix is stripped before comparison). Prefer the BOR_GRPC_TOKEN environment variable over this flag.
 
+- ```history.chain```: Block history to keep: "all" (default), or a "<number>:<hash>" cutoff below which bodies and receipts were removed by 'bor snapshot prune-history' (default: all)
+
 - ```history.logs```: Number of recent blocks to maintain log search index for (default = about 2 months, 0 = entire chain) (default: 2350000)
 
 - ```history.logs.disable```: Do not maintain log search index (default: false)
@@ -337,6 +339,20 @@ The ```bor server``` command runs the Bor client.
 - ```nodiscover```: Disables the peer discovery mechanism (manual peer addition) (default: false)
 
 - ```p2p.nosnap```: Disable serving snap sync requests to peers (snap/1 protocol is not advertised) (default: false)
+
+- ```peer-idle-eviction```: Rotate silent peers under slot pressure and request-only inbound peers after capacity refusals at full slots (requires peer reputation; disable with --peer-idle-eviction=false) (default: true)
+
+- ```peer-idle-grace-period```: Grace period for peer rotation (minimum 2m; request-only peers require at least 10m) (default: 10m0s)
+
+- ```peer-idle-max-removals```: Maximum peers rotated per check (1-64); request-only batches are separated by at least the grace period or 10m, whichever is longer (default: 1)
+
+- ```peer-idle-occupancy-threshold```: Peer slot occupancy percentage required to continue rotation (1-100; request-only batches must start at full capacity after a refusal) (default: 75)
+
+- ```peer-idle-reconnect-cooldown```: Reconnect cooldown after activity-based peer removal (1s-24h) (default: 5m0s)
+
+- ```peer-reputation```: Track peer activity and observe reputation scores (disable to also stop activity-based peer rotation) (default: true)
+
+- ```peer-reputation-per-peer-metrics```: Export peer reputation metrics labeled by peer ID (requires metrics and peer reputation) (default: false)
 
 - ```port```: Network listening port (default: 30303)
 

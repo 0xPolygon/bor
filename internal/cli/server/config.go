@@ -204,6 +204,10 @@ type HistoryConfig struct {
 	// StateHistory denotes number of recent blocks to retain state history for (only relevant
 	// in state.scheme=path)
 	StateHistory uint64 `hcl:"state,block" toml:"state,block"`
+
+	// Chain selects how much block history (bodies and receipts) the node keeps:
+	// "all", or a "<number>:<hash>" cutoff written by `bor snapshot prune-history`.
+	Chain string `hcl:"chain,optional" toml:"chain,optional"`
 }
 
 type HealthConfig struct {
@@ -1223,6 +1227,7 @@ func DefaultConfig() *Config {
 			LogHistory:         ethconfig.Defaults.LogHistory,
 			LogNoHistory:       ethconfig.Defaults.LogNoHistory,
 			StateHistory:       params.FullImmutabilityThreshold,
+			Chain:              ethconfig.Defaults.HistoryMode.String(),
 		},
 		Health: &HealthConfig{
 			MaxGoRoutineThreshold:  0,
@@ -1868,6 +1873,12 @@ func (c *Config) buildEth(stack *node.Node, accountManager *accounts.Manager) (*
 		n.LogHistory = c.History.LogHistory
 		n.LogNoHistory = c.History.LogNoHistory
 		n.StateHistory = c.History.StateHistory
+
+		if c.History.Chain != "" {
+			if err := n.HistoryMode.UnmarshalText([]byte(c.History.Chain)); err != nil {
+				return nil, fmt.Errorf("history.chain: %w", err)
+			}
+		}
 	}
 
 	// LevelDB

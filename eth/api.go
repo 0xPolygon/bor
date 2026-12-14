@@ -58,18 +58,19 @@ func getFinalizedBlockNumber(eth *Ethereum) (uint64, error) {
 
 	doExist, number, hash := eth.Downloader().GetWhitelistedMilestone()
 	if doExist && number <= currentBlockNum.Number.Uint64() {
-		block := eth.BlockChain().GetBlockByNumber(number)
+		// The header is read as the body may be below the history cutoff.
+		header := eth.BlockChain().GetHeaderByNumber(number)
 
-		if block.Hash() == hash {
+		if header != nil && header.Hash() == hash {
 			return number, nil
 		}
 	}
 
 	doExist, number, hash = eth.Downloader().GetWhitelistedCheckpoint()
 	if doExist && number <= currentBlockNum.Number.Uint64() {
-		block := eth.BlockChain().GetBlockByNumber(number)
+		header := eth.BlockChain().GetHeaderByNumber(number)
 
-		if block.Hash() == hash {
+		if header != nil && header.Hash() == hash {
 			return number, nil
 		}
 	}

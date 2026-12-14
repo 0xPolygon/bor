@@ -122,13 +122,13 @@ func ReadGenesis(db ethdb.Database) (*Genesis, error) {
 		return nil, errors.New("genesis config missing from db")
 	}
 
-	genesisBlock := rawdb.ReadBlock(db, stored, 0)
+	// The header is read as the body is gone once the chain history is pruned.
+	genesisHeader := rawdb.ReadHeader(db, stored, 0)
 
-	if genesisBlock == nil {
+	if genesisHeader == nil {
 		return nil, errors.New("genesis block missing from db")
 	}
 
-	genesisHeader := genesisBlock.Header()
 	genesis.Nonce = genesisHeader.Nonce.Uint64()
 	genesis.Timestamp = genesisHeader.Time
 	genesis.ExtraData = genesisHeader.Extra

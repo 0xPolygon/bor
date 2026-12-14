@@ -27,6 +27,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/types/bal"
@@ -1391,5 +1393,34 @@ func TestBALStorage(t *testing.T) {
 	}
 	if b := ReadAccessList(db, hash, number); b != nil {
 		t.Fatalf("deleted BAL returned: %v", b)
+	}
+}
+
+func TestWriteAncientHeaderChain(t *testing.T) {
+	t.Parallel()
+
+	db, err := Open(NewMemoryDatabase(), OpenOptions{Ancient: t.TempDir()})
+	require.NoError(t, err)
+	defer db.Close()
+
+	var headers []*types.Header
+	for i := int64(0); i < 4; i++ {
+		headers = append(headers, &types.Header{Number: big.NewInt(i), Difficulty: big.NewInt(1)})
+	}
+	_, err = WriteAncientHeaderChain(db, headers)
+	require.NoError(t, err)
+
+	frozen, err := db.Ancients()
+	require.NoError(t, err)
+	require.Equal(t, uint64(len(headers)), frozen)
+
+	for _, header := range headers {
+		hash, number := header.Hash(), header.Number.Uint64()
+		require.Equal(t, hash, ReadCanonicalHash(db, number))
+		require.Equal(t, hash, ReadHeader(db, hash, number).Hash())
+		require.Empty(t, ReadBodyRLP(db, hash, number))
+		require.Empty(t, ReadReceiptsRLP(db, hash, number))
+		require.Empty(t, ReadTdRLP(db, hash, number))
+		require.Empty(t, ReadBorReceiptRLP(db, hash, number))
 	}
 }
