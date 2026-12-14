@@ -59,7 +59,7 @@ func (pool *LegacyPool) identifyStuckTransactionsPending(pending map[common.Hash
 
 func (pool *LegacyPool) pruneRebroadcastPending(pending map[common.Hash]rebroadcastPublication) {
 	for hash, publication := range pending {
-		if pool.all.Get(hash) != publication.tx || !pool.rebroadcastLastActivity(hash).Before(publication.published) {
+		if pool.all.Get(hash) != publication.tx {
 			delete(pending, hash)
 		}
 	}
