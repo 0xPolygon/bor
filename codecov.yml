@@ -5,6 +5,9 @@ coverage:
         target: auto
         threshold: 0%
         informational: false
+        # Only the full suite measures the project: develop pull requests
+        # upload the affected packages alone, under the affected flag.
+        flags: [full]
     patch:
       default:
         target: 90%
@@ -21,3 +24,8 @@ ignore:
   - "consensus/bor/span_mock.go"
   - "eth/peer_mock.go"
 
+flags:
+  # Carried forward so a develop pull request, which has no full upload, keeps
+  # its base's project coverage.
+  full:
+    carryforward: true
