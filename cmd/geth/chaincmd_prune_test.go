@@ -49,6 +49,12 @@ func (failingTruncate) TruncateTail(string, uint64) (uint64, error) {
 	return 0, errors.New("truncate failed")
 }
 
+type failingSync struct {
+	ethdb.Database
+}
+
+func (failingSync) SyncAncient() error { return errors.New("sync failed") }
+
 func borLookup(db ethdb.Database, header *types.Header) *uint64 {
 	return rawdb.ReadBorTxLookupEntry(db, types.GetDerivedBorTxHash(types.BorReceiptKey(header.Number.Uint64(), header.Hash())))
 }
@@ -112,6 +118,19 @@ func TestPruneHistoryTo(t *testing.T) {
 		rawdb.WriteBorTxLookupEntry(db, headers[3].Hash(), 3)
 		require.ErrorContains(t, pruneHistoryTo(failingTruncate{db}, head, point(headers, 5)), "truncate failed")
 		require.NotNil(t, borLookup(db, headers[3]))
+	})
+	t.Run("lookups wait for the synced tail", func(t *testing.T) {
+		t.Parallel()
+		for _, rerun := range []bool{false, true} {
+			db, headers := newPruneTestDB(t)
+			rawdb.WriteBorTxLookupEntry(db, headers[3].Hash(), 3)
+			if rerun {
+				_, err := db.TruncateTail(rawdb.ChainFreezerBlockDataGroup, 5)
+				require.NoError(t, err)
+			}
+			require.ErrorContains(t, pruneHistoryTo(failingSync{db}, head, point(headers, 5)), "sync failed", "rerun %v", rerun)
+			require.NotNil(t, borLookup(db, headers[3]), "rerun %v", rerun)
+		}
 	})
 	t.Run("ancients unavailable", func(t *testing.T) {
 		t.Parallel()

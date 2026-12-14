@@ -782,6 +782,11 @@ func pruneHistoryTo(db ethdb.Database, head uint64, target *history.PrunePoint) 
 
 // pruneHistoryLookups drops the transaction and bor transaction lookups below the target.
 func pruneHistoryLookups(db ethdb.Database, target uint64) error {
+	// The tail metadata isn't synced by the truncation itself, and a crash that
+	// reverts it after the lookups are gone loses the bor ones for good.
+	if err := db.SyncAncient(); err != nil {
+		return fmt.Errorf("failed to sync ancient data: %v", err)
+	}
 	rawdb.PruneTransactionIndex(db, target)
 	if _, err := rawdb.PruneBorTxLookupEntries(db, target); err != nil {
 		return fmt.Errorf("failed to prune bor transaction lookups: %v", err)

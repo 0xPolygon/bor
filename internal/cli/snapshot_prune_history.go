@@ -161,6 +161,12 @@ func pruneChainHistoryBelow(db ethdb.Database, keep uint64) (*history.PrunePoint
 		}
 	}
 
+	// The tail metadata isn't synced by the truncation itself, and a crash that
+	// reverts it after the lookups are gone loses the bor ones for good.
+	if err := db.SyncAncient(); err != nil {
+		return nil, fmt.Errorf("failed to sync ancient block data: %w", err)
+	}
+
 	rawdb.PruneTransactionIndex(db, target)
 
 	borLookups, err := rawdb.PruneBorTxLookupEntries(db, target)

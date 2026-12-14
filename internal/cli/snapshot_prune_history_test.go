@@ -203,6 +203,35 @@ func TestPruneChainHistoryKeepsLookupsWhenTruncationFails(t *testing.T) {
 	require.NotNil(t, rawdb.ReadTxLookupEntry(f.db, below.Transactions()[0].Hash()))
 }
 
+type failingSyncDB struct {
+	ethdb.Database
+}
+
+func (failingSyncDB) SyncAncient() error {
+	return errors.New("sync failed")
+}
+
+// The lookups stay until the new tail is on disk, on a first run and on a rerun.
+func TestPruneChainHistoryKeepsLookupsWhenSyncFails(t *testing.T) {
+	t.Parallel()
+
+	for _, rerun := range []bool{false, true} {
+		f := newHistoryFixture(t)
+		below := f.block(historyTestTarget - 1)
+		rawdb.WriteBorTxLookupEntry(f.db, below.Hash(), below.NumberU64())
+
+		if rerun {
+			_, err := f.db.TruncateTail(rawdb.ChainFreezerBlockDataGroup, historyTestTarget)
+			require.NoError(t, err)
+		}
+
+		_, err := pruneChainHistoryBelow(failingSyncDB{f.db}, historyTestKeep)
+		require.ErrorContains(t, err, "sync failed", "rerun %v", rerun)
+		require.NotNil(t, rawdb.ReadBorTxLookupEntry(f.db, types.GetDerivedBorTxHash(types.BorReceiptKey(below.NumberU64(), below.Hash()))), "rerun %v", rerun)
+		require.NotNil(t, rawdb.ReadTxLookupEntry(f.db, below.Transactions()[0].Hash()), "rerun %v", rerun)
+	}
+}
+
 // A finalized block below the cutoff keeps its header, which restores it.
 func TestPruneChainHistoryFinalizedBelowCutoff(t *testing.T) {
 	t.Parallel()
