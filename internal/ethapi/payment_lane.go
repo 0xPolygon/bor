@@ -156,10 +156,22 @@ func nextHeader(cfg *params.ChainConfig, parent *types.Header, baseFee *big.Int)
 	next.GasUsed = 0
 
 	if cfg.Bor != nil {
-		next.Time += cfg.Bor.CalculatePeriod(next.Number.Uint64())
+		next.Time += earliestBlockDelay(cfg.Bor, next.Number.Uint64())
 	}
 
 	return next
+}
+
+// earliestBlockDelay is the in-turn producer's delay after the parent, as
+// bor.CalcProducerDelay with succession 0 (consensus/bor imports this package,
+// so it can't be called from here): before Rio, a sprint's first block waits
+// the producer delay instead of the period.
+func earliestBlockDelay(c *params.BorConfig, number uint64) uint64 {
+	if !c.IsRio(new(big.Int).SetUint64(number)) && number%c.CalculateSprint(number) == 0 {
+		return c.CalculateProducerDelay(number)
+	}
+
+	return c.CalculatePeriod(number)
 }
 
 // nextBlockLane returns the lane config and discount scale for the block

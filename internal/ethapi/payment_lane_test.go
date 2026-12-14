@@ -493,3 +493,40 @@ func TestAffordableGas(t *testing.T) {
 		})
 	}
 }
+
+// The quote runs at the earliest time the next block can have: before Rio a
+// sprint's first block waits the producer delay, as bor.CalcProducerDelay.
+func TestNextHeaderTime(t *testing.T) {
+	t.Parallel()
+
+	bor := &params.BorConfig{
+		Period:        map[string]uint64{"0": 2},
+		ProducerDelay: map[string]uint64{"0": 4},
+		Sprint:        map[string]uint64{"0": 16},
+		RioBlock:      big.NewInt(64),
+	}
+	cfg := &params.ChainConfig{Bor: bor}
+
+	tests := []struct {
+		name   string
+		parent uint64
+		want   uint64
+	}{
+		{"pre-Rio sprint start", 15, 4},
+		{"pre-Rio mid sprint", 16, 2},
+		{"pre-Rio sprint end", 30, 2},
+		{"Rio sprint start", 63, 2},
+		{"post-Rio sprint start", 79, 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			parent := &types.Header{Number: new(big.Int).SetUint64(tt.parent), Time: 1_000}
+			next := nextHeader(cfg, parent, big.NewInt(1))
+			require.Equal(t, uint64(1_000)+tt.want, next.Time)
+		})
+	}
+
+	require.Equal(t, uint64(1_000), nextHeader(&params.ChainConfig{}, &types.Header{Number: big.NewInt(15), Time: 1_000}, big.NewInt(1)).Time, "no Bor config")
+}
