@@ -69,16 +69,19 @@ func (d *Downloader) observePivotResponse(id, check string, requestPivot, curren
 }
 
 func (d *Downloader) observeFailure(id string, reason peerFailureReason) {
-	if d.failureObserver == nil {
-		return
-	}
 	switch reason {
 	case peerFailureInvalidChain, peerFailurePrunedSidechain, peerFailureBadPeer,
 		peerFailureTimeout, peerFailureStalling, peerFailureUnsynced, peerFailureEmptyHeaderSet,
 		peerFailurePeersUnavailable, peerFailureTooOld, peerFailureInvalidAncestor,
 		peerFailureWhitelistMismatch, peerFailureDisconnected, peerFailureNoRemote:
+		if d.failureObserver == nil {
+			return
+		}
 		name := strings.ReplaceAll(string(reason), "-", "_")
 		metrics.GetOrRegisterCounter("eth/peerpolicy/downloader/"+name, nil).Inc(1)
 		d.failureObserver(id)
+	case peerFailureAuthorizationPending:
+		// Counted, but not peer-policy evidence: the verdict says nothing about the peer.
+		metrics.GetOrRegisterCounter("eth/peerpolicy/downloader/authorization_pending", nil).Inc(1)
 	}
 }

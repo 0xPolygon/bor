@@ -9,6 +9,9 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/eth/protocols/eth"
+	"github.com/ethereum/go-ethereum/log"
+	"github.com/ethereum/go-ethereum/metrics"
 )
 
 // pendingHeaderChain rejects every header the way the Bor engine does while the
@@ -42,9 +45,29 @@ func TestSnapHeaderImportKeepsPendingAuthorization(t *testing.T) {
 	}
 }
 
-func TestPendingAuthorizationBacksPeerOff(t *testing.T) {
-	decision := (&peerConnection{}).responseDecision(peerFailureAuthorizationPending)
-	if decision.action != peerResponseBackoff || decision.backoff != peerSoftBackoff {
-		t.Fatalf("got %+v, want a soft backoff", decision)
+func TestPendingAuthorizationOnlyBacksOff(t *testing.T) {
+	t.Parallel()
+
+	d := &Downloader{
+		peers:           newPeerSet(),
+		dropPeer:        func(id string) { t.Errorf("pending authorization dropped peer %q", id) },
+		failureObserver: func(id string) { t.Errorf("pending authorization reported peer %q to the peer policy", id) },
+	}
+	peer := newPeerConnection("peer", eth.ETH69, nil, log.New())
+	if err := d.peers.Register(peer); err != nil {
+		t.Fatal(err)
+	}
+	err := fmt.Errorf("%w: %w", errInvalidChain, consensus.ErrAuthorizationPending)
+	counter := metrics.GetOrRegisterCounter("eth/peerpolicy/downloader/authorization_pending", nil)
+	before := counter.Snapshot().Count()
+	for i := 0; i < 2*softFailureJailThreshold; i++ {
+		clearPeerBackoff(peer)
+		if !d.handleSyncFailure(peer, peer.id, err) {
+			t.Fatal("pending authorization was not handled")
+		}
+		checkTimeoutBackoff(t, d.peers, peer, 0)
+	}
+	if got := counter.Snapshot().Count() - before; got != 2*softFailureJailThreshold {
+		t.Fatalf("authorization_pending counter rose by %d, want %d", got, 2*softFailureJailThreshold)
 	}
 }

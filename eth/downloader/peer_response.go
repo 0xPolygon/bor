@@ -68,8 +68,9 @@ const (
 	peerFailureDisconnected      peerFailureReason = "disconnected"
 	peerFailureNoRemote          peerFailureReason = "whitelist-no-remote"
 	// The engine couldn't yet decide the signer from its cached span. The block
-	// may be valid, so the peer is only backed off, which still bounds a peer
-	// that keeps serving freshly signed unknown-signer blocks.
+	// may be valid, so the peer is only backed off, never jailed or dropped; the
+	// backoff still bounds a peer that keeps serving unknown-signer blocks to one
+	// attempt per peerSoftBackoff.
 	peerFailureAuthorizationPending peerFailureReason = "authorization-pending"
 )
 
