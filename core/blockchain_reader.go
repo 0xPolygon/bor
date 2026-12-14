@@ -173,7 +173,7 @@ func (bc *BlockChain) GetWitness(hash common.Hash) []byte {
 	if len(witness) == 0 {
 		// Witness not in DB yet — check if the pipelined import SRC goroutine
 		// is currently generating it. If so, wait for it to finish.
-		witness = bc.waitForPipelinedWitness(hash)
+		witness = bc.waitForPipelinedWitness(hash, bc.witnessStore.ReadWitness)
 	}
 	if len(witness) == 0 {
 		return nil
@@ -207,11 +207,11 @@ const witnessWaitRecencyWindow = 64
 // requesting old block hashes. The same reasoning gates the poll on
 // pipelinedMakeWitness: on a node importing with makeWitness=false no
 // witness will ever appear, recent or not.
-func (bc *BlockChain) waitForPipelinedWitness(hash common.Hash) []byte {
+func (bc *BlockChain) waitForPipelinedWitness(hash common.Hash, read func(common.Hash) []byte) []byte {
 	if !bc.cfg.EnablePipelinedImportSRC {
 		return nil
 	}
-	if w, ok := bc.waitForPendingSRCWitness(hash); ok {
+	if w, ok := bc.waitForPendingSRCWitness(hash, read); ok {
 		return w
 	}
 	// The poll below only pays off on nodes that actually produce witnesses.
@@ -228,7 +228,7 @@ func (bc *BlockChain) waitForPipelinedWitness(hash common.Hash) []byte {
 	if head := bc.CurrentBlock(); head == nil || header.Number.Uint64()+witnessWaitRecencyWindow < head.Number.Uint64() {
 		return nil
 	}
-	return bc.pollWitnessCache(hash, 2*time.Second, 10*time.Millisecond)
+	return bc.pollWitnessCache(hash, 2*time.Second, 10*time.Millisecond, read)
 }
 
 // waitForPendingSRCWitness returns the witness when hash matches the single
@@ -240,7 +240,7 @@ func (bc *BlockChain) waitForPipelinedWitness(hash common.Hash) []byte {
 // falling through to the 2s cache poll would help. The collectedCh wait is
 // capped so a pathologically stalled SRC goroutine can't pin peer/RPC
 // handlers indefinitely; on timeout the witness is simply reported absent.
-func (bc *BlockChain) waitForPendingSRCWitness(hash common.Hash) ([]byte, bool) {
+func (bc *BlockChain) waitForPendingSRCWitness(hash common.Hash, read func(common.Hash) []byte) ([]byte, bool) {
 	bc.pendingImportSRCMu.Lock()
 	pending := bc.pendingImportSRC
 	bc.pendingImportSRCMu.Unlock()
@@ -260,14 +260,14 @@ func (bc *BlockChain) waitForPendingSRCWitness(hash common.Hash) ([]byte, bool) 
 	if w, ok := bc.witnessCache.Peek(hash); ok {
 		return w, true
 	}
-	return bc.witnessStore.ReadWitness(hash), true
+	return read(hash), true
 }
 
 // pollWitnessCache waits up to `timeout` for the witness to land in the
 // in-memory cache, checking every `interval`. Used when the block isn't
 // the current pending SRC (may be in an earlier import batch, or SRC just
 // finished and the cache insert is racing with our read).
-func (bc *BlockChain) pollWitnessCache(hash common.Hash, timeout, interval time.Duration) []byte {
+func (bc *BlockChain) pollWitnessCache(hash common.Hash, timeout, interval time.Duration, read func(common.Hash) []byte) []byte {
 	const storePollInterval = 100 * time.Millisecond
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
@@ -277,7 +277,7 @@ func (bc *BlockChain) pollWitnessCache(hash common.Hash, timeout, interval time.
 	for {
 		select {
 		case <-ticker.C:
-			witness, storeRead := bc.pollWitnessOnce(hash, nextStoreRead)
+			witness, storeRead := bc.pollWitnessOnce(hash, nextStoreRead, read)
 			if len(witness) > 0 {
 				return witness
 			}
@@ -285,19 +285,19 @@ func (bc *BlockChain) pollWitnessCache(hash common.Hash, timeout, interval time.
 				nextStoreRead = time.Now().Add(storePollInterval)
 			}
 		case <-deadline.C:
-			return bc.witnessStore.ReadWitness(hash)
+			return read(hash)
 		}
 	}
 }
 
-func (bc *BlockChain) pollWitnessOnce(hash common.Hash, nextStoreRead time.Time) ([]byte, bool) {
+func (bc *BlockChain) pollWitnessOnce(hash common.Hash, nextStoreRead time.Time, read func(common.Hash) []byte) ([]byte, bool) {
 	if witness, ok := bc.witnessCache.Peek(hash); ok {
 		return witness, false
 	}
 	if time.Now().Before(nextStoreRead) {
 		return nil, false
 	}
-	return bc.witnessStore.ReadWitness(hash), true
+	return read(hash), true
 }
 
 // GetWitnessUncached retrieves a witness by hash without inserting it into the
@@ -311,15 +311,38 @@ func (bc *BlockChain) GetWitnessUncached(hash common.Hash) []byte {
 }
 
 // GetWitnessUncachedWait is GetWitnessUncached plus the bounded wait for an
-// in-flight pipelined SRC witness. Peer-serving paths use it to pick up the
-// tip witness the pipeline is still producing without inserting peer-driven
-// reads into the witness cache (which would let remote requests evict
-// import-critical entries).
-func (bc *BlockChain) GetWitnessUncachedWait(hash common.Hash) []byte {
-	if w := bc.GetWitnessUncached(hash); len(w) > 0 {
-		return w
+// in-flight pipelined SRC witness, returning the witness and its size. Peer-serving
+// paths use it to pick up the tip witness the pipeline is still producing without
+// inserting peer-driven reads into the witness cache (which would let remote
+// requests evict import-critical entries). A stored witness larger than maxBytes
+// isn't read, only its size is returned: the cache doesn't hold one, so every
+// waiting peer would otherwise load its own copy.
+func (bc *BlockChain) GetWitnessUncachedWait(hash common.Hash, maxBytes uint64) ([]byte, uint64) {
+	if w, ok := bc.witnessCache.Peek(hash); ok {
+		return w, uint64(len(w))
 	}
-	return bc.waitForPipelinedWitness(hash)
+	read := func(hash common.Hash) []byte { return bc.readWitnessUpTo(hash, maxBytes) }
+	w := read(hash)
+	if len(w) == 0 {
+		w = bc.waitForPipelinedWitness(hash, read)
+	}
+	if len(w) > 0 {
+		return w, uint64(len(w))
+	}
+	if size := rawdb.ReadWitnessSize(bc.db, hash); size != nil {
+		return nil, *size
+	}
+	return nil, 0
+}
+
+// readWitnessUpTo reads a stored witness unless its recorded size exceeds
+// maxBytes. Both stores record the size after the bytes, so a witness without a
+// size yet is read in full.
+func (bc *BlockChain) readWitnessUpTo(hash common.Hash, maxBytes uint64) []byte {
+	if size := rawdb.ReadWitnessSize(bc.db, hash); size != nil && *size > maxBytes {
+		return nil
+	}
+	return bc.witnessStore.ReadWitness(hash)
 }
 
 // HasWitness checks if a witness is present in the cache or database.

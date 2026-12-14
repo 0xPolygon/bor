@@ -280,18 +280,22 @@ func TestPipelinedWitnessWaitAndReaderOverlays(t *testing.T) {
 	block := blocks[0]
 	chain.pipelinedMakeWitness.Store(true)
 
-	require.Nil(t, chain.waitForPipelinedWitness(common.HexToHash("0xdead")))
-	require.Nil(t, chain.pollWitnessCache(common.HexToHash("0xbeef"), time.Millisecond, time.Millisecond))
+	require.Nil(t, chain.waitForPipelinedWitness(common.HexToHash("0xdead"), chain.witnessStore.ReadWitness))
+	require.Nil(t, chain.pollWitnessCache(common.HexToHash("0xbeef"), time.Millisecond, time.Millisecond, chain.witnessStore.ReadWitness))
 
 	pollHash := chain.CurrentBlock().Hash()
 	go func() {
 		time.Sleep(5 * time.Millisecond)
 		chain.CacheWitness(pollHash, []byte{1, 2})
 	}()
-	require.Equal(t, []byte{1, 2}, chain.waitForPipelinedWitness(pollHash))
-	require.Equal(t, []byte{1, 2}, chain.GetWitnessUncachedWait(pollHash))
+	require.Equal(t, []byte{1, 2}, chain.waitForPipelinedWitness(pollHash, chain.witnessStore.ReadWitness))
+	witness, size := chain.GetWitnessUncachedWait(pollHash, 2)
+	require.Equal(t, []byte{1, 2}, witness)
+	require.EqualValues(t, 2, size)
 	chain.pipelinedMakeWitness.Store(false)
-	require.Nil(t, chain.GetWitnessUncachedWait(common.HexToHash("0xabcd")))
+	witness, size = chain.GetWitnessUncachedWait(common.HexToHash("0xabcd"), 2)
+	require.Nil(t, witness)
+	require.Zero(t, size)
 
 	collected := make(chan struct{})
 	close(collected)
@@ -302,12 +306,12 @@ func TestPipelinedWitnessWaitAndReaderOverlays(t *testing.T) {
 	}
 	chain.WriteWitness(block.Hash(), []byte{3, 4})
 	chain.witnessCache.Purge()
-	witness, matched := chain.waitForPendingSRCWitness(block.Hash())
+	witness, matched := chain.waitForPendingSRCWitness(block.Hash(), chain.witnessStore.ReadWitness)
 	require.True(t, matched)
 	require.Equal(t, []byte{3, 4}, witness)
 
 	chain.pendingImportSRC.makeWitness = false
-	witness, matched = chain.waitForPendingSRCWitness(block.Hash())
+	witness, matched = chain.waitForPendingSRCWitness(block.Hash(), chain.witnessStore.ReadWitness)
 	require.True(t, matched)
 	require.Nil(t, witness)
 	chain.pendingImportSRC = nil

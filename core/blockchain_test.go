@@ -4350,10 +4350,10 @@ func TestPipelinedWitnessWaitPaths(t *testing.T) {
 		makeWitness: false,
 		collectedCh: make(chan struct{}),
 	}
-	witness, matched := chain.waitForPendingSRCWitness(hash)
+	witness, matched := chain.waitForPendingSRCWitness(hash, chain.witnessStore.ReadWitness)
 	require.True(t, matched)
 	require.Nil(t, witness)
-	require.Nil(t, chain.waitForPipelinedWitness(hash))
+	require.Nil(t, chain.waitForPipelinedWitness(hash, chain.witnessStore.ReadWitness))
 
 	chain.pendingImportSRC = &pendingImportSRCState{
 		block:       block,
@@ -4362,20 +4362,20 @@ func TestPipelinedWitnessWaitPaths(t *testing.T) {
 	}
 	chain.CacheWitness(hash, []byte("witness"))
 	close(chain.pendingImportSRC.collectedCh)
-	witness, matched = chain.waitForPendingSRCWitness(hash)
+	witness, matched = chain.waitForPendingSRCWitness(hash, chain.witnessStore.ReadWitness)
 	require.True(t, matched)
 	require.Equal(t, []byte("witness"), witness)
 
 	chain.pendingImportSRC = nil
 	chain.pipelinedMakeWitness.Store(false)
-	require.Nil(t, chain.waitForPipelinedWitness(common.HexToHash("0x1234")))
+	require.Nil(t, chain.waitForPipelinedWitness(common.HexToHash("0x1234"), chain.witnessStore.ReadWitness))
 
 	polledHash := common.HexToHash("0x5678")
 	go func() {
 		time.Sleep(10 * time.Millisecond)
 		chain.CacheWitness(polledHash, []byte("polled"))
 	}()
-	require.Equal(t, []byte("polled"), chain.pollWitnessCache(polledHash, time.Second, time.Millisecond))
+	require.Equal(t, []byte("polled"), chain.pollWitnessCache(polledHash, time.Second, time.Millisecond, chain.witnessStore.ReadWitness))
 }
 
 func TestWithinPipelinedImportStateGrace(t *testing.T) {

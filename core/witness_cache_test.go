@@ -9,11 +9,13 @@
 package core
 
 import (
+	"math/big"
 	"testing"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/stretchr/testify/require"
 )
 
@@ -101,12 +103,12 @@ func TestWitnessCachePollReadsDelayedStoreWrite(t *testing.T) {
 	}()
 
 	start := time.Now()
-	require.Equal(t, witness, chain.pollWitnessCache(hash, 250*time.Millisecond, time.Millisecond))
+	require.Equal(t, witness, chain.pollWitnessCache(hash, 250*time.Millisecond, time.Millisecond, chain.witnessStore.ReadWitness))
 	require.Less(t, time.Since(start), 200*time.Millisecond)
 
 	storedHash := common.HexToHash("0x02")
 	chain.witnessStore.WriteWitness(storedHash, witness)
-	require.Equal(t, witness, chain.pollWitnessCache(storedHash, time.Millisecond, time.Second))
+	require.Equal(t, witness, chain.pollWitnessCache(storedHash, time.Millisecond, time.Second, chain.witnessStore.ReadWitness))
 }
 
 func TestWitnessCachePollThrottlesStoreMisses(t *testing.T) {
@@ -116,7 +118,7 @@ func TestWitnessCachePollThrottlesStoreMisses(t *testing.T) {
 		witnessStore: store,
 	}
 
-	require.Nil(t, chain.pollWitnessCache(common.Hash{}, 250*time.Millisecond, 10*time.Millisecond))
+	require.Nil(t, chain.pollWitnessCache(common.Hash{}, 250*time.Millisecond, 10*time.Millisecond, chain.witnessStore.ReadWitness))
 	require.LessOrEqual(t, store.reads, 3)
 }
 
@@ -153,4 +155,44 @@ func TestWitnessCacheRemoveAndPurgeUpdateSize(t *testing.T) {
 	cache.Purge()
 	require.Zero(t, cache.usedBytes)
 	require.Zero(t, cache.Len())
+}
+
+type readCountingWitnessStore struct {
+	rawdb.WitnessStore
+	reads int
+}
+
+func (s *readCountingWitnessStore) ReadWitness(hash common.Hash) []byte {
+	s.reads++
+	return s.WitnessStore.ReadWitness(hash)
+}
+
+// A witness too large for the cache is reported by size to waiting peers, not
+// read once per request.
+func TestGetWitnessUncachedWaitSkipsOversizedWitness(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	store := &readCountingWitnessStore{WitnessStore: rawdb.GetWitnessStore(db)}
+	block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(1)})
+	collected := make(chan struct{})
+	close(collected)
+	chain := &BlockChain{
+		db:               db,
+		cfg:              &BlockChainConfig{EnablePipelinedImportSRC: true},
+		witnessCache:     newWitnessCache(3, 4),
+		witnessStore:     store,
+		pendingImportSRC: &pendingImportSRCState{block: block, makeWitness: true, collectedCh: collected},
+	}
+	witness := []byte("oversized")
+	chain.WriteWitness(block.Hash(), witness)
+	require.False(t, chain.witnessCache.Contains(block.Hash()))
+
+	got, size := chain.GetWitnessUncachedWait(block.Hash(), 4)
+	require.Nil(t, got)
+	require.EqualValues(t, len(witness), size)
+	require.Zero(t, store.reads)
+
+	got, size = chain.GetWitnessUncachedWait(block.Hash(), uint64(len(witness)))
+	require.Equal(t, witness, got)
+	require.EqualValues(t, len(witness), size)
+	require.Equal(t, 1, store.reads)
 }
