@@ -142,24 +142,28 @@ func TestSendTx(t *testing.T) {
 	testSendTx(t, true)
 }
 
+// A permanent pool error reaches the caller whether or not the local tracker
+// is enabled: the tracker only swallows temporary rejects.
 func TestSendTxEIP2681(t *testing.T) {
-	b := initBackend(false)
+	for _, withLocal := range []bool{false, true} {
+		b := initBackend(withLocal)
 
-	// Test EIP-2681: nonce overflow should be rejected
-	tx := makeTx(uint64(math.MaxUint64), nil, nil, key) // max uint64 nonce
-	err := b.SendTx(t.Context(), tx)
-	if err == nil {
-		t.Fatal("Expected EIP-2681 nonce overflow error, but transaction was accepted")
-	}
-	if !errors.Is(err, core.ErrNonceMax) {
-		t.Errorf("Expected core.ErrNonceMax, got: %v", err)
-	}
+		// Test EIP-2681: nonce overflow should be rejected
+		tx := makeTx(uint64(math.MaxUint64), nil, nil, key) // max uint64 nonce
+		err := b.SendTx(t.Context(), tx)
+		if err == nil {
+			t.Fatalf("withLocal=%v: expected EIP-2681 nonce overflow error, but transaction was accepted", withLocal)
+		}
+		if !errors.Is(err, core.ErrNonceMax) {
+			t.Errorf("withLocal=%v: expected core.ErrNonceMax, got: %v", withLocal, err)
+		}
 
-	// Test normal case: should succeed
-	normalTx := makeTx(0, nil, nil, key)
-	err = b.SendTx(t.Context(), normalTx)
-	if err != nil {
-		t.Errorf("Normal transaction should succeed, got error: %v", err)
+		// Test normal case: should succeed
+		normalTx := makeTx(0, nil, nil, key)
+		err = b.SendTx(t.Context(), normalTx)
+		if err != nil {
+			t.Errorf("withLocal=%v: normal transaction should succeed, got error: %v", withLocal, err)
+		}
 	}
 }
 
