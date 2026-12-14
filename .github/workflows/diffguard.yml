@@ -44,15 +44,24 @@ jobs:
         run: |
           set -o pipefail
           digest="$(
-            git ls-files -z -- \
-              ':(glob)**/go.sum' \
-              'core/allocs/**' \
-              ':(glob)**/testdata/**' \
-              'builder/files/**' \
-              'internal/cli/server/chains/allocs/**' \
-              'internal/cli/server/chains/test_files/**' \
-              'crypto/secp256k1/libsecp256k1/**' \
-              'cmd/workload/queries/**' |
+            {
+              git ls-files -z -- \
+                ':(glob)**/go.sum' \
+                'core/allocs/**' \
+                ':(glob)**/testdata/**' \
+                'builder/files/**' \
+                'internal/cli/server/chains/allocs/**' \
+                'internal/cli/server/chains/test_files/**' \
+                'crypto/secp256k1/libsecp256k1/**' \
+                'cmd/workload/queries/**'
+              go list -deps -f '{{if not .Standard}}{{.Dir}}{{end}}' ./eth ./eth/protocols/eth |
+                while IFS= read -r dir; do
+                  case "$dir" in
+                    "$PWD"/*) git ls-files -z -- "${dir#"$PWD"/}/**" ;;
+                  esac
+                done
+            } |
+              sort -zu |
               xargs -0 -r sha256sum |
               sha256sum |
               cut -d ' ' -f 1
@@ -95,8 +104,23 @@ jobs:
             --fail-on error \
             . | tee "$GITHUB_STEP_SUMMARY"
 
+      - name: Remove retryable mutation results
+        if: ${{ !cancelled() && github.run_attempt == 1 && (steps.diffguard.outcome == 'success' || steps.diffguard.outcome == 'failure') }}
+        shell: bash
+        run: |
+          [[ -d "$RUNNER_TEMP/diffguard-mutations" ]] || exit 0
+          find "$RUNNER_TEMP/diffguard-mutations" -type f -name '*.json' -print0 |
+            while IFS= read -r -d '' file; do
+              tmp="$file.tmp"
+              if jq -c 'with_entries(select(.value != "not_applied"))' "$file" > "$tmp"; then
+                mv "$tmp" "$file"
+              else
+                rm -f "$tmp" "$file"
+              fi
+            done
+
       - name: Save mutation results
-        if: ${{ !cancelled() && (steps.diffguard.outcome == 'success' || steps.diffguard.outcome == 'failure') }}
+        if: ${{ !cancelled() && github.run_attempt == 1 && (steps.diffguard.outcome == 'success' || steps.diffguard.outcome == 'failure') }}
         uses: actions/cache/save@v6
         with:
           path: ${{ runner.temp }}/diffguard-mutations
