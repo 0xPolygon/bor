@@ -18,9 +18,10 @@
 # head the event was for (PR_HEAD), so a run approved for one head never builds
 # a head pushed later. Otherwise it's the event's own merge commit (GITHUB_SHA)
 # on a first attempt, or on a re-run whose base is still the event's
-# (GITHUB_BASE_REF). On a re-run after a retarget that commit is on the old
-# base, so it prints none and fails instead: the jobs then fail on checkout
-# rather than pass on the old base. Empty outside pull requests.
+# (GITHUB_BASE_REF). A first attempt that falls back to it after a retarget
+# runs the full suite, since that commit merges with the old base. On a re-run
+# after a retarget that commit is on the old base, so it prints none and fails
+# instead: the jobs then fail on checkout rather than pass on the old base. Empty outside pull requests.
 # BASE_REF is the live base it read, empty if it couldn't.
 # Only name=value lines go to stdout, which callers append to GITHUB_OUTPUT.
 # Env: PR (the pull request number, empty outside pull requests), PR_HEAD,
@@ -90,6 +91,13 @@ if [ -n "${PR:-}" ]; then
 	elif [ "${GITHUB_RUN_ATTEMPT:-1}" = 1 ]; then
 		echo "ci-scope: checking out the event's merge commit" >&2
 		merge=$GITHUB_SHA
+		# That commit is on the event's base. If the pull request has moved
+		# since, a fast gate would pass a merge with the old base, and
+		# retarget.yml re-runs nothing on a move to develop.
+		if [ -n "${base:-}" ] && [ "$base" != "${GITHUB_BASE_REF:-}" ]; then
+			echo "::warning::the base is now $base but this run tests the merge with ${GITHUB_BASE_REF:-the old base}; running the full suite, push a commit to test against $base" >&2
+			scope=full
+		fi
 	elif [ -n "${base:-}" ] && [ "$base" = "${GITHUB_BASE_REF:-}" ]; then
 		# The base hasn't changed since the event, so its merge commit is still
 		# on the right branch, as on any re-run before retargets were handled.
