@@ -11,6 +11,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/ethereum/go-ethereum/metrics"
+
 	borTypes "github.com/0xPolygon/heimdall-v2/x/bor/types"
 	checkpointTypes "github.com/0xPolygon/heimdall-v2/x/checkpoint/types"
 	clerkTypes "github.com/0xPolygon/heimdall-v2/x/clerk/types"
@@ -176,4 +178,27 @@ func TestUnsetTimeoutFallsBackToDefault(t *testing.T) {
 	defer client.Close()
 
 	require.Equal(t, defaultTimeout, client.timeout)
+}
+
+// Not parallel: it reads the package-level checkpoint request meters, which the
+// parallel timeout test also marks.
+func TestFetchCheckpointFailureIsRecordedAsFailure(t *testing.T) {
+	valid := metrics.GetOrRegisterMeter("client/requests/checkpoint/valid", nil)
+	invalid := metrics.GetOrRegisterMeter("client/requests/checkpoint/invalid", nil)
+
+	for _, number := range []int64{-1, 1} {
+		addr, _ := newStalledHeimdall(t)
+		client, err := NewHeimdallGRPCClient(addr, "http://127.0.0.1:1", 100*time.Millisecond)
+		require.NoError(t, err)
+
+		validBefore, invalidBefore := valid.Snapshot().Count(), invalid.Snapshot().Count()
+
+		_, err = client.FetchCheckpoint(t.Context(), number)
+		require.Error(t, err)
+
+		require.Equal(t, validBefore, valid.Snapshot().Count(), "number=%d: failed request counted as valid", number)
+		require.Equal(t, invalidBefore+1, invalid.Snapshot().Count(), "number=%d: failed request not counted as invalid", number)
+
+		client.Close()
+	}
 }
