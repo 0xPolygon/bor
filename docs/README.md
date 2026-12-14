@@ -5,6 +5,8 @@
 
 ## Additional notes
 
+- See [sequence publishing and transaction visibility](./sequencer.md) before enabling the sequence store on a producer.
+
 - The new entrypoint to run the Bor client is ```server```.
 
   ```
