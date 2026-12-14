@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/eth/downloader/whitelist"
 	"github.com/ethereum/go-ethereum/eth/protocols/eth"
@@ -108,6 +109,10 @@ func (d *Downloader) handleSyncFailure(peer *peerConnection, id string, err erro
 func classifySyncFailure(err error) (peerFailureReason, bool) {
 	switch {
 	case errors.Is(err, core.ErrStateSyncProcessing):
+		return "", false
+	// The engine couldn't yet decide the signer from its cached span: the block
+	// may be valid, so retry without blaming the peer.
+	case errors.Is(err, consensus.ErrAuthorizationPending):
 		return "", false
 	case isPrunedSidechainMismatch(err):
 		return peerFailurePrunedSidechain, true
