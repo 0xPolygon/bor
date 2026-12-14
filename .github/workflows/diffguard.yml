@@ -46,7 +46,6 @@ jobs:
 
       - name: Fingerprint mutation inputs
         id: mutation_inputs
-        if: github.run_attempt == 1
         shell: bash
         run: |
           set -o pipefail
@@ -73,9 +72,11 @@ jobs:
               cut -d ' ' -f 1
           )"; then
             echo "valid=false" >> "$GITHUB_OUTPUT"
+            echo "cache_dir=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "valid=true" >> "$GITHUB_OUTPUT"
+          echo "cache_dir=$RUNNER_TEMP/diffguard-mutations" >> "$GITHUB_OUTPUT"
           echo "hash=$digest" >> "$GITHUB_OUTPUT"
 
       - name: Restore mutation results
@@ -88,7 +89,7 @@ jobs:
             ${{ runner.os }}-diffguard-mutations-v1-${{ steps.mutation_inputs.outputs.hash }}-pr-${{ github.event.pull_request.number }}-
 
       - name: Drop runtime-loaded package results
-        if: github.run_attempt == 1 && steps.mutation_inputs.outputs.valid == 'true'
+        if: steps.mutation_inputs.outputs.valid == 'true'
         shell: bash
         run: |
           [[ -d "$RUNNER_TEMP/diffguard-mutations" ]] || exit 0
@@ -106,8 +107,8 @@ jobs:
         id: diffguard
         shell: bash
         run: |
-          # Keep diffguard's exit code when tee writes the step summary.
           set -o pipefail
+          set +e
           diffguard \
             --base origin/${{ github.base_ref }} \
             --complexity-threshold 15 \
@@ -120,15 +121,23 @@ jobs:
             --tier1-threshold "$TIER1_THRESHOLD" \
             --tier2-threshold "$TIER2_THRESHOLD" \
             --mutation-sample-rate "$MUTATION_SAMPLE_RATE" \
-            --mutation-cache-dir "$RUNNER_TEMP/diffguard-mutations" \
+            --mutation-cache-dir "${{ steps.mutation_inputs.outputs.cache_dir }}" \
             --test-timeout "$MUTATION_TEST_TIMEOUT" \
             --output text \
             --fail-on error \
-            . | tee "$GITHUB_STEP_SUMMARY"
+            . | tee "$RUNNER_TEMP/diffguard-report.txt"
+          statuses=("${PIPESTATUS[@]}")
+          set -e
+          [[ "${statuses[1]}" -eq 0 ]]
+          if grep -q '^=== Mutation Testing ===$' "$RUNNER_TEMP/diffguard-report.txt"; then
+            echo "mutation_complete=true" >> "$GITHUB_OUTPUT"
+          fi
+          cat "$RUNNER_TEMP/diffguard-report.txt" >> "$GITHUB_STEP_SUMMARY"
+          exit "${statuses[0]}"
 
       - name: Remove retryable mutation results
         id: clean_mutation_cache
-        if: ${{ !cancelled() && github.run_attempt == 1 && steps.mutation_inputs.outputs.valid == 'true' && (steps.diffguard.outcome == 'success' || steps.diffguard.outcome == 'failure') }}
+        if: ${{ !cancelled() && steps.mutation_inputs.outputs.valid == 'true' && steps.diffguard.outputs.mutation_complete == 'true' && (steps.diffguard.outcome == 'success' || steps.diffguard.outcome == 'failure') }}
         shell: bash
         run: |
           [[ -d "$RUNNER_TEMP/diffguard-mutations" ]] || exit 0
@@ -136,7 +145,7 @@ jobs:
             while IFS= read -r -d '' file; do
               tmp="$file.tmp"
               if jq -e 'type == "object" and all(.[]; type == "string")' "$file" > /dev/null &&
-                jq -c 'with_entries(select(.value != "not_applied" and .value != "build_failed" and .value != "killed"))' "$file" > "$tmp"; then
+                jq -c 'with_entries(select(.value == "survived"))' "$file" > "$tmp"; then
                 mv "$tmp" "$file"
               else
                 rm -f "$tmp" "$file"
@@ -144,7 +153,7 @@ jobs:
             done
 
       - name: Save mutation results
-        if: ${{ !cancelled() && github.run_attempt == 1 && steps.mutation_inputs.outputs.valid == 'true' && steps.clean_mutation_cache.outcome == 'success' && (steps.diffguard.outcome == 'success' || steps.diffguard.outcome == 'failure') }}
+        if: ${{ !cancelled() && steps.mutation_inputs.outputs.valid == 'true' && steps.diffguard.outputs.mutation_complete == 'true' && steps.clean_mutation_cache.outcome == 'success' && (steps.diffguard.outcome == 'success' || steps.diffguard.outcome == 'failure') }}
         uses: actions/cache/save@v6
         with:
           path: ${{ runner.temp }}/diffguard-mutations
