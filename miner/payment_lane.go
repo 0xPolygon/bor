@@ -45,9 +45,9 @@ func (w *worker) nonPaymentBudget(env *environment, tx *types.Transaction) (*uin
 	left := limit - min(nonPayment, limit)
 
 	// A direct payment call uses max(extra, gasUsed-bound) of the budget:
-	// its access-list and authorization gas never counts as payment.
-	bound := w.paymentLaneAttemptGas(env, tx)
-	extra := core.PaymentLaneExtraIntrinsicGas(tx.AccessList(), tx.SetCodeAuthorizations())
+	// its access-list, authorization and trailing calldata gas never counts
+	// as payment.
+	bound, extra := w.paymentLaneAttemptGas(env, tx)
 	if tx.Gas() <= left+bound && (bound == 0 || extra <= left) {
 		return nil, nil
 	}
@@ -72,13 +72,19 @@ func (w *worker) refusedByNonPaymentCap(env *environment, err error, gasUsed uin
 	paymentLaneRefusedGasCounter.Inc(int64(gasUsed))
 }
 
-func (w *worker) paymentLaneAttemptGas(env *environment, tx *types.Transaction) uint64 {
+// paymentLaneAttemptGas returns the most gas tx counts toward the payment
+// share as a direct payment attempt (0 if it is not one) and its intrinsic
+// gas that never does.
+func (w *worker) paymentLaneAttemptGas(env *environment, tx *types.Transaction) (uint64, uint64) {
 	from, err := types.Sender(env.signer, tx)
 	if err != nil {
-		return 0
+		return 0, 0
 	}
 
-	return core.PaymentLaneAttemptGas(w.chainConfig.Bor.PaymentLaneAt(env.header.Number), from, tx.To(), tx.Data())
+	lane := w.chainConfig.Bor.PaymentLaneAt(env.header.Number)
+
+	return core.PaymentLaneAttemptGas(lane, from, tx.To(), tx.Data()),
+		core.PaymentLaneExtraIntrinsicGas(lane, from, tx.To(), tx.Data(), tx.AccessList(), tx.SetCodeAuthorizations())
 }
 
 // recordPaymentLaneGas tracks the payment share of a committed tx, for the

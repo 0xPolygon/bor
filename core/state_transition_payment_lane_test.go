@@ -537,6 +537,11 @@ func TestPaymentLaneDirectAttemptCountsTowardCapacity(t *testing.T) {
 	require.Equal(t, reverted.result.UsedGas, withList.result.PaymentLaneCapacityGas)
 	require.Equal(t, reverted.result.UsedGas, PaymentLaneCapacityFromLogs(withList.laneLogs))
 
+	// Neither is calldata past the payment.
+	withTail := runLaneTx(t, cfg, true, laneRevToken, append(transferInput(lanePayee, 1), 0x01, 0x01))
+	require.Equal(t, reverted.result.UsedGas+2*params.TxDataNonZeroGasEIP2028, withTail.result.UsedGas)
+	require.Equal(t, reverted.result.UsedGas, withTail.result.PaymentLaneCapacityGas)
+
 	// Only up to a payment's worth of gas: an attempt that burns more counts
 	// the rest as non-payment gas.
 	burnt := runLaneTxWith(t, cfg, true, laneBurner, transferInput(lanePayee, 1), func(m *Message) { m.GasLimit = 500_000 })
@@ -674,19 +679,31 @@ func TestSettlePaymentLaneAppliesCut(t *testing.T) {
 func TestPaymentLaneExtraIntrinsicGas(t *testing.T) {
 	t.Parallel()
 
+	lane := laneChainConfig(t).Bor.PaymentLaneAt(common.Big0)
 	al := types.AccessList{
 		{Address: lanePayee, StorageKeys: []common.Hash{{1}, {2}}},
 		{Address: laneSender, StorageKeys: []common.Hash{{3}}},
 	}
 	auths := []types.SetCodeAuthorization{{}}
-	data := transferInput(lanePayee, 1)
+	payment := transferInput(lanePayee, 1)
+	trailing := append(append([]byte{}, payment...), 0x01, 0x00, 0x02)
 
-	all, err := IntrinsicGas(data, al, auths, false, true, true, false)
+	all, err := IntrinsicGas(payment, al, auths, false, true, true, false)
 	require.NoError(t, err)
-	bare, err := IntrinsicGas(data, nil, nil, false, true, true, false)
+	bare, err := IntrinsicGas(payment, nil, nil, false, true, true, false)
 	require.NoError(t, err)
 
-	require.Equal(t, all-bare, PaymentLaneExtraIntrinsicGas(al, auths))
-	require.Equal(t, 2*params.TxAccessListAddressGas+3*params.TxAccessListStorageKeyGas+params.CallNewAccountGas, PaymentLaneExtraIntrinsicGas(al, auths))
-	require.Zero(t, PaymentLaneExtraIntrinsicGas(nil, nil))
+	listed := PaymentLaneExtraIntrinsicGas(lane, laneSender, &laneToken, payment, al, auths)
+	require.Equal(t, all-bare, listed)
+	require.Equal(t, 2*params.TxAccessListAddressGas+3*params.TxAccessListStorageKeyGas+params.CallNewAccountGas, listed)
+	require.Zero(t, PaymentLaneExtraIntrinsicGas(lane, laneSender, &laneToken, payment, nil, nil))
+
+	// Calldata past a direct payment is not payment gas; past anything else
+	// it is not looked at (the tx gets no payment share anyway).
+	trail := 2*params.TxDataNonZeroGasEIP2028 + params.TxDataZeroGas
+	require.Equal(t, trail, PaymentLaneExtraIntrinsicGas(lane, laneSender, &laneToken, trailing, nil, nil))
+	require.Equal(t, listed+trail, PaymentLaneExtraIntrinsicGas(lane, laneSender, &laneToken, trailing, al, auths))
+	require.Zero(t, PaymentLaneExtraIntrinsicGas(lane, laneSender, &lanePayee, trailing, nil, nil))
+	require.Zero(t, PaymentLaneExtraIntrinsicGas(nil, laneSender, &laneToken, trailing, nil, nil))
+	require.Zero(t, PaymentLaneExtraIntrinsicGas(lane, laneSender, nil, trailing, nil, nil))
 }

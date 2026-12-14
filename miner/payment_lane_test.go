@@ -1,6 +1,7 @@
 package miner
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"math/big"
 	"sync/atomic"
@@ -424,5 +425,23 @@ func TestNonPaymentCapCountsPaymentAccessList(t *testing.T) {
 
 	require.ErrorIs(t, commitLane(w, env, tx), core.ErrNonPaymentGasCap)
 	require.NoError(t, commitLane(w, env, laneMinerTx(t, env, key, token, 80_000, transfer)), "the same payment without the list")
+	require.NoError(t, core.ValidatePaymentLaneCapacity(w.chainConfig, env.header, env.receipts))
+}
+
+// Calldata past a direct payment is non-payment gas too: with the budget
+// spent, a payment carrying it is refused, the bare payment is not.
+func TestNonPaymentCapCountsPaymentTrailingData(t *testing.T) {
+	t.Parallel()
+
+	w, env, key, token, burner := laneMinerEnv(t, 70)
+
+	transfer := []byte{0xa9, 0x05, 0x9c, 0xbb}
+	transfer = append(transfer, common.LeftPadBytes(common.HexToAddress("0xbee").Bytes(), 32)...)
+	transfer = append(transfer, common.LeftPadBytes([]byte{1}, 32)...)
+	trailing := append(append([]byte{}, transfer...), bytes.Repeat([]byte{0xff}, 32)...)
+
+	require.NoError(t, commitLane(w, env, burnerTx(t, env, key, burner, 699_900)), "leave 100 gas of budget")
+	require.ErrorIs(t, commitLane(w, env, laneMinerTx(t, env, key, token, 80_000, trailing)), core.ErrNonPaymentGasCap)
+	require.NoError(t, commitLane(w, env, laneMinerTx(t, env, key, token, 80_000, transfer)), "the same payment without the trailing data")
 	require.NoError(t, core.ValidatePaymentLaneCapacity(w.chainConfig, env.header, env.receipts))
 }

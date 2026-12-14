@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math/big"
 
@@ -202,8 +203,9 @@ func PaymentLaneAttemptGas(lane *params.PaymentLaneConfig, from common.Address, 
 // payment share, instead of being refused for free by the block builder.
 func (st *stateTransition) paymentLaneCapacity(laneGas uint64) uint64 {
 	if bound := PaymentLaneAttemptGas(st.evm.PaymentLane(), st.msg.From, st.msg.To, st.msg.Data); bound > 0 {
-		// Under the bound, access-list and authorization gas would fill the
-		// room a cheap (e.g. reverting) attempt leaves, so it comes off first.
+		// Under the bound, access-list, authorization and trailing calldata
+		// gas would fill the room a cheap (e.g. reverting) attempt leaves, so
+		// it comes off first.
 		used := st.gasUsed()
 		return min(used-min(st.attemptExtraIntrinsic(), used), bound)
 	}
@@ -212,17 +214,30 @@ func (st *stateTransition) paymentLaneCapacity(laneGas uint64) uint64 {
 }
 
 func (st *stateTransition) attemptExtraIntrinsic() uint64 {
-	return PaymentLaneExtraIntrinsicGas(st.msg.AccessList, st.msg.SetCodeAuthorizations)
+	return PaymentLaneExtraIntrinsicGas(st.evm.PaymentLane(), st.msg.From, st.msg.To, st.msg.Data, st.msg.AccessList, st.msg.SetCodeAuthorizations)
 }
 
-// PaymentLaneExtraIntrinsicGas is the intrinsic gas a transaction pays for
-// its access list and authorizations (as in IntrinsicGas), which never counts
-// toward the payment share of a block. Both are bounded by the tx size, so the
-// sum cannot overflow.
-func PaymentLaneExtraIntrinsicGas(accessList types.AccessList, auths []types.SetCodeAuthorization) uint64 {
-	return uint64(len(accessList))*params.TxAccessListAddressGas +
+// PaymentLaneExtraIntrinsicGas is the intrinsic gas a transaction pays (as in
+// IntrinsicGas) for its access list, its authorizations and, on a direct
+// payment call, the calldata past the payment: none of it counts toward the
+// payment share of a block. All of it is bounded by the tx size, so the sum
+// cannot overflow.
+func PaymentLaneExtraIntrinsicGas(lane *params.PaymentLaneConfig, from common.Address, to *common.Address, data []byte, accessList types.AccessList, auths []types.SetCodeAuthorization) uint64 {
+	extra := uint64(len(accessList))*params.TxAccessListAddressGas +
 		uint64(accessList.StorageKeys())*params.TxAccessListStorageKeyGas +
 		uint64(len(auths))*params.CallNewAccountGas
+
+	if to == nil {
+		return extra
+	}
+
+	if callLen, _ := vm.DirectPaymentCall(lane, from, *to, data); callLen > 0 {
+		trailing := data[callLen:]
+		nonZero := uint64(len(trailing) - bytes.Count(trailing, []byte{0}))
+		extra += nonZero*params.TxDataNonZeroGasEIP2028 + (uint64(len(trailing))-nonZero)*params.TxDataZeroGas
+	}
+
+	return extra
 }
 
 // PaymentLaneDiscountFor returns what a transaction with laneGas payment gas
