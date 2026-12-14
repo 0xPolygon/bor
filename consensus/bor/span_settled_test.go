@@ -255,7 +255,10 @@ func TestRefreshUnauthorizedSnapshotAfterRotation(t *testing.T) {
 	require.Error(t, err)
 	require.NotErrorIs(t, err, consensus.ErrUnauthorizedSigner)
 	require.Eventually(t, func() bool { return !b.authorizationRefresh.Load() }, time.Second, 10*time.Millisecond)
-	require.NotNil(t, b.authorizationResults.Get(header.Hash()))
+	item := b.authorizationResults.Get(header.Hash())
+	require.NotNil(t, item)
+	// The downloader benches a peer on a pending verdict for 10s (peerSoftBackoff); the settled verdict has to outlive that.
+	require.Greater(t, item.TTL(), 10*time.Second)
 	refreshed, err := b.authorizedSnapshot(header, stale, newSigner)
 	require.NoError(t, err)
 	_, err = refreshed.GetSignerSuccessionNumber(newSigner)

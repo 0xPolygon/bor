@@ -12,7 +12,12 @@ import (
 	"github.com/ethereum/go-ethereum/log"
 )
 
-const authorizationRefreshTimeout = 5 * time.Second
+const (
+	authorizationRefreshTimeout = 5 * time.Second
+	// Outlives the downloader's 10s backoff on a pending verdict, so the retried peer meets the settled one.
+	// Rotation still invalidates entries through the span id check.
+	authorizationResultTTL = 30 * time.Second
+)
 
 type authorizationRefreshResult struct {
 	spanID   uint64
@@ -27,7 +32,7 @@ type authorizationRefreshRequest struct {
 
 func newAuthorizationResults() *ttlcache.Cache[common.Hash, *authorizationRefreshResult] {
 	return ttlcache.New(
-		ttlcache.WithTTL[common.Hash, *authorizationRefreshResult](veblopBlockTimeout),
+		ttlcache.WithTTL[common.Hash, *authorizationRefreshResult](authorizationResultTTL),
 		ttlcache.WithCapacity[common.Hash, *authorizationRefreshResult](authorizationResultLimit),
 	)
 }
