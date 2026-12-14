@@ -219,3 +219,46 @@ func TestRunErrors(t *testing.T) {
 		t.Error("want an error outside a module")
 	}
 }
+
+func TestDecodeFoldsVariants(t *testing.T) {
+	const (
+		variant = `{"ImportPath": "m/c [m/b.test]", "ForTest": "m/b", "DepOnly": true, "Dir": "/r/c", "Imports": ["m/b [m/b.test]"]}`
+		plain   = `{"ImportPath": "m/c", "Dir": "/r/c", "GoFiles": ["c.go"], "TestGoFiles": ["c_test.go"], "Imports": ["m/a"], "TestImports": ["testing"]}`
+	)
+	c := &Package{
+		ImportPath:  "m/c",
+		Dir:         "c",
+		GoFiles:     []string{"c.go"},
+		TestGoFiles: []string{"c_test.go"},
+		TestImports: []string{"testing"},
+	}
+	tests := []struct {
+		name    string
+		out     string
+		imports []string
+		wantErr string
+	}{
+		{name: "package first", out: plain + variant, imports: []string{"m/a", "m/b"}},
+		{name: "variant first", out: variant + plain, imports: []string{"m/a", "m/b"}},
+		{name: "variant first, package not found", out: variant + `{"ImportPath": "m/c"}`, wantErr: "could not locate m/c"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pkgs, err := decodePackages(filepath.FromSlash("/r"), []byte(tt.out))
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("got %v, want an error containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := *c
+			want.Imports = tt.imports
+			if len(pkgs) != 1 || !reflect.DeepEqual(*pkgs[0], want) {
+				t.Fatalf("got %+v, want [%+v]", pkgs, want)
+			}
+		})
+	}
+}

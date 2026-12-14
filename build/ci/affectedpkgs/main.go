@@ -105,7 +105,9 @@ func decodePackages(root string, out []byte) ([]*Package, error) {
 			continue
 		}
 		if seen := byPath[p.ImportPath]; seen != nil {
-			seen.Imports = union(seen.Imports, p.Imports)
+			if err := fold(root, seen, p); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		if err := relDir(root, p); err != nil {
@@ -115,6 +117,23 @@ func decodePackages(root string, out []byte) ([]*Package, error) {
 		pkgs = append(pkgs, p)
 	}
 	return pkgs, nil
+}
+
+// fold merges p into seen, the entry kept for the same import path. go list
+// prints a package before its test variants, but if a variant came first the
+// plain package's fields (DepOnly, test files, embeds) replace it, so the
+// result doesn't depend on that order.
+func fold(root string, seen, p *Package) error {
+	if seen.ForTest == "" || p.ForTest != "" {
+		seen.Imports = union(seen.Imports, p.Imports)
+		return nil
+	}
+	if err := relDir(root, p); err != nil {
+		return err
+	}
+	p.Imports = union(p.Imports, seen.Imports)
+	*seen = *p
+	return nil
 }
 
 // normalize strips test-variant suffixes from p's paths, and reports whether
