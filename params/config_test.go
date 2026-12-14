@@ -237,6 +237,16 @@ func TestAmsterdamForkGuards(t *testing.T) {
 		if err := outOfOrder.CheckConfigForkOrder(); err == nil {
 			t.Error("amsterdam scheduled before osaka should be rejected")
 		}
+
+		withBogota := *ordered
+		withBogota.BogotaBlock = big.NewInt(300)
+		if err := withBogota.CheckConfigForkOrder(); err != nil {
+			t.Errorf("bogota after amsterdam should be accepted, got %v", err)
+		}
+		withBogota.AmsterdamBlock = nil
+		if err := withBogota.CheckConfigForkOrder(); err == nil {
+			t.Error("bogota without amsterdam should be rejected")
+		}
 	})
 
 	t.Run("compatibility", func(t *testing.T) {
