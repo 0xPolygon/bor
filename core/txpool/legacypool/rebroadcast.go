@@ -38,7 +38,7 @@ func (pool *LegacyPool) SetPrivateTxChecker(checker func(common.Hash) bool) {
 }
 
 func (pool *LegacyPool) canRebroadcast(tx *types.Transaction) bool {
-	return tx.GetOptions() == nil && (pool.isTxPrivate == nil || !pool.isTxPrivate(tx.Hash()))
+	return pool.isTxPrivate == nil || !pool.isTxPrivate(tx.Hash())
 }
 
 func (pool *LegacyPool) publishRebroadcastTransactions(txs []*types.Transaction) {
@@ -54,12 +54,7 @@ func (pool *LegacyPool) publishRebroadcastTransactions(txs []*types.Transaction)
 	}
 }
 
-func recordRebroadcastPending(pending map[common.Hash]time.Time, txs []*types.Transaction, published time.Time, interval time.Duration) {
-	for hash, published := range pending {
-		if time.Since(published) >= interval {
-			delete(pending, hash)
-		}
-	}
+func recordRebroadcastPending(pending map[common.Hash]time.Time, txs []*types.Transaction, published time.Time) {
 	for _, tx := range txs {
 		pending[tx.Hash()] = published
 	}
