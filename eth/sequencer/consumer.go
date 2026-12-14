@@ -63,8 +63,11 @@ type Consumer struct {
 	logsClosed   bool
 	logsWG       sync.WaitGroup
 	worker       atomic.Pointer[preconfWorker]
-	reconciled   atomic.Pointer[types.Header]
-	handoff      atomic.Pointer[types.Header]
+	// streamPrefetcher warms state for a block's streamed transactions. Nil
+	// disables it.
+	streamPrefetcher func(header *types.Header, txs <-chan *types.Transaction, kill *atomic.Bool)
+	reconciled       atomic.Pointer[types.Header]
+	handoff          atomic.Pointer[types.Header]
 
 	// landing is the matched block CompletePreconf reconciled to while its
 	// head write is still in flight. Until PreconfHeadWritten clears it, the
@@ -118,6 +121,7 @@ func NewConsumerWithTransactionLookup(endpoint string, chain *core.BlockChain,
 		recentTxs:    make(map[common.Hash]*types.Transaction),
 		auditTrigger: make(chan struct{}, 1),
 	}
+	consumer.streamPrefetcher = consumer.runStreamPrefetch
 	consumer.reconciled.Store(chain.CurrentBlock())
 	return consumer, nil
 }
@@ -243,6 +247,9 @@ func (c *Consumer) Close() {
 	if c.cancel != nil {
 		c.cancel()
 		c.wg.Wait()
+	}
+	if worker := c.worker.Load(); worker != nil {
+		worker.prefetch.stop()
 	}
 	c.logsMu.Lock()
 	c.logsClosed = true
@@ -580,7 +587,7 @@ func (c *Consumer) follow(ctx context.Context, sess *session) (*session, error) 
 
 func (c *Consumer) consume(ctx context.Context, cancel context.CancelFunc, stream streamReceiver, sess *session) (*session, error) {
 	sess.ctx = ctx
-	prepared := make(chan preparedStreamFrame)
+	prepared := make(chan preparedStreamFrame, preparedFrameBacklog)
 	done := make(chan struct{})
 	state := sess.preparationSnapshot()
 	go func() {
@@ -623,8 +630,8 @@ func handlePreparedStreamFrame(sess *session, frame preparedStreamFrame) (*sessi
 		return sess, nil
 	}
 	err := sess.handlePrepared(frame)
-	if frame.openApplied != nil {
-		close(frame.openApplied)
+	if frame.applied != nil {
+		close(frame.applied)
 	}
 	if err != nil {
 		// Position lost: the caller must re-anchor, not resume.

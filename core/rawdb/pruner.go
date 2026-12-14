@@ -30,8 +30,7 @@ type Strategy interface {
 	FindEarliest(db ethdb.Database, cutoff uint64) (earliest uint64, ok bool)
 
 	// Enumerate all number->hash entries in [from, to] inclusive.
-	// You can reuse ReadAllHashesInRange for both strategies.
-	ReadNumberHashes(db ethdb.Iteratee, from, to uint64) []*NumberHash
+	ReadNumberHashes(db ethdb.Database, from, to uint64) []*NumberHash
 
 	// Called for each (number, hash) within the range.
 	DeletePerHash(batch ethdb.KeyValueWriter, number uint64, hash common.Hash)
