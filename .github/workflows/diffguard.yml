@@ -51,6 +51,7 @@ jobs:
           set -o pipefail
           if ! digest="$(
             {
+              repo_root="$(git rev-parse --show-toplevel)"
               printf '%s\n' \
                 "diffguard=$DIFFGUARD_VERSION" \
                 "sample-rate=$MUTATION_SAMPLE_RATE" \
@@ -59,14 +60,16 @@ jobs:
                 "tier2-threshold=$TIER2_THRESHOLD"
               git ls-files -z -- \
                 ':(glob)**/go.sum' \
-                'core/allocs/**' \
                 ':(glob)**/testdata/**' \
                 'builder/files/**' \
-                'internal/cli/server/chains/allocs/**' \
                 'internal/cli/server/chains/test_files/**' \
-                'crypto/secp256k1/libsecp256k1/**' \
-                'cmd/workload/queries/**' |
+                'crypto/secp256k1/libsecp256k1/**' |
                 xargs -0 -r sha256sum
+              go list -json ./... |
+                jq -j '(.Dir // empty) as $dir | ((.EmbedFiles // []) + (.TestEmbedFiles // []) + (.XTestEmbedFiles // []))[] | "\($dir)/\(.)\u0000"' |
+                while IFS= read -r -d '' file; do
+                  printf '%s  %s\n' "$(sha256sum "$file" | cut -d ' ' -f 1)" "${file#"$repo_root/"}"
+                done
             } |
               sha256sum |
               cut -d ' ' -f 1
