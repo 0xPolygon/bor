@@ -47,8 +47,9 @@ func (pool *LegacyPool) identifyStuckTransactionsPending(pending map[common.Hash
 	candidates := make(rebroadcastCandidates, 0, min(pool.config.RebroadcastBatchSize, pool.all.Count()))
 	for _, list := range pool.pending {
 		for _, tx := range list.txs.items {
-			last := pool.rebroadcastLastActivityPending(tx.Hash(), pending)
-			if !pool.rebroadcastEligible(tx, last, now, baseFee, minTip) {
+			last := pool.rebroadcastLastActivity(tx.Hash())
+			eligibleAfter := pool.rebroadcastLastActivityPending(tx.Hash(), pending)
+			if !pool.rebroadcastEligible(tx, eligibleAfter, now, baseFee, minTip) {
 				continue
 			}
 			candidates.consider(rebroadcastCandidate{tx: tx, last: last}, pool.config.RebroadcastBatchSize)
