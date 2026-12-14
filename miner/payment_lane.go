@@ -44,8 +44,11 @@ func (w *worker) nonPaymentBudget(env *environment, tx *types.Transaction) (*uin
 	nonPayment := core.NonPaymentGas(env.header.GasUsed, env.paymentLaneGas)
 	left := limit - min(nonPayment, limit)
 
+	// A direct payment call uses max(extra, gasUsed-bound) of the budget:
+	// its access-list and authorization gas never counts as payment.
 	bound := w.paymentLaneAttemptGas(env, tx)
-	if tx.Gas() <= left+bound {
+	extra := core.PaymentLaneExtraIntrinsicGas(tx.Data(), tx.AccessList(), tx.SetCodeAuthorizations())
+	if tx.Gas() <= left+bound && (bound == 0 || extra <= left) {
 		return nil, nil
 	}
 

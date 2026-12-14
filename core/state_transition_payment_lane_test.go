@@ -530,6 +530,13 @@ func TestPaymentLaneDirectAttemptCountsTowardCapacity(t *testing.T) {
 	_, ok := PaymentLaneFromLogs(reverted.laneLogs)
 	require.False(t, ok, "no payment record for an attempt that paid nothing")
 
+	// Its access list is not payment gas, even with room under the bound.
+	al := types.AccessList{{Address: lanePayee}, {Address: laneSender}}
+	withList := runLaneTxWith(t, cfg, true, laneRevToken, transferInput(lanePayee, 1), func(m *Message) { m.AccessList = al })
+	require.Equal(t, reverted.result.UsedGas+2*params.TxAccessListAddressGas, withList.result.UsedGas)
+	require.Equal(t, reverted.result.UsedGas, withList.result.PaymentLaneCapacityGas)
+	require.Equal(t, reverted.result.UsedGas, PaymentLaneCapacityFromLogs(withList.laneLogs))
+
 	// Only up to a payment's worth of gas: an attempt that burns more counts
 	// the rest as non-payment gas.
 	burnt := runLaneTxWith(t, cfg, true, laneBurner, transferInput(lanePayee, 1), func(m *Message) { m.GasLimit = 500_000 })

@@ -399,3 +399,30 @@ func TestNonPaymentCapNeverRefusesDirectPayments(t *testing.T) {
 	// A non-payment tx past the budget is still refused.
 	require.ErrorContains(t, commitLane(w, env, burnerTx(t, env, key, burner, 60_000)), "budget exhausted")
 }
+
+// A direct payment's access list is non-payment gas, so a payment-shaped tx
+// carrying one runs under the budget rather than unchecked, and the block
+// stays within the cap.
+func TestNonPaymentCapCountsPaymentAccessList(t *testing.T) {
+	t.Parallel()
+
+	w, env, key, token, burner := laneMinerEnv(t, 70)
+
+	transfer := []byte{0xa9, 0x05, 0x9c, 0xbb}
+	transfer = append(transfer, common.LeftPadBytes(common.HexToAddress("0xbee").Bytes(), 32)...)
+	transfer = append(transfer, common.LeftPadBytes([]byte{1}, 32)...)
+
+	require.NoError(t, commitLane(w, env, burnerTx(t, env, key, burner, 699_000)), "leave 1000 gas of budget")
+
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	tx, err := types.SignNewTx(key, env.signer, &types.DynamicFeeTx{
+		ChainID: env.signer.ChainID(), Nonce: env.state.GetNonce(sender), GasTipCap: common.Big1,
+		GasFeeCap: new(big.Int).Mul(env.header.BaseFee, big.NewInt(2)), Gas: 80_000, To: &token, Data: transfer,
+		AccessList: types.AccessList{{Address: common.HexToAddress("0xa1")}, {Address: common.HexToAddress("0xa2")}},
+	})
+	require.NoError(t, err)
+
+	require.ErrorIs(t, commitLane(w, env, tx), core.ErrNonPaymentGasCap)
+	require.NoError(t, commitLane(w, env, laneMinerTx(t, env, key, token, 80_000, transfer)), "the same payment without the list")
+	require.NoError(t, core.ValidatePaymentLaneCapacity(w.chainConfig, env.header, env.receipts))
+}

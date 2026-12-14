@@ -202,10 +202,38 @@ func PaymentLaneAttemptGas(lane *params.PaymentLaneConfig, from common.Address, 
 // payment share, instead of being refused for free by the block builder.
 func (st *stateTransition) paymentLaneCapacity(laneGas uint64) uint64 {
 	if bound := PaymentLaneAttemptGas(st.evm.PaymentLane(), st.msg.From, st.msg.To, st.msg.Data); bound > 0 {
-		return min(st.gasUsed(), bound)
+		// Under the bound, access-list and authorization gas would fill the
+		// room a cheap (e.g. reverting) attempt leaves, so it comes off first.
+		used := st.gasUsed()
+		return min(used-min(st.attemptExtraIntrinsic(), used), bound)
 	}
 
 	return laneGas
+}
+
+func (st *stateTransition) attemptExtraIntrinsic() uint64 {
+	return PaymentLaneExtraIntrinsicGas(st.msg.Data, st.msg.AccessList, st.msg.SetCodeAuthorizations)
+}
+
+// PaymentLaneExtraIntrinsicGas is the intrinsic gas a transaction pays for
+// its access list and authorizations, which never counts toward the payment
+// share of a block.
+func PaymentLaneExtraIntrinsicGas(data []byte, accessList types.AccessList, auths []types.SetCodeAuthorization) uint64 {
+	if len(accessList) == 0 && len(auths) == 0 {
+		return 0
+	}
+
+	all, err := IntrinsicGas(data, accessList, auths, false, true, true, false)
+	if err != nil {
+		return 0
+	}
+
+	bare, err := IntrinsicGas(data, nil, nil, false, true, true, false)
+	if err != nil {
+		return 0
+	}
+
+	return all - min(bare, all)
 }
 
 // PaymentLaneDiscountFor returns what a transaction with laneGas payment gas
