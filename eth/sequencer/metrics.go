@@ -34,6 +34,7 @@ var (
 	windowDisplacedRecords = metrics.NewRegisteredCounter("sequencer/reconcile/displacedrecords", nil)
 	publishBarrierTimeout  = metrics.NewRegisteredCounter("sequencer/publish/barriertimeout", nil)
 	publishMidDrainMirror  = metrics.NewRegisteredCounter("sequencer/publish/middrainmirror", nil)
+	publishLaggingRead     = metrics.NewRegisteredCounter("sequencer/publish/laggingread", nil)
 	publishRedialCount     = metrics.NewRegisteredCounter("sequencer/publish/redial", nil)
 
 	// The seal gate's verdicts: confirmed seals broadcast, refused ones are
@@ -52,6 +53,7 @@ var (
 	preconfSenderCacheHit     = metrics.NewRegisteredCounter("sequencer/preconf/sendercachehit", nil)
 	preconfSenderCacheMiss    = metrics.NewRegisteredCounter("sequencer/preconf/sendercachemiss", nil)
 	preconfServedMeter        = metrics.NewRegisteredMeter("sequencer/preconf/served", nil)
+	preconfStreamPrefetched   = metrics.NewRegisteredMeter("sequencer/preconf/streamprefetched", nil)
 	preconfPendingLogsDropped = metrics.NewRegisteredCounter("sequencer/preconf/pendinglogsdropped", nil)
 	preconfPendingEntries     = metrics.NewRegisteredGauge("sequencer/preconf/pendingentries", nil)
 

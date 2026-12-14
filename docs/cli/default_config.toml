@@ -5,6 +5,7 @@ vmdebug = false
 vmtrace = ""
 "vmtrace.jsonconfig" = "{}"
 evm-switch-dispatch = false
+precompile-cache = false
 "state.size-tracking" = false
 datadir = "/var/lib/bor"
 ancient = ""
@@ -33,6 +34,11 @@ devfakeauthor = false
   enable-block-tracking = false
 
 [p2p]
+  peer-idle-eviction = true
+  peer-idle-occupancy-threshold = 75
+  peer-idle-grace-period = "10m"
+  peer-idle-max-removals = 1
+  peer-idle-reconnect-cooldown = "5m"
   maxpeers = 50
   maxpendpeers = 50
   bind = "0.0.0.0"
@@ -79,9 +85,6 @@ devfakeauthor = false
   globalqueue = 131072
   lifetime = "3h0m0s"
   strandedlifetime = "3h0m0s"
-  conditional = false
-  conditionallifetime = "5m0s"
-  conditionalslots = 10000
   filtered-addresses = ""
   filter-reload = "1m0s"
   rebroadcast = true
@@ -103,6 +106,7 @@ devfakeauthor = false
   enableDynamicTargetGas = false
   targetGasMinPercentage = 50
   targetGasMaxPercentage = 80
+  baseFeeFloor = 0
   gasprice = "25000000000"
   recommit = "2m5s"
   commitinterrupt = true
@@ -272,6 +276,8 @@ devfakeauthor = false
   warn_goroutine_threshold = 0
   min_peer_threshold = 0
   warn_peer_threshold = 0
+  max_head_age = "0s"
+  critical_returns_503 = false
 
 [relay]
   enable-preconfs = false

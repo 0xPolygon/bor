@@ -259,6 +259,15 @@ type Config struct {
 	// Use switch-based fast path interpreter
 	EnableEVMSwitchDispatch bool
 
+	// Shares the per-block VM result caches with the serial import processor
+	// and the block builder, and widens keccak caching to variable-length
+	// inputs. The prefetcher and the parallel (V2) workers share the result
+	// caches whether or not this is set.
+	EnablePrecompileCache bool
+
+	// Enables tracking of state size
+	EnableStateSizeTracking bool
+
 	// Enables VM tracing
 	VMTrace           string
 	VMTraceJsonConfig string

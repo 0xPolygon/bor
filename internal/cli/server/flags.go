@@ -51,6 +51,12 @@ func (c *Command) Flags(config *Config) *flagset.Flagset {
 		Value:   &c.cliConfig.EnableEVMSwitchDispatch,
 		Default: c.cliConfig.EnableEVMSwitchDispatch,
 	})
+	f.BoolFlag(&flagset.BoolFlag{
+		Name:    "precompile-cache",
+		Usage:   "Share the per-block VM result caches (keccak/ecrecover) with the serial import processor and the block builder, and cache keccak for variable-length inputs (the prefetcher and parallel workers share these caches either way)",
+		Value:   &c.cliConfig.EnablePrecompileCache,
+		Default: c.cliConfig.EnablePrecompileCache,
+	})
 	f.StringFlag(&flagset.StringFlag{
 		Name:    "vmtrace",
 		Usage:   "Name of a tracer to record internal VM operations during blockchain synchronization (costly) (e.g. 'json')",
@@ -506,6 +512,13 @@ func (c *Command) Flags(config *Config) *flagset.Flagset {
 		Usage:   "Enable dynamic EIP-1559 target gas percentage adjustment based on base fee (post-Lisovo, mutually exclusive with enableDynamicGasLimit)",
 		Value:   &c.cliConfig.Sealer.EnableDynamicTargetGas,
 		Default: c.cliConfig.Sealer.EnableDynamicTargetGas,
+		Group:   "Sealer",
+	})
+	f.Uint64Flag(&flagset.Uint64Flag{
+		Name:    "miner.baseFeeFloor",
+		Usage:   "Base fee floor in wei held by this block producer, also used as the target base fee (post-Lisovo, producer policy only, 0 = disabled)",
+		Value:   &c.cliConfig.Sealer.BaseFeeFloor,
+		Default: c.cliConfig.Sealer.BaseFeeFloor,
 		Group:   "Sealer",
 	})
 	f.Uint64Flag(&flagset.Uint64Flag{
@@ -1479,6 +1492,20 @@ func (c *Command) Flags(config *Config) *flagset.Flagset {
 		Default: c.cliConfig.Health.WarnPeerThreshold,
 		Group:   "Health",
 	})
+	f.DurationFlag(&flagset.DurationFlag{
+		Name:    "health.max-head-age",
+		Usage:   "Maximum age of the latest block, while peers are ahead, before health check fails (0 = disabled)",
+		Value:   &c.cliConfig.Health.MaxHeadAge,
+		Default: c.cliConfig.Health.MaxHeadAge,
+		Group:   "Health",
+	})
+	f.BoolFlag(&flagset.BoolFlag{
+		Name:    "health.critical-returns-503",
+		Usage:   "Answer /health with HTTP 503 instead of 200 when the health status is critical",
+		Value:   &c.cliConfig.Health.CriticalReturns503,
+		Default: c.cliConfig.Health.CriticalReturns503,
+		Group:   "Health",
+	})
 
 	// Relay related flags
 	f.BoolFlag(&flagset.BoolFlag{
@@ -1567,26 +1594,26 @@ func (c *Command) registerFilterLimitFlags(f *flagset.Flagset) {
 	})
 }
 
-// registerConditionalTxPoolFlags registers the PIP-15 conditional transaction
-// flags of the transaction pool.
+// registerConditionalTxPoolFlags keeps the flags of the removed PIP-15
+// conditional transactions, so existing command lines keep starting.
 func (c *Command) registerConditionalTxPoolFlags(f *flagset.Flagset) {
 	f.BoolFlag(&flagset.BoolFlag{
 		Name:    "txpool.conditional",
-		Usage:   "Accept PIP-15 conditional transactions (bor_sendRawTransactionConditional). They are never gossiped, so only a block producer can include them",
+		Usage:   "Deprecated: has no effect, bor_sendRawTransactionConditional (PIP-15) was removed",
 		Value:   &c.cliConfig.TxPool.Conditional,
 		Default: c.cliConfig.TxPool.Conditional,
 		Group:   "Transaction Pool",
 	})
-	f.DurationFlag(&flagset.DurationFlag{
+	f.StringFlag(&flagset.StringFlag{
 		Name:    "txpool.conditionallifetime",
-		Usage:   "Maximum amount of time a conditional transaction can stay in the pool",
-		Value:   &c.cliConfig.TxPool.ConditionalLifetime,
-		Default: c.cliConfig.TxPool.ConditionalLifetime,
+		Usage:   "Deprecated: has no effect, bor_sendRawTransactionConditional (PIP-15) was removed",
+		Value:   &c.cliConfig.TxPool.ConditionalLifetimeRaw,
+		Default: c.cliConfig.TxPool.ConditionalLifetimeRaw,
 		Group:   "Transaction Pool",
 	})
 	f.Uint64Flag(&flagset.Uint64Flag{
 		Name:    "txpool.conditionalslots",
-		Usage:   "Maximum number of known accounts and slots across all pooled conditional transactions",
+		Usage:   "Deprecated: has no effect, bor_sendRawTransactionConditional (PIP-15) was removed",
 		Value:   &c.cliConfig.TxPool.ConditionalSlots,
 		Default: c.cliConfig.TxPool.ConditionalSlots,
 		Group:   "Transaction Pool",

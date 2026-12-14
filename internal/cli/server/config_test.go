@@ -12,9 +12,12 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ethereum/go-ethereum/eth/ethconfig"
+	"github.com/ethereum/go-ethereum/internal/cli/server/chains"
 	"github.com/ethereum/go-ethereum/log"
+	"github.com/ethereum/go-ethereum/miner"
 	"github.com/ethereum/go-ethereum/params"
 )
 
@@ -38,6 +41,23 @@ func TestConfigDefault(t *testing.T) {
 func assertBorDefaultGasPrice(t *testing.T, ethConfig *ethconfig.Config) {
 	assert.NotNil(t, ethConfig)
 	assert.Equal(t, ethConfig.Miner.GasPrice, big.NewInt(params.BorDefaultMinerGasPrice))
+}
+
+// TestPrecompileCacheFlagPlumbing pins the --precompile-cache flag's default and
+// its propagation into the VM config. The default must be OFF (the flag-gated
+// rollout depends on it), and opting in must flow through buildEth into the eth
+// config so the widened caches are actually wired — plumbing that is otherwise
+// only exercised end-to-end at runtime.
+func TestPrecompileCacheFlagPlumbing(t *testing.T) {
+	assert.False(t, DefaultConfig().EnablePrecompileCache, "--precompile-cache must default to off")
+
+	config := DefaultConfig()
+	config.EnablePrecompileCache = true
+	assert.NoError(t, config.loadChain())
+
+	ethConfig, err := config.buildEth(nil, nil)
+	assert.NoError(t, err)
+	assert.True(t, ethConfig.EnablePrecompileCache, "buildEth must propagate EnablePrecompileCache into the eth config")
 }
 
 func TestConfigMerge(t *testing.T) {
@@ -958,4 +978,129 @@ func TestConfigFilteredAddresses(t *testing.T) {
 			assert.Equal(t, addrFile, config.TxPool.FilteredAddressesFile)
 		})
 	}
+}
+
+// TestBaseFeeFloorConfig tests the miner.baseFeeFloor wiring.
+func TestBaseFeeFloorConfig(t *testing.T) {
+	build := func(t *testing.T, config *Config) *ethconfig.Config {
+		t.Helper()
+		assert.NoError(t, config.loadChain())
+		_, err := config.buildNode(log.Root())
+		assert.NoError(t, err)
+		ethConfig, err := config.buildEth(nil, nil)
+		assert.NoError(t, err)
+		return ethConfig
+	}
+
+	t.Run("DisabledByDefault", func(t *testing.T) {
+		config := DefaultConfig()
+		assert.Equal(t, uint64(0), config.Sealer.BaseFeeFloor)
+		ethConfig := build(t, config)
+		assert.Nil(t, ethConfig.Genesis.Config.Bor.BaseFeeFloor)
+		assert.Equal(t, miner.DefaultConfig.TargetBaseFee, ethConfig.Miner.TargetBaseFee)
+	})
+
+	// The floor is also the target base fee, even when miner.targetBaseFee
+	// keeps its 500 gwei default.
+	t.Run("FloorIsTargetBaseFee", func(t *testing.T) {
+		config := DefaultConfig()
+		config.Sealer.BaseFeeFloor = 250_000_000_000
+		ethConfig := build(t, config)
+		assert.True(t, *ethConfig.Genesis.Config.Bor.BaseFeeFloor)
+		assert.Equal(t, uint64(250_000_000_000), *ethConfig.Genesis.Config.Bor.TargetBaseFee)
+		// The miner (dynamic gas limit) must use the same target as the Bor config.
+		assert.Equal(t, uint64(250_000_000_000), ethConfig.Miner.TargetBaseFee)
+	})
+
+	// With the dynamic gas limit on and a floor below targetBaseFee - buffer,
+	// the miner must still target the floor, or the gas limit stays pinned at
+	// GasLimitMin while the fee rests at the floor.
+	t.Run("DynamicGasLimitUsesFloor", func(t *testing.T) {
+		config := DefaultConfig()
+		config.Sealer.EnableDynamicGasLimit = true
+		config.Sealer.BaseFeeFloor = 100_000_000_000
+		ethConfig := build(t, config)
+		assert.Equal(t, uint64(100_000_000_000), ethConfig.Miner.TargetBaseFee)
+		assert.Equal(t, *ethConfig.Genesis.Config.Bor.TargetBaseFee, ethConfig.Miner.TargetBaseFee)
+	})
+
+	t.Run("Flag", func(t *testing.T) {
+		var c Command
+		assert.NoError(t, c.extractFlags([]string{"--miner.baseFeeFloor", "300000000000"}))
+		assert.Equal(t, uint64(300_000_000_000), c.config.Sealer.BaseFeeFloor)
+	})
+
+	// chains.GetChain returns a shared preset: a floor-enabled configuration
+	// must not leak its floor or target into a later one in the same process,
+	// and two enabled configurations must keep their own floor.
+	t.Run("NoLeakBetweenConfigs", func(t *testing.T) {
+		enabled := DefaultConfig()
+		enabled.Sealer.BaseFeeFloor = 250_000_000_000
+		first := build(t, enabled)
+
+		disabled := build(t, DefaultConfig())
+		assert.Nil(t, disabled.Genesis.Config.Bor.BaseFeeFloor)
+		assert.Nil(t, disabled.Genesis.Config.Bor.TargetBaseFee)
+
+		other := DefaultConfig()
+		other.Sealer.BaseFeeFloor = 300_000_000_000
+		second := build(t, other)
+		assert.Equal(t, uint64(300_000_000_000), *second.Genesis.Config.Bor.TargetBaseFee)
+		assert.Equal(t, uint64(250_000_000_000), *first.Genesis.Config.Bor.TargetBaseFee)
+
+		preset, err := chains.GetChain(DefaultConfig().Chain)
+		assert.NoError(t, err)
+		assert.Nil(t, preset.Genesis.Config.Bor.BaseFeeFloor)
+	})
+}
+
+func TestHealthMaxHeadAgeConfig(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "config.toml")
+	require.NoError(t, os.WriteFile(path, []byte("[health]\nmax_head_age = \"12s\"\ncritical_returns_503 = true\n"), 0o600))
+
+	cfg, err := readConfigFile(path)
+	require.NoError(t, err)
+	require.Equal(t, 12*time.Second, cfg.Health.MaxHeadAge)
+	require.Empty(t, cfg.Health.MaxHeadAgeRaw)
+	require.True(t, cfg.Health.CriticalReturns503)
+}
+
+// TestHealthMaxHeadAgeConfig_NoHealthBlock covers HCL configs, which leave Health nil
+// when the [health] block is absent.
+func TestHealthMaxHeadAgeConfig_NoHealthBlock(t *testing.T) {
+	t.Parallel()
+
+	cfg := &Config{
+		JsonRPC: &JsonRPCConfig{HttpTimeout: &HttpTimeouts{}, Ws: &APIConfig{}, Http: &APIConfig{}},
+		Sealer:  &SealerConfig{},
+		TxPool:  &TxPoolConfig{},
+		Cache:   &CacheConfig{},
+		P2P:     &P2PConfig{},
+	}
+	require.NoError(t, cfg.fillTimeDurations())
+	require.Nil(t, cfg.Health)
+}
+
+func TestHealthMaxHeadAgeConfig_Invalid(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "config.toml")
+	require.NoError(t, os.WriteFile(path, []byte("[health]\nmax_head_age = \"soon\"\n"), 0o600))
+
+	_, err := readConfigFile(path)
+	require.ErrorContains(t, err, "health.max_head_age")
+}
+
+func TestHealthHeadAgeFlags(t *testing.T) {
+	t.Parallel()
+
+	require.Zero(t, DefaultConfig().Health.MaxHeadAge, "health.max-head-age must default to disabled")
+	require.False(t, DefaultConfig().Health.CriticalReturns503, "health.critical-returns-503 must default to off")
+
+	var c Command
+	require.NoError(t, c.extractFlags([]string{"--health.max-head-age", "7s", "--health.critical-returns-503"}))
+	require.Equal(t, 7*time.Second, c.config.Health.MaxHeadAge)
+	require.True(t, c.config.Health.CriticalReturns503)
 }
