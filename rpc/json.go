@@ -128,6 +128,9 @@ func (msg *jsonrpcMessage) response(result interface{}) *jsonrpcMessage {
 		if err == nil && !json.Valid(enc) {
 			err = fmt.Errorf("marshaler returned invalid JSON")
 		}
+		if err == nil {
+			enc = escapeHTML(enc)
+		}
 	} else {
 		enc, err = json.Marshal(result)
 	}
@@ -136,6 +139,16 @@ func (msg *jsonrpcMessage) response(result interface{}) *jsonrpcMessage {
 	}
 
 	return &jsonrpcMessage{Version: vsn, ID: msg.ID, Result: enc}
+}
+
+// Preserve json.Marshal's wire size for batch response accounting.
+func escapeHTML(enc []byte) []byte {
+	if !bytes.ContainsAny(enc, "<>&\u2028\u2029") {
+		return enc
+	}
+	var buf bytes.Buffer
+	json.HTMLEscape(&buf, enc)
+	return buf.Bytes()
 }
 
 func errorMessage(err error) *jsonrpcMessage {

@@ -47,3 +47,16 @@ func BenchmarkResponseRawMessage(b *testing.B) {
 		_ = msg.response(raw)
 	}
 }
+
+func TestResponseEscapesMarshalerOutputLikeMarshal(t *testing.T) {
+	raw := json.RawMessage("\"\u003c\u003e\u0026\u2028\u2029\"")
+	want, err := json.Marshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	response := new(jsonrpcMessage).response(raw)
+	if response.Error != nil || !bytes.Equal(response.Result, want) {
+		t.Fatalf("result %s, want %s (error %v)", response.Result, want, response.Error)
+	}
+}
