@@ -1932,7 +1932,7 @@ func TestGetBlockAndReceiptsStateSyncReceipt(t *testing.T) {
 			borReceipt:  borReceipt,
 		})
 
-		gotBlock, receipts, err := api.getBlockAndReceipts(context.Background(), block.NumberU64())
+		gotBlock, receipts, err := api.getBlockAndReceipts(context.Background(), block.NumberU64(), nil)
 		require.NoError(t, err)
 		require.NotNil(t, gotBlock)
 		require.Equal(t, block.Hash(), gotBlock.Hash())
@@ -1950,7 +1950,7 @@ func TestGetBlockAndReceiptsStateSyncReceipt(t *testing.T) {
 			borReceipt:  borReceipt,
 		})
 
-		gotBlock, receipts, err := api.getBlockAndReceipts(context.Background(), block.NumberU64())
+		gotBlock, receipts, err := api.getBlockAndReceipts(context.Background(), block.NumberU64(), nil)
 		require.NoError(t, err)
 		require.NotNil(t, gotBlock)
 		require.Equal(t, block.Hash(), gotBlock.Hash())
