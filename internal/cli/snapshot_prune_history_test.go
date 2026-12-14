@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"math/big"
 	"path/filepath"
 	"testing"
@@ -135,8 +136,12 @@ func TestPruneChainHistory(t *testing.T) {
 	require.Nil(t, rawdb.ReadTxLookupEntry(f.db, below.Transactions()[0].Hash()))
 	require.NotNil(t, rawdb.ReadTxLookupEntry(f.db, at.Transactions()[0].Hash()))
 
-	_, err = pruneChainHistoryBelow(f.db, historyTestKeep)
-	require.ErrorContains(t, err, "already pruned")
+	// Pruning again, to the same target or to one below the tail, reports the cutoff.
+	for _, keep := range []uint64{historyTestKeep, historyTestKeep + 8} {
+		again, err := pruneChainHistoryBelow(f.db, keep)
+		require.NoError(t, err)
+		require.Equal(t, point, again)
+	}
 
 	// The default policy picks the cutoff up from the database.
 	chain := openHistoryChain(t, f.db, f.gspec, history.HistoryPolicy{Mode: history.KeepAll})
@@ -157,6 +162,45 @@ func TestPruneChainHistory(t *testing.T) {
 	number, _ = chain.HistoryPruningCutoff()
 	require.Equal(t, point.BlockNumber, number)
 	chain.Stop()
+}
+
+// A prune interrupted after the truncation is finished by running it again.
+func TestPruneChainHistoryResumesInterruptedPrune(t *testing.T) {
+	t.Parallel()
+
+	f := newHistoryFixture(t)
+	below := f.block(historyTestTarget - 1)
+	rawdb.WriteBorTxLookupEntry(f.db, below.Hash(), below.NumberU64())
+	_, err := f.db.TruncateTail(rawdb.ChainFreezerBlockDataGroup, historyTestTarget)
+	require.NoError(t, err)
+
+	point, err := pruneChainHistoryBelow(f.db, historyTestKeep)
+	require.NoError(t, err)
+	require.Equal(t, &history.PrunePoint{BlockNumber: historyTestTarget, BlockHash: f.block(historyTestTarget).Hash()}, point)
+	require.Nil(t, rawdb.ReadBorTxLookupEntry(f.db, types.GetDerivedBorTxHash(types.BorReceiptKey(below.NumberU64(), below.Hash()))))
+	require.Nil(t, rawdb.ReadTxLookupEntry(f.db, below.Transactions()[0].Hash()))
+}
+
+type failingTruncateDB struct {
+	ethdb.Database
+}
+
+func (failingTruncateDB) TruncateTail(string, uint64) (uint64, error) {
+	return 0, errors.New("truncate failed")
+}
+
+// The lookups outlive a failed truncation, as the bor ones can't be rebuilt.
+func TestPruneChainHistoryKeepsLookupsWhenTruncationFails(t *testing.T) {
+	t.Parallel()
+
+	f := newHistoryFixture(t)
+	below := f.block(historyTestTarget - 1)
+	rawdb.WriteBorTxLookupEntry(f.db, below.Hash(), below.NumberU64())
+
+	_, err := pruneChainHistoryBelow(failingTruncateDB{f.db}, historyTestKeep)
+	require.ErrorContains(t, err, "truncate failed")
+	require.NotNil(t, rawdb.ReadBorTxLookupEntry(f.db, types.GetDerivedBorTxHash(types.BorReceiptKey(below.NumberU64(), below.Hash()))))
+	require.NotNil(t, rawdb.ReadTxLookupEntry(f.db, below.Transactions()[0].Hash()))
 }
 
 // A finalized block below the cutoff keeps its header, which restores it.

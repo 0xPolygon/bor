@@ -748,8 +748,9 @@ func pruneHistoryTo(db ethdb.Database, head uint64, target *history.PrunePoint) 
 		return fmt.Errorf("failed to read the ancient tail: %v", err)
 	}
 	if freezerTail == targetBlock {
+		// A prune interrupted after the truncation leaves the lookups below the tail.
 		log.Info("Database already pruned to target block", "tail", freezerTail)
-		return nil
+		return pruneHistoryLookups(db, targetBlock)
 	}
 	if freezerTail > targetBlock {
 		// Database is pruned beyond the target - can't unprune.
@@ -766,17 +767,25 @@ func pruneHistoryTo(db ethdb.Database, head uint64, target *history.PrunePoint) 
 
 	log.Info("Starting history pruning", "head", head, "target", targetBlock, "targetHash", target.BlockHash.Hex())
 	start := time.Now()
-	rawdb.PruneTransactionIndex(db, targetBlock)
-	if _, err := rawdb.PruneBorTxLookupEntries(db, targetBlock); err != nil {
-		return fmt.Errorf("failed to prune bor transaction lookups: %v", err)
-	}
+	// The block data goes first: a rerun sweeps the lookups again, while the bor
+	// ones can't be rebuilt for bodies that stay.
 	if _, err := db.TruncateTail(rawdb.ChainFreezerBlockDataGroup, targetBlock); err != nil {
 		return fmt.Errorf("failed to truncate ancient data: %v", err)
 	}
+	if err := pruneHistoryLookups(db, targetBlock); err != nil {
+		return err
+	}
 	log.Info("History pruning completed", "tail", targetBlock, "elapsed", common.PrettyDuration(time.Since(start)))
 
-	// TODO(s1na): what if there is a crash between the two prune operations?
+	return nil
+}
 
+// pruneHistoryLookups drops the transaction and bor transaction lookups below the target.
+func pruneHistoryLookups(db ethdb.Database, target uint64) error {
+	rawdb.PruneTransactionIndex(db, target)
+	if _, err := rawdb.PruneBorTxLookupEntries(db, target); err != nil {
+		return fmt.Errorf("failed to prune bor transaction lookups: %v", err)
+	}
 	return nil
 }
 
