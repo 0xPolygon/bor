@@ -604,3 +604,44 @@ func TestPaymentLaneQuoteTxGasCap(t *testing.T) {
 		})
 	}
 }
+
+func TestQuoteGasCap(t *testing.T) {
+	t.Parallel()
+
+	capped := *params.BorUnittestChainConfig
+	bor := *capped.Bor
+	bor.MadhugiriBlock = big.NewInt(5)
+	capped.Bor = &bor
+	g := func(v uint64) *hexutil.Uint64 { h := hexutil.Uint64(v); return &h }
+
+	for _, tc := range []struct {
+		name   string
+		number int64
+		gas    *hexutil.Uint64
+		rpcCap uint64
+		want   uint64
+		err    bool
+	}{
+		{"before the cap", 4, g(params.MaxTxGas + 1), 50_000_000, 50_000_000, false},
+		{"at the cap limit", 5, g(params.MaxTxGas), 50_000_000, params.MaxTxGas, false},
+		{"above the cap limit", 5, g(params.MaxTxGas + 1), 50_000_000, 0, true},
+		{"uncapped rpc", 5, nil, 0, params.MaxTxGas, false},
+		{"rpc cap below", 5, nil, 10_000_000, 10_000_000, false},
+		{"rpc cap at the limit", 5, nil, params.MaxTxGas, params.MaxTxGas, false},
+		{"no bor config", 5, nil, 0, 0, false},
+	} {
+		cfg := &capped
+		if tc.name == "no bor config" {
+			cfg = &params.ChainConfig{}
+		}
+
+		got, err := quoteGasCap(cfg, big.NewInt(tc.number), tc.gas, tc.rpcCap)
+		if tc.err {
+			require.ErrorIs(t, err, core.ErrGasLimitTooHigh, tc.name)
+			continue
+		}
+
+		require.NoError(t, err, tc.name)
+		require.Equal(t, tc.want, got, tc.name)
+	}
+}

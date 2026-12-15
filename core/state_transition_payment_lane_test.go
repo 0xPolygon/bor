@@ -814,6 +814,10 @@ func TestPaymentLaneFloorTrailingCalldataCapacity(t *testing.T) {
 	floor, err := FloorDataGas(append(transferInput(lanePayee, 1), bytes.Repeat([]byte{0xff}, 32)...))
 	require.NoError(t, err)
 	require.Equal(t, floor, padded.result.UsedGas, "the floor binds")
+	payFloor, err := FloorDataGas(transferInput(lanePayee, 1))
+	require.NoError(t, err)
+	require.Equal(t, payFloor, plain.result.UsedGas)
+	require.Equal(t, payFloor, plain.result.PaymentLaneCapacityGas, "the payment's own floor counts")
 	require.Equal(t, plain.result.UsedGas+32*params.TxTokenPerNonZeroByte*params.TxCostFloorPerToken, padded.result.UsedGas)
 	require.Equal(t, plain.result.PaymentLaneCapacityGas, padded.result.PaymentLaneCapacityGas)
 }
