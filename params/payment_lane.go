@@ -397,6 +397,16 @@ func (c *BorConfig) CheckPaymentLaneTarget(head *big.Int) error {
 			return fmt.Errorf("%w: free base fee up to %d%% parent usage, above the miner EIP-1559 target %d%%, in force from block %d",
 				errPaymentLaneConfig, v.discountEndPercentage(), highFee, at)
 		}
+
+		// The discount reads the parent, so a producer alternating empty
+		// blocks with blocks full of free payments never pays base fee. The
+		// full block's rise is undone by the empty one only with the target
+		// at (d-1)/(2d-1) of the limit or more, just under half for any
+		// denominator d.
+		if v.BaseFeeDiscountBps == PaymentLaneMaxBps && 2*highFee < 100 {
+			return fmt.Errorf("%w: free base fee with the miner EIP-1559 target %d%% below 50%%, in force from block %d",
+				errPaymentLaneConfig, highFee, at)
+		}
 	}
 
 	return nil
