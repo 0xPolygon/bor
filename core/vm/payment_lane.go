@@ -214,6 +214,8 @@ type laneFrame struct {
 	fgnGasOff  uint64 // fgnGasOff when the frame started, restored if it fails
 	fgnNoCap   bool   // fgnNoCap when the frame started, restored if it fails
 	reentry    bool   // the frame calls back into the asset from code outside it
+	inner      bool   // the frame is an uncredited call into another listed asset, inside an asset call
+	innerAddr  common.Address
 	assetFgn   bool   // the frame runs code outside the asset, inside an uncredited asset call
 	credit     bool   // the frame is a payment frame
 	foreign    bool   // the frame runs code outside the asset, inside a payment frame
@@ -271,6 +273,7 @@ func (evm *EVM) laneOpenCall(f *laneFrame, caller, addr common.Address, input []
 		evm.laneOpenAsset(f, addr)
 		evm.laneOpenAssetForeign(f, addr)
 		evm.laneOpenReentry(f, addr)
+		evm.laneOpenInnerAsset(f, addr)
 		return
 	}
 
@@ -306,6 +309,17 @@ func (evm *EVM) laneOpenAssetForeign(f *laneFrame, addr common.Address) {
 
 	f.assetFgn, evm.lane.inAssetFgn, evm.lane.fgnStart = true, true, int64(evm.StateDB.GetRefund())
 	evm.lane.fgnGasOff, evm.lane.fgnNoCap = 0, false
+}
+
+// laneOpenInnerAsset gives an uncredited call into another listed asset, made
+// inside an asset call, its own refund window: what it earns back is owed by
+// an earlier credit in that asset. For the enclosing call it is foreign.
+func (evm *EVM) laneOpenInnerAsset(f *laneFrame, addr common.Address) {
+	if f.asset || !evm.lane.inAsset || addr == evm.lane.assetAddr {
+		return
+	}
+
+	f.inner, f.innerAddr, f.refund = true, addr, evm.StateDB.GetRefund()
 }
 
 // laneOpenReentry marks an uncredited call back into the asset made from
@@ -363,6 +377,10 @@ func (evm *EVM) laneClose(f laneFrame, gasUsed uint64, err error) {
 		evm.lane.inForeign = false
 		evm.lane.foreign += gasUsed
 		evm.lane.foreignRefund += evm.refundSince(f.refund)
+	}
+
+	if f.inner && evm.lane.creditedIn(f.innerAddr) {
+		evm.lane.refundDebt += uint64(max(evm.refundSince(f.refund), 0))
 	}
 
 	if f.reentry {

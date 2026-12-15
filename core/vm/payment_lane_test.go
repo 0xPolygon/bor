@@ -1437,6 +1437,28 @@ func TestPaymentLaneAssetCallRefundWindows(t *testing.T) {
 		require.Equal(t, uint64(19_900-5_000), s.evm.lane.refundDebt)
 	})
 
+	// After a payment in B, an unpaid call into A makes an unpaid call into
+	// B that restores B's paid slot: B owes it, though A was never paid.
+	t.Run("a restore in another asset inside an asset call is owed", func(t *testing.T) {
+		t.Parallel()
+
+		s := newLaneRefundScenario(t)
+		other := common.HexToAddress("0x70ce0002")
+		s.evm.lane.cfg = &params.PaymentLaneConfig{Assets: []common.Address{s.token, other}, BaseFeeDiscountBps: 5000, ActiveGasPercentage: 70}
+		s.token, other = other, s.token
+		s.pay(wallet, 30_000, 0)
+		s.token, other = other, s.token
+
+		s.assetCall(func() {
+			f := s.evm.laneStart()
+			s.evm.laneOpenCall(&f, s.token, other, nil)
+			require.True(t, f.inner)
+			s.db.AddRefund(19_900)
+			s.evm.laneClose(f, 10_000, nil)
+		}, 0)
+		require.Equal(t, uint64(19_900), s.evm.lane.refundDebt)
+	})
+
 	t.Run("a hook refund before the first credit does not offset later debt", func(t *testing.T) {
 		t.Parallel()
 
