@@ -458,6 +458,20 @@ func TestPaymentLaneFrameAccounting(t *testing.T) {
 		require.Less(t, twice, used)
 	})
 
+	// The second frame calls a listed asset that moves nothing: the first
+	// frame's credit must not leak into it.
+	t.Run("a later asset call that logs no transfer is not credited", func(t *testing.T) {
+		t.Parallel()
+
+		silent := []byte{byte(PUSH1), 1, byte(PUSH1), 0, byte(SSTORE), byte(STOP)}
+		code := callOp(append([]byte{}, copyCalldata...), CALL, token)
+		code = append(callOp(code, CALL, pure), byte(STOP))
+
+		gas, _, used := runLaneFrames(t, wallet, map[common.Address][]byte{token: payToken, pure: silent, wallet: code}, token, pure)
+		require.Equal(t, single, gas)
+		require.Greater(t, used, gas+params.SstoreSetGasEIP2200)
+	})
+
 	t.Run("proxy delegatecall to its implementation is the asset's own work", func(t *testing.T) {
 		t.Parallel()
 
