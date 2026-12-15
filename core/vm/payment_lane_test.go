@@ -1530,6 +1530,64 @@ func TestPaymentLaneAssetCallRefundWindows(t *testing.T) {
 		require.Equal(t, uint64(9_600), s.evm.lane.refundDebt)
 	})
 
+	// B and C were paid in; inside an unpaid A→B call, B catches a reverted
+	// delegatecall that restored a slot in C, then restores one of its own.
+	t.Run("a reverted inner call leaves the inner window", func(t *testing.T) {
+		t.Parallel()
+
+		s := newLaneRefundScenario(t)
+		a, b, c := s.token, common.HexToAddress("0x70ce0002"), common.HexToAddress("0x70ce0003")
+		s.evm.lane.cfg = &params.PaymentLaneConfig{Assets: []common.Address{a, b, c}, BaseFeeDiscountBps: 5000, ActiveGasPercentage: 70}
+		for _, paid := range []common.Address{b, c} {
+			s.token = paid
+			s.pay(wallet, 30_000, 0)
+		}
+		s.token = a
+
+		s.assetCall(func() {
+			fb := s.evm.laneStart()
+			s.evm.laneOpenCall(&fb, a, b, nil)
+			require.True(t, fb.inner)
+
+			snap := s.db.Snapshot()
+			d := s.evm.laneStart()
+			fc := s.evm.laneStart()
+			s.evm.laneOpenCall(&fc, b, c, nil)
+			s.db.AddRefund(4_800)
+			s.evm.laneClose(fc, 10_000, nil)
+			s.db.RevertToSnapshot(snap)
+			s.evm.laneDropOnError(d, ErrExecutionReverted)
+
+			s.db.AddRefund(19_900)
+			s.evm.laneClose(fb, 30_000, nil)
+		}, 0)
+		require.Equal(t, uint64(19_900), s.evm.lane.refundDebt)
+	})
+
+	// A was paid in; an unpaid A→B call calls back into A, which restores
+	// A's paid slot: A owes it, though B was never paid.
+	t.Run("a call back into the asset from an inner call is owed", func(t *testing.T) {
+		t.Parallel()
+
+		s := newLaneRefundScenario(t)
+		a, b := s.token, common.HexToAddress("0x70ce0002")
+		s.evm.lane.cfg = &params.PaymentLaneConfig{Assets: []common.Address{a, b}, BaseFeeDiscountBps: 5000, ActiveGasPercentage: 70}
+		s.pay(wallet, 30_000, 0)
+
+		s.assetCall(func() {
+			fb := s.evm.laneStart()
+			s.evm.laneOpenCall(&fb, a, b, nil)
+			require.True(t, fb.inner)
+			fa := s.evm.laneStart()
+			s.evm.laneOpenCall(&fa, b, a, nil)
+			require.True(t, fa.reentry)
+			s.db.AddRefund(19_900)
+			s.evm.laneClose(fa, 10_000, nil)
+			s.evm.laneClose(fb, 20_000, nil)
+		}, 0)
+		require.Equal(t, uint64(19_900), s.evm.lane.refundDebt)
+	})
+
 	t.Run("a hook refund before the first credit does not offset later debt", func(t *testing.T) {
 		t.Parallel()
 
