@@ -158,6 +158,7 @@ type laneMeter struct {
 	netted        uint64                    // refund taken off credited frames' gas
 	credited      bool                      // a payment frame has been credited
 	inAsset       bool                      // an uncredited call into a listed asset is on the call stack
+	assetNested   int64                     // refund change of credited frames inside that call, already accounted
 	foreignRefund int64                     // refund counter change made by foreign frames inside the open payment frame
 	move          paymentMove               // movement the open payment frame asked for
 	moved         bool                      // the asset logged that movement
@@ -193,6 +194,7 @@ type laneFrame struct {
 	debt       uint64 // refundDebt when the frame started, restored if it fails
 	netted     uint64 // netted when the frame started, restored if it fails
 	credited   bool   // credited when the frame started, restored if it fails
+	nested     int64  // assetNested when the frame started, restored if it fails
 	credit     bool   // the frame is a payment frame
 	foreign    bool   // the frame runs code outside the asset, inside a payment frame
 	asset      bool   // the frame is an uncredited call into a listed asset
@@ -205,7 +207,7 @@ type laneFrame struct {
 func (evm *EVM) laneStart() laneFrame {
 	return laneFrame{
 		checkpoint: evm.lane.gas, moved: evm.lane.moved, fRefund: evm.lane.foreignRefund, debt: evm.lane.refundDebt, netted: evm.lane.netted,
-		credited: evm.lane.credited,
+		credited: evm.lane.credited, nested: evm.lane.assetNested,
 	}
 }
 
@@ -223,7 +225,7 @@ func (evm *EVM) laneDropOnError(f laneFrame, err error) {
 func (evm *EVM) laneRollback(f laneFrame) {
 	evm.lane.gas, evm.lane.moved, evm.lane.foreignRefund, evm.lane.refundDebt = f.checkpoint, f.moved, f.fRefund, f.debt
 	evm.lane.netted = f.netted
-	evm.lane.credited = f.credited
+	evm.lane.credited, evm.lane.assetNested = f.credited, f.nested
 }
 
 // laneOpenCall is called once a CALL frame is about to run code at addr. A
@@ -261,7 +263,7 @@ func (evm *EVM) laneOpenAsset(f *laneFrame) {
 		return
 	}
 
-	f.asset, f.refund, evm.lane.inAsset = true, evm.StateDB.GetRefund(), true
+	f.asset, f.refund, evm.lane.inAsset, evm.lane.assetNested = true, evm.StateDB.GetRefund(), true, 0
 }
 
 // laneOpenFrame is called once a frame is about to run code in the context
@@ -307,12 +309,17 @@ func (evm *EVM) laneClose(f laneFrame, gasUsed uint64, err error) {
 	if f.asset {
 		evm.lane.inAsset = false
 		if evm.lane.credited {
-			evm.lane.refundDebt += uint64(max(int64(evm.StateDB.GetRefund())-int64(f.refund), 0))
+			evm.lane.refundDebt += uint64(max(int64(evm.StateDB.GetRefund())-int64(f.refund)-evm.lane.assetNested, 0))
 		}
 	}
 
 	if f.credit {
 		evm.lane.inFrame = false
+		if evm.lane.inAsset {
+			// A payment made from inside an uncredited asset call (a native
+			// meta-transaction) settles its own refund here.
+			evm.lane.assetNested += int64(evm.StateDB.GetRefund()) - int64(evm.lane.refund)
+		}
 		if err == nil && !evm.lane.moved && evm.lane.credited {
 			// A payment-shaped call that moved nothing is still the asset's
 			// own code: what it earns back is owed by an earlier credit.

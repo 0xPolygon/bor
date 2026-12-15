@@ -2,6 +2,7 @@ package vm
 
 import (
 	"bytes"
+	"maps"
 	"math/big"
 	"slices"
 	"testing"
@@ -495,6 +496,32 @@ func TestPaymentLaneFrameAccounting(t *testing.T) {
 		require.Positive(t, gas)
 		restore := params.SstoreSetGasEIP2200 - params.WarmStorageReadCostEIP2929
 		require.LessOrEqual(t, gas+restore, used)
+	})
+
+	// Payments made from inside an uncredited call into another listed
+	// asset (as a native meta-transaction does) settle their refunds once:
+	// the same payments through a plain relay get the same credit.
+	t.Run("payments inside an uncredited asset call are not netted twice", func(t *testing.T) {
+		t.Parallel()
+
+		outer, relay := common.HexToAddress("0x70ce0003"), common.HexToAddress("0x3a11e705")
+		toSelf := func(via common.Address) []byte {
+			code := append(append([]byte{}, copyCalldata...), byte(ADDRESS), byte(PUSH1), 4, byte(MSTORE))
+			return append(callOp(code, CALL, via), byte(STOP))
+		}
+		codes := map[common.Address][]byte{token: togglingToken(t), outer: forwardTwice(token), relay: forwardTwice(token)}
+
+		run := func(via common.Address) uint64 {
+			c := maps.Clone(codes)
+			c[wallet] = toSelf(via)
+			gas, _, _ := runLaneFrames(t, wallet, c, token, outer)
+
+			return gas
+		}
+
+		direct := run(relay)
+		require.Positive(t, direct)
+		require.Equal(t, direct, run(outer))
 	})
 
 	// A wallet setting and restoring its own slot around a payment (a
