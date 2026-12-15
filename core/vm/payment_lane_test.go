@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"bytes"
 	"math/big"
 	"slices"
 	"testing"
@@ -456,6 +457,24 @@ func TestPaymentLaneFrameAccounting(t *testing.T) {
 		require.Zero(t, txCallLen)
 		require.Greater(t, twice, single)
 		require.Less(t, twice, used)
+	})
+
+	// The second payment restores the slot the first one set: its refund
+	// exceeds its own gas, and the excess comes off the first one's credit.
+	t.Run("a refund beyond its frame's gas is carried against earlier credit", func(t *testing.T) {
+		t.Parallel()
+
+		set := []byte{byte(PUSH1), 1, byte(PUSH1), 0, byte(SSTORE)}
+		toggle := []byte{byte(PUSH1), 0, byte(SLOAD), byte(ISZERO), byte(PUSH1), 0, byte(SSTORE)}
+		toggling := bytes.Clone(payToken)
+		i := bytes.LastIndex(toggling, set)
+		require.Positive(t, i)
+		toggling = append(append(toggling[:i:i], toggle...), toggling[i+len(set):]...)
+
+		gas, _, used := runLaneFrames(t, wallet, map[common.Address][]byte{token: toggling, wallet: forwardTwice(token)}, token)
+		require.Positive(t, gas)
+		restore := params.SstoreSetGasEIP2200 - params.WarmStorageReadCostEIP2929
+		require.LessOrEqual(t, gas+restore, used)
 	})
 
 	// The second frame calls a listed asset that moves nothing: the first

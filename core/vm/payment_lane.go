@@ -154,6 +154,7 @@ type laneMeter struct {
 	inForeign     bool                      // code outside asset is running inside the payment frame
 	foreign       uint64                    // gas used by foreign frames inside the open payment frame
 	refund        uint64                    // refund counter when the open payment frame started
+	refundDebt    uint64                    // refunds credited frames earned beyond their own gas
 	foreignRefund int64                     // refund counter change made by foreign frames inside the open payment frame
 	move          paymentMove               // movement the open payment frame asked for
 	moved         bool                      // the asset logged that movement
@@ -186,6 +187,7 @@ type laneFrame struct {
 	checkpoint uint64 // laneGas when the frame started, restored if it fails
 	moved      bool   // laneMoved when the frame started, restored if it fails
 	fRefund    int64  // foreignRefund when the frame started, restored if it fails
+	debt       uint64 // refundDebt when the frame started, restored if it fails
 	credit     bool   // the frame is a payment frame
 	foreign    bool   // the frame runs code outside the asset, inside a payment frame
 	callLen    int    // canonical calldata length of a payment frame
@@ -195,7 +197,7 @@ type laneFrame struct {
 // laneStart opens the bookkeeping of a frame. Every frame that fails drops
 // the credits taken inside it, because the payments it made were rolled back.
 func (evm *EVM) laneStart() laneFrame {
-	return laneFrame{checkpoint: evm.lane.gas, moved: evm.lane.moved, fRefund: evm.lane.foreignRefund}
+	return laneFrame{checkpoint: evm.lane.gas, moved: evm.lane.moved, fRefund: evm.lane.foreignRefund, debt: evm.lane.refundDebt}
 }
 
 // laneDropOnError settles a DELEGATECALL or CALLCODE frame, which can only
@@ -210,7 +212,7 @@ func (evm *EVM) laneDropOnError(f laneFrame, err error) {
 // refunds it earned were rolled back with it, so the foreign refund delta
 // goes too; the foreign gas it consumed stays spent and stays excluded.
 func (evm *EVM) laneRollback(f laneFrame) {
-	evm.lane.gas, evm.lane.moved, evm.lane.foreignRefund = f.checkpoint, f.moved, f.fRefund
+	evm.lane.gas, evm.lane.moved, evm.lane.foreignRefund, evm.lane.refundDebt = f.checkpoint, f.moved, f.fRefund, f.debt
 }
 
 // laneOpenCall is called once a CALL frame is about to run code at addr. A
@@ -281,8 +283,13 @@ func (evm *EVM) laneClose(f laneFrame, gasUsed uint64, err error) {
 		evm.lane.inFrame = false
 		if err == nil && evm.lane.moved {
 			// Foreign frames' refunds go with their gas, already excluded in full.
+			// A refund beyond the frame's own gas (e.g. restoring a slot an
+			// earlier payment set) is owed by the credit already taken, so it
+			// is carried against the transaction's payment gas.
 			earned := uint64(max(int64(evm.StateDB.GetRefund())-int64(evm.lane.refund)-evm.lane.foreignRefund, 0))
-			evm.lane.gas += min(gasUsed-min(evm.lane.foreign+earned, gasUsed), evm.lane.move.maxGas)
+			own := gasUsed - min(evm.lane.foreign, gasUsed)
+			evm.lane.refundDebt += earned - min(earned, own)
+			evm.lane.gas += min(own-min(earned, own), evm.lane.move.maxGas)
 			if evm.depth == 0 {
 				evm.lane.txCallLen = f.callLen
 			}
@@ -299,7 +306,7 @@ func (evm *EVM) laneClose(f laneFrame, gasUsed uint64, err error) {
 // payment call, the length of its canonical calldata (0 otherwise), so the
 // intrinsic gas of that calldata can be credited too.
 func (evm *EVM) PaymentLaneGas() (gas uint64, txCallLen int) {
-	return evm.lane.gas, evm.lane.txCallLen
+	return evm.lane.gas - min(evm.lane.refundDebt, evm.lane.gas), evm.lane.txCallLen
 }
 
 // PaymentLane returns the lane config from the fork on, nil before it.
