@@ -827,6 +827,25 @@ func TestPaymentLaneAttemptNetOfExecutionRefund(t *testing.T) {
 	}
 }
 
+// With the slot it clears pre-warmed, a direct payment's refund exceeds its
+// frame gas: the rest comes off the payment calldata's credit, so none of
+// the access list counts as payment gas.
+func TestPaymentLaneRefundDebtAfterIntrinsic(t *testing.T) {
+	t.Parallel()
+
+	cfg := laneChainConfig(t)
+	lane := cfg.Bor.PaymentLaneAt(cfg.Bor.PaymentLaneBlock)
+	lane.Assets = append(lane.Assets, laneRefundToken)
+
+	al := types.AccessList{{Address: laneRefundToken, StorageKeys: []common.Hash{{}}}}
+	out := runLaneTxWith(t, cfg, true, laneRefundToken, transferInput(lanePayee, 1), func(m *Message) { m.AccessList = al })
+	gross, _, debt := out.evm.PaymentLaneRefunds()
+	require.Greater(t, debt, gross, "the refund exceeds the frame gas")
+	require.Positive(t, out.result.PaymentLaneGas)
+	alGas := params.TxAccessListAddressGas + params.TxAccessListStorageKeyGas
+	require.LessOrEqual(t, out.result.PaymentLaneGas, out.result.UsedGas-alGas)
+}
+
 // When the refund cap keeps part of the refund the payments earned, the gas
 // the sender was not paid back for is credited back to the payment gas.
 func TestPaymentLaneRefundCapCreditsBack(t *testing.T) {
@@ -838,12 +857,13 @@ func TestPaymentLaneRefundCapCreditsBack(t *testing.T) {
 
 	out := runLaneTx(t, cfg, true, laneTwice, transferInput(lanePayee, 1))
 	refund := out.result.MaxUsedGas - out.result.UsedGas
-	netted := out.evm.PaymentLaneRefundNetted()
-	laneGas, txCallLen := out.evm.PaymentLaneGas()
+	gross, netted, debt := out.evm.PaymentLaneRefunds()
+	_, txCallLen := out.evm.PaymentLaneGas()
 	require.Zero(t, txCallLen)
 	require.Equal(t, out.result.MaxUsedGas/params.RefundQuotientEIP3529, refund, "the refund cap binds")
-	require.Greater(t, netted, refund)
-	require.Equal(t, min(laneGas+netted-refund, out.result.UsedGas), out.result.PaymentLaneGas)
+	debt = min(debt, gross)
+	require.Greater(t, netted+debt, refund)
+	require.Equal(t, min(gross-debt+netted+debt-refund, out.result.UsedGas), out.result.PaymentLaneGas)
 }
 
 // When the EIP-7623 floor binds, padding a cheap payment attempt with

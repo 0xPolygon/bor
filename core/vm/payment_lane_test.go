@@ -193,6 +193,20 @@ func togglingToken(t *testing.T) []byte {
 	return append(append(bytes.Clone(payToken[:i]), toggle...), payToken[i+len(set):]...)
 }
 
+// reentrantToken is togglingToken that, while its slot is set, CALLs hook
+// with its calldata after the transfer, so the hook can re-enter it once.
+func reentrantToken(t *testing.T, hook common.Address) []byte {
+	t.Helper()
+
+	code := togglingToken(t)
+	code = append(bytes.Clone(code[:len(code)-1]), byte(PUSH1), 0, byte(SLOAD), byte(ISZERO), byte(PUSH2), 0, 0, byte(JUMPI))
+	at := len(code) - 3
+	code = append(callOp(append(code, copyCalldata...), CALL, hook), byte(STOP))
+	code[at], code[at+1] = byte(len(code)>>8), byte(len(code))
+
+	return append(code, byte(JUMPDEST), byte(STOP))
+}
+
 // forwardTo CALLs target with the frame's full calldata.
 func forwardTo(target common.Address) []byte {
 	return append(callOp(append([]byte{}, copyCalldata...), CALL, target), byte(STOP))
@@ -481,6 +495,30 @@ func TestPaymentLaneFrameAccounting(t *testing.T) {
 		require.Positive(t, gas)
 		restore := params.SstoreSetGasEIP2200 - params.WarmStorageReadCostEIP2929
 		require.LessOrEqual(t, gas+restore, used)
+	})
+
+	// A wallet setting and restoring its own slot around a payment (a
+	// storage reentrancy guard) earns a refund the payment never paid for.
+	t.Run("a wallet's own refund leaves the credit alone", func(t *testing.T) {
+		t.Parallel()
+
+		code := []byte{byte(PUSH1), 1, byte(PUSH1), 0, byte(SSTORE)}
+		code = callOp(append(code, copyCalldata...), CALL, token)
+		code = append(code, byte(PUSH1), 0, byte(PUSH1), 0, byte(SSTORE), byte(STOP))
+
+		gas, _, _ := runLaneFrames(t, wallet, map[common.Address][]byte{token: payToken, wallet: code}, token)
+		require.Equal(t, single, gas)
+	})
+
+	// A callback re-enters the asset and restores the slot the payment set:
+	// its refund exceeds the foreign gas it comes with, and the excess comes
+	// off the payment's credit.
+	t.Run("a foreign refund beyond its gas is carried against the credit", func(t *testing.T) {
+		t.Parallel()
+
+		gas, _, used := runLaneFrames(t, wallet, map[common.Address][]byte{token: reentrantToken(t, hook), hook: forwardTo(token), wallet: forwardTo(token)}, token)
+		require.Positive(t, gas)
+		require.LessOrEqual(t, gas+params.SstoreSetGasEIP2200-params.WarmStorageReadCostEIP2929, used)
 	})
 
 	// An uncredited call (a self-transfer, not a payment) restores the slot
