@@ -252,6 +252,7 @@ func TestPaymentLaneQuoteErrors(t *testing.T) {
 		clock     = common.HexToAddress("0x7e81")
 		prevHash  = common.HexToAddress("0x7e82")
 		feeProbe  = common.HexToAddress("0x7e83")
+		capped    = common.HexToAddress("0xca9")
 	)
 
 	cfg := *params.BorUnittestChainConfig
@@ -259,7 +260,9 @@ func TestPaymentLaneQuoteErrors(t *testing.T) {
 		Config:  &cfg,
 		BaseFee: big.NewInt(params.InitialBaseFee),
 		Alloc: types.GenesisAlloc{
-			sender:    {Balance: big.NewInt(1e18)},
+			sender: {Balance: big.NewInt(1e18)},
+			// pays 21000 gas at 2x the base fee, not at 3x
+			capped:    {Balance: new(big.Int).Mul(big.NewInt(2*21_000), big.NewInt(params.InitialBaseFee))},
 			reverter:  {Code: []byte{byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.REVERT)}},
 			invalidOp: {Code: []byte{byte(vm.INVALID)}},
 			// mstore(0, 0x2a); revert(0, 32)
@@ -334,6 +337,19 @@ func TestPaymentLaneQuoteErrors(t *testing.T) {
 	require.ErrorAs(t, err, &revErr)
 	wantFees := append(common.BigToHash(nextBase).Bytes(), common.BigToHash(new(big.Int).Add(nextBase, two.ToInt())).Bytes()...)
 	require.Equal(t, hexutil.Encode(wantFees), revErr.ErrorData())
+
+	// The upfront balance check charges gas at the caller's fee cap, as
+	// buyGas does for the submitted transaction, not at the quoted price.
+	require.LessOrEqual(t, nextBase.Cmp(big.NewInt(params.InitialBaseFee)), 0)
+	gas, zero := hexutil.Uint64(21_000), (*hexutil.Big)(new(big.Int))
+	threeX := (*hexutil.Big)(new(big.Int).Mul(nextBase, big.NewInt(3)))
+	_, err = NewBorAPI(backend).PaymentLaneQuote(context.Background(), TransactionArgs{From: &capped, To: &sender, Gas: &gas, MaxFeePerGas: threeX, MaxPriorityFeePerGas: zero})
+	require.ErrorContains(t, err, "insufficient funds")
+	_, err = NewBorAPI(backend).PaymentLaneQuote(context.Background(), TransactionArgs{From: &capped, To: &sender, MaxFeePerGas: threeX, MaxPriorityFeePerGas: zero})
+	require.ErrorContains(t, err, "intrinsic gas too low")
+	res, err := NewBorAPI(backend).PaymentLaneQuote(context.Background(), TransactionArgs{From: &capped, To: &sender, Gas: &gas, MaxFeePerGas: (*hexutil.Big)(nextBase), MaxPriorityFeePerGas: zero})
+	require.NoError(t, err)
+	require.Equal(t, (*hexutil.Big)(nextBase), res["baseFee"])
 
 	// A fee cap the next block would not include has no fee to quote.
 	below := (*hexutil.Big)(new(big.Int).Sub(nextBase, common.Big1))

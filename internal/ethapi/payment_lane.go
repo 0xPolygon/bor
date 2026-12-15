@@ -104,14 +104,21 @@ func (api *BorAPI) PaymentLaneQuote(ctx context.Context, args TransactionArgs) (
 // simulateNextBlock runs args on header's state as the block after it (its
 // number, so the lane fork rules apply at the activation boundary), paying
 // the quoted price: GASPRICE and BASEFEE read what the submitted transaction
-// will see. Without a gas limit, the call gets what the sender can pay for
-// at that price, up to the RPC gas cap, as in eth_estimateGas.
+// will see. The caller's fee cap stays on the call, since the upfront balance
+// check charges gas at the cap, not at the price. Without a gas limit, the
+// call gets what the sender can pay for at that cap, up to the RPC gas cap,
+// as in eth_estimateGas.
 func (api *BorAPI) simulateNextBlock(ctx context.Context, args TransactionArgs, header *types.Header, baseFee, tip *big.Int) (*core.ExecutionResult, error) {
-	price := new(big.Int).Add(baseFee, tip)
+	// quoteTip keeps baseFee + tip within the caller's cap, so the call
+	// still pays exactly the quoted price.
+	feeCap := new(big.Int).Add(baseFee, tip)
+	if args.MaxFeePerGas != nil {
+		feeCap = new(big.Int).Set(args.MaxFeePerGas.ToInt())
+	}
 
 	sim := args
 	sim.GasPrice = nil
-	sim.MaxFeePerGas, sim.MaxPriorityFeePerGas = (*hexutil.Big)(price), (*hexutil.Big)(new(big.Int).Set(tip))
+	sim.MaxFeePerGas, sim.MaxPriorityFeePerGas = (*hexutil.Big)(feeCap), (*hexutil.Big)(new(big.Int).Set(tip))
 
 	state, parent, err := api.b.StateAndHeaderByNumberOrHash(ctx, rpc.BlockNumberOrHashWithHash(header.Hash(), false))
 	if err != nil {
@@ -123,7 +130,7 @@ func (api *BorAPI) simulateNextBlock(ctx context.Context, args TransactionArgs, 
 	}
 
 	if sim.Gas == nil {
-		gas := hexutil.Uint64(affordableGas(state.GetBalance(sim.from()).ToBig(), sim.Value, price, api.b.RPCGasCap()))
+		gas := hexutil.Uint64(affordableGas(state.GetBalance(sim.from()).ToBig(), sim.Value, feeCap, api.b.RPCGasCap()))
 		sim.Gas = &gas
 	}
 
@@ -221,8 +228,8 @@ func checkQuoteFeeCap(args TransactionArgs, baseFee *big.Int) error {
 	return nil
 }
 
-// affordableGas is the gas balance pays for at price after value, capped at
-// gasCap (0 = uncapped).
+// affordableGas is the gas balance pays for at price (the fee cap) after
+// value, capped at gasCap (0 = uncapped).
 func affordableGas(balance *big.Int, value *hexutil.Big, price *big.Int, gasCap uint64) uint64 {
 	limit := gasCap
 	if limit == 0 {
