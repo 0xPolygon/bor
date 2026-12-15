@@ -178,9 +178,59 @@ func (st *stateTransition) paymentLaneGasUsed(vmerr error) uint64 {
 	debt = min(debt, laneGas)
 	laneGas -= debt
 	netted += debt
-	laneGas += min(netted, taken-min(taken, st.execRefund))
+	laneGas += min(netted, taken-min(taken, st.laneExecRefund(txCallLen)))
+	laneGas = max(laneGas, st.paymentCalldataFloor(txCallLen))
 
-	return min(max(laneGas, st.paymentCalldataFloor(txCallLen)), st.gasUsed())
+	return min(laneGas, st.gasUsed()-min(st.nonPaymentFloor(txCallLen), st.gasUsed()))
+}
+
+// floorTokensGas is the EIP-7623 floor cost of data, without the base cost.
+func floorTokensGas(data []byte) uint64 {
+	floor, err := FloorDataGas(data)
+	if err != nil {
+		return 0
+	}
+
+	return floor - params.TxGas
+}
+
+// nonPaymentFloor is the part of the EIP-7623 floor that is not the
+// payment's (0 before Prague): all of a contract call's floor, the trailing
+// calldata's for a direct payment. The transaction pays at least that much
+// without any payment, so payment gas is only what it pays above it: a
+// floor-bound transaction cannot drop below its floor by adding payments.
+func (st *stateTransition) nonPaymentFloor(txCallLen int) uint64 {
+	if !st.evm.ChainConfig().IsPrague(st.evm.Context.BlockNumber) {
+		return 0
+	}
+
+	if txCallLen == 0 {
+		return params.TxGas + floorTokensGas(st.msg.Data)
+	}
+
+	return floorTokensGas(st.msg.Data) - min(floorTokensGas(st.msg.Data[:txCallLen]), floorTokensGas(st.msg.Data))
+}
+
+// laneExecRefund is the execution refund that still came off once the
+// EIP-7623 floor applied, measured against the floor of the payment's own
+// calldata (all of it for a contract call), so trailing calldata's floor
+// uplift never shows up as payment gas.
+func (st *stateTransition) laneExecRefund(txCallLen int) uint64 {
+	if !st.evm.ChainConfig().IsPrague(st.evm.Context.BlockNumber) {
+		return st.execRefund
+	}
+
+	data := st.msg.Data
+	if txCallLen > 0 {
+		data = data[:txCallLen]
+	}
+
+	floor, err := FloorDataGas(data)
+	if err != nil {
+		return st.execRefund
+	}
+
+	return min(st.execRefund, st.peakGasUsed-min(floor, st.peakGasUsed))
 }
 
 // paymentCalldataFloor is the EIP-7623 floor of a direct payment's own
@@ -261,7 +311,7 @@ func (st *stateTransition) attemptOwnGas(lane *params.PaymentLaneConfig) uint64 
 	}
 
 	own += st.peakGasUsed - min(st.intrinsicGas, st.peakGasUsed)
-	own -= min(st.execRefund, own)
+	own -= min(st.laneExecRefund(callLen), own)
 
 	if st.evm.ChainConfig().IsPrague(st.evm.Context.BlockNumber) {
 		if floor, err := FloorDataGas(payment); err == nil {

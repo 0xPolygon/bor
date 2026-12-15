@@ -47,6 +47,9 @@ var (
 	// laneWarmToken is laneTestToken with its slot already set, so a
 	// transfer executes cheaply.
 	laneWarmToken = common.HexToAddress("0x70ce0008")
+	// lanePadWallet forwards only the first 68 bytes of its calldata (a
+	// transfer) to laneToken, so the rest can be padding.
+	lanePadWallet = common.HexToAddress("0x3a11e706")
 	laneWallet    = common.HexToAddress("0x3a11e701")
 	laneRevWrap   = common.HexToAddress("0x3a11e702")
 	laneSwallow   = common.HexToAddress("0x3a11e703")
@@ -139,6 +142,8 @@ func laneState(t *testing.T) *state.StateDB {
 	db.SetCode(laneToggleToken, append(append(bytes.Clone(laneTestToken[:i]), toggle...), laneTestToken[i+len(set):]...), tracing.CodeChangeUnspecified)
 	db.SetCode(laneTwice, payTwice(laneToggleToken), tracing.CodeChangeUnspecified)
 	db.SetCode(laneWarmToken, laneTestToken, tracing.CodeChangeUnspecified)
+	db.SetCode(lanePadWallet, program.New().Push(68).Push(0).Push(0).Op(vm.CALLDATACOPY).
+		Push(0).Push(0).Push(68).Push(0).Push(0).Push(laneToken).Op(vm.GAS).Op(vm.CALL).Op(vm.POP).Op(vm.STOP).Bytes(), tracing.CodeChangeUnspecified)
 	db.SetState(laneWarmToken, common.Hash{}, common.Hash{31: 1})
 	heavy := common.FromHex("600160015560006001556001600255600060025562026000515000")
 	db.SetCode(laneHeavyToken, append(bytes.Clone(laneTestToken[:len(laneTestToken)-1]), heavy...), tracing.CodeChangeUnspecified)
@@ -906,6 +911,48 @@ func TestPaymentLaneCalldataFloorCredited(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, floor, out.result.UsedGas, "the floor binds")
 	require.Equal(t, out.result.UsedGas, out.result.PaymentLaneGas)
+}
+
+// A contract call whose calldata floor binds pays the floor with or without
+// the payments it makes, so they are no payment gas: it cannot pay less than
+// its floor by adding payments.
+func TestPaymentLaneFloorBoundCallGetsNoCredit(t *testing.T) {
+	t.Parallel()
+
+	cfg := laneChainConfig(t)
+	cfg.PragueBlock = big.NewInt(0)
+
+	input := append(transferInput(lanePayee, 1), bytes.Repeat([]byte{0xff}, 3_000)...)
+	out := runLaneTx(t, cfg, true, lanePadWallet, input)
+	laneGas, _ := out.evm.PaymentLaneGas()
+	require.Positive(t, laneGas, "the inner payment was credited")
+
+	floor, err := FloorDataGas(input)
+	require.NoError(t, err)
+	require.Equal(t, floor, out.result.UsedGas, "the floor binds")
+	require.Zero(t, out.result.PaymentLaneGas)
+	require.Equal(t, out.nominalPaid, out.senderPaid)
+}
+
+// Trailing calldata on a refund-earning direct payment whose floor binds
+// changes neither its payment gas nor its capacity: its floor uplift is not
+// the payment's.
+func TestPaymentLaneTrailingFloorStaysOut(t *testing.T) {
+	t.Parallel()
+
+	cfg := laneChainConfig(t)
+	cfg.PragueBlock = big.NewInt(0)
+	lane := cfg.Bor.PaymentLaneAt(cfg.Bor.PaymentLaneBlock)
+	lane.Assets = append(lane.Assets, laneRefundToken)
+	lane.NonPaymentGasCapPercentage = 90
+
+	input := transferInput(lanePayee, 1)
+	plain := runLaneTx(t, cfg, true, laneRefundToken, input)
+	padded := runLaneTx(t, cfg, true, laneRefundToken, append(append([]byte{}, input...), bytes.Repeat([]byte{0xff}, 32)...))
+
+	require.Greater(t, padded.result.UsedGas, plain.result.UsedGas)
+	require.Equal(t, plain.result.PaymentLaneGas, padded.result.PaymentLaneGas)
+	require.Equal(t, plain.result.PaymentLaneCapacityGas, padded.result.PaymentLaneCapacityGas)
 }
 
 // When a frame's bound hides part of the refund it earned and the refund cap
