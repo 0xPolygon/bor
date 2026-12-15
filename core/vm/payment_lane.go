@@ -342,7 +342,7 @@ func (evm *EVM) laneOpenAssetForeign(f *laneFrame, addr common.Address) {
 // inner asset call (that asset's hook): its refunds go with its gas, as an
 // asset call's hooks' do.
 func (evm *EVM) laneOpenInnerForeign(f *laneFrame) {
-	if !evm.lane.inInner || evm.lane.inInnerFgn {
+	if !evm.lane.inInner || evm.lane.inInnerFgn || evm.lane.inReentry {
 		return
 	}
 
