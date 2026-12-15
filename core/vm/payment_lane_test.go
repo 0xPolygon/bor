@@ -1307,3 +1307,87 @@ func TestPaymentLaneForeignRefundRolledBackWithCaughtDelegatecall(t *testing.T) 
 	// refund is excluded in full.
 	require.Equal(t, frames[token][0]-frames[hook][0]-19_900, laneGas)
 }
+
+// laneRefundScenario drives the lane bookkeeping of one transaction directly,
+// with refunds added at chosen points, for nesting that bytecode can only
+// reach through elaborate contracts.
+type laneRefundScenario struct {
+	t     *testing.T
+	evm   *EVM
+	db    *state.StateDB
+	token common.Address
+}
+
+func newLaneRefundScenario(t *testing.T) *laneRefundScenario {
+	t.Helper()
+
+	token := common.HexToAddress("0x70ce0001")
+	evm, db := laneTestEVM(t, token)
+
+	return &laneRefundScenario{t: t, evm: evm, db: db, token: token}
+}
+
+// pay runs a credited payment frame from caller that uses gas and earns
+// refund.
+func (s *laneRefundScenario) pay(caller common.Address, gas, refund uint64) {
+	payee := common.HexToAddress("0xbee")
+	f := s.evm.laneStart()
+	s.evm.laneOpenCall(&f, caller, s.token, laneCalldata(selTransfer, payee[:], []byte{1}))
+	require.True(s.t, f.credit)
+	s.evm.laneLog(s.token, []common.Hash{transferEventSig, common.BytesToHash(caller[:]), common.BytesToHash(payee[:])}, laneWord([]byte{1}))
+	s.db.AddRefund(refund)
+	s.evm.laneClose(f, gas, nil)
+}
+
+// hook runs a call to code outside the asset that uses gas, earns refund
+// and runs inner inside it.
+func (s *laneRefundScenario) hook(gas, refund uint64, inner func()) {
+	hook := common.HexToAddress("0x3a11e704")
+	f := s.evm.laneStart()
+	s.evm.laneOpenCall(&f, s.token, hook, nil)
+	s.db.AddRefund(refund)
+	if inner != nil {
+		inner()
+	}
+	s.evm.laneClose(f, gas, nil)
+}
+
+// assetCall runs an uncredited call into the token that runs inner, then
+// earns restore.
+func (s *laneRefundScenario) assetCall(inner func(), restore uint64) {
+	f := s.evm.laneStart()
+	s.evm.laneOpenCall(&f, common.HexToAddress("0x5e4de7"), s.token, nil)
+	require.True(s.t, f.asset)
+	inner()
+	s.db.AddRefund(restore)
+	s.evm.laneClose(f, 10_000, nil)
+}
+
+func TestPaymentLaneAssetCallRefundWindows(t *testing.T) {
+	t.Parallel()
+
+	wallet := common.HexToAddress("0x3a11e701")
+	hookAddr := common.HexToAddress("0x3a11e704")
+
+	t.Run("a payment from a hook is netted once", func(t *testing.T) {
+		t.Parallel()
+
+		s := newLaneRefundScenario(t)
+		s.pay(wallet, 30_000, 0)
+		s.assetCall(func() {
+			s.hook(60_000, 0, func() { s.pay(hookAddr, 30_000, 4_800) })
+		}, 19_900)
+		require.Equal(t, uint64(19_900), s.evm.lane.refundDebt)
+	})
+
+	t.Run("a hook refund before the first credit does not offset later debt", func(t *testing.T) {
+		t.Parallel()
+
+		s := newLaneRefundScenario(t)
+		s.assetCall(func() {
+			s.hook(30_000, 19_900, nil)
+			s.pay(s.token, 30_000, 0)
+		}, 19_900)
+		require.Equal(t, uint64(19_900), s.evm.lane.refundDebt)
+	})
+}
