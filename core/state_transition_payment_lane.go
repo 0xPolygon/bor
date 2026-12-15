@@ -208,6 +208,12 @@ func (st *stateTransition) nonPaymentFloor(txCallLen int) uint64 {
 		return params.TxGas + floorTokensGas(st.msg.Data)
 	}
 
+	// A direct payment's credit already leaves its trailing calldata out at
+	// standard cost; only a binding floor charges it more.
+	if st.gasUsed() != params.TxGas+floorTokensGas(st.msg.Data) {
+		return 0
+	}
+
 	return floorTokensGas(st.msg.Data) - min(floorTokensGas(st.msg.Data[:txCallLen]), floorTokensGas(st.msg.Data))
 }
 

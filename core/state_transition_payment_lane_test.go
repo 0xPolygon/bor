@@ -955,6 +955,25 @@ func TestPaymentLaneTrailingFloorStaysOut(t *testing.T) {
 	require.Equal(t, plain.result.PaymentLaneCapacityGas, padded.result.PaymentLaneCapacityGas)
 }
 
+// Without a binding floor, trailing calldata on a direct payment costs its
+// standard gas, which its credit already leaves out.
+func TestPaymentLaneTrailingWithoutFloor(t *testing.T) {
+	t.Parallel()
+
+	cfg := laneChainConfig(t)
+	cfg.PragueBlock = big.NewInt(0)
+
+	input := transferInput(lanePayee, 1)
+	plain := runLaneTx(t, cfg, true, laneToken, input)
+	padded := runLaneTx(t, cfg, true, laneToken, append(append([]byte{}, input...), bytes.Repeat([]byte{0xff}, 32)...))
+
+	floor, err := FloorDataGas(append(append([]byte{}, input...), bytes.Repeat([]byte{0xff}, 32)...))
+	require.NoError(t, err)
+	require.Greater(t, padded.result.UsedGas, floor, "the floor does not bind")
+	require.Positive(t, plain.result.PaymentLaneGas)
+	require.Equal(t, plain.result.PaymentLaneGas, padded.result.PaymentLaneGas)
+}
+
 // When a frame's bound hides part of the refund it earned and the refund cap
 // keeps part of it from the sender, the unapplied part is credited back up
 // to what actually came off the frame.
