@@ -851,6 +851,26 @@ func TestPaymentLaneRefundDebtAfterIntrinsic(t *testing.T) {
 	require.LessOrEqual(t, out.result.PaymentLaneGas, out.result.UsedGas-alGas)
 }
 
+// When the EIP-7623 floor cancels part of a payment's refund, only what
+// still came off counts as paid back: with no extras, all its gas is
+// payment gas.
+func TestPaymentLaneFloorCancelsRefund(t *testing.T) {
+	t.Parallel()
+
+	cfg := laneChainConfig(t)
+	cfg.PragueBlock = big.NewInt(0)
+	lane := cfg.Bor.PaymentLaneAt(cfg.Bor.PaymentLaneBlock)
+	lane.Assets = append(lane.Assets, laneRefundToken)
+
+	input := transferInput(lanePayee, 1)
+	out := runLaneTx(t, cfg, true, laneRefundToken, input)
+	floor, err := FloorDataGas(input)
+	require.NoError(t, err)
+	require.Equal(t, floor, out.result.UsedGas, "the floor binds")
+	require.Less(t, out.result.MaxUsedGas-out.evm.StateDB.GetRefund(), floor, "the floor cancels part of the refund")
+	require.Equal(t, out.result.UsedGas, out.result.PaymentLaneGas)
+}
+
 // When a frame's bound hides part of the refund it earned and the refund cap
 // keeps part of it from the sender, the unapplied part is credited back up
 // to what actually came off the frame.

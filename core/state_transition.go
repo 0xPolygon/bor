@@ -631,6 +631,9 @@ func (st *stateTransition) execute() (*ExecutionResult, error) {
 		if peakGasUsed < floorDataGas {
 			peakGasUsed = floorDataGas
 		}
+		// The floor cancels part of the refund: only what still came off
+		// was paid back.
+		st.execRefund = min(st.execRefund, st.peakGasUsed-min(st.gasUsed(), st.peakGasUsed))
 	}
 	st.returnGas()
 
