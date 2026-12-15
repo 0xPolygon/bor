@@ -180,6 +180,19 @@ func callOp(code []byte, op OpCode, target common.Address) []byte {
 
 var copyCalldata = []byte{byte(CALLDATASIZE), byte(PUSH1), 0, byte(PUSH1), 0, byte(CALLDATACOPY)}
 
+// togglingToken is payToken whose transfer flips a storage slot instead of
+// setting it, so a second transfer restores it and earns the refund.
+func togglingToken(t *testing.T) []byte {
+	t.Helper()
+
+	set := []byte{byte(PUSH1), 1, byte(PUSH1), 0, byte(SSTORE)}
+	toggle := []byte{byte(PUSH1), 0, byte(SLOAD), byte(ISZERO), byte(PUSH1), 0, byte(SSTORE)}
+	i := bytes.LastIndex(payToken, set)
+	require.Positive(t, i)
+
+	return append(append(bytes.Clone(payToken[:i]), toggle...), payToken[i+len(set):]...)
+}
+
 // forwardTo CALLs target with the frame's full calldata.
 func forwardTo(target common.Address) []byte {
 	return append(callOp(append([]byte{}, copyCalldata...), CALL, target), byte(STOP))
@@ -464,17 +477,24 @@ func TestPaymentLaneFrameAccounting(t *testing.T) {
 	t.Run("a refund beyond its frame's gas is carried against earlier credit", func(t *testing.T) {
 		t.Parallel()
 
-		set := []byte{byte(PUSH1), 1, byte(PUSH1), 0, byte(SSTORE)}
-		toggle := []byte{byte(PUSH1), 0, byte(SLOAD), byte(ISZERO), byte(PUSH1), 0, byte(SSTORE)}
-		toggling := bytes.Clone(payToken)
-		i := bytes.LastIndex(toggling, set)
-		require.Positive(t, i)
-		toggling = append(append(toggling[:i:i], toggle...), toggling[i+len(set):]...)
-
-		gas, _, used := runLaneFrames(t, wallet, map[common.Address][]byte{token: toggling, wallet: forwardTwice(token)}, token)
+		gas, _, used := runLaneFrames(t, wallet, map[common.Address][]byte{token: togglingToken(t), wallet: forwardTwice(token)}, token)
 		require.Positive(t, gas)
 		restore := params.SstoreSetGasEIP2200 - params.WarmStorageReadCostEIP2929
 		require.LessOrEqual(t, gas+restore, used)
+	})
+
+	// An uncredited call (a self-transfer, not a payment) restores the slot
+	// the credited payment set: its refund is owed by that credit too.
+	t.Run("an uncredited refund after a payment is carried against its credit", func(t *testing.T) {
+		t.Parallel()
+
+		code := callOp(append([]byte{}, copyCalldata...), CALL, token)
+		code = append(code, byte(ADDRESS), byte(PUSH1), 4, byte(MSTORE))
+		code = append(callOp(code, CALL, token), byte(STOP))
+
+		gas, _, used := runLaneFrames(t, wallet, map[common.Address][]byte{token: togglingToken(t), wallet: code}, token)
+		require.Positive(t, gas)
+		require.LessOrEqual(t, gas+params.SstoreSetGasEIP2200-params.WarmStorageReadCostEIP2929, used)
 	})
 
 	// The second frame calls a listed asset that moves nothing: the first
