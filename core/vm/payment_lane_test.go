@@ -194,6 +194,20 @@ func togglingToken(t *testing.T) []byte {
 	return append(append(bytes.Clone(payToken[:i]), toggle...), payToken[i+len(set):]...)
 }
 
+// logOnceToken logs Transfer(caller, to, amount) for a transfer only while
+// its slot is unset, then flips the slot: a second transfer moves nothing
+// and restores the slot.
+func logOnceToken() []byte {
+	code := []byte{byte(PUSH1), 0, byte(SLOAD), byte(PUSH1), 0, byte(JUMPI)}
+	code = append(code, byte(PUSH1), 0x24, byte(CALLDATALOAD), byte(PUSH1), 0, byte(MSTORE))
+	code = append(code, byte(PUSH1), 0x04, byte(CALLDATALOAD), byte(CALLER), byte(PUSH32))
+	code = append(code, transferEventSig.Bytes()...)
+	code = append(code, byte(PUSH1), 0x20, byte(PUSH1), 0, byte(LOG3))
+	code[4] = byte(len(code))
+
+	return append(code, byte(JUMPDEST), byte(PUSH1), 0, byte(SLOAD), byte(ISZERO), byte(PUSH1), 0, byte(SSTORE), byte(STOP))
+}
+
 // reentrantToken is togglingToken that, while its slot is set, CALLs hook
 // with its calldata after the transfer, so the hook can re-enter it once.
 func reentrantToken(t *testing.T, hook common.Address) []byte {
@@ -562,6 +576,17 @@ func TestPaymentLaneFrameAccounting(t *testing.T) {
 
 		gas, _, _ := runLaneFrames(t, wallet, codes, token, silent)
 		require.Equal(t, single, gas)
+	})
+
+	// The second call into the same token is payment-shaped but moves
+	// nothing (the token logs only the first transfer), and restores the
+	// slot the first payment set: that refund is owed by the first credit.
+	t.Run("an unpaid call restoring a paid slot owes its refund", func(t *testing.T) {
+		t.Parallel()
+
+		gas, _, used := runLaneFrames(t, wallet, map[common.Address][]byte{token: logOnceToken(), wallet: forwardTwice(token)}, token)
+		require.Positive(t, gas)
+		require.LessOrEqual(t, gas+params.SstoreSetGasEIP2200-params.WarmStorageReadCostEIP2929, used)
 	})
 
 	// A refund another listed asset earns on its own storage is not owed by
