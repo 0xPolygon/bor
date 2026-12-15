@@ -781,6 +781,11 @@ func TestPaymentLaneAttemptNetOfExecutionRefund(t *testing.T) {
 	require.Positive(t, plain.result.PaymentLaneGas)
 	require.Equal(t, plain.result.UsedGas, plain.result.PaymentLaneCapacityGas)
 
+	auth, err := types.SignSetCode(laneAuthorityKey, types.SetCodeAuthorization{
+		ChainID: *uint256.MustFromBig(cfg.ChainID), Address: common.HexToAddress("0xdead"),
+	})
+	require.NoError(t, err)
+
 	// Every gas an extra adds is non-payment gas. The refund cap binds here,
 	// so the extra also raises the refund a little; that refund is credited
 	// to execution first, which only lowers the payment share.
@@ -788,6 +793,10 @@ func TestPaymentLaneAttemptNetOfExecutionRefund(t *testing.T) {
 		"trailing calldata": runLaneTx(t, cfg, true, laneRefundToken, append(append([]byte{}, input...), bytes.Repeat([]byte{0xff}, 32)...)),
 		"access list": runLaneTxWith(t, cfg, true, laneRefundToken, input, func(m *Message) {
 			m.AccessList = types.AccessList{{Address: common.HexToAddress("0xdead")}}
+		}),
+		// Its refund adds to the counter but is not execution's.
+		"refunded authorization": runLaneTxWith(t, cfg, true, laneRefundToken, input, func(m *Message) {
+			m.SetCodeAuthorizations = []types.SetCodeAuthorization{auth}
 		}),
 	}
 
