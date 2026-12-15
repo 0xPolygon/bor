@@ -213,10 +213,12 @@ func (st *stateTransition) paymentLaneCapacity(laneGas uint64) uint64 {
 
 // attemptOwnGas is what a direct payment attempt would have used without its
 // access list, authorizations and trailing calldata: the intrinsic gas of the
-// payment calldata plus the execution, at least that calldata's own EIP-7623
-// floor. None of the extras, nor the floor uplift they cause, can fill the
-// room a cheap (e.g. reverting) attempt leaves under the bound. Refunds,
-// authorization ones included, only lower the gas used.
+// payment calldata plus the execution net of the refund it earned, at least
+// that calldata's own EIP-7623 floor. None of the extras, nor the floor
+// uplift they cause, can fill the room a cheap (e.g. reverting) attempt
+// leaves under the bound. When the refund cap binds, the applied refund is
+// credited to execution first; the authorization share only lowers the gas
+// used.
 func (st *stateTransition) attemptOwnGas(lane *params.PaymentLaneConfig) uint64 {
 	callLen, _ := vm.DirectPaymentCall(lane, st.msg.From, *st.msg.To, st.msg.Data)
 	payment := st.msg.Data[:callLen]
@@ -227,6 +229,7 @@ func (st *stateTransition) attemptOwnGas(lane *params.PaymentLaneConfig) uint64 
 	}
 
 	own += st.peakGasUsed - min(st.intrinsicGas, st.peakGasUsed)
+	own -= min(st.execRefund, own)
 
 	if st.evm.ChainConfig().IsPrague(st.evm.Context.BlockNumber) {
 		if floor, err := FloorDataGas(payment); err == nil {

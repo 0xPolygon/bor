@@ -34,10 +34,13 @@ var (
 	laneRevToken        = common.HexToAddress("0x70ce0002")
 	laneOther           = common.HexToAddress("0x70ce0003")
 	laneBurner          = common.HexToAddress("0x70ce0004")
-	laneWallet          = common.HexToAddress("0x3a11e701")
-	laneRevWrap         = common.HexToAddress("0x3a11e702")
-	laneSwallow         = common.HexToAddress("0x3a11e703")
-	laneDelegate        = common.HexToAddress("0x3a11e704")
+	// laneRefundToken is laneTestToken clearing a set slot instead of
+	// setting it, so every transfer earns a storage refund.
+	laneRefundToken = common.HexToAddress("0x70ce0005")
+	laneWallet      = common.HexToAddress("0x3a11e701")
+	laneRevWrap     = common.HexToAddress("0x3a11e702")
+	laneSwallow     = common.HexToAddress("0x3a11e703")
+	laneDelegate    = common.HexToAddress("0x3a11e704")
 
 	laneBaseFee = big.NewInt(250_000_000_000)
 	laneTip     = big.NewInt(100_000_000_000)
@@ -109,6 +112,8 @@ func laneState(t *testing.T) *state.StateDB {
 	db.SetCode(laneToken, token, tracing.CodeChangeUnspecified)
 	db.SetCode(laneOther, token, tracing.CodeChangeUnspecified)
 	db.SetCode(laneRevToken, program.New().Push(0).Push(0).Op(vm.REVERT).Bytes(), tracing.CodeChangeUnspecified)
+	db.SetCode(laneRefundToken, bytes.ReplaceAll(laneTestToken, common.FromHex("6001600055"), common.FromHex("6000600055")), tracing.CodeChangeUnspecified)
+	db.SetState(laneRefundToken, common.Hash{}, common.Hash{31: 1})
 	db.SetCode(laneBurner, []byte{byte(vm.JUMPDEST), byte(vm.PUSH1), 0, byte(vm.JUMP)}, tracing.CodeChangeUnspecified)
 	db.SetCode(laneWallet, forwarder(laneToken, false), tracing.CodeChangeUnspecified)
 	db.SetCode(laneRevWrap, forwarder(laneToken, true), tracing.CodeChangeUnspecified)
@@ -759,6 +764,38 @@ func TestPaymentLaneAttemptOwnGas(t *testing.T) {
 	})
 	require.Equal(t, plain.result.UsedGas+params.TxAuthTupleGas, authorized.result.UsedGas, "the existing authority is refunded")
 	require.Equal(t, plain.result.PaymentLaneCapacityGas, authorized.result.PaymentLaneCapacityGas)
+}
+
+// A payment that earns an execution refund counts only its net gas: the
+// refund must not let trailing calldata or an access list pass as payment.
+func TestPaymentLaneAttemptNetOfExecutionRefund(t *testing.T) {
+	t.Parallel()
+
+	cfg := laneChainConfig(t)
+	lane := cfg.Bor.PaymentLaneAt(cfg.Bor.PaymentLaneBlock)
+	lane.Assets = append(lane.Assets, laneRefundToken)
+	lane.NonPaymentGasCapPercentage = 90
+
+	input := transferInput(lanePayee, 1)
+	plain := runLaneTx(t, cfg, true, laneRefundToken, input)
+	require.Positive(t, plain.result.PaymentLaneGas)
+	require.Equal(t, plain.result.UsedGas, plain.result.PaymentLaneCapacityGas)
+
+	// Every gas an extra adds is non-payment gas. The refund cap binds here,
+	// so the extra also raises the refund a little; that refund is credited
+	// to execution first, which only lowers the payment share.
+	extras := map[string]laneOutcome{
+		"trailing calldata": runLaneTx(t, cfg, true, laneRefundToken, append(append([]byte{}, input...), bytes.Repeat([]byte{0xff}, 32)...)),
+		"access list": runLaneTxWith(t, cfg, true, laneRefundToken, input, func(m *Message) {
+			m.AccessList = types.AccessList{{Address: common.HexToAddress("0xdead")}}
+		}),
+	}
+
+	for name, out := range extras {
+		require.Greater(t, out.result.UsedGas, plain.result.UsedGas, name)
+		require.LessOrEqual(t, out.result.PaymentLaneCapacityGas, plain.result.PaymentLaneCapacityGas, name)
+		require.GreaterOrEqual(t, out.result.UsedGas-out.result.PaymentLaneCapacityGas, out.result.UsedGas-plain.result.UsedGas, name)
+	}
 }
 
 // When the EIP-7623 floor binds, padding a cheap payment attempt with

@@ -296,11 +296,14 @@ type stateTransition struct {
 	noFeeBurnAndTip bool
 	noFeeLog        bool // If true, skip fee transfer log and coinbase balance read (for parallel execution)
 
-	// Gas the transaction paid up front, and its gas used before refunds
-	// and the calldata floor: the payment lane prices an attempt's own
-	// share of it.
+	// Gas the transaction paid up front, its gas used before refunds and
+	// the calldata floor, the refund counter its authorizations added and
+	// the share of the applied refund that execution earned: the payment
+	// lane prices an attempt's own share of the gas from them.
 	intrinsicGas uint64
 	peakGasUsed  uint64
+	authRefund   uint64
+	execRefund   uint64
 }
 
 // newStateTransition initialises and returns a new state transition object.
@@ -613,7 +616,9 @@ func (st *stateTransition) execute() (*ExecutionResult, error) {
 	st.peakGasUsed = peakGasUsed
 
 	// Compute refund counter, capped to a refund quotient.
-	st.gasRemaining += st.calcRefund()
+	refund := st.calcRefund()
+	st.execRefund = min(refund, st.state.GetRefund()-min(st.authRefund, st.state.GetRefund()))
+	st.gasRemaining += refund
 	if rules.IsPrague {
 		// After EIP-7623: Data-heavy transactions pay the floor gas.
 		if st.gasUsed() < floorDataGas {
@@ -750,6 +755,7 @@ func (st *stateTransition) applyAuthorization(auth *types.SetCodeAuthorization) 
 	// charged in the intrinsic calculation.
 	if st.state.Exist(authority) {
 		st.state.AddRefund(params.CallNewAccountGas - params.TxAuthTupleGas)
+		st.authRefund += params.CallNewAccountGas - params.TxAuthTupleGas
 	}
 
 	// Update nonce and account code.
