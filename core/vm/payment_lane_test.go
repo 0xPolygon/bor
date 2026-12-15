@@ -589,6 +589,26 @@ func TestPaymentLaneFrameAccounting(t *testing.T) {
 		require.LessOrEqual(t, gas+params.SstoreSetGasEIP2200-params.WarmStorageReadCostEIP2929, used)
 	})
 
+	// After a payment, an unpaid call into the same token reaches a hook that
+	// sets and restores the hook's own slot: that refund is the hook's.
+	t.Run("a hook's refund in an unpaid asset call leaves the credit alone", func(t *testing.T) {
+		t.Parallel()
+
+		churn := []byte{byte(PUSH1), 1, byte(PUSH1), 0, byte(SSTORE), byte(PUSH1), 0, byte(PUSH1), 0, byte(SSTORE), byte(STOP)}
+		hooked := append(callOp(bytes.Clone(payToken[:len(payToken)-1]), CALL, hook), byte(STOP))
+		pay := callOp(append([]byte{}, copyCalldata...), CALL, token)
+		selfPay := callOp(append(bytes.Clone(pay), byte(ADDRESS), byte(PUSH1), 4, byte(MSTORE)), CALL, token)
+
+		run := func(code []byte) uint64 {
+			gas, _, _ := runLaneFrames(t, wallet, map[common.Address][]byte{token: hooked, hook: churn, wallet: append(code, byte(STOP))}, token)
+			return gas
+		}
+
+		once := run(pay)
+		require.Positive(t, once)
+		require.Equal(t, once, run(selfPay))
+	})
+
 	// A refund another listed asset earns on its own storage is not owed by
 	// a payment in this one, whatever the call order and whether the call
 	// into it is payment-shaped.
