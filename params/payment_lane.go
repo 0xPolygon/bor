@@ -427,13 +427,17 @@ func (c *BorConfig) paymentLaneTargets() (highest, highFee uint64) {
 
 	highest, highFee = static, static
 
-	if c.EnableDynamicTargetGas == nil || !*c.EnableDynamicTargetGas || c.TargetGasMaxPercentage == nil {
+	if c.EnableDynamicTargetGas == nil || !*c.EnableDynamicTargetGas || c.TargetBaseFee == nil {
 		return highest, highFee
 	}
 
-	highest = max(highest, *c.TargetGasMaxPercentage)
-	if c.TargetBaseFee != nil && valid(c.TargetGasMaxPercentage) {
+	if valid(c.TargetGasMaxPercentage) {
 		highFee = *c.TargetGasMaxPercentage
+	}
+
+	highest = max(highest, highFee)
+	if valid(c.TargetGasMinPercentage) {
+		highest = max(highest, *c.TargetGasMinPercentage)
 	}
 
 	return highest, highFee
