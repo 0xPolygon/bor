@@ -1502,6 +1502,34 @@ func TestPaymentLaneAssetCallRefundWindows(t *testing.T) {
 		require.Equal(t, uint64(19_900), s.evm.lane.refundDebt)
 	})
 
+	// A and C were paid in; unpaid calls A→B→C restore a slot in C, then A
+	// restores one of its own: each refund is owed once.
+	t.Run("nested inner asset calls settle each refund once", func(t *testing.T) {
+		t.Parallel()
+
+		s := newLaneRefundScenario(t)
+		b, c := common.HexToAddress("0x70ce0002"), common.HexToAddress("0x70ce0003")
+		s.evm.lane.cfg = &params.PaymentLaneConfig{Assets: []common.Address{s.token, b, c}, BaseFeeDiscountBps: 5000, ActiveGasPercentage: 70}
+		s.pay(wallet, 30_000, 0)
+		a := s.token
+		s.token = c
+		s.pay(wallet, 30_000, 0)
+		s.token = a
+
+		s.assetCall(func() {
+			fb := s.evm.laneStart()
+			s.evm.laneOpenCall(&fb, a, b, nil)
+			require.True(t, fb.inner)
+			fc := s.evm.laneStart()
+			s.evm.laneOpenCall(&fc, b, c, nil)
+			require.True(t, fc.inner)
+			s.db.AddRefund(4_800)
+			s.evm.laneClose(fc, 10_000, nil)
+			s.evm.laneClose(fb, 20_000, nil)
+		}, 4_800)
+		require.Equal(t, uint64(9_600), s.evm.lane.refundDebt)
+	})
+
 	t.Run("a hook refund before the first credit does not offset later debt", func(t *testing.T) {
 		t.Parallel()
 

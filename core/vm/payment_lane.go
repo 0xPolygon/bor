@@ -171,6 +171,8 @@ type laneMeter struct {
 	fgnNoCap      bool                      // its own gas is unknown (the first credit landed inside it)
 	inReentry     bool                      // that call called back into the asset
 	reentryStart  int64                     // refund counter the call back is measured from
+	inInner       bool                      // an inner asset call is open
+	innerSettled  int64                     // refund change already settled by inner calls nested in the open ones
 	foreignRefund int64                     // refund counter change made by foreign frames inside the open payment frame
 	move          paymentMove               // movement the open payment frame asked for
 	moved         bool                      // the asset logged that movement
@@ -218,6 +220,8 @@ type laneFrame struct {
 	reentry    bool   // the frame calls back into the asset from code outside it
 	inner      bool   // the frame is an uncredited call into another listed asset, inside an asset call
 	innerAddr  common.Address
+	innerOuter bool   // the frame is the outermost inner asset call
+	innerBase  int64  // innerSettled when the frame started
 	assetFgn   bool   // the frame runs code outside the asset, inside an uncredited asset call
 	credit     bool   // the frame is a payment frame
 	foreign    bool   // the frame runs code outside the asset, inside a payment frame
@@ -325,6 +329,27 @@ func (evm *EVM) laneOpenInnerAsset(f *laneFrame, addr common.Address) {
 	}
 
 	f.inner, f.innerAddr, f.refund = true, addr, evm.StateDB.GetRefund()
+	f.innerOuter, f.innerBase, evm.lane.inInner = !evm.lane.inInner, evm.lane.innerSettled, true
+}
+
+// laneCloseInnerAsset settles an inner asset call: it owes its own refund
+// change, net of the inner calls nested in it (they settled theirs). Only the
+// outermost one is settled against the enclosing asset call, with everything
+// nested in it, so each refund is counted once.
+func (evm *EVM) laneCloseInnerAsset(f laneFrame, gasUsed uint64) {
+	l := &evm.lane
+	total := evm.refundSince(f.refund)
+	if l.creditedIn(f.innerAddr) {
+		l.refundDebt += uint64(max(total-(l.innerSettled-f.innerBase), 0))
+	}
+
+	if !f.innerOuter {
+		l.innerSettled = f.innerBase + total
+		return
+	}
+
+	l.inInner, l.innerSettled = false, f.innerBase
+	evm.laneSettleNested(total, gasUsed)
 }
 
 // laneOpenReentry marks an uncredited call back into the asset made from
@@ -385,11 +410,7 @@ func (evm *EVM) laneClose(f laneFrame, gasUsed uint64, err error) {
 	}
 
 	if f.inner {
-		inner := evm.refundSince(f.refund)
-		if evm.lane.creditedIn(f.innerAddr) {
-			evm.lane.refundDebt += uint64(max(inner, 0))
-		}
-		evm.laneSettleNested(inner, gasUsed)
+		evm.laneCloseInnerAsset(f, gasUsed)
 	}
 
 	if f.reentry {
