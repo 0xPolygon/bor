@@ -3,6 +3,7 @@ package vm
 import (
 	"bytes"
 	"math/big"
+	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/log"
@@ -157,8 +158,9 @@ type laneMeter struct {
 	refundDebt    uint64                    // refunds credited frames earned beyond their own gas
 	netted        uint64                    // refund taken off credited frames' gas
 	refundTaken   uint64                    // refund credited frames earned, including what their bound hid
-	credited      bool                      // a payment frame has been credited
+	credited      []common.Address          // assets of the payment frames credited so far
 	inAsset       bool                      // an uncredited call into a listed asset is on the call stack
+	assetAddr     common.Address            // the asset that call runs
 	assetNested   int64                     // refund change of credited frames inside that call, already accounted
 	assetBase     uint64                    // refund counter that call's debt is measured from
 	foreignRefund int64                     // refund counter change made by foreign frames inside the open payment frame
@@ -196,7 +198,7 @@ type laneFrame struct {
 	debt       uint64 // refundDebt when the frame started, restored if it fails
 	netted     uint64 // netted when the frame started, restored if it fails
 	taken      uint64 // refundTaken when the frame started, restored if it fails
-	credited   bool   // credited when the frame started, restored if it fails
+	credited   int    // len(credited) when the frame started, restored if it fails
 	nested     int64  // assetNested when the frame started, restored if it fails
 	base       uint64 // assetBase when the frame started, restored if it fails
 	credit     bool   // the frame is a payment frame
@@ -211,7 +213,7 @@ type laneFrame struct {
 func (evm *EVM) laneStart() laneFrame {
 	return laneFrame{
 		checkpoint: evm.lane.gas, moved: evm.lane.moved, fRefund: evm.lane.foreignRefund, debt: evm.lane.refundDebt, netted: evm.lane.netted, taken: evm.lane.refundTaken,
-		credited: evm.lane.credited, nested: evm.lane.assetNested, base: evm.lane.assetBase,
+		credited: len(evm.lane.credited), nested: evm.lane.assetNested, base: evm.lane.assetBase,
 	}
 }
 
@@ -229,7 +231,7 @@ func (evm *EVM) laneDropOnError(f laneFrame, err error) {
 func (evm *EVM) laneRollback(f laneFrame) {
 	evm.lane.gas, evm.lane.moved, evm.lane.foreignRefund, evm.lane.refundDebt = f.checkpoint, f.moved, f.fRefund, f.debt
 	evm.lane.netted, evm.lane.refundTaken = f.netted, f.taken
-	evm.lane.credited, evm.lane.assetNested, evm.lane.assetBase = f.credited, f.nested, f.base
+	evm.lane.credited, evm.lane.assetNested, evm.lane.assetBase = evm.lane.credited[:f.credited], f.nested, f.base
 }
 
 // laneOpenCall is called once a CALL frame is about to run code at addr. A
@@ -247,7 +249,7 @@ func (evm *EVM) laneOpenCall(f *laneFrame, caller, addr common.Address, input []
 
 	m := paymentCall(caller, addr, input, evm.lane.cfg.CountAllowancePulls)
 	if m.n == 0 || !evm.lane.cfg.MeetsMinAmount(addr, m.amount[:]) {
-		evm.laneOpenAsset(f)
+		evm.laneOpenAsset(f, addr)
 		return
 	}
 
@@ -259,15 +261,22 @@ func (evm *EVM) laneOpenCall(f *laneFrame, caller, addr common.Address, input []
 
 // laneOpenAsset is called for a CALL into a listed asset that is not a
 // payment (another selector, a self-transfer, an amount below the minimum).
-// Only the asset's own code can restore storage a credited payment paid to
-// set, so what such a call earns back after a credit is owed by that credit.
-// Only the outermost one is metered, so nested calls are not counted twice.
-func (evm *EVM) laneOpenAsset(f *laneFrame) {
+// Only the asset's own code can restore storage a credited payment in it
+// paid to set, so what such a call earns back after a credit in the same
+// asset is owed by that credit. Only the outermost one is metered, so nested
+// calls are not counted twice.
+func (evm *EVM) laneOpenAsset(f *laneFrame, addr common.Address) {
 	if evm.lane.inAsset {
 		return
 	}
 
-	f.asset, evm.lane.inAsset, evm.lane.assetNested, evm.lane.assetBase = true, true, 0, evm.StateDB.GetRefund()
+	f.asset, evm.lane.inAsset, evm.lane.assetAddr = true, true, addr
+	evm.lane.assetNested, evm.lane.assetBase = 0, evm.StateDB.GetRefund()
+}
+
+// creditedIn reports whether a payment frame in asset has been credited.
+func (l *laneMeter) creditedIn(asset common.Address) bool {
+	return slices.Contains(l.credited, asset)
 }
 
 // laneOpenFrame is called once a frame is about to run code in the context
@@ -312,7 +321,7 @@ func (evm *EVM) laneClose(f laneFrame, gasUsed uint64, err error) {
 
 	if f.asset {
 		evm.lane.inAsset = false
-		if evm.lane.credited {
+		if evm.lane.creditedIn(evm.lane.assetAddr) {
 			evm.lane.refundDebt += uint64(max(int64(evm.StateDB.GetRefund())-int64(evm.lane.assetBase)-evm.lane.assetNested, 0))
 		}
 	}
@@ -322,15 +331,15 @@ func (evm *EVM) laneClose(f laneFrame, gasUsed uint64, err error) {
 		if evm.lane.inAsset {
 			// A payment made from inside an uncredited asset call (a native
 			// meta-transaction) settles its own refund here. Before the
-			// first credit there is nothing to owe, so the call's debt is
-			// measured from there.
-			if evm.lane.credited {
+			// first credit in that asset there is nothing to owe, so the
+			// call's debt is measured from there.
+			if evm.lane.creditedIn(evm.lane.assetAddr) {
 				evm.lane.assetNested += int64(evm.StateDB.GetRefund()) - int64(evm.lane.refund)
 			} else {
 				evm.lane.assetBase, evm.lane.assetNested = evm.StateDB.GetRefund(), 0
 			}
 		}
-		if err == nil && !evm.lane.moved && evm.lane.credited {
+		if err == nil && !evm.lane.moved && evm.lane.creditedIn(evm.lane.asset) {
 			// A payment-shaped call that moved nothing is still the asset's
 			// own code: what it earns back is owed by an earlier credit.
 			// Foreign callbacks' refunds go with their gas, as below.
@@ -353,7 +362,9 @@ func (evm *EVM) laneClose(f laneFrame, gasUsed uint64, err error) {
 			evm.lane.netted += min(own, evm.lane.move.maxGas) - credit
 			evm.lane.refundTaken += min(earned, own)
 			evm.lane.gas += credit
-			evm.lane.credited = true
+			if !evm.lane.creditedIn(evm.lane.asset) {
+				evm.lane.credited = append(evm.lane.credited, evm.lane.asset)
+			}
 			if evm.depth == 0 {
 				evm.lane.txCallLen = f.callLen
 			}

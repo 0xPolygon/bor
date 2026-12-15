@@ -564,6 +564,30 @@ func TestPaymentLaneFrameAccounting(t *testing.T) {
 		require.Equal(t, single, gas)
 	})
 
+	// A refund another listed asset earns on its own storage is not owed by
+	// a payment in this one, whatever the call order and whether the call
+	// into it is payment-shaped.
+	t.Run("another asset's refund leaves the credit alone", func(t *testing.T) {
+		t.Parallel()
+
+		other := common.HexToAddress("0x70ce0004")
+		churn := []byte{byte(PUSH1), 1, byte(PUSH1), 0, byte(SSTORE), byte(PUSH1), 0, byte(PUSH1), 0, byte(SSTORE), byte(STOP)}
+		bare := append([]byte{byte(PUSH1), 0, byte(PUSH1), 0, byte(PUSH1), 0, byte(PUSH1), 0, byte(PUSH1), 0, byte(PUSH20)}, other[:]...)
+		bare = append(bare, byte(GAS), byte(CALL), byte(POP))
+		shaped := callOp(nil, CALL, other)
+		pay := callOp(nil, CALL, token)
+
+		for name, code := range map[string][]byte{
+			"payment then other":         append(append(append([]byte{}, copyCalldata...), pay...), bare...),
+			"other then payment":         append(append(append([]byte{}, copyCalldata...), bare...), pay...),
+			"payment then shaped other":  append(append(append([]byte{}, copyCalldata...), pay...), shaped...),
+			"shaped other then payment ": append(append(append([]byte{}, copyCalldata...), shaped...), pay...),
+		} {
+			gas, _, _ := runLaneFrames(t, wallet, map[common.Address][]byte{token: payToken, other: churn, wallet: append(code, byte(STOP))}, token, other)
+			require.Equal(t, single, gas, name)
+		}
+	})
+
 	// A wallet setting and restoring its own slot around a payment (a
 	// storage reentrancy guard) earns a refund the payment never paid for.
 	t.Run("a wallet's own refund leaves the credit alone", func(t *testing.T) {
