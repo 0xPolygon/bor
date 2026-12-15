@@ -1380,6 +1380,27 @@ func TestPaymentLaneAssetCallRefundWindows(t *testing.T) {
 		require.Equal(t, uint64(19_900), s.evm.lane.refundDebt)
 	})
 
+	// The hook catches a reverting delegatecall that made a refunded
+	// payment: the payment is gone, and so is its effect on the hook's
+	// refund window.
+	t.Run("a reverted payment inside a hook leaves the hook's window", func(t *testing.T) {
+		t.Parallel()
+
+		s := newLaneRefundScenario(t)
+		s.pay(wallet, 30_000, 0)
+		s.assetCall(func() {
+			s.hook(60_000, 0, func() {
+				snap := s.db.Snapshot()
+				d := s.evm.laneStart()
+				s.pay(hookAddr, 30_000, 4_800)
+				s.db.RevertToSnapshot(snap)
+				s.evm.laneDropOnError(d, ErrExecutionReverted)
+				s.db.AddRefund(19_900)
+			})
+		}, 0)
+		require.Zero(t, s.evm.lane.refundDebt)
+	})
+
 	t.Run("a hook refund before the first credit does not offset later debt", func(t *testing.T) {
 		t.Parallel()
 

@@ -207,6 +207,7 @@ type laneFrame struct {
 	base       uint64 // assetBase when the frame started, restored if it fails
 	fgnGas     uint64 // assetFgnGas when the frame started, restored if it fails
 	fgnRef     int64  // assetFgnRef when the frame started, restored if it fails
+	fgnStart   int64  // fgnStart when the frame started, restored if it fails
 	assetFgn   bool   // the frame runs code outside the asset, inside an uncredited asset call
 	credit     bool   // the frame is a payment frame
 	foreign    bool   // the frame runs code outside the asset, inside a payment frame
@@ -221,7 +222,7 @@ func (evm *EVM) laneStart() laneFrame {
 	return laneFrame{
 		checkpoint: evm.lane.gas, moved: evm.lane.moved, fRefund: evm.lane.foreignRefund, debt: evm.lane.refundDebt, netted: evm.lane.netted, taken: evm.lane.refundTaken,
 		credited: len(evm.lane.credited), nested: evm.lane.assetNested, base: evm.lane.assetBase,
-		fgnGas: evm.lane.assetFgnGas, fgnRef: evm.lane.assetFgnRef,
+		fgnGas: evm.lane.assetFgnGas, fgnRef: evm.lane.assetFgnRef, fgnStart: evm.lane.fgnStart,
 	}
 }
 
@@ -240,7 +241,7 @@ func (evm *EVM) laneRollback(f laneFrame) {
 	evm.lane.gas, evm.lane.moved, evm.lane.foreignRefund, evm.lane.refundDebt = f.checkpoint, f.moved, f.fRefund, f.debt
 	evm.lane.netted, evm.lane.refundTaken = f.netted, f.taken
 	evm.lane.credited, evm.lane.assetNested, evm.lane.assetBase = evm.lane.credited[:f.credited], f.nested, f.base
-	evm.lane.assetFgnGas, evm.lane.assetFgnRef = f.fgnGas, f.fgnRef
+	evm.lane.assetFgnGas, evm.lane.assetFgnRef, evm.lane.fgnStart = f.fgnGas, f.fgnRef, f.fgnStart
 }
 
 // laneOpenCall is called once a CALL frame is about to run code at addr. A
