@@ -1352,6 +1352,16 @@ func (s *laneRefundScenario) hook(gas, refund uint64, inner func()) {
 	s.evm.laneClose(f, gas, nil)
 }
 
+// reenter runs an uncredited call back into the token from inside a hook
+// that uses gas and earns refund.
+func (s *laneRefundScenario) reenter(gas, refund uint64) {
+	f := s.evm.laneStart()
+	s.evm.laneOpenCall(&f, common.HexToAddress("0x3a11e704"), s.token, nil)
+	require.True(s.t, f.reentry)
+	s.db.AddRefund(refund)
+	s.evm.laneClose(f, gas, nil)
+}
+
 // assetCall runs an uncredited call into the token that runs inner, then
 // earns restore.
 func (s *laneRefundScenario) assetCall(inner func(), restore uint64) {
@@ -1399,6 +1409,32 @@ func TestPaymentLaneAssetCallRefundWindows(t *testing.T) {
 			})
 		}, 0)
 		require.Zero(t, s.evm.lane.refundDebt)
+	})
+
+	// The hook calls back into the asset, which restores a paid slot: that
+	// refund is the asset's, not the hook's.
+	t.Run("an asset restore made through a hook is owed", func(t *testing.T) {
+		t.Parallel()
+
+		s := newLaneRefundScenario(t)
+		s.pay(wallet, 30_000, 0)
+		s.assetCall(func() {
+			s.hook(60_000, 0, func() { s.reenter(10_000, 19_900) })
+		}, 0)
+		require.Equal(t, uint64(19_900), s.evm.lane.refundDebt)
+	})
+
+	// A hook's own refund is excluded only up to its own gas, not the gas
+	// of a payment it made.
+	t.Run("a hook's refund is capped by its own gas", func(t *testing.T) {
+		t.Parallel()
+
+		s := newLaneRefundScenario(t)
+		s.pay(wallet, 30_000, 0)
+		s.assetCall(func() {
+			s.hook(35_000, 19_900, func() { s.pay(hookAddr, 30_000, 0) })
+		}, 0)
+		require.Equal(t, uint64(19_900-5_000), s.evm.lane.refundDebt)
 	})
 
 	t.Run("a hook refund before the first credit does not offset later debt", func(t *testing.T) {

@@ -167,6 +167,9 @@ type laneMeter struct {
 	assetFgnGas   uint64                    // gas used by such code
 	assetFgnRef   int64                     // refund counter change made by such code
 	fgnStart      int64                     // refund counter the open such call is measured from
+	fgnGasOff     uint64                    // gas inside it that is not its own (payments, calls back into the asset)
+	fgnNoCap      bool                      // its own gas is unknown (the first credit landed inside it)
+	inReentry     bool                      // that call called back into the asset
 	foreignRefund int64                     // refund counter change made by foreign frames inside the open payment frame
 	move          paymentMove               // movement the open payment frame asked for
 	moved         bool                      // the asset logged that movement
@@ -208,6 +211,9 @@ type laneFrame struct {
 	fgnGas     uint64 // assetFgnGas when the frame started, restored if it fails
 	fgnRef     int64  // assetFgnRef when the frame started, restored if it fails
 	fgnStart   int64  // fgnStart when the frame started, restored if it fails
+	fgnGasOff  uint64 // fgnGasOff when the frame started, restored if it fails
+	fgnNoCap   bool   // fgnNoCap when the frame started, restored if it fails
+	reentry    bool   // the frame calls back into the asset from code outside it
 	assetFgn   bool   // the frame runs code outside the asset, inside an uncredited asset call
 	credit     bool   // the frame is a payment frame
 	foreign    bool   // the frame runs code outside the asset, inside a payment frame
@@ -223,6 +229,7 @@ func (evm *EVM) laneStart() laneFrame {
 		checkpoint: evm.lane.gas, moved: evm.lane.moved, fRefund: evm.lane.foreignRefund, debt: evm.lane.refundDebt, netted: evm.lane.netted, taken: evm.lane.refundTaken,
 		credited: len(evm.lane.credited), nested: evm.lane.assetNested, base: evm.lane.assetBase,
 		fgnGas: evm.lane.assetFgnGas, fgnRef: evm.lane.assetFgnRef, fgnStart: evm.lane.fgnStart,
+		fgnGasOff: evm.lane.fgnGasOff, fgnNoCap: evm.lane.fgnNoCap,
 	}
 }
 
@@ -242,6 +249,7 @@ func (evm *EVM) laneRollback(f laneFrame) {
 	evm.lane.netted, evm.lane.refundTaken = f.netted, f.taken
 	evm.lane.credited, evm.lane.assetNested, evm.lane.assetBase = evm.lane.credited[:f.credited], f.nested, f.base
 	evm.lane.assetFgnGas, evm.lane.assetFgnRef, evm.lane.fgnStart = f.fgnGas, f.fgnRef, f.fgnStart
+	evm.lane.fgnGasOff, evm.lane.fgnNoCap = f.fgnGasOff, f.fgnNoCap
 }
 
 // laneOpenCall is called once a CALL frame is about to run code at addr. A
@@ -262,6 +270,7 @@ func (evm *EVM) laneOpenCall(f *laneFrame, caller, addr common.Address, input []
 	if m.n == 0 || !evm.lane.cfg.MeetsMinAmount(addr, m.amount[:]) {
 		evm.laneOpenAsset(f, addr)
 		evm.laneOpenAssetForeign(f, addr)
+		evm.laneOpenReentry(f, addr)
 		return
 	}
 
@@ -296,6 +305,19 @@ func (evm *EVM) laneOpenAssetForeign(f *laneFrame, addr common.Address) {
 	}
 
 	f.assetFgn, evm.lane.inAssetFgn, evm.lane.fgnStart = true, true, int64(evm.StateDB.GetRefund())
+	evm.lane.fgnGasOff, evm.lane.fgnNoCap = 0, false
+}
+
+// laneOpenReentry marks an uncredited call back into the asset made from
+// code outside it (a hook calling the asset again): its work and refunds are
+// the asset's own, so they stay out of the hook's window and in the asset
+// call's debt.
+func (evm *EVM) laneOpenReentry(f *laneFrame, addr common.Address) {
+	if !evm.lane.inAssetFgn || evm.lane.inReentry || addr != evm.lane.assetAddr {
+		return
+	}
+
+	f.reentry, f.refund, evm.lane.inReentry = true, evm.StateDB.GetRefund(), true
 }
 
 // creditedIn reports whether a payment frame in asset has been credited.
@@ -343,10 +365,14 @@ func (evm *EVM) laneClose(f laneFrame, gasUsed uint64, err error) {
 		evm.lane.foreignRefund += evm.refundSince(f.refund)
 	}
 
+	if f.reentry {
+		evm.lane.inReentry = false
+		evm.lane.fgnStart += evm.refundSince(f.refund)
+		evm.lane.fgnGasOff += gasUsed
+	}
+
 	if f.assetFgn {
-		evm.lane.inAssetFgn = false
-		evm.lane.assetFgnGas += gasUsed
-		evm.lane.assetFgnRef += int64(evm.StateDB.GetRefund()) - evm.lane.fgnStart
+		evm.laneCloseAssetForeign(gasUsed)
 	}
 
 	if f.asset {
@@ -367,6 +393,20 @@ func (evm *EVM) refundSince(start uint64) int64 {
 	return int64(evm.StateDB.GetRefund()) - int64(start)
 }
 
+// laneCloseAssetForeign settles a call to code outside the asset made inside
+// an uncredited asset call: its own gas and refunds, the ones its refunds go
+// with. Its gas is unknown when the first credit landed inside it, so then
+// none of its refunds are excluded.
+func (evm *EVM) laneCloseAssetForeign(gasUsed uint64) {
+	l := &evm.lane
+	l.inAssetFgn = false
+	if !l.fgnNoCap {
+		l.assetFgnGas += gasUsed - min(l.fgnGasOff, gasUsed)
+	}
+
+	l.assetFgnRef += int64(evm.StateDB.GetRefund()) - l.fgnStart
+}
+
 // laneCloseAsset settles an uncredited call into a listed asset: what it
 // earned back, net of the payments made inside it, is owed by an earlier
 // credit in that asset.
@@ -382,7 +422,7 @@ func (evm *EVM) laneCloseAsset() {
 func (evm *EVM) laneClosePayment(f laneFrame, gasUsed uint64, err error) {
 	evm.lane.inFrame = false
 	if evm.lane.inAsset {
-		evm.laneNestInAsset()
+		evm.laneNestInAsset(gasUsed)
 	}
 
 	if err != nil {
@@ -407,14 +447,18 @@ func (evm *EVM) laneClosePayment(f laneFrame, gasUsed uint64, err error) {
 // payment made inside it (a native meta-transaction): the payment accounts
 // for its own refund. Before the first credit in that asset there is
 // nothing to owe, so the call's debt is measured from there.
-func (evm *EVM) laneNestInAsset() {
+func (evm *EVM) laneNestInAsset(gasUsed uint64) {
 	l := &evm.lane
+	inHook := l.inAssetFgn && !l.inReentry
 	if l.creditedIn(l.assetAddr) {
 		// Counted once: a payment made from a hook is left out of the
-		// hook's own refund.
+		// hook's own refund and gas.
 		nested := evm.refundSince(l.refund)
 		l.assetNested += nested
-		l.fgnStart += nested
+		if inHook {
+			l.fgnStart += nested
+			l.fgnGasOff += gasUsed
+		}
 
 		return
 	}
@@ -423,6 +467,7 @@ func (evm *EVM) laneNestInAsset() {
 	now := evm.StateDB.GetRefund()
 	l.assetBase, l.assetNested = now, 0
 	l.assetFgnGas, l.assetFgnRef, l.fgnStart = 0, 0, int64(now)
+	l.fgnNoCap = l.fgnNoCap || inHook
 }
 
 // laneCredit credits a payment frame that moved what it asked for. Foreign
