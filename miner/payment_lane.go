@@ -84,7 +84,7 @@ func (w *worker) paymentLaneAttemptGas(env *environment, tx *types.Transaction) 
 	lane := w.chainConfig.Bor.PaymentLaneAt(env.header.Number)
 
 	return core.PaymentLaneAttemptGas(lane, from, tx.To(), tx.Data()),
-		core.PaymentLaneExtraIntrinsicGas(lane, from, tx.To(), tx.Data(), tx.AccessList(), tx.SetCodeAuthorizations())
+		core.PaymentLaneExtraIntrinsicGas(lane, w.chainConfig.IsPrague(env.header.Number), from, tx.To(), tx.Data(), tx.AccessList(), tx.SetCodeAuthorizations())
 }
 
 // recordPaymentLaneGas tracks the payment share of a committed tx, for the

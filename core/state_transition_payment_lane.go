@@ -215,15 +215,18 @@ func (st *stateTransition) paymentLaneCapacity(laneGas uint64) uint64 {
 }
 
 func (st *stateTransition) attemptExtraIntrinsic() uint64 {
-	return PaymentLaneExtraIntrinsicGas(st.evm.PaymentLane(), st.msg.From, st.msg.To, st.msg.Data, st.msg.AccessList, st.msg.SetCodeAuthorizations)
+	return PaymentLaneExtraIntrinsicGas(st.evm.PaymentLane(), st.evm.ChainConfig().IsPrague(st.evm.Context.BlockNumber), st.msg.From, st.msg.To, st.msg.Data, st.msg.AccessList, st.msg.SetCodeAuthorizations)
 }
 
 // PaymentLaneExtraIntrinsicGas is the intrinsic gas a transaction pays (as in
 // IntrinsicGas) for its access list, its authorizations and, on a direct
 // payment call, the calldata past the payment: none of it counts toward the
-// payment share of a block. All of it is bounded by the tx size, so the sum
-// cannot overflow.
-func PaymentLaneExtraIntrinsicGas(lane *params.PaymentLaneConfig, from common.Address, to *common.Address, data []byte, accessList types.AccessList, auths []types.SetCodeAuthorization) uint64 {
+// payment share of a block. With the EIP-7623 floor (Prague), trailing
+// calldata is charged at the higher of its standard and floor cost: when the
+// floor binds, each trailing byte adds its floor cost to the gas used, and
+// pricing it at the standard cost would count the difference as payment gas.
+// All of it is bounded by the tx size, so the sum cannot overflow.
+func PaymentLaneExtraIntrinsicGas(lane *params.PaymentLaneConfig, prague bool, from common.Address, to *common.Address, data []byte, accessList types.AccessList, auths []types.SetCodeAuthorization) uint64 {
 	extra := uint64(len(accessList))*params.TxAccessListAddressGas +
 		uint64(accessList.StorageKeys())*params.TxAccessListStorageKeyGas +
 		uint64(len(auths))*params.CallNewAccountGas
@@ -235,7 +238,14 @@ func PaymentLaneExtraIntrinsicGas(lane *params.PaymentLaneConfig, from common.Ad
 	if callLen, _ := vm.DirectPaymentCall(lane, from, *to, data); callLen > 0 {
 		trailing := data[callLen:]
 		nonZero := uint64(len(trailing) - bytes.Count(trailing, []byte{0}))
-		extra += nonZero*params.TxDataNonZeroGasEIP2028 + (uint64(len(trailing))-nonZero)*params.TxDataZeroGas
+		zero := uint64(len(trailing)) - nonZero
+		cost := nonZero*params.TxDataNonZeroGasEIP2028 + zero*params.TxDataZeroGas
+
+		if prague {
+			cost = max(cost, (nonZero*params.TxTokenPerNonZeroByte+zero)*params.TxCostFloorPerToken)
+		}
+
+		extra += cost
 	}
 
 	return extra
