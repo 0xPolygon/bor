@@ -20,24 +20,6 @@ func NonPaymentGas(used, payment uint64) uint64 {
 	return used - min(payment, used)
 }
 
-// PaymentLaneCapacityFromLogs sums the gas PaymentLaneDiscount logs count
-// toward the block's payment share. Logs are covered by the receipts root,
-// so the sum is consensus data, and validators recompute them from their own
-// execution. Only code running at the fee address could emit one, and the
-// genesis contract there never emits this topic; replacing that code is
-// itself a hardfork.
-func PaymentLaneCapacityFromLogs(logs []*types.Log) uint64 {
-	var gas uint64
-
-	for _, l := range logs {
-		if isPaymentLaneLog(l) {
-			gas += laneLogWord(l.Data, 3)
-		}
-	}
-
-	return gas
-}
-
 // laneLogWord reads word i of a PaymentLaneDiscount log as a uint64: the gas
 // words are written from uint64s, so the high bytes are always zero.
 func laneLogWord(data []byte, i int) uint64 {
@@ -76,7 +58,9 @@ func checkNonPaymentBudget(evm *vm.EVM, result *ExecutionResult) error {
 }
 
 // ValidatePaymentLaneCapacity checks that non-payment gas stays within the
-// payment lane cap, so payments always keep their share of the block.
+// payment lane cap, so payments always keep their share of the block. The
+// payment share comes from the receipts' execution results, not from their
+// PaymentLaneDiscount logs: code at the fee address can emit that log too.
 func ValidatePaymentLaneCapacity(config *params.ChainConfig, header *types.Header, receipts types.Receipts) error {
 	limit, ok := NonPaymentGasCap(config, header)
 	if !ok {
@@ -85,7 +69,7 @@ func ValidatePaymentLaneCapacity(config *params.ChainConfig, header *types.Heade
 
 	var payment uint64
 	for _, r := range receipts {
-		payment += PaymentLaneCapacityFromLogs(r.Logs)
+		payment += r.PaymentLaneCapacityGas
 	}
 
 	if nonPayment := NonPaymentGas(header.GasUsed, payment); nonPayment > limit {

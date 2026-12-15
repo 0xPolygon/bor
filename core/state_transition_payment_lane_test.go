@@ -180,6 +180,16 @@ func runLaneTxWith(t *testing.T, cfg *params.ChainConfig, active bool, to common
 	}
 }
 
+// laneLogCapacity sums the payment share the lane logs record.
+func laneLogCapacity(logs []*types.Log) uint64 {
+	var gas uint64
+	for _, l := range laneLogsOf(logs) {
+		gas += laneLogWord(l.Data, 3)
+	}
+
+	return gas
+}
+
 func laneLogsOf(logs []*types.Log) []*types.Log {
 	var out []*types.Log
 
@@ -525,7 +535,7 @@ func TestPaymentLaneDirectAttemptCountsTowardCapacity(t *testing.T) {
 	require.Equal(t, reverted.result.UsedGas, reverted.result.PaymentLaneCapacityGas)
 	require.Equal(t, reverted.nominalPaid, reverted.senderPaid)
 	require.Len(t, reverted.laneLogs, 1)
-	require.Equal(t, reverted.result.UsedGas, PaymentLaneCapacityFromLogs(reverted.laneLogs))
+	require.Equal(t, reverted.result.UsedGas, laneLogCapacity(reverted.laneLogs))
 
 	_, ok := PaymentLaneFromLogs(reverted.laneLogs)
 	require.False(t, ok, "no payment record for an attempt that paid nothing")
@@ -535,7 +545,7 @@ func TestPaymentLaneDirectAttemptCountsTowardCapacity(t *testing.T) {
 	withList := runLaneTxWith(t, cfg, true, laneRevToken, transferInput(lanePayee, 1), func(m *Message) { m.AccessList = al })
 	require.Equal(t, reverted.result.UsedGas+2*params.TxAccessListAddressGas, withList.result.UsedGas)
 	require.Equal(t, reverted.result.UsedGas, withList.result.PaymentLaneCapacityGas)
-	require.Equal(t, reverted.result.UsedGas, PaymentLaneCapacityFromLogs(withList.laneLogs))
+	require.Equal(t, reverted.result.UsedGas, laneLogCapacity(withList.laneLogs))
 
 	// Neither is calldata past the payment.
 	withTail := runLaneTx(t, cfg, true, laneRevToken, append(transferInput(lanePayee, 1), 0x01, 0x01))
@@ -549,7 +559,7 @@ func TestPaymentLaneDirectAttemptCountsTowardCapacity(t *testing.T) {
 	bound := PaymentLaneAttemptGas(cfg.Bor.PaymentLaneAt(common.Big0), laneSender, &laneBurner, transferInput(lanePayee, 1))
 	require.Equal(t, params.TxGas+7*16+61*4+params.PaymentLaneMaxTransferFrameGas, bound)
 	require.Equal(t, bound, burnt.result.PaymentLaneCapacityGas)
-	require.Equal(t, bound, PaymentLaneCapacityFromLogs(burnt.laneLogs))
+	require.Equal(t, bound, laneLogCapacity(burnt.laneLogs))
 
 	// A call that is not a payment shape gets no payment share at all.
 	other := runLaneTx(t, cfg, true, laneRevToken, transferInput(laneSender, 1))

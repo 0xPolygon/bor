@@ -91,6 +91,6 @@ func (w *worker) paymentLaneAttemptGas(env *environment, tx *types.Transaction) 
 // non-payment budget of the next ones.
 func (w *worker) recordPaymentLaneGas(env *environment, receipt *types.Receipt) {
 	if _, ok := core.NonPaymentGasCap(w.chainConfig, env.header); ok {
-		env.paymentLaneGas += core.PaymentLaneCapacityFromLogs(receipt.Logs)
+		env.paymentLaneGas += receipt.PaymentLaneCapacityGas
 	}
 }

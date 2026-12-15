@@ -266,7 +266,16 @@ func TestPaymentLaneChainMakerChainContext(t *testing.T) {
 // laneCapChain builds a 3-block chain with the lane fork at block 2, a 70%
 // non-payment cap, a payment in every block and a burner tx of burnGas in
 // block burnBlock.
-func laneCapChain(t *testing.T, burnBlock uint64, burnGas uint64) (*Genesis, []*types.Block, []types.Receipts) {
+// forgedLaneLogCode emits a PaymentLaneDiscount log claiming 1M gas of
+// payment capacity, as code at the fee address could on a custom genesis.
+func forgedLaneLogCode() []byte {
+	code := []byte{byte(vm.PUSH3), 0x0f, 0x42, 0x40, byte(vm.PUSH1), 0x60, byte(vm.MSTORE), byte(vm.PUSH1), 0x00, byte(vm.PUSH32)}
+	code = append(code, paymentLaneLogSig.Bytes()...)
+
+	return append(code, byte(vm.PUSH1), 0x80, byte(vm.PUSH1), 0x00, byte(vm.LOG2), byte(vm.STOP))
+}
+
+func laneCapChain(t *testing.T, burnBlock uint64, burnGas uint64, forge bool) (*Genesis, []*types.Block, []types.Receipts) {
 	t.Helper()
 
 	var (
@@ -294,6 +303,9 @@ func laneCapChain(t *testing.T, burnBlock uint64, burnGas uint64) (*Genesis, []*
 			burner: {Code: []byte{byte(vm.INVALID)}},
 		},
 	}
+	if forge {
+		gspec.Alloc[feeAddress] = types.Account{Code: forgedLaneLogCode()}
+	}
 	signer := types.LatestSigner(&cfg)
 
 	sign := func(b *BlockGen, to common.Address, gas uint64, data []byte) *types.Transaction {
@@ -311,6 +323,10 @@ func laneCapChain(t *testing.T, burnBlock uint64, burnGas uint64) (*Genesis, []*
 
 		if b.Number().Uint64() == burnBlock {
 			b.AddTx(sign(b, burner, burnGas, nil))
+
+			if forge {
+				b.AddTx(sign(b, feeAddress, 50_000, nil))
+			}
 		}
 	})
 
@@ -331,8 +347,15 @@ func TestPaymentLaneNonPaymentGasCap(t *testing.T) {
 		require.NoError(t, err)
 		defer parallel.Stop()
 
+		v1, err := NewParallelBlockChain(rawdb.NewMemoryDatabase(), gspec, ethash.NewFaker(), DefaultConfig(), 8, true)
+		require.NoError(t, err)
+		v1.parallelProcessor = NewParallelStateProcessor(v1.hc, v1)
+		defer v1.Stop()
+
 		_, serialErr = serial.InsertChain(blocks, false)
 		_, parallelErr = parallel.InsertChain(blocks, false)
+		_, v1Err := v1.InsertChain(blocks, false)
+		require.Equal(t, fmt.Sprint(serialErr), fmt.Sprint(v1Err), "blockstm v1")
 
 		return serialErr, parallelErr
 	}
@@ -340,7 +363,7 @@ func TestPaymentLaneNonPaymentGasCap(t *testing.T) {
 	t.Run("within cap", func(t *testing.T) {
 		t.Parallel()
 
-		gspec, blocks, receipts := laneCapChain(t, 2, 900_000)
+		gspec, blocks, receipts := laneCapChain(t, 2, 900_000, false)
 		s, p := importBoth(t, gspec, blocks)
 		require.NoError(t, s)
 		require.NoError(t, p)
@@ -357,7 +380,34 @@ func TestPaymentLaneNonPaymentGasCap(t *testing.T) {
 	t.Run("over cap is rejected", func(t *testing.T) {
 		t.Parallel()
 
-		gspec, blocks, _ := laneCapChain(t, 2, 1_500_000)
+		gspec, blocks, _ := laneCapChain(t, 2, 1_500_000, false)
+		s, p := importBoth(t, gspec, blocks)
+		require.ErrorIs(t, s, ErrNonPaymentGasCap)
+		require.ErrorIs(t, p, ErrNonPaymentGasCap)
+	})
+
+	// Payment gas keeps a block under the cap that its gas used alone breaks.
+	t.Run("payment share counts toward the cap", func(t *testing.T) {
+		t.Parallel()
+
+		gspec, blocks, receipts := laneCapChain(t, 2, 1_380_000, false)
+		require.Greater(t, blocks[1].GasUsed(), uint64(1_400_000))
+		require.Positive(t, receipts[1][0].PaymentLaneCapacityGas)
+
+		s, p := importBoth(t, gspec, blocks)
+		require.NoError(t, s)
+		require.NoError(t, p)
+	})
+
+	t.Run("fee address logs add no payment share", func(t *testing.T) {
+		t.Parallel()
+
+		gspec, blocks, receipts := laneCapChain(t, 2, 1_380_000, true)
+		forged := laneLogsOf(receipts[1][2].Logs)
+		require.Len(t, forged, 1)
+		require.Equal(t, uint64(1_000_000), laneLogWord(forged[0].Data, 3))
+		require.Zero(t, receipts[1][2].PaymentLaneCapacityGas)
+
 		s, p := importBoth(t, gspec, blocks)
 		require.ErrorIs(t, s, ErrNonPaymentGasCap)
 		require.ErrorIs(t, p, ErrNonPaymentGasCap)
@@ -366,7 +416,7 @@ func TestPaymentLaneNonPaymentGasCap(t *testing.T) {
 	t.Run("cap does not apply before the fork", func(t *testing.T) {
 		t.Parallel()
 
-		gspec, blocks, _ := laneCapChain(t, 1, 1_500_000)
+		gspec, blocks, _ := laneCapChain(t, 1, 1_500_000, false)
 		s, p := importBoth(t, gspec, blocks)
 		require.NoError(t, s)
 		require.NoError(t, p)
@@ -380,12 +430,13 @@ func TestValidatePaymentLaneCapacity(t *testing.T) {
 	cfg.Bor.PaymentLaneAt(cfg.Bor.PaymentLaneBlock).NonPaymentGasCapPercentage = 50
 	header := &types.Header{Number: big.NewInt(10), GasLimit: 1_000, GasUsed: 900}
 	payment := func(gas int64) types.Receipts {
-		return types.Receipts{{Logs: []*types.Log{laneLog(gas, 0, 0)}}}
+		return types.Receipts{{PaymentLaneCapacityGas: uint64(gas)}}
 	}
 
 	require.NoError(t, ValidatePaymentLaneCapacity(cfg, header, payment(400)))
 	require.ErrorIs(t, ValidatePaymentLaneCapacity(cfg, header, payment(399)), ErrNonPaymentGasCap)
 	require.NoError(t, ValidatePaymentLaneCapacity(cfg, header, payment(5_000)), "payment gas above gas used")
+	require.ErrorIs(t, ValidatePaymentLaneCapacity(cfg, header, types.Receipts{{Logs: []*types.Log{laneLog(400, 0, 0)}}}), ErrNonPaymentGasCap, "log without execution share")
 
 	cfg.Bor.PaymentLaneAt(cfg.Bor.PaymentLaneBlock).NonPaymentGasCapPercentage = 0
 	require.NoError(t, ValidatePaymentLaneCapacity(cfg, header, nil))
@@ -474,7 +525,8 @@ func TestPaymentLaneExecutorParity(t *testing.T) {
 				for _, r := range rs {
 					used += r.GasUsed
 					lanes += len(laneLogsOf(r.Logs))
-					require.LessOrEqual(t, PaymentLaneCapacityFromLogs(r.Logs), r.GasUsed)
+					require.LessOrEqual(t, r.PaymentLaneCapacityGas, r.GasUsed)
+					require.Equal(t, laneLogCapacity(r.Logs), r.PaymentLaneCapacityGas)
 				}
 
 				require.Equal(t, blocks[i].GasUsed(), used, "block %d", blocks[i].NumberU64())

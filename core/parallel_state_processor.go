@@ -274,14 +274,15 @@ func (task *ExecutionTask) finaliseFinalState() []byte {
 // status, contract address (if applicable), and block context.
 func (task *ExecutionTask) buildReceipt(postState []byte) *types.Receipt {
 	receipt := &types.Receipt{
-		Type:              task.tx.Type(),
-		PostState:         postState,
-		CumulativeGasUsed: *task.totalUsedGas,
-		TxHash:            task.tx.Hash(),
-		GasUsed:           task.result.UsedGas,
-		BlockHash:         task.blockHash,
-		BlockNumber:       task.blockNumber,
-		TransactionIndex:  uint(task.finalStateDB.TxIndex()),
+		Type:                   task.tx.Type(),
+		PostState:              postState,
+		CumulativeGasUsed:      *task.totalUsedGas,
+		TxHash:                 task.tx.Hash(),
+		GasUsed:                task.result.UsedGas,
+		PaymentLaneCapacityGas: task.result.PaymentLaneCapacityGas,
+		BlockHash:              task.blockHash,
+		BlockNumber:            task.blockNumber,
+		TransactionIndex:       uint(task.finalStateDB.TxIndex()),
 	}
 	if task.result.Failed() {
 		receipt.Status = types.ReceiptStatusFailed
@@ -702,6 +703,7 @@ func (e *v2Env) applyMessage(t *v2Task, evm *vm.EVM, pdb *state.ParallelStateDB)
 		return
 	}
 	pdb.UsedGas = result.UsedGas
+	pdb.PaymentLaneCapacityGas = result.PaymentLaneCapacityGas
 	pdb.ExecFailed = result.Failed()
 	if result.Failed() && len(result.ReturnData) > 0 {
 		log.Debug("V2 tx reverted", "tx", t.index, "gas", result.UsedGas,
@@ -1038,14 +1040,15 @@ func newV2SettleFn(tasks []V2Task, env *v2Env, finalDB *state.StateDB,
 func buildV2Receipt(tx *types.Transaction, pdb *state.ParallelStateDB, msg *Message,
 	postState []byte, cumulativeGasUsed uint64, finalDB *state.StateDB, blockCtx vm.BlockContext, blockHash common.Hash) *types.Receipt {
 	receipt := &types.Receipt{
-		Type:              tx.Type(),
-		PostState:         postState,
-		CumulativeGasUsed: cumulativeGasUsed,
-		TxHash:            tx.Hash(),
-		GasUsed:           pdb.UsedGas,
-		BlockHash:         blockHash,
-		BlockNumber:       blockCtx.BlockNumber,
-		TransactionIndex:  uint(finalDB.TxIndex()),
+		Type:                   tx.Type(),
+		PostState:              postState,
+		CumulativeGasUsed:      cumulativeGasUsed,
+		TxHash:                 tx.Hash(),
+		GasUsed:                pdb.UsedGas,
+		PaymentLaneCapacityGas: pdb.PaymentLaneCapacityGas,
+		BlockHash:              blockHash,
+		BlockNumber:            blockCtx.BlockNumber,
+		TransactionIndex:       uint(finalDB.TxIndex()),
 	}
 	if pdb.ExecFailed {
 		receipt.Status = types.ReceiptStatusFailed

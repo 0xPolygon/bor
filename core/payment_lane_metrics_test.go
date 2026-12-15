@@ -150,7 +150,7 @@ func TestPaymentLaneMetricsOnImport(t *testing.T) {
 		metrics.Enable()
 	}
 
-	gspec, blocks, _ := laneCapChain(t, 2, 900_000)
+	gspec, blocks, _ := laneCapChain(t, 2, 900_000, false)
 
 	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), gspec, ethash.NewFaker(), DefaultConfig())
 	require.NoError(t, err)
@@ -175,13 +175,13 @@ func TestBlockValidatorPaymentLaneCapacity(t *testing.T) {
 	v := NewBlockValidator(cfg, nil)
 
 	block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(10), GasLimit: 1_000, GasUsed: 900})
-	over := &ProcessResult{GasUsed: 900, Receipts: types.Receipts{{Logs: []*types.Log{laneLog(300, 0, 0)}}}}
+	over := &ProcessResult{GasUsed: 900, Receipts: types.Receipts{{Logs: []*types.Log{laneLog(400, 0, 0)}, PaymentLaneCapacityGas: 300}}}
 
 	require.ErrorIs(t, v.ValidateStateCheap(block, nil, over), ErrNonPaymentGasCap)
 	require.ErrorIs(t, v.ValidateState(block, nil, over, true), ErrNonPaymentGasCap)
 
 	// The remaining checks need a header that commits to the receipts.
-	within := &ProcessResult{GasUsed: 900, Receipts: types.Receipts{{Logs: []*types.Log{laneLog(400, 0, 0)}}}}
+	within := &ProcessResult{GasUsed: 900, Receipts: types.Receipts{{Logs: []*types.Log{laneLog(400, 0, 0)}, PaymentLaneCapacityGas: 400}}}
 	within.Receipts[0].Bloom = types.CreateBloom(within.Receipts[0])
 	block = types.NewBlockWithHeader(&types.Header{
 		Number: big.NewInt(10), GasLimit: 1_000, GasUsed: 900,

@@ -120,7 +120,8 @@ func scaledPerGasCut(perGas *big.Int, scale uint64, gas *big.Int) *big.Int {
 // even when burn and tip are deferred to the caller (serial and BlockSTM).
 //
 // With a non-payment gas cap configured, every payment is logged, discounted
-// or not, because block validity is then checked from the receipts.
+// or not, so indexers can follow each block's payment share. Block validity
+// never reads these logs: code at the fee address could emit the same topic.
 func (st *stateTransition) refundPaymentLane(cut paymentLaneCut) {
 	if cut.refund.Sign() > 0 {
 		st.state.AddBalance(st.msg.From, cmath.BigIntToUint256Int(cut.refund), tracing.BalanceIncreaseGasReturn)

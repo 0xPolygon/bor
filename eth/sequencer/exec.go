@@ -312,7 +312,7 @@ func (env *blockEnv) finalizeVerifiedSeal(chain *core.BlockChain, sealed *types.
 		return nil, nil, err
 	}
 	// Import also checks the payment lane cap. The verdict is final here,
-	// before any deferral: state-sync txs add no gas used and no lane log.
+	// before any deferral: state-sync txs add no gas used and no payment share.
 	if err := core.ValidatePaymentLaneCapacity(chain.Config(), sealed, env.receipts); err != nil {
 		return nil, nil, err
 	}

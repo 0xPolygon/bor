@@ -142,12 +142,12 @@ func TestRecordPaymentLaneGas(t *testing.T) {
 	t.Parallel()
 
 	w, env, _, _, _ := laneMinerEnv(t, 50)
+	w.recordPaymentLaneGas(env, &types.Receipt{PaymentLaneCapacityGas: 300})
 	w.recordPaymentLaneGas(env, &types.Receipt{Logs: []*types.Log{paymentLog(300), nil}})
-	w.recordPaymentLaneGas(env, &types.Receipt{})
 	require.Equal(t, uint64(300), env.paymentLaneGas)
 
 	w, env, _, _, _ = laneMinerEnv(t, 0)
-	w.recordPaymentLaneGas(env, &types.Receipt{Logs: []*types.Log{paymentLog(300)}})
+	w.recordPaymentLaneGas(env, &types.Receipt{PaymentLaneCapacityGas: 300})
 	require.Zero(t, env.paymentLaneGas)
 }
 
@@ -171,13 +171,13 @@ func TestPaymentLaneBuilderReceiptCapacityParity(t *testing.T) {
 	require.Len(t, env.receipts, 3)
 	require.Equal(t, types.ReceiptStatusSuccessful, env.receipts[0].Status)
 	require.Equal(t, types.ReceiptStatusFailed, env.receipts[1].Status)
-	require.Positive(t, core.PaymentLaneCapacityFromLogs(env.receipts[0].Logs))
-	require.Positive(t, core.PaymentLaneCapacityFromLogs(env.receipts[1].Logs))
-	require.Zero(t, core.PaymentLaneCapacityFromLogs(env.receipts[2].Logs))
+	require.Positive(t, env.receipts[0].PaymentLaneCapacityGas)
+	require.Positive(t, env.receipts[1].PaymentLaneCapacityGas)
+	require.Zero(t, env.receipts[2].PaymentLaneCapacityGas)
 
 	var receiptPayment uint64
 	for _, receipt := range env.receipts {
-		receiptPayment += core.PaymentLaneCapacityFromLogs(receipt.Logs)
+		receiptPayment += receipt.PaymentLaneCapacityGas
 	}
 	require.Equal(t, receiptPayment, env.paymentLaneGas)
 	require.Equal(t,
