@@ -171,6 +171,7 @@ type laneMeter struct {
 	fgnNoCap      bool                      // its own gas is unknown (the first credit landed inside it)
 	inReentry     bool                      // that call called back into the asset
 	reentryStart  int64                     // refund counter the call back is measured from
+	reentrySettl  int64                     // innerSettled when the call back started
 	inInner       bool                      // an inner asset call is open
 	innerSettled  int64                     // refund change already settled by inner calls nested in the open ones
 	innerBack     int64                     // refund change of calls back into the asset made inside them
@@ -405,8 +406,10 @@ func (evm *EVM) laneCloseReentry(gasUsed uint64) {
 	}
 
 	if l.inInner {
-		l.innerSettled += back
-		l.innerBack += back
+		// Inner calls nested in the call back settled their own refunds.
+		own := back - (l.innerSettled - l.reentrySettl)
+		l.innerSettled += own
+		l.innerBack += own
 	}
 
 	if l.inInnerFgn {
@@ -425,6 +428,7 @@ func (evm *EVM) laneOpenReentry(f *laneFrame, addr common.Address) {
 	}
 
 	f.reentry, evm.lane.inReentry, evm.lane.reentryStart = true, true, int64(evm.StateDB.GetRefund())
+	evm.lane.reentrySettl = evm.lane.innerSettled
 }
 
 // creditedIn reports whether a payment frame in asset has been credited.
