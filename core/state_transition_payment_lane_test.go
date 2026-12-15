@@ -23,17 +23,21 @@ import (
 var laneTestToken = common.FromHex("60003560e01c63a9059cbb146047576044356000526024356004357fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef60206000a36001600055005b602435600052600435337fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef60206000a3600160005500")
 
 var (
-	laneSender   = common.HexToAddress("0x5e4de7")
-	lanePayee    = common.HexToAddress("0xbee")
-	laneCoinbase = common.HexToAddress("0xc0ffee")
-	laneToken    = common.HexToAddress("0x70ce0001")
-	laneRevToken = common.HexToAddress("0x70ce0002")
-	laneOther    = common.HexToAddress("0x70ce0003")
-	laneBurner   = common.HexToAddress("0x70ce0004")
-	laneWallet   = common.HexToAddress("0x3a11e701")
-	laneRevWrap  = common.HexToAddress("0x3a11e702")
-	laneSwallow  = common.HexToAddress("0x3a11e703")
-	laneDelegate = common.HexToAddress("0x3a11e704")
+	laneSender = common.HexToAddress("0x5e4de7")
+	// laneAuthority exists in laneState, so authorizing from it refunds
+	// part of the authorization charge.
+	laneAuthorityKey, _ = crypto.HexToECDSA("8a1f9a8f95be41cd7ccb6168179afb4504aefe388d1e14474d32c45c72ce7b7a")
+	laneAuthority       = crypto.PubkeyToAddress(laneAuthorityKey.PublicKey)
+	lanePayee           = common.HexToAddress("0xbee")
+	laneCoinbase        = common.HexToAddress("0xc0ffee")
+	laneToken           = common.HexToAddress("0x70ce0001")
+	laneRevToken        = common.HexToAddress("0x70ce0002")
+	laneOther           = common.HexToAddress("0x70ce0003")
+	laneBurner          = common.HexToAddress("0x70ce0004")
+	laneWallet          = common.HexToAddress("0x3a11e701")
+	laneRevWrap         = common.HexToAddress("0x3a11e702")
+	laneSwallow         = common.HexToAddress("0x3a11e703")
+	laneDelegate        = common.HexToAddress("0x3a11e704")
 
 	laneBaseFee = big.NewInt(250_000_000_000)
 	laneTip     = big.NewInt(100_000_000_000)
@@ -111,6 +115,7 @@ func laneState(t *testing.T) *state.StateDB {
 	db.SetCode(laneSwallow, forwarder(laneRevWrap, false), tracing.CodeChangeUnspecified)
 	db.SetCode(laneDelegate, delegator(laneRevWrap), tracing.CodeChangeUnspecified)
 	db.AddBalance(laneSender, uint256.NewInt(1e18), tracing.BalanceChangeUnspecified)
+	db.AddBalance(laneAuthority, uint256.NewInt(1), tracing.BalanceChangeUnspecified)
 
 	return db
 }
@@ -723,6 +728,37 @@ func TestPaymentLaneExtraIntrinsicGas(t *testing.T) {
 	require.Greater(t, floor, trail)
 	require.Equal(t, floor, PaymentLaneExtraIntrinsicGas(lane, true, laneSender, &laneToken, trailing, nil, nil))
 	require.Zero(t, PaymentLaneExtraIntrinsicGas(lane, true, laneSender, &laneToken, payment, nil, nil))
+}
+
+// A payment's share is what it used itself: trailing calldata a successful
+// transfer pays at its standard cost (the floor does not bind) and an
+// authorization an existing authority is partly refunded for leave it
+// unchanged.
+func TestPaymentLaneAttemptOwnGas(t *testing.T) {
+	t.Parallel()
+
+	cfg := laneChainConfig(t)
+	cfg.PragueBlock = big.NewInt(0)
+	cfg.Bor.PaymentLaneAt(cfg.Bor.PaymentLaneBlock).NonPaymentGasCapPercentage = 90
+
+	input := transferInput(lanePayee, 1)
+	plain := runLaneTx(t, cfg, true, laneToken, input)
+	require.Positive(t, plain.result.PaymentLaneGas)
+
+	padded := runLaneTx(t, cfg, true, laneToken, append(append([]byte{}, input...), bytes.Repeat([]byte{0xff}, 32)...))
+	require.Equal(t, plain.result.UsedGas+32*params.TxDataNonZeroGasEIP2028, padded.result.UsedGas, "the floor does not bind")
+	require.Equal(t, plain.result.PaymentLaneCapacityGas, padded.result.PaymentLaneCapacityGas)
+
+	auth, err := types.SignSetCode(laneAuthorityKey, types.SetCodeAuthorization{
+		ChainID: *uint256.MustFromBig(cfg.ChainID), Address: common.HexToAddress("0xdead"),
+	})
+	require.NoError(t, err)
+
+	authorized := runLaneTxWith(t, cfg, true, laneToken, input, func(m *Message) {
+		m.SetCodeAuthorizations = []types.SetCodeAuthorization{auth}
+	})
+	require.Equal(t, plain.result.UsedGas+params.TxAuthTupleGas, authorized.result.UsedGas, "the existing authority is refunded")
+	require.Equal(t, plain.result.PaymentLaneCapacityGas, authorized.result.PaymentLaneCapacityGas)
 }
 
 // When the EIP-7623 floor binds, padding a cheap payment attempt with

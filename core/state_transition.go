@@ -295,6 +295,12 @@ type stateTransition struct {
 	// This is useful during parallel state transition, where the common account read/write should be minimized.
 	noFeeBurnAndTip bool
 	noFeeLog        bool // If true, skip fee transfer log and coinbase balance read (for parallel execution)
+
+	// Gas the transaction paid up front, and its gas used before refunds
+	// and the calldata floor: the payment lane prices an attempt's own
+	// share of it.
+	intrinsicGas uint64
+	peakGasUsed  uint64
 }
 
 // newStateTransition initialises and returns a new state transition object.
@@ -540,6 +546,7 @@ func (st *stateTransition) execute() (*ExecutionResult, error) {
 		t.OnGasChange(st.gasRemaining, st.gasRemaining-gas, tracing.GasChangeTxIntrinsicGas)
 	}
 	st.gasRemaining -= gas
+	st.intrinsicGas = gas
 
 	if rules.IsEIP4762 {
 		st.evm.AccessEvents.AddTxOrigin(msg.From)
@@ -603,6 +610,7 @@ func (st *stateTransition) execute() (*ExecutionResult, error) {
 	// Record the gas used excluding gas refunds. This value represents the actual
 	// gas allowance required to complete execution.
 	peakGasUsed := st.gasUsed()
+	st.peakGasUsed = peakGasUsed
 
 	// Compute refund counter, capped to a refund quotient.
 	st.gasRemaining += st.calcRefund()

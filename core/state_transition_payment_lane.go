@@ -203,28 +203,48 @@ func PaymentLaneAttemptGas(lane *params.PaymentLaneConfig, from common.Address, 
 // a payment that fails or moves nothing still pays full price and uses the
 // payment share, instead of being refused for free by the block builder.
 func (st *stateTransition) paymentLaneCapacity(laneGas uint64) uint64 {
-	if bound := PaymentLaneAttemptGas(st.evm.PaymentLane(), st.msg.From, st.msg.To, st.msg.Data); bound > 0 {
-		// Under the bound, access-list, authorization and trailing calldata
-		// gas would fill the room a cheap (e.g. reverting) attempt leaves, so
-		// it comes off first.
-		used := st.gasUsed()
-		return min(used-min(st.attemptExtraIntrinsic(), used), bound)
+	lane := st.evm.PaymentLane()
+	if bound := PaymentLaneAttemptGas(lane, st.msg.From, st.msg.To, st.msg.Data); bound > 0 {
+		return min(st.attemptOwnGas(lane), bound, st.gasUsed())
 	}
 
 	return laneGas
 }
 
-func (st *stateTransition) attemptExtraIntrinsic() uint64 {
-	return PaymentLaneExtraIntrinsicGas(st.evm.PaymentLane(), st.evm.ChainConfig().IsPrague(st.evm.Context.BlockNumber), st.msg.From, st.msg.To, st.msg.Data, st.msg.AccessList, st.msg.SetCodeAuthorizations)
+// attemptOwnGas is what a direct payment attempt would have used without its
+// access list, authorizations and trailing calldata: the intrinsic gas of the
+// payment calldata plus the execution, at least that calldata's own EIP-7623
+// floor. None of the extras, nor the floor uplift they cause, can fill the
+// room a cheap (e.g. reverting) attempt leaves under the bound. Refunds,
+// authorization ones included, only lower the gas used.
+func (st *stateTransition) attemptOwnGas(lane *params.PaymentLaneConfig) uint64 {
+	callLen, _ := vm.DirectPaymentCall(lane, st.msg.From, *st.msg.To, st.msg.Data)
+	payment := st.msg.Data[:callLen]
+
+	own, err := IntrinsicGas(payment, nil, nil, false, true, true, false)
+	if err != nil {
+		return 0
+	}
+
+	own += st.peakGasUsed - min(st.intrinsicGas, st.peakGasUsed)
+
+	if st.evm.ChainConfig().IsPrague(st.evm.Context.BlockNumber) {
+		if floor, err := FloorDataGas(payment); err == nil {
+			own = max(own, floor)
+		}
+	}
+
+	return own
 }
 
-// PaymentLaneExtraIntrinsicGas is the intrinsic gas a transaction pays (as in
-// IntrinsicGas) for its access list, its authorizations and, on a direct
+// PaymentLaneExtraIntrinsicGas bounds, before execution, the gas a
+// transaction pays for its access list, its authorizations and, on a direct
 // payment call, the calldata past the payment: none of it counts toward the
-// payment share of a block. With the EIP-7623 floor (Prague), trailing
-// calldata is charged at the higher of its standard and floor cost: when the
-// floor binds, each trailing byte adds its floor cost to the gas used, and
-// pricing it at the standard cost would count the difference as payment gas.
+// payment share of a block. It is the block builder's admission bound, so it
+// errs high: authorizations at their full charge (an existing authority
+// refunds part of it), and with the EIP-7623 floor (Prague) trailing
+// calldata at the higher of its standard and floor cost, since the floor may
+// bind. Settlement measures the attempt's own gas instead (attemptOwnGas).
 // All of it is bounded by the tx size, so the sum cannot overflow.
 func PaymentLaneExtraIntrinsicGas(lane *params.PaymentLaneConfig, prague bool, from common.Address, to *common.Address, data []byte, accessList types.AccessList, auths []types.SetCodeAuthorization) uint64 {
 	extra := uint64(len(accessList))*params.TxAccessListAddressGas +
