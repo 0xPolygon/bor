@@ -170,6 +170,7 @@ type laneMeter struct {
 	fgnGasOff     uint64                    // gas inside it that is not its own (payments, calls back into the asset)
 	fgnNoCap      bool                      // its own gas is unknown (the first credit landed inside it)
 	inReentry     bool                      // that call called back into the asset
+	reentryStart  int64                     // refund counter the call back is measured from
 	foreignRefund int64                     // refund counter change made by foreign frames inside the open payment frame
 	move          paymentMove               // movement the open payment frame asked for
 	moved         bool                      // the asset logged that movement
@@ -213,6 +214,7 @@ type laneFrame struct {
 	fgnStart   int64  // fgnStart when the frame started, restored if it fails
 	fgnGasOff  uint64 // fgnGasOff when the frame started, restored if it fails
 	fgnNoCap   bool   // fgnNoCap when the frame started, restored if it fails
+	reStart    int64  // reentryStart when the frame started, restored if it fails
 	reentry    bool   // the frame calls back into the asset from code outside it
 	inner      bool   // the frame is an uncredited call into another listed asset, inside an asset call
 	innerAddr  common.Address
@@ -231,7 +233,7 @@ func (evm *EVM) laneStart() laneFrame {
 		checkpoint: evm.lane.gas, moved: evm.lane.moved, fRefund: evm.lane.foreignRefund, debt: evm.lane.refundDebt, netted: evm.lane.netted, taken: evm.lane.refundTaken,
 		credited: len(evm.lane.credited), nested: evm.lane.assetNested, base: evm.lane.assetBase,
 		fgnGas: evm.lane.assetFgnGas, fgnRef: evm.lane.assetFgnRef, fgnStart: evm.lane.fgnStart,
-		fgnGasOff: evm.lane.fgnGasOff, fgnNoCap: evm.lane.fgnNoCap,
+		fgnGasOff: evm.lane.fgnGasOff, fgnNoCap: evm.lane.fgnNoCap, reStart: evm.lane.reentryStart,
 	}
 }
 
@@ -251,7 +253,7 @@ func (evm *EVM) laneRollback(f laneFrame) {
 	evm.lane.netted, evm.lane.refundTaken = f.netted, f.taken
 	evm.lane.credited, evm.lane.assetNested, evm.lane.assetBase = evm.lane.credited[:f.credited], f.nested, f.base
 	evm.lane.assetFgnGas, evm.lane.assetFgnRef, evm.lane.fgnStart = f.fgnGas, f.fgnRef, f.fgnStart
-	evm.lane.fgnGasOff, evm.lane.fgnNoCap = f.fgnGasOff, f.fgnNoCap
+	evm.lane.fgnGasOff, evm.lane.fgnNoCap, evm.lane.reentryStart = f.fgnGasOff, f.fgnNoCap, f.reStart
 }
 
 // laneOpenCall is called once a CALL frame is about to run code at addr. A
@@ -271,9 +273,11 @@ func (evm *EVM) laneOpenCall(f *laneFrame, caller, addr common.Address, input []
 	m := paymentCall(caller, addr, input, evm.lane.cfg.CountAllowancePulls)
 	if m.n == 0 || !evm.lane.cfg.MeetsMinAmount(addr, m.amount[:]) {
 		evm.laneOpenAsset(f, addr)
-		evm.laneOpenAssetForeign(f, addr)
-		evm.laneOpenReentry(f, addr)
 		evm.laneOpenInnerAsset(f, addr)
+		if !f.inner {
+			evm.laneOpenAssetForeign(f, addr)
+		}
+		evm.laneOpenReentry(f, addr)
 		return
 	}
 
@@ -313,7 +317,8 @@ func (evm *EVM) laneOpenAssetForeign(f *laneFrame, addr common.Address) {
 
 // laneOpenInnerAsset gives an uncredited call into another listed asset, made
 // inside an asset call, its own refund window: what it earns back is owed by
-// an earlier credit in that asset. For the enclosing call it is foreign.
+// an earlier credit in that asset. The enclosing call leaves it out, as it
+// does a nested payment.
 func (evm *EVM) laneOpenInnerAsset(f *laneFrame, addr common.Address) {
 	if f.asset || !evm.lane.inAsset || addr == evm.lane.assetAddr {
 		return
@@ -331,7 +336,7 @@ func (evm *EVM) laneOpenReentry(f *laneFrame, addr common.Address) {
 		return
 	}
 
-	f.reentry, f.refund, evm.lane.inReentry = true, evm.StateDB.GetRefund(), true
+	f.reentry, evm.lane.inReentry, evm.lane.reentryStart = true, true, int64(evm.StateDB.GetRefund())
 }
 
 // creditedIn reports whether a payment frame in asset has been credited.
@@ -379,13 +384,17 @@ func (evm *EVM) laneClose(f laneFrame, gasUsed uint64, err error) {
 		evm.lane.foreignRefund += evm.refundSince(f.refund)
 	}
 
-	if f.inner && evm.lane.creditedIn(f.innerAddr) {
-		evm.lane.refundDebt += uint64(max(evm.refundSince(f.refund), 0))
+	if f.inner {
+		inner := evm.refundSince(f.refund)
+		if evm.lane.creditedIn(f.innerAddr) {
+			evm.lane.refundDebt += uint64(max(inner, 0))
+		}
+		evm.laneSettleNested(inner, gasUsed)
 	}
 
 	if f.reentry {
 		evm.lane.inReentry = false
-		evm.lane.fgnStart += evm.refundSince(f.refund)
+		evm.lane.fgnStart += int64(evm.StateDB.GetRefund()) - evm.lane.reentryStart
 		evm.lane.fgnGasOff += gasUsed
 	}
 
@@ -467,25 +476,32 @@ func (evm *EVM) laneClosePayment(f laneFrame, gasUsed uint64, err error) {
 // nothing to owe, so the call's debt is measured from there.
 func (evm *EVM) laneNestInAsset(gasUsed uint64) {
 	l := &evm.lane
-	inHook := l.inAssetFgn && !l.inReentry
-	if l.creditedIn(l.assetAddr) {
-		// Counted once: a payment made from a hook is left out of the
-		// hook's own refund and gas.
-		nested := evm.refundSince(l.refund)
-		l.assetNested += nested
-		if inHook {
-			l.fgnStart += nested
-			l.fgnGasOff += gasUsed
-		}
-
+	if l.asset != l.assetAddr || l.creditedIn(l.assetAddr) {
+		evm.laneSettleNested(evm.refundSince(l.refund), gasUsed)
 		return
 	}
 
 	// The debt window starts here, for foreign refunds too.
-	now := evm.StateDB.GetRefund()
-	l.assetBase, l.assetNested = now, 0
-	l.assetFgnGas, l.assetFgnRef, l.fgnStart = 0, 0, int64(now)
-	l.fgnNoCap = l.fgnNoCap || inHook
+	now := int64(evm.StateDB.GetRefund())
+	l.assetBase, l.assetNested = uint64(now), 0
+	l.assetFgnGas, l.assetFgnRef, l.fgnStart = 0, 0, now
+	l.fgnNoCap = l.fgnNoCap || l.inAssetFgn
+	if l.inReentry {
+		l.reentryStart = now
+	}
+}
+
+// laneSettleNested leaves a nested call that settled its own refund (a
+// payment, a call into another asset) out of the enclosing asset call's
+// window, counted once: out of its hook's refund and gas too, when made
+// from one.
+func (evm *EVM) laneSettleNested(refund int64, gasUsed uint64) {
+	l := &evm.lane
+	l.assetNested += refund
+	if l.inAssetFgn && !l.inReentry {
+		l.fgnStart += refund
+		l.fgnGasOff += gasUsed
+	}
 }
 
 // laneCredit credits a payment frame that moved what it asked for. Foreign

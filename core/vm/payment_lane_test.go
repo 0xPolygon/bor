@@ -1459,6 +1459,49 @@ func TestPaymentLaneAssetCallRefundWindows(t *testing.T) {
 		require.Equal(t, uint64(19_900), s.evm.lane.refundDebt)
 	})
 
+	// Both assets were paid in: the inner call's restore is charged to B
+	// once, not again in A's window.
+	t.Run("an inner asset call's refund is charged once", func(t *testing.T) {
+		t.Parallel()
+
+		s := newLaneRefundScenario(t)
+		other := common.HexToAddress("0x70ce0002")
+		s.evm.lane.cfg = &params.PaymentLaneConfig{Assets: []common.Address{s.token, other}, BaseFeeDiscountBps: 5000, ActiveGasPercentage: 70}
+		s.pay(wallet, 30_000, 0)
+		s.token, other = other, s.token
+		s.pay(wallet, 30_000, 0)
+		s.token, other = other, s.token
+
+		s.assetCall(func() {
+			f := s.evm.laneStart()
+			s.evm.laneOpenCall(&f, s.token, other, nil)
+			require.True(t, f.inner)
+			s.db.AddRefund(19_900)
+			s.evm.laneClose(f, 10_000, nil)
+		}, 0)
+		require.Equal(t, uint64(19_900), s.evm.lane.refundDebt)
+	})
+
+	// The first credit lands inside the hook's call back into the asset: the
+	// hook's later refund is judged from that credit, once.
+	t.Run("a first credit inside a call back is windowed once", func(t *testing.T) {
+		t.Parallel()
+
+		s := newLaneRefundScenario(t)
+		s.assetCall(func() {
+			s.hook(60_000, 0, func() {
+				f := s.evm.laneStart()
+				s.evm.laneOpenCall(&f, hookAddr, s.token, nil)
+				require.True(t, f.reentry)
+				s.db.AddRefund(4_800)
+				s.pay(s.token, 30_000, 0)
+				s.evm.laneClose(f, 40_000, nil)
+				s.db.AddRefund(19_900)
+			})
+		}, 0)
+		require.Equal(t, uint64(19_900), s.evm.lane.refundDebt)
+	})
+
 	t.Run("a hook refund before the first credit does not offset later debt", func(t *testing.T) {
 		t.Parallel()
 
