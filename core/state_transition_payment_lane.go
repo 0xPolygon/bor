@@ -161,7 +161,8 @@ func (st *stateTransition) paymentLaneGasUsed(vmerr error) uint64 {
 	}
 
 	laneGas, netted, taken, debt := st.evm.PaymentLaneRefunds()
-	if _, txCallLen := st.evm.PaymentLaneGas(); txCallLen > 0 {
+	_, txCallLen := st.evm.PaymentLaneGas()
+	if txCallLen > 0 {
 		// The same intrinsic gas the transaction paid for that calldata,
 		// without access list or authorizations.
 		intrinsic, err := IntrinsicGas(st.msg.Data[:txCallLen], nil, nil, false, true, true, false)
@@ -179,7 +180,29 @@ func (st *stateTransition) paymentLaneGasUsed(vmerr error) uint64 {
 	netted += debt
 	laneGas += min(netted, taken-min(taken, st.execRefund))
 
-	return min(laneGas, st.gasUsed())
+	return min(max(laneGas, st.paymentCalldataFloor(txCallLen)), st.gasUsed())
+}
+
+// paymentCalldataFloor is the EIP-7623 floor of a direct payment's own
+// calldata when the transaction paid the floor (0 otherwise): the payment
+// was charged at least that much, all of it for the payment. Without the
+// floor binding, the payment's cost is its own work, already counted.
+func (st *stateTransition) paymentCalldataFloor(txCallLen int) uint64 {
+	if txCallLen == 0 || !st.evm.ChainConfig().IsPrague(st.evm.Context.BlockNumber) {
+		return 0
+	}
+
+	all, err := FloorDataGas(st.msg.Data)
+	if err != nil || st.gasUsed() != all {
+		return 0
+	}
+
+	floor, err := FloorDataGas(st.msg.Data[:txCallLen])
+	if err != nil {
+		return 0
+	}
+
+	return floor
 }
 
 // PaymentLaneAttemptGas is the most gas a transaction from `from` to `to`

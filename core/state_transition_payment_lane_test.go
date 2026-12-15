@@ -44,10 +44,13 @@ var (
 	// laneHeavyToken's transfer runs past its frame bound and earns a large
 	// refund (two slots set and restored), so both caps apply.
 	laneHeavyToken = common.HexToAddress("0x70ce0007")
-	laneWallet     = common.HexToAddress("0x3a11e701")
-	laneRevWrap    = common.HexToAddress("0x3a11e702")
-	laneSwallow    = common.HexToAddress("0x3a11e703")
-	laneDelegate   = common.HexToAddress("0x3a11e704")
+	// laneWarmToken is laneTestToken with its slot already set, so a
+	// transfer executes cheaply.
+	laneWarmToken = common.HexToAddress("0x70ce0008")
+	laneWallet    = common.HexToAddress("0x3a11e701")
+	laneRevWrap   = common.HexToAddress("0x3a11e702")
+	laneSwallow   = common.HexToAddress("0x3a11e703")
+	laneDelegate  = common.HexToAddress("0x3a11e704")
 
 	laneBaseFee = big.NewInt(250_000_000_000)
 	laneTip     = big.NewInt(100_000_000_000)
@@ -135,6 +138,8 @@ func laneState(t *testing.T) *state.StateDB {
 	i := bytes.LastIndex(laneTestToken, set)
 	db.SetCode(laneToggleToken, append(append(bytes.Clone(laneTestToken[:i]), toggle...), laneTestToken[i+len(set):]...), tracing.CodeChangeUnspecified)
 	db.SetCode(laneTwice, payTwice(laneToggleToken), tracing.CodeChangeUnspecified)
+	db.SetCode(laneWarmToken, laneTestToken, tracing.CodeChangeUnspecified)
+	db.SetState(laneWarmToken, common.Hash{}, common.Hash{31: 1})
 	heavy := common.FromHex("600160015560006001556001600255600060025562026000515000")
 	db.SetCode(laneHeavyToken, append(bytes.Clone(laneTestToken[:len(laneTestToken)-1]), heavy...), tracing.CodeChangeUnspecified)
 	db.SetCode(laneBurner, []byte{byte(vm.JUMPDEST), byte(vm.PUSH1), 0, byte(vm.JUMP)}, tracing.CodeChangeUnspecified)
@@ -868,6 +873,38 @@ func TestPaymentLaneFloorCancelsRefund(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, floor, out.result.UsedGas, "the floor binds")
 	require.Less(t, out.result.MaxUsedGas-out.evm.StateDB.GetRefund(), floor, "the floor cancels part of the refund")
+	require.Equal(t, out.result.UsedGas, out.result.PaymentLaneGas)
+}
+
+// A direct EIP-3009 payment with dense calldata and cheap execution pays its
+// calldata floor: all of it is the payment's, so all of it is payment gas.
+func TestPaymentLaneCalldataFloorCredited(t *testing.T) {
+	t.Parallel()
+
+	cfg := laneChainConfig(t)
+	cfg.PragueBlock = big.NewInt(0)
+	lane := cfg.Bor.PaymentLaneAt(cfg.Bor.PaymentLaneBlock)
+	lane.Assets = append(lane.Assets, laneWarmToken)
+
+	word := func(b byte) []byte { return bytes.Repeat([]byte{b}, 32) }
+	input := []byte{0xe3, 0xee, 0x16, 0x0e}
+	input = append(input, common.LeftPadBytes(laneSender[:], 32)...)
+	input = append(input, common.LeftPadBytes(common.HexToAddress("0xbeefbeefbeefbeefbeefbeefbeefbeefbeefbeef").Bytes(), 32)...)
+	input = append(input, word(0x11)...) // value
+	input = append(input, make([]byte, 32)...)
+	input = append(input, word(0x22)...) // validBefore
+	input = append(input, word(0x33)...) // nonce
+	input = append(input, common.LeftPadBytes([]byte{27}, 32)...)
+	input = append(input, word(0x44)...) // r
+	input = append(input, word(0x55)...) // s
+
+	out := runLaneTx(t, cfg, true, laneWarmToken, input)
+	_, txCallLen := out.evm.PaymentLaneGas()
+	require.Equal(t, len(input), txCallLen)
+
+	floor, err := FloorDataGas(input)
+	require.NoError(t, err)
+	require.Equal(t, floor, out.result.UsedGas, "the floor binds")
 	require.Equal(t, out.result.UsedGas, out.result.PaymentLaneGas)
 }
 
