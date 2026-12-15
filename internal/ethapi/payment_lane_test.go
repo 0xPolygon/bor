@@ -577,8 +577,9 @@ func TestPaymentLaneQuoteTxGasCap(t *testing.T) {
 			cfg.Bor = &bor
 
 			gspec := &core.Genesis{
-				Config:  &cfg,
-				BaseFee: big.NewInt(params.InitialBaseFee),
+				Config:   &cfg,
+				GasLimit: 60_000_000,
+				BaseFee:  big.NewInt(params.InitialBaseFee),
 				Alloc: types.GenesisAlloc{
 					sender:   {Balance: new(big.Int).Mul(big.NewInt(1e18), big.NewInt(1e3))},
 					gasProbe: {Code: []byte{byte(vm.GAS), byte(vm.PUSH1), 0, byte(vm.MSTORE), byte(vm.PUSH1), 32, byte(vm.PUSH1), 0, byte(vm.REVERT)}},
@@ -628,14 +629,14 @@ func TestQuoteGasCap(t *testing.T) {
 		{"uncapped rpc", 5, nil, 0, params.MaxTxGas, false},
 		{"rpc cap below", 5, nil, 10_000_000, 10_000_000, false},
 		{"rpc cap at the limit", 5, nil, params.MaxTxGas, params.MaxTxGas, false},
-		{"no bor config", 5, nil, 0, 0, false},
+		{"no bor config", 5, nil, 0, 60_000_000, false},
 	} {
 		cfg := &capped
 		if tc.name == "no bor config" {
 			cfg = &params.ChainConfig{}
 		}
 
-		got, err := quoteGasCap(cfg, big.NewInt(tc.number), tc.gas, tc.rpcCap)
+		got, err := quoteGasCap(cfg, big.NewInt(tc.number), tc.gas, tc.rpcCap, 60_000_000)
 		if tc.err {
 			require.ErrorIs(t, err, core.ErrGasLimitTooHigh, tc.name)
 			continue
@@ -644,4 +645,16 @@ func TestQuoteGasCap(t *testing.T) {
 		require.NoError(t, err, tc.name)
 		require.Equal(t, tc.want, got, tc.name)
 	}
+
+	// The next block's gas limit bounds the quote too.
+	got, err := quoteGasCap(&capped, big.NewInt(5), nil, 50_000_000, 30_000_000)
+	require.NoError(t, err)
+	require.Equal(t, uint64(30_000_000), got)
+
+	got, err = quoteGasCap(&capped, big.NewInt(4), g(30_000_000), 0, 30_000_000)
+	require.NoError(t, err)
+	require.Equal(t, uint64(30_000_000), got)
+
+	_, err = quoteGasCap(&capped, big.NewInt(4), g(30_000_001), 0, 30_000_000)
+	require.ErrorIs(t, err, core.ErrGasLimitReached)
 }

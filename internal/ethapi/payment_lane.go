@@ -129,7 +129,7 @@ func (api *BorAPI) simulateNextBlock(ctx context.Context, args TransactionArgs, 
 		return nil, errors.New("latest state unavailable")
 	}
 
-	gasCap, err := quoteGasCap(api.b.ChainConfig(), new(big.Int).Add(parent.Number, common.Big1), sim.Gas, api.b.RPCGasCap())
+	gasCap, err := quoteGasCap(api.b.ChainConfig(), new(big.Int).Add(parent.Number, common.Big1), sim.Gas, api.b.RPCGasCap(), parent.GasLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -157,22 +157,27 @@ func (api *BorAPI) simulateNextBlock(ctx context.Context, args TransactionArgs, 
 
 // quoteGasCap is the most gas a quote for block number may default to, and
 // refuses a gas limit no transaction in that block could carry: doCall skips
-// the transaction checks, so the EIP-7825 cap (Osaka, or Madhugiri on Bor) is
-// applied here. rpcGasCap 0 means uncapped.
-func quoteGasCap(cfg *params.ChainConfig, number *big.Int, gas *hexutil.Uint64, rpcGasCap uint64) (uint64, error) {
-	if !cfg.IsOsaka(number) && (cfg.Bor == nil || !cfg.Bor.IsMadhugiri(number)) {
-		return rpcGasCap, nil
+// the transaction checks, so the block gas limit and the EIP-7825 cap (Osaka,
+// or Madhugiri on Bor) are applied here. rpcGasCap 0 means uncapped.
+func quoteGasCap(cfg *params.ChainConfig, number *big.Int, gas *hexutil.Uint64, rpcGasCap, blockGasLimit uint64) (uint64, error) {
+	limit := blockGasLimit
+	if cfg.IsOsaka(number) || (cfg.Bor != nil && cfg.Bor.IsMadhugiri(number)) {
+		if gas != nil && uint64(*gas) > params.MaxTxGas {
+			return 0, fmt.Errorf("%w (cap: %d, tx: %d)", core.ErrGasLimitTooHigh, params.MaxTxGas, uint64(*gas))
+		}
+
+		limit = min(limit, params.MaxTxGas)
 	}
 
-	if gas != nil && uint64(*gas) > params.MaxTxGas {
-		return 0, fmt.Errorf("%w (cap: %d, tx: %d)", core.ErrGasLimitTooHigh, params.MaxTxGas, uint64(*gas))
+	if gas != nil && uint64(*gas) > blockGasLimit {
+		return 0, fmt.Errorf("%w: gas %d above the block gas limit %d", core.ErrGasLimitReached, uint64(*gas), blockGasLimit)
 	}
 
 	if rpcGasCap == 0 {
-		return params.MaxTxGas, nil
+		return limit, nil
 	}
 
-	return min(rpcGasCap, params.MaxTxGas), nil
+	return min(rpcGasCap, limit), nil
 }
 
 // nextHeader is the block after parent as far as a call can see it: its
