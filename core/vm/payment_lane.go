@@ -159,6 +159,7 @@ type laneMeter struct {
 	credited      bool                      // a payment frame has been credited
 	inAsset       bool                      // an uncredited call into a listed asset is on the call stack
 	assetNested   int64                     // refund change of credited frames inside that call, already accounted
+	assetBase     uint64                    // refund counter that call's debt is measured from
 	foreignRefund int64                     // refund counter change made by foreign frames inside the open payment frame
 	move          paymentMove               // movement the open payment frame asked for
 	moved         bool                      // the asset logged that movement
@@ -195,11 +196,12 @@ type laneFrame struct {
 	netted     uint64 // netted when the frame started, restored if it fails
 	credited   bool   // credited when the frame started, restored if it fails
 	nested     int64  // assetNested when the frame started, restored if it fails
+	base       uint64 // assetBase when the frame started, restored if it fails
 	credit     bool   // the frame is a payment frame
 	foreign    bool   // the frame runs code outside the asset, inside a payment frame
 	asset      bool   // the frame is an uncredited call into a listed asset
 	callLen    int    // canonical calldata length of a payment frame
-	refund     uint64 // refund counter when a foreign or asset frame started
+	refund     uint64 // refund counter when a foreign frame started
 }
 
 // laneStart opens the bookkeeping of a frame. Every frame that fails drops
@@ -207,7 +209,7 @@ type laneFrame struct {
 func (evm *EVM) laneStart() laneFrame {
 	return laneFrame{
 		checkpoint: evm.lane.gas, moved: evm.lane.moved, fRefund: evm.lane.foreignRefund, debt: evm.lane.refundDebt, netted: evm.lane.netted,
-		credited: evm.lane.credited, nested: evm.lane.assetNested,
+		credited: evm.lane.credited, nested: evm.lane.assetNested, base: evm.lane.assetBase,
 	}
 }
 
@@ -225,7 +227,7 @@ func (evm *EVM) laneDropOnError(f laneFrame, err error) {
 func (evm *EVM) laneRollback(f laneFrame) {
 	evm.lane.gas, evm.lane.moved, evm.lane.foreignRefund, evm.lane.refundDebt = f.checkpoint, f.moved, f.fRefund, f.debt
 	evm.lane.netted = f.netted
-	evm.lane.credited, evm.lane.assetNested = f.credited, f.nested
+	evm.lane.credited, evm.lane.assetNested, evm.lane.assetBase = f.credited, f.nested, f.base
 }
 
 // laneOpenCall is called once a CALL frame is about to run code at addr. A
@@ -263,7 +265,7 @@ func (evm *EVM) laneOpenAsset(f *laneFrame) {
 		return
 	}
 
-	f.asset, f.refund, evm.lane.inAsset, evm.lane.assetNested = true, evm.StateDB.GetRefund(), true, 0
+	f.asset, evm.lane.inAsset, evm.lane.assetNested, evm.lane.assetBase = true, true, 0, evm.StateDB.GetRefund()
 }
 
 // laneOpenFrame is called once a frame is about to run code in the context
@@ -309,7 +311,7 @@ func (evm *EVM) laneClose(f laneFrame, gasUsed uint64, err error) {
 	if f.asset {
 		evm.lane.inAsset = false
 		if evm.lane.credited {
-			evm.lane.refundDebt += uint64(max(int64(evm.StateDB.GetRefund())-int64(f.refund)-evm.lane.assetNested, 0))
+			evm.lane.refundDebt += uint64(max(int64(evm.StateDB.GetRefund())-int64(evm.lane.assetBase)-evm.lane.assetNested, 0))
 		}
 	}
 
@@ -317,8 +319,14 @@ func (evm *EVM) laneClose(f laneFrame, gasUsed uint64, err error) {
 		evm.lane.inFrame = false
 		if evm.lane.inAsset {
 			// A payment made from inside an uncredited asset call (a native
-			// meta-transaction) settles its own refund here.
-			evm.lane.assetNested += int64(evm.StateDB.GetRefund()) - int64(evm.lane.refund)
+			// meta-transaction) settles its own refund here. Before the
+			// first credit there is nothing to owe, so the call's debt is
+			// measured from there.
+			if evm.lane.credited {
+				evm.lane.assetNested += int64(evm.StateDB.GetRefund()) - int64(evm.lane.refund)
+			} else {
+				evm.lane.assetBase, evm.lane.assetNested = evm.StateDB.GetRefund(), 0
+			}
 		}
 		if err == nil && !evm.lane.moved && evm.lane.credited {
 			// A payment-shaped call that moved nothing is still the asset's

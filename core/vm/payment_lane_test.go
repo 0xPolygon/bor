@@ -524,6 +524,31 @@ func TestPaymentLaneFrameAccounting(t *testing.T) {
 		require.Equal(t, direct, run(outer))
 	})
 
+	// A refund the wrapping asset call earns before any payment is credited
+	// is owed by nothing.
+	t.Run("an asset call's refund before the first credit is not owed", func(t *testing.T) {
+		t.Parallel()
+
+		outer, relay := common.HexToAddress("0x70ce0003"), common.HexToAddress("0x3a11e705")
+		churn := []byte{byte(PUSH1), 1, byte(PUSH1), 1, byte(SSTORE), byte(PUSH1), 0, byte(PUSH1), 1, byte(SSTORE)}
+		wrap := append(churn, forwardTo(token)...)
+		toSelf := func(via common.Address) []byte {
+			code := append(append([]byte{}, copyCalldata...), byte(ADDRESS), byte(PUSH1), 4, byte(MSTORE))
+			return append(callOp(code, CALL, via), byte(STOP))
+		}
+
+		run := func(via common.Address) uint64 {
+			codes := map[common.Address][]byte{token: payToken, outer: wrap, relay: wrap, wallet: toSelf(via)}
+			gas, _, _ := runLaneFrames(t, wallet, codes, token, outer)
+
+			return gas
+		}
+
+		direct := run(relay)
+		require.Positive(t, direct)
+		require.Equal(t, direct, run(outer))
+	})
+
 	// A wallet setting and restoring its own slot around a payment (a
 	// storage reentrancy guard) earns a refund the payment never paid for.
 	t.Run("a wallet's own refund leaves the credit alone", func(t *testing.T) {
