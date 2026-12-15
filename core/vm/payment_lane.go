@@ -316,63 +316,99 @@ func (evm *EVM) laneClose(f laneFrame, gasUsed uint64, err error) {
 	if f.foreign {
 		evm.lane.inForeign = false
 		evm.lane.foreign += gasUsed
-		evm.lane.foreignRefund += int64(evm.StateDB.GetRefund()) - int64(f.refund)
+		evm.lane.foreignRefund += evm.refundSince(f.refund)
 	}
 
 	if f.asset {
-		evm.lane.inAsset = false
-		if evm.lane.creditedIn(evm.lane.assetAddr) {
-			evm.lane.refundDebt += uint64(max(int64(evm.StateDB.GetRefund())-int64(evm.lane.assetBase)-evm.lane.assetNested, 0))
-		}
+		evm.laneCloseAsset()
 	}
 
 	if f.credit {
-		evm.lane.inFrame = false
-		if evm.lane.inAsset {
-			// A payment made from inside an uncredited asset call (a native
-			// meta-transaction) settles its own refund here. Before the
-			// first credit in that asset there is nothing to owe, so the
-			// call's debt is measured from there.
-			if evm.lane.creditedIn(evm.lane.assetAddr) {
-				evm.lane.assetNested += int64(evm.StateDB.GetRefund()) - int64(evm.lane.refund)
-			} else {
-				evm.lane.assetBase, evm.lane.assetNested = evm.StateDB.GetRefund(), 0
-			}
-		}
-		if err == nil && !evm.lane.moved && evm.lane.creditedIn(evm.lane.asset) {
-			// A payment-shaped call that moved nothing is still the asset's
-			// own code: what it earns back is owed by an earlier credit.
-			// Foreign callbacks' refunds go with their gas, as below.
-			foreign := min(max(evm.lane.foreignRefund, 0), int64(evm.lane.foreign))
-			evm.lane.refundDebt += uint64(max(int64(evm.StateDB.GetRefund())-int64(evm.lane.refund)-foreign, 0))
-		}
-
-		if err == nil && evm.lane.moved {
-			// Foreign frames' refunds go with their gas, already excluded in
-			// full, up to that gas. A refund beyond the gas it comes with
-			// (e.g. restoring a slot an earlier payment set, from the frame
-			// or from a callback re-entering the asset) is owed by the
-			// credit already taken, so it is carried against the
-			// transaction's payment gas.
-			earned := uint64(max(int64(evm.StateDB.GetRefund())-int64(evm.lane.refund)-evm.lane.foreignRefund, 0))
-			own := gasUsed - min(evm.lane.foreign, gasUsed)
-			evm.lane.refundDebt += earned - min(earned, own)
-			evm.lane.refundDebt += uint64(max(evm.lane.foreignRefund-int64(evm.lane.foreign), 0))
-			credit := min(own-min(earned, own), evm.lane.move.maxGas)
-			evm.lane.netted += min(own, evm.lane.move.maxGas) - credit
-			evm.lane.refundTaken += min(earned, own)
-			evm.lane.gas += credit
-			if !evm.lane.creditedIn(evm.lane.asset) {
-				evm.lane.credited = append(evm.lane.credited, evm.lane.asset)
-			}
-			if evm.depth == 0 {
-				evm.lane.txCallLen = f.callLen
-			}
-		}
+		evm.laneClosePayment(f, gasUsed, err)
 	}
 
 	if err != nil {
 		evm.laneRollback(f)
+	}
+}
+
+// refundSince is the refund counter change since it read start.
+func (evm *EVM) refundSince(start uint64) int64 {
+	return int64(evm.StateDB.GetRefund()) - int64(start)
+}
+
+// laneCloseAsset settles an uncredited call into a listed asset: what it
+// earned back, net of the payments made inside it, is owed by an earlier
+// credit in that asset.
+func (evm *EVM) laneCloseAsset() {
+	evm.lane.inAsset = false
+	if evm.lane.creditedIn(evm.lane.assetAddr) {
+		evm.lane.refundDebt += uint64(max(evm.refundSince(evm.lane.assetBase)-evm.lane.assetNested, 0))
+	}
+}
+
+// laneClosePayment settles a payment frame.
+func (evm *EVM) laneClosePayment(f laneFrame, gasUsed uint64, err error) {
+	evm.lane.inFrame = false
+	if evm.lane.inAsset {
+		evm.laneNestInAsset()
+	}
+
+	if err != nil {
+		return
+	}
+
+	if evm.lane.moved {
+		evm.laneCredit(f, gasUsed)
+		return
+	}
+
+	if evm.lane.creditedIn(evm.lane.asset) {
+		// A payment-shaped call that moved nothing is still the asset's
+		// own code: what it earns back is owed by an earlier credit.
+		// Foreign callbacks' refunds go with their gas, as in laneCredit.
+		foreign := min(max(evm.lane.foreignRefund, 0), int64(evm.lane.foreign))
+		evm.lane.refundDebt += uint64(max(evm.refundSince(evm.lane.refund)-foreign, 0))
+	}
+}
+
+// laneNestInAsset settles, for the enclosing uncredited asset call, a
+// payment made inside it (a native meta-transaction): the payment accounts
+// for its own refund. Before the first credit in that asset there is
+// nothing to owe, so the call's debt is measured from there.
+func (evm *EVM) laneNestInAsset() {
+	if evm.lane.creditedIn(evm.lane.assetAddr) {
+		evm.lane.assetNested += evm.refundSince(evm.lane.refund)
+		return
+	}
+
+	evm.lane.assetBase, evm.lane.assetNested = evm.StateDB.GetRefund(), 0
+}
+
+// laneCredit credits a payment frame that moved what it asked for. Foreign
+// frames' refunds go with their gas, already excluded in full, up to that
+// gas. A refund beyond the gas it comes with (e.g. restoring a slot an
+// earlier payment set, from the frame or from a callback re-entering the
+// asset) is owed by the credit already taken, so it is carried against the
+// transaction's payment gas.
+func (evm *EVM) laneCredit(f laneFrame, gasUsed uint64) {
+	l := &evm.lane
+	earned := uint64(max(evm.refundSince(l.refund)-l.foreignRefund, 0))
+	own := gasUsed - min(l.foreign, gasUsed)
+	l.refundDebt += earned - min(earned, own)
+	l.refundDebt += uint64(max(l.foreignRefund-int64(l.foreign), 0))
+
+	credit := min(own-min(earned, own), l.move.maxGas)
+	l.netted += min(own, l.move.maxGas) - credit
+	l.refundTaken += min(earned, own)
+	l.gas += credit
+
+	if !l.creditedIn(l.asset) {
+		l.credited = append(l.credited, l.asset)
+	}
+
+	if evm.depth == 0 {
+		l.txCallLen = f.callLen
 	}
 }
 
