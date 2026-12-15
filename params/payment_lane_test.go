@@ -401,6 +401,10 @@ func TestCheckPaymentLaneTarget(t *testing.T) {
 		{"free base fee past the static target", BorConfig{PaymentLane: free(60), TargetGasPercentage: u(50)}, "free base fee up to 60% parent usage, above the miner EIP-1559 target 50%, in force from block 100"},
 		{"free base fee within the default target", BorConfig{PaymentLane: free(65)}, ""},
 		{"free base fee with a dynamic target", BorConfig{PaymentLane: free(60), EnableDynamicTargetGas: &on, TargetGasMinPercentage: u(15), TargetGasMaxPercentage: u(50)}, ""},
+		{"free base fee past the dynamic high-fee target", BorConfig{PaymentLane: free(60), TargetGasPercentage: u(30), EnableDynamicTargetGas: &on, TargetBaseFee: u(1), TargetGasMinPercentage: u(15), TargetGasMaxPercentage: u(50)}, "free base fee up to 60% parent usage, above the miner EIP-1559 target 50%"},
+		{"free base fee at the dynamic high-fee target", BorConfig{PaymentLane: free(60), TargetGasPercentage: u(30), EnableDynamicTargetGas: &on, TargetBaseFee: u(1), TargetGasMinPercentage: u(15), TargetGasMaxPercentage: u(60)}, ""},
+		{"dynamic target without a setpoint falls back to static", BorConfig{PaymentLane: free(60), TargetGasPercentage: u(30), EnableDynamicTargetGas: &on, TargetGasMinPercentage: u(15), TargetGasMaxPercentage: u(60)}, "above the miner EIP-1559 target 30%"},
+		{"invalid dynamic max falls back to static", BorConfig{PaymentLane: free(60), TargetGasPercentage: u(30), EnableDynamicTargetGas: &on, TargetBaseFee: u(1), TargetGasMinPercentage: u(15), TargetGasMaxPercentage: u(0)}, "above the miner EIP-1559 target 30%"},
 		{"discounted base fee past the static target", BorConfig{PaymentLane: halfOff(60), TargetGasPercentage: u(50)}, ""},
 	}
 

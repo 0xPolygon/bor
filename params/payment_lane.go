@@ -369,16 +369,7 @@ func (c *BorConfig) checkPaymentLane() error {
 // demand. A node without a target flag uses the default, which every valid
 // cap allows.
 func (c *BorConfig) CheckPaymentLaneTarget(head *big.Int) error {
-	// An out-of-range static target is ignored at runtime
-	// (GetTargetGasPercentage), so it is ignored here too.
-	target := uint64(TargetGasPercentagePostDandeli)
-	if c.TargetGasPercentage != nil && *c.TargetGasPercentage > 0 && *c.TargetGasPercentage <= 100 {
-		target = *c.TargetGasPercentage
-	}
-
-	if c.EnableDynamicTargetGas != nil && *c.EnableDynamicTargetGas && c.TargetGasMaxPercentage != nil {
-		target = max(target, *c.TargetGasMaxPercentage)
-	}
+	target, highFee := c.paymentLaneTargets()
 
 	versions := c.paymentLaneVersions()
 	blocks := sortedKeys(versions)
@@ -392,8 +383,6 @@ func (c *BorConfig) CheckPaymentLaneTarget(head *big.Int) error {
 		}
 	}
 
-	dynamic := c.EnableDynamicTargetGas != nil && *c.EnableDynamicTargetGas
-
 	for _, at := range blocks[first:] {
 		v := versions[at]
 		if cap := v.NonPaymentGasCapPercentage; cap != 0 && target >= cap {
@@ -401,16 +390,43 @@ func (c *BorConfig) CheckPaymentLaneTarget(head *big.Int) error {
 				errPaymentLaneConfig, target, cap, at)
 		}
 
-		// Validate only knows the default target. A lower static one would
-		// let free payments sit above it and push the base fee up; a dynamic
-		// target steers the base fee to its setpoint instead.
-		if !dynamic && v.BaseFeeDiscountBps == PaymentLaneMaxBps && v.discountEndPercentage() > target {
+		// Validate only knows the default target. Free payments above the
+		// target the base fee is held to once it is high would keep pushing
+		// it up at no cost to them.
+		if v.BaseFeeDiscountBps == PaymentLaneMaxBps && v.discountEndPercentage() > highFee {
 			return fmt.Errorf("%w: free base fee up to %d%% parent usage, above the miner EIP-1559 target %d%%, in force from block %d",
-				errPaymentLaneConfig, v.discountEndPercentage(), target, at)
+				errPaymentLaneConfig, v.discountEndPercentage(), highFee, at)
 		}
 	}
 
 	return nil
+}
+
+// paymentLaneTargets returns the highest EIP-1559 target the node may use
+// (for the non-payment cap) and the target it uses once the base fee is
+// above its setpoint (for a free lane), following GetTargetGasPercentage and
+// GetDynamicTargetGasPercentage: out-of-range values and a dynamic target
+// without a setpoint fall back to the static target.
+func (c *BorConfig) paymentLaneTargets() (highest, highFee uint64) {
+	valid := func(v *uint64) bool { return v != nil && *v > 0 && *v <= 100 }
+
+	static := uint64(TargetGasPercentagePostDandeli)
+	if valid(c.TargetGasPercentage) {
+		static = *c.TargetGasPercentage
+	}
+
+	highest, highFee = static, static
+
+	if c.EnableDynamicTargetGas == nil || !*c.EnableDynamicTargetGas || c.TargetGasMaxPercentage == nil {
+		return highest, highFee
+	}
+
+	highest = max(highest, *c.TargetGasMaxPercentage)
+	if c.TargetBaseFee != nil && valid(c.TargetGasMaxPercentage) {
+		highFee = *c.TargetGasMaxPercentage
+	}
+
+	return highest, highFee
 }
 
 // checkPaymentLaneCompatible refuses a new config that changes the payment
