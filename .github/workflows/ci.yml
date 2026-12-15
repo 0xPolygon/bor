@@ -14,6 +14,10 @@ concurrency:
   group: build-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+# Caches: pull request jobs only restore. Pushes to develop/master save the
+# module cache (shard 0), one build cache per job (per shard for unit tests,
+# Go's test-result cache included) and the golangci-lint cache. Saving from every PR filled the 10 GB
+# repository cache limit and evicted the develop caches.
 jobs:
   build:
     name: Build
@@ -30,19 +34,22 @@ jobs:
           git submodule update --init --recursive --force
           git fetch --no-tags --prune --depth=1 origin +refs/heads/master:refs/remotes/origin/master
 
-      - uses: actions/setup-go@v7
+      - id: go
+        uses: ./.github/actions/setup-go
         with:
-          go-version-file: go.mod
-
-      - name: Install dependencies on Linux
-        if: runner.os == 'Linux'
-        run: |
-          sudo find /etc/apt/sources.list.d -maxdepth 1 -type f \( -name 'azure-cli*' -o -name 'microsoft-prod*' \) -delete
-          sudo apt-get update
-          sudo apt-get install -y build-essential
+          build-cache: build
 
       - name: Build
         run: make all
+
+      - if: github.event_name == 'push'
+        run: find ~/.cache/go-build -type f ! -newer "$RUNNER_TEMP/gobuild-used-since" -delete
+
+      - if: github.event_name == 'push'
+        uses: actions/cache/save@v5
+        with:
+          path: ~/.cache/go-build
+          key: ${{ steps.go.outputs.build-cache-key }}
 
   lint:
     if: (github.event.action != 'closed' || github.event.pull_request.merged == true)
@@ -56,55 +63,92 @@ jobs:
           git submodule update --init --recursive --force
           git fetch --no-tags --prune --depth=1 origin +refs/heads/master:refs/remotes/origin/master
 
-      - uses: actions/setup-go@v7
+      - id: go
+        uses: ./.github/actions/setup-go
         with:
-          go-version-file: go.mod
+          build-cache: lint
 
-      - name: Install dependencies on Linux
-        if: runner.os == 'Linux'
-        run: |
-          sudo find /etc/apt/sources.list.d -maxdepth 1 -type f \( -name 'azure-cli*' -o -name 'microsoft-prod*' \) -delete
-          sudo apt-get update
-          sudo apt-get install -y build-essential
+      - name: Restore golangci-lint cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/.cache/golangci-lint
+          key: ${{ runner.os }}-golangci-${{ github.sha }}
+          restore-keys: ${{ runner.os }}-golangci-
 
       - name: Golang-ci install
-        if: runner.os == 'Linux'
         run: make lint-deps
 
       - name: Lint
-        if: runner.os == 'Linux'
         run: make lint
 
-  unit-tests:
+      - if: github.event_name == 'push'
+        run: find ~/.cache/go-build -type f ! -newer "$RUNNER_TEMP/gobuild-used-since" -delete
+
+      - if: github.event_name == 'push'
+        uses: actions/cache/save@v5
+        with:
+          path: ~/.cache/go-build
+          key: ${{ steps.go.outputs.build-cache-key }}
+
+      - if: github.event_name == 'push'
+        uses: actions/cache/save@v5
+        with:
+          path: ~/.cache/golangci-lint
+          key: ${{ runner.os }}-golangci-${{ github.sha }}
+
+  unit-tests-shard:
+    name: unit-tests (shard ${{ matrix.shard }})
     if: (github.event.action != 'closed' || github.event.pull_request.merged == true)
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-22.04] # List of OS: https://github.com/actions/virtual-environments
-    runs-on: ${{ matrix.os }}
+        shard: [0, 1, 2, 3]
+        shards: [4]
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
       - run: |
           git submodule update --init --recursive --force
           git fetch --no-tags --prune --depth=1 origin +refs/heads/master:refs/remotes/origin/master
 
-      - uses: actions/setup-go@v7
+      - id: go
+        uses: ./.github/actions/setup-go
         with:
-          go-version-file: go.mod
-
-      - name: Install dependencies on Linux
-        if: runner.os == 'Linux'
-        run: |
-          sudo find /etc/apt/sources.list.d -maxdepth 1 -type f \( -name 'azure-cli*' -o -name 'microsoft-prod*' \) -delete
-          sudo apt-get update
-          sudo apt-get install -y build-essential
+          build-cache: unit-${{ matrix.shard }}
 
       - name: Test
-        run: make test
+        run: make test TEST_SHARDS=${{ matrix.shards }} TEST_SHARD=${{ matrix.shard }}
 
       - uses: PaloAltoNetworks/upload-secure-artifact@adc32ae37ec2b85e75fd45de1e889af803102e4b # v2.0.0
         with:
-          name: unitTest-coverage
+          name: unitTest-coverage-${{ matrix.shard }}
           path: cover.out
+
+      - if: github.event_name == 'push' && matrix.shard == 0 && steps.go.outputs.gomod-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ~/go/pkg/mod
+          key: ${{ runner.os }}-gomod-${{ hashFiles('**/go.sum') }}
+
+      - if: github.event_name == 'push'
+        run: find ~/.cache/go-build -type f ! -newer "$RUNNER_TEMP/gobuild-used-since" -delete
+
+      - if: github.event_name == 'push'
+        uses: actions/cache/save@v5
+        with:
+          path: ~/.cache/go-build
+          key: ${{ steps.go.outputs.build-cache-key }}
+
+  # Aggregates the shards under the pre-sharding check name.
+  unit-tests:
+    if: always() && (github.event.action != 'closed' || github.event.pull_request.merged == true)
+    needs: unit-tests-shard
+    strategy:
+      matrix:
+        os: [ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - run: test "${{ needs.unit-tests-shard.result }}" = success
 
   integration-tests:
     if: (github.event.action != 'closed' || github.event.pull_request.merged == true)
@@ -118,16 +162,10 @@ jobs:
           git submodule update --init --recursive --force
           git fetch --no-tags --prune --depth=1 origin +refs/heads/master:refs/remotes/origin/master
 
-      - uses: actions/setup-go@v7
+      - id: go
+        uses: ./.github/actions/setup-go
         with:
-          go-version-file: go.mod
-
-      - name: Install dependencies on Linux
-        if: runner.os == 'Linux'
-        run: |
-          sudo find /etc/apt/sources.list.d -maxdepth 1 -type f \( -name 'azure-cli*' -o -name 'microsoft-prod*' \) -delete
-          sudo apt-get update
-          sudo apt-get install -y build-essential
+          build-cache: integration
 
       - name: test-integration
         run: make test-integration
@@ -136,6 +174,15 @@ jobs:
         with:
           name: integrationTest-coverage
           path: cover.out
+
+      - if: github.event_name == 'push'
+        run: find ~/.cache/go-build -type f ! -newer "$RUNNER_TEMP/gobuild-used-since" -delete
+
+      - if: github.event_name == 'push'
+        uses: actions/cache/save@v5
+        with:
+          path: ~/.cache/go-build
+          key: ${{ steps.go.outputs.build-cache-key }}
 
   codecov:
     if: (github.event.action != 'closed' || github.event.pull_request.merged == true)
