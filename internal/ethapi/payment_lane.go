@@ -129,8 +129,21 @@ func (api *BorAPI) simulateNextBlock(ctx context.Context, args TransactionArgs, 
 		return nil, errors.New("latest state unavailable")
 	}
 
+	gasCap := api.b.RPCGasCap()
+	if txGasCapped(api.b.ChainConfig(), new(big.Int).Add(parent.Number, common.Big1)) {
+		// doCall skips the transaction checks, so the EIP-7825 cap a
+		// submitted transaction is held to is applied here.
+		if sim.Gas != nil && uint64(*sim.Gas) > params.MaxTxGas {
+			return nil, fmt.Errorf("%w (cap: %d, tx: %d)", core.ErrGasLimitTooHigh, params.MaxTxGas, uint64(*sim.Gas))
+		}
+
+		if gasCap == 0 || gasCap > params.MaxTxGas {
+			gasCap = params.MaxTxGas
+		}
+	}
+
 	if sim.Gas == nil {
-		gas := hexutil.Uint64(affordableGas(state.GetBalance(sim.from()).ToBig(), sim.Value, feeCap, api.b.RPCGasCap()))
+		gas := hexutil.Uint64(affordableGas(state.GetBalance(sim.from()).ToBig(), sim.Value, feeCap, gasCap))
 		sim.Gas = &gas
 	}
 
@@ -148,6 +161,12 @@ func (api *BorAPI) simulateNextBlock(ctx context.Context, args TransactionArgs, 
 	}
 
 	return res, nil
+}
+
+// txGasCapped reports whether transactions in block number are held to the
+// EIP-7825 gas limit cap, as in the state transition.
+func txGasCapped(cfg *params.ChainConfig, number *big.Int) bool {
+	return cfg.IsOsaka(number) || (cfg.Bor != nil && cfg.Bor.IsMadhugiri(number))
 }
 
 // nextHeader is the block after parent as far as a call can see it: its

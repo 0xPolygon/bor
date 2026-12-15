@@ -546,3 +546,61 @@ func TestNextHeaderTime(t *testing.T) {
 
 	require.Equal(t, uint64(1_000), nextHeader(&params.ChainConfig{}, &types.Header{Number: big.NewInt(15), Time: 1_000}, big.NewInt(1)).Time, "no Bor config")
 }
+
+type wideGasCapBackend struct{ *testBackend }
+
+func (wideGasCapBackend) RPCGasCap() uint64 { return 50_000_000 }
+
+// A quote is held to the EIP-7825 transaction gas cap on the next block,
+// as a submitted transaction would be, though doCall skips that check.
+func TestPaymentLaneQuoteTxGasCap(t *testing.T) {
+	t.Parallel()
+
+	var (
+		sender = common.HexToAddress("0x5e4d")
+		// mstore(0, gas); revert(0, 32)
+		gasProbe = common.HexToAddress("0x9a5")
+	)
+
+	for _, tc := range []struct {
+		name   string
+		capped bool
+	}{{"madhugiri", true}, {"before madhugiri", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := *params.BorUnittestChainConfig
+			bor := *cfg.Bor
+			if tc.capped {
+				bor.MadhugiriBlock = big.NewInt(0)
+			}
+			cfg.Bor = &bor
+
+			gspec := &core.Genesis{
+				Config:  &cfg,
+				BaseFee: big.NewInt(params.InitialBaseFee),
+				Alloc: types.GenesisAlloc{
+					sender:   {Balance: new(big.Int).Mul(big.NewInt(1e18), big.NewInt(1e3))},
+					gasProbe: {Code: []byte{byte(vm.GAS), byte(vm.PUSH1), 0, byte(vm.MSTORE), byte(vm.PUSH1), 32, byte(vm.PUSH1), 0, byte(vm.REVERT)}},
+				},
+			}
+			api := NewBorAPI(wideGasCapBackend{newTestBackend(t, 1, gspec, ethash.NewFaker(), func(int, *core.BlockGen) {})})
+
+			_, err := api.PaymentLaneQuote(context.Background(), TransactionArgs{From: &sender, To: &gasProbe})
+			var revErr *revertError
+			require.ErrorAs(t, err, &revErr)
+			left := new(big.Int).SetBytes(common.FromHex(revErr.ErrorData().(string))).Uint64()
+
+			over := hexutil.Uint64(params.MaxTxGas + 1)
+			_, err = api.PaymentLaneQuote(context.Background(), TransactionArgs{From: &sender, To: &gasProbe, Gas: &over})
+
+			if tc.capped {
+				require.Less(t, left, params.MaxTxGas)
+				require.ErrorIs(t, err, core.ErrGasLimitTooHigh)
+			} else {
+				require.Greater(t, left, params.MaxTxGas)
+				require.ErrorAs(t, err, &revErr)
+			}
+		})
+	}
+}
