@@ -333,7 +333,9 @@ func (evm *EVM) laneClose(f laneFrame, gasUsed uint64, err error) {
 		if err == nil && !evm.lane.moved && evm.lane.credited {
 			// A payment-shaped call that moved nothing is still the asset's
 			// own code: what it earns back is owed by an earlier credit.
-			evm.lane.refundDebt += uint64(max(int64(evm.StateDB.GetRefund())-int64(evm.lane.refund), 0))
+			// Foreign callbacks' refunds go with their gas, as below.
+			foreign := min(max(evm.lane.foreignRefund, 0), int64(evm.lane.foreign))
+			evm.lane.refundDebt += uint64(max(int64(evm.StateDB.GetRefund())-int64(evm.lane.refund)-foreign, 0))
 		}
 
 		if err == nil && evm.lane.moved {

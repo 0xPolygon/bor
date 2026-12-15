@@ -549,6 +549,21 @@ func TestPaymentLaneFrameAccounting(t *testing.T) {
 		require.Equal(t, direct, run(outer))
 	})
 
+	// A later payment-shaped call that moves nothing calls a hook that
+	// churns its own storage: that refund goes with the hook's gas.
+	t.Run("a foreign refund in an unpaid call leaves the credit alone", func(t *testing.T) {
+		t.Parallel()
+
+		silent := common.HexToAddress("0x70ce0004")
+		churn := []byte{byte(PUSH1), 1, byte(PUSH1), 0, byte(SSTORE), byte(PUSH1), 0, byte(PUSH1), 0, byte(SSTORE), byte(STOP)}
+		code := callOp(append([]byte{}, copyCalldata...), CALL, token)
+		code = append(callOp(code, CALL, silent), byte(STOP))
+		codes := map[common.Address][]byte{token: payToken, silent: append(callOp(nil, CALL, hook), byte(STOP)), hook: churn, wallet: code}
+
+		gas, _, _ := runLaneFrames(t, wallet, codes, token, silent)
+		require.Equal(t, single, gas)
+	})
+
 	// A wallet setting and restoring its own slot around a payment (a
 	// storage reentrancy guard) earns a refund the payment never paid for.
 	t.Run("a wallet's own refund leaves the credit alone", func(t *testing.T) {
