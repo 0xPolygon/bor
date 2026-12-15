@@ -161,6 +161,10 @@ func (st *stateTransition) paymentLaneGasUsed(vmerr error) uint64 {
 	}
 
 	laneGas, txCallLen := st.evm.PaymentLaneGas()
+
+	// Refund the cap kept from the sender was paid for: credit it back.
+	netted := st.evm.PaymentLaneRefundNetted()
+	laneGas += netted - min(netted, st.execRefund)
 	if txCallLen > 0 {
 		// The same intrinsic gas the transaction paid for that calldata,
 		// without access list or authorizations.

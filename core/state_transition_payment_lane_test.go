@@ -37,6 +37,10 @@ var (
 	// laneRefundToken is laneTestToken clearing a set slot instead of
 	// setting it, so every transfer earns a storage refund.
 	laneRefundToken = common.HexToAddress("0x70ce0005")
+	// laneToggleToken flips a slot on every transfer, and laneTwice pays it
+	// twice in one call, so the second payment restores what the first set.
+	laneToggleToken = common.HexToAddress("0x70ce0006")
+	laneTwice       = common.HexToAddress("0x3a11e705")
 	laneWallet      = common.HexToAddress("0x3a11e701")
 	laneRevWrap     = common.HexToAddress("0x3a11e702")
 	laneSwallow     = common.HexToAddress("0x3a11e703")
@@ -93,6 +97,16 @@ func forwarder(target common.Address, revertAfter bool) []byte {
 	return p.Op(vm.STOP).Bytes()
 }
 
+// payTwice CALLs target twice with the full calldata, then stops.
+func payTwice(target common.Address) []byte {
+	p := program.New().Op(vm.CALLDATASIZE).Push(0).Push(0).Op(vm.CALLDATACOPY)
+	for range 2 {
+		p.Push(0).Push(0).Op(vm.CALLDATASIZE).Push(0).Push(0).Push(target).Op(vm.GAS).Op(vm.CALL).Op(vm.POP)
+	}
+
+	return p.Op(vm.STOP).Bytes()
+}
+
 // delegator DELEGATECALLs a forwarder that reverts, ignores the failure and
 // succeeds, so only the failed delegate frame can drop the inner credit.
 func delegator(target common.Address) []byte {
@@ -114,6 +128,10 @@ func laneState(t *testing.T) *state.StateDB {
 	db.SetCode(laneRevToken, program.New().Push(0).Push(0).Op(vm.REVERT).Bytes(), tracing.CodeChangeUnspecified)
 	db.SetCode(laneRefundToken, bytes.ReplaceAll(laneTestToken, common.FromHex("6001600055"), common.FromHex("6000600055")), tracing.CodeChangeUnspecified)
 	db.SetState(laneRefundToken, common.Hash{}, common.Hash{31: 1})
+	set, toggle := common.FromHex("6001600055"), common.FromHex("600054156000"+"55")
+	i := bytes.LastIndex(laneTestToken, set)
+	db.SetCode(laneToggleToken, append(append(bytes.Clone(laneTestToken[:i]), toggle...), laneTestToken[i+len(set):]...), tracing.CodeChangeUnspecified)
+	db.SetCode(laneTwice, payTwice(laneToggleToken), tracing.CodeChangeUnspecified)
 	db.SetCode(laneBurner, []byte{byte(vm.JUMPDEST), byte(vm.PUSH1), 0, byte(vm.JUMP)}, tracing.CodeChangeUnspecified)
 	db.SetCode(laneWallet, forwarder(laneToken, false), tracing.CodeChangeUnspecified)
 	db.SetCode(laneRevWrap, forwarder(laneToken, true), tracing.CodeChangeUnspecified)
@@ -132,6 +150,7 @@ type laneOutcome struct {
 	tipped      *big.Int
 	nominalPaid *big.Int
 	laneLogs    []*types.Log
+	evm         *vm.EVM
 }
 
 func runLaneTx(t *testing.T, cfg *params.ChainConfig, active bool, to common.Address, input []byte) laneOutcome {
@@ -187,6 +206,7 @@ func runLaneTxWith(t *testing.T, cfg *params.ChainConfig, active bool, to common
 		tipped:      db.GetBalance(laneCoinbase).ToBig(),
 		nominalPaid: new(big.Int).Mul(new(big.Int).SetUint64(res.UsedGas), gasPrice),
 		laneLogs:    laneLogsOf(db.Logs()),
+		evm:         evm,
 	}
 }
 
@@ -805,6 +825,25 @@ func TestPaymentLaneAttemptNetOfExecutionRefund(t *testing.T) {
 		require.LessOrEqual(t, out.result.PaymentLaneCapacityGas, plain.result.PaymentLaneCapacityGas, name)
 		require.GreaterOrEqual(t, out.result.UsedGas-out.result.PaymentLaneCapacityGas, out.result.UsedGas-plain.result.UsedGas, name)
 	}
+}
+
+// When the refund cap keeps part of the refund the payments earned, the gas
+// the sender was not paid back for is credited back to the payment gas.
+func TestPaymentLaneRefundCapCreditsBack(t *testing.T) {
+	t.Parallel()
+
+	cfg := laneChainConfig(t)
+	lane := cfg.Bor.PaymentLaneAt(cfg.Bor.PaymentLaneBlock)
+	lane.Assets = append(lane.Assets, laneToggleToken)
+
+	out := runLaneTx(t, cfg, true, laneTwice, transferInput(lanePayee, 1))
+	refund := out.result.MaxUsedGas - out.result.UsedGas
+	netted := out.evm.PaymentLaneRefundNetted()
+	laneGas, txCallLen := out.evm.PaymentLaneGas()
+	require.Zero(t, txCallLen)
+	require.Equal(t, out.result.MaxUsedGas/params.RefundQuotientEIP3529, refund, "the refund cap binds")
+	require.Greater(t, netted, refund)
+	require.Equal(t, min(laneGas+netted-refund, out.result.UsedGas), out.result.PaymentLaneGas)
 }
 
 // When the EIP-7623 floor binds, padding a cheap payment attempt with
