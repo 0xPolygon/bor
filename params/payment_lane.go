@@ -369,8 +369,10 @@ func (c *BorConfig) checkPaymentLane() error {
 // demand. A node without a target flag uses the default, which every valid
 // cap allows.
 func (c *BorConfig) CheckPaymentLaneTarget(head *big.Int) error {
+	// An out-of-range static target is ignored at runtime
+	// (GetTargetGasPercentage), so it is ignored here too.
 	target := uint64(TargetGasPercentagePostDandeli)
-	if c.TargetGasPercentage != nil {
+	if c.TargetGasPercentage != nil && *c.TargetGasPercentage > 0 && *c.TargetGasPercentage <= 100 {
 		target = *c.TargetGasPercentage
 	}
 
