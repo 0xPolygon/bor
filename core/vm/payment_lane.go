@@ -174,6 +174,11 @@ type laneMeter struct {
 	inInner       bool                      // an inner asset call is open
 	innerSettled  int64                     // refund change already settled by inner calls nested in the open ones
 	innerBack     int64                     // refund change of calls back into the asset made inside them
+	inInnerFgn    bool                      // code outside any asset is running inside an inner asset call
+	innerFgnStart int64                     // refund counter that code is measured from
+	innerFgnOff   uint64                    // gas inside it that is not its own
+	innerFgnRef   int64                     // refund change made by such code
+	innerFgnGas   uint64                    // gas used by such code
 	foreignRefund int64                     // refund counter change made by foreign frames inside the open payment frame
 	move          paymentMove               // movement the open payment frame asked for
 	moved         bool                      // the asset logged that movement
@@ -220,6 +225,11 @@ type laneFrame struct {
 	reStart    int64  // reentryStart when the frame started, restored if it fails
 	settled    int64  // innerSettled when the frame started, restored if it fails
 	back       int64  // innerBack when the frame started, restored if it fails
+	iFStart    int64  // innerFgnStart when the frame started, restored if it fails
+	iFOff      uint64 // innerFgnOff when the frame started, restored if it fails
+	iFRef      int64  // innerFgnRef when the frame started, restored if it fails
+	iFGas      uint64 // innerFgnGas when the frame started, restored if it fails
+	innerFgn   bool   // the frame runs code outside any asset, inside an inner asset call
 	reentry    bool   // the frame calls back into the asset from code outside it
 	inner      bool   // the frame is an uncredited call into another listed asset, inside an asset call
 	innerAddr  common.Address
@@ -242,6 +252,7 @@ func (evm *EVM) laneStart() laneFrame {
 		fgnGas: evm.lane.assetFgnGas, fgnRef: evm.lane.assetFgnRef, fgnStart: evm.lane.fgnStart,
 		fgnGasOff: evm.lane.fgnGasOff, fgnNoCap: evm.lane.fgnNoCap, reStart: evm.lane.reentryStart,
 		settled: evm.lane.innerSettled, back: evm.lane.innerBack,
+		iFStart: evm.lane.innerFgnStart, iFOff: evm.lane.innerFgnOff, iFRef: evm.lane.innerFgnRef, iFGas: evm.lane.innerFgnGas,
 	}
 }
 
@@ -263,6 +274,7 @@ func (evm *EVM) laneRollback(f laneFrame) {
 	evm.lane.assetFgnGas, evm.lane.assetFgnRef, evm.lane.fgnStart = f.fgnGas, f.fgnRef, f.fgnStart
 	evm.lane.fgnGasOff, evm.lane.fgnNoCap, evm.lane.reentryStart = f.fgnGasOff, f.fgnNoCap, f.reStart
 	evm.lane.innerSettled, evm.lane.innerBack = f.settled, f.back
+	evm.lane.innerFgnStart, evm.lane.innerFgnOff, evm.lane.innerFgnRef, evm.lane.innerFgnGas = f.iFStart, f.iFOff, f.iFRef, f.iFGas
 }
 
 // laneOpenCall is called once a CALL frame is about to run code at addr. A
@@ -276,6 +288,7 @@ func (evm *EVM) laneOpenCall(f *laneFrame, caller, addr common.Address, input []
 
 	if !evm.lane.cfg.IsAsset(addr) {
 		evm.laneOpenAssetForeign(f, addr)
+		evm.laneOpenInnerForeign(f)
 		return
 	}
 
@@ -316,12 +329,24 @@ func (evm *EVM) laneOpenAsset(f *laneFrame, addr common.Address) {
 // uncredited asset call (a hook, another contract): what it earns back is
 // its own work's, not the asset's, so it goes with its gas.
 func (evm *EVM) laneOpenAssetForeign(f *laneFrame, addr common.Address) {
-	if !evm.lane.inAsset || evm.lane.inAssetFgn || f.asset || addr == evm.lane.assetAddr {
+	if !evm.lane.inAsset || evm.lane.inInner || evm.lane.inAssetFgn || f.asset || addr == evm.lane.assetAddr {
 		return
 	}
 
 	f.assetFgn, evm.lane.inAssetFgn, evm.lane.fgnStart = true, true, int64(evm.StateDB.GetRefund())
 	evm.lane.fgnGasOff, evm.lane.fgnNoCap = 0, false
+}
+
+// laneOpenInnerForeign marks a call to code outside any asset made inside an
+// inner asset call (that asset's hook): its refunds go with its gas, as an
+// asset call's hooks' do.
+func (evm *EVM) laneOpenInnerForeign(f *laneFrame) {
+	if !evm.lane.inInner || evm.lane.inInnerFgn {
+		return
+	}
+
+	f.innerFgn, evm.lane.inInnerFgn = true, true
+	evm.lane.innerFgnStart, evm.lane.innerFgnOff = int64(evm.StateDB.GetRefund()), 0
 }
 
 // laneOpenInnerAsset gives an uncredited call into another listed asset, made
@@ -344,12 +369,20 @@ func (evm *EVM) laneOpenInnerAsset(f *laneFrame, addr common.Address) {
 func (evm *EVM) laneCloseInnerAsset(f laneFrame, gasUsed uint64) {
 	l := &evm.lane
 	total := evm.refundSince(f.refund)
+	hooks := min(max(l.innerFgnRef-f.iFRef, 0), int64(l.innerFgnGas-f.iFGas))
 	if l.creditedIn(f.innerAddr) {
-		l.refundDebt += uint64(max(total-(l.innerSettled-f.innerBase), 0))
+		l.refundDebt += uint64(max(total-(l.innerSettled-f.innerBase)-hooks, 0))
 	}
 
+	// Its hooks were settled here; the enclosing window settles all of it.
+	l.innerFgnRef, l.innerFgnGas = f.iFRef, f.iFGas
 	if !f.innerOuter {
 		l.innerSettled = f.innerBase + total
+		if l.inInnerFgn {
+			l.innerFgnStart += total
+			l.innerFgnOff += gasUsed
+		}
+
 		return
 	}
 
@@ -374,6 +407,11 @@ func (evm *EVM) laneCloseReentry(gasUsed uint64) {
 	if l.inInner {
 		l.innerSettled += back
 		l.innerBack += back
+	}
+
+	if l.inInnerFgn {
+		l.innerFgnStart += back
+		l.innerFgnOff += gasUsed
 	}
 }
 
@@ -440,6 +478,13 @@ func (evm *EVM) laneClose(f laneFrame, gasUsed uint64, err error) {
 
 	if f.reentry {
 		evm.laneCloseReentry(gasUsed)
+	}
+
+	if f.innerFgn {
+		l := &evm.lane
+		l.inInnerFgn = false
+		l.innerFgnGas += gasUsed - min(l.innerFgnOff, gasUsed)
+		l.innerFgnRef += int64(evm.StateDB.GetRefund()) - l.innerFgnStart
 	}
 
 	if f.assetFgn {

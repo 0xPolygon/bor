@@ -1588,6 +1588,41 @@ func TestPaymentLaneAssetCallRefundWindows(t *testing.T) {
 		require.Equal(t, uint64(19_900), s.evm.lane.refundDebt)
 	})
 
+	// An unpaid A→B call reaches a hook of B's that churns its own slot:
+	// the refund is the hook's, owed by neither asset, and A's own restore
+	// is still owed in full.
+	t.Run("a hook inside an inner asset call is its own", func(t *testing.T) {
+		t.Parallel()
+
+		for name, paidA := range map[string]bool{"B paid": false, "A and B paid": true} {
+			s := newLaneRefundScenario(t)
+			a, b := s.token, common.HexToAddress("0x70ce0002")
+			s.evm.lane.cfg = &params.PaymentLaneConfig{Assets: []common.Address{a, b}, BaseFeeDiscountBps: 5000, ActiveGasPercentage: 70}
+			s.token = b
+			s.pay(wallet, 30_000, 0)
+			s.token = a
+			restore := uint64(0)
+			if paidA {
+				s.pay(wallet, 30_000, 0)
+				restore = 19_900
+			}
+
+			s.assetCall(func() {
+				fb := s.evm.laneStart()
+				s.evm.laneOpenCall(&fb, a, b, nil)
+				require.True(t, fb.inner, name)
+				fh := s.evm.laneStart()
+				s.evm.laneOpenCall(&fh, b, hookAddr, nil)
+				require.True(t, fh.innerFgn, name)
+				require.False(t, fh.assetFgn, name)
+				s.db.AddRefund(2_800)
+				s.evm.laneClose(fh, 10_000, nil)
+				s.evm.laneClose(fb, 20_000, nil)
+			}, restore)
+			require.Equal(t, restore, s.evm.lane.refundDebt, name)
+		}
+	})
+
 	t.Run("a hook refund before the first credit does not offset later debt", func(t *testing.T) {
 		t.Parallel()
 
