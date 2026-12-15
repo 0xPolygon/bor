@@ -156,6 +156,7 @@ type laneMeter struct {
 	refund        uint64                    // refund counter when the open payment frame started
 	refundDebt    uint64                    // refunds credited frames earned beyond their own gas
 	netted        uint64                    // refund taken off credited frames' gas
+	refundTaken   uint64                    // refund credited frames earned, including what their bound hid
 	credited      bool                      // a payment frame has been credited
 	inAsset       bool                      // an uncredited call into a listed asset is on the call stack
 	assetNested   int64                     // refund change of credited frames inside that call, already accounted
@@ -194,6 +195,7 @@ type laneFrame struct {
 	fRefund    int64  // foreignRefund when the frame started, restored if it fails
 	debt       uint64 // refundDebt when the frame started, restored if it fails
 	netted     uint64 // netted when the frame started, restored if it fails
+	taken      uint64 // refundTaken when the frame started, restored if it fails
 	credited   bool   // credited when the frame started, restored if it fails
 	nested     int64  // assetNested when the frame started, restored if it fails
 	base       uint64 // assetBase when the frame started, restored if it fails
@@ -208,7 +210,7 @@ type laneFrame struct {
 // the credits taken inside it, because the payments it made were rolled back.
 func (evm *EVM) laneStart() laneFrame {
 	return laneFrame{
-		checkpoint: evm.lane.gas, moved: evm.lane.moved, fRefund: evm.lane.foreignRefund, debt: evm.lane.refundDebt, netted: evm.lane.netted,
+		checkpoint: evm.lane.gas, moved: evm.lane.moved, fRefund: evm.lane.foreignRefund, debt: evm.lane.refundDebt, netted: evm.lane.netted, taken: evm.lane.refundTaken,
 		credited: evm.lane.credited, nested: evm.lane.assetNested, base: evm.lane.assetBase,
 	}
 }
@@ -226,7 +228,7 @@ func (evm *EVM) laneDropOnError(f laneFrame, err error) {
 // goes too; the foreign gas it consumed stays spent and stays excluded.
 func (evm *EVM) laneRollback(f laneFrame) {
 	evm.lane.gas, evm.lane.moved, evm.lane.foreignRefund, evm.lane.refundDebt = f.checkpoint, f.moved, f.fRefund, f.debt
-	evm.lane.netted = f.netted
+	evm.lane.netted, evm.lane.refundTaken = f.netted, f.taken
 	evm.lane.credited, evm.lane.assetNested, evm.lane.assetBase = f.credited, f.nested, f.base
 }
 
@@ -347,6 +349,7 @@ func (evm *EVM) laneClose(f laneFrame, gasUsed uint64, err error) {
 			evm.lane.refundDebt += uint64(max(evm.lane.foreignRefund-int64(evm.lane.foreign), 0))
 			credit := min(own-min(earned, own), evm.lane.move.maxGas)
 			evm.lane.netted += min(own, evm.lane.move.maxGas) - credit
+			evm.lane.refundTaken += min(earned, own)
 			evm.lane.gas += credit
 			evm.lane.credited = true
 			if evm.depth == 0 {
@@ -370,15 +373,16 @@ func (evm *EVM) PaymentLaneGas() (gas uint64, txCallLen int) {
 }
 
 // PaymentLaneRefunds returns the payment gas credited before any refund
-// debt, the refund already taken off credited frames' gas, and the refund
+// debt, the refund that actually came off credited frames' gas, the refund
+// they earned (more, when a frame's bound hid part of it), and the refund
 // debt still owed. Settlement takes the debt off the payment gas it also
 // credits (the payment calldata), and adds back what the refund cap kept.
-func (evm *EVM) PaymentLaneRefunds() (gas, netted, debt uint64) {
-	return evm.lane.gas, evm.lane.netted, evm.lane.refundDebt
+func (evm *EVM) PaymentLaneRefunds() (gas, netted, taken, debt uint64) {
+	return evm.lane.gas, evm.lane.netted, evm.lane.refundTaken, evm.lane.refundDebt
 }
 
 func (evm *EVM) paymentLaneTotals() (gas, netted uint64) {
-	gas, netted, debt := evm.PaymentLaneRefunds()
+	gas, netted, _, debt := evm.PaymentLaneRefunds()
 	debt = min(debt, gas)
 
 	return gas - debt, netted + debt

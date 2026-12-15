@@ -160,7 +160,7 @@ func (st *stateTransition) paymentLaneGasUsed(vmerr error) uint64 {
 		return 0
 	}
 
-	laneGas, netted, debt := st.evm.PaymentLaneRefunds()
+	laneGas, netted, taken, debt := st.evm.PaymentLaneRefunds()
 	if _, txCallLen := st.evm.PaymentLaneGas(); txCallLen > 0 {
 		// The same intrinsic gas the transaction paid for that calldata,
 		// without access list or authorizations.
@@ -170,12 +170,14 @@ func (st *stateTransition) paymentLaneGasUsed(vmerr error) uint64 {
 		}
 	}
 
-	// The refund debt comes off all of it, and the refund the cap kept
-	// from the sender was paid for, so it is credited back.
+	// The refund debt comes off all of it. The refund the cap kept from the
+	// sender was paid for, so it is credited back, up to what actually came
+	// off (a frame's bound may have hidden part of what it earned).
+	taken += debt
 	debt = min(debt, laneGas)
 	laneGas -= debt
 	netted += debt
-	laneGas += netted - min(netted, st.execRefund)
+	laneGas += min(netted, taken-min(taken, st.execRefund))
 
 	return min(laneGas, st.gasUsed())
 }

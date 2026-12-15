@@ -41,10 +41,13 @@ var (
 	// twice in one call, so the second payment restores what the first set.
 	laneToggleToken = common.HexToAddress("0x70ce0006")
 	laneTwice       = common.HexToAddress("0x3a11e705")
-	laneWallet      = common.HexToAddress("0x3a11e701")
-	laneRevWrap     = common.HexToAddress("0x3a11e702")
-	laneSwallow     = common.HexToAddress("0x3a11e703")
-	laneDelegate    = common.HexToAddress("0x3a11e704")
+	// laneHeavyToken's transfer runs past its frame bound and earns a large
+	// refund (two slots set and restored), so both caps apply.
+	laneHeavyToken = common.HexToAddress("0x70ce0007")
+	laneWallet     = common.HexToAddress("0x3a11e701")
+	laneRevWrap    = common.HexToAddress("0x3a11e702")
+	laneSwallow    = common.HexToAddress("0x3a11e703")
+	laneDelegate   = common.HexToAddress("0x3a11e704")
 
 	laneBaseFee = big.NewInt(250_000_000_000)
 	laneTip     = big.NewInt(100_000_000_000)
@@ -132,6 +135,8 @@ func laneState(t *testing.T) *state.StateDB {
 	i := bytes.LastIndex(laneTestToken, set)
 	db.SetCode(laneToggleToken, append(append(bytes.Clone(laneTestToken[:i]), toggle...), laneTestToken[i+len(set):]...), tracing.CodeChangeUnspecified)
 	db.SetCode(laneTwice, payTwice(laneToggleToken), tracing.CodeChangeUnspecified)
+	heavy := common.FromHex("600160015560006001556001600255600060025562026000515000")
+	db.SetCode(laneHeavyToken, append(bytes.Clone(laneTestToken[:len(laneTestToken)-1]), heavy...), tracing.CodeChangeUnspecified)
 	db.SetCode(laneBurner, []byte{byte(vm.JUMPDEST), byte(vm.PUSH1), 0, byte(vm.JUMP)}, tracing.CodeChangeUnspecified)
 	db.SetCode(laneWallet, forwarder(laneToken, false), tracing.CodeChangeUnspecified)
 	db.SetCode(laneRevWrap, forwarder(laneToken, true), tracing.CodeChangeUnspecified)
@@ -839,11 +844,37 @@ func TestPaymentLaneRefundDebtAfterIntrinsic(t *testing.T) {
 
 	al := types.AccessList{{Address: laneRefundToken, StorageKeys: []common.Hash{{}}}}
 	out := runLaneTxWith(t, cfg, true, laneRefundToken, transferInput(lanePayee, 1), func(m *Message) { m.AccessList = al })
-	gross, _, debt := out.evm.PaymentLaneRefunds()
+	gross, _, _, debt := out.evm.PaymentLaneRefunds()
 	require.Greater(t, debt, gross, "the refund exceeds the frame gas")
 	require.Positive(t, out.result.PaymentLaneGas)
 	alGas := params.TxAccessListAddressGas + params.TxAccessListStorageKeyGas
 	require.LessOrEqual(t, out.result.PaymentLaneGas, out.result.UsedGas-alGas)
+}
+
+// When a frame's bound hides part of the refund it earned and the refund cap
+// keeps part of it from the sender, the unapplied part is credited back up
+// to what actually came off the frame.
+func TestPaymentLaneFrameBoundAndRefundCap(t *testing.T) {
+	t.Parallel()
+
+	cfg := laneChainConfig(t)
+	lane := cfg.Bor.PaymentLaneAt(cfg.Bor.PaymentLaneBlock)
+	lane.Assets = append(lane.Assets, laneHeavyToken)
+
+	input := transferInput(lanePayee, 1)
+	out := runLaneTx(t, cfg, true, laneHeavyToken, input)
+	gross, netted, taken, debt := out.evm.PaymentLaneRefunds()
+	require.Zero(t, debt)
+	require.Equal(t, uint64(params.PaymentLaneMaxTransferFrameGas), gross+netted, "the frame bound binds")
+
+	applied := out.result.MaxUsedGas - out.result.UsedGas
+	require.Equal(t, out.result.MaxUsedGas/params.RefundQuotientEIP3529, applied, "the refund cap binds")
+	require.Greater(t, taken, applied)
+	require.Greater(t, applied, netted, "without the hidden refund nothing would be credited back")
+
+	intrinsic, err := IntrinsicGas(input, nil, nil, false, true, true, false)
+	require.NoError(t, err)
+	require.Equal(t, gross+min(netted, taken-applied)+intrinsic, out.result.PaymentLaneGas)
 }
 
 // When the refund cap keeps part of the refund the payments earned, the gas
@@ -857,13 +888,13 @@ func TestPaymentLaneRefundCapCreditsBack(t *testing.T) {
 
 	out := runLaneTx(t, cfg, true, laneTwice, transferInput(lanePayee, 1))
 	refund := out.result.MaxUsedGas - out.result.UsedGas
-	gross, netted, debt := out.evm.PaymentLaneRefunds()
+	gross, netted, taken, debt := out.evm.PaymentLaneRefunds()
 	_, txCallLen := out.evm.PaymentLaneGas()
 	require.Zero(t, txCallLen)
 	require.Equal(t, out.result.MaxUsedGas/params.RefundQuotientEIP3529, refund, "the refund cap binds")
 	debt = min(debt, gross)
 	require.Greater(t, netted+debt, refund)
-	require.Equal(t, min(gross-debt+netted+debt-refund, out.result.UsedGas), out.result.PaymentLaneGas)
+	require.Equal(t, min(gross-debt+min(netted+debt, taken+debt-refund), out.result.UsedGas), out.result.PaymentLaneGas)
 }
 
 // When the EIP-7623 floor binds, padding a cheap payment attempt with
