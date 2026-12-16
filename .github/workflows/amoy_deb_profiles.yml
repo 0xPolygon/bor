@@ -31,7 +31,10 @@ jobs:
           echo "GIT_TAG=$REF_NAME" >> "$GITHUB_ENV"
       - name: adding version
         run: |
-          echo "VERSION=${GIT_TAG//[!0-9.]/}" >> "$GITHUB_ENV"
+          # Debian sorts "~" before the bare version, so pre-release tags stay below the final release.
+          version=${GIT_TAG#v}
+          case $version in *-*) version="${version%%-*}~${version#*-}" ;; esac
+          echo "VERSION=$version" >> "$GITHUB_ENV"
 
       - name: Making directory structure for yaml
         run: mkdir -p packaging/deb/bor/var/lib/bor
