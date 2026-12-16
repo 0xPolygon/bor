@@ -46,6 +46,7 @@ import (
 	"github.com/ethereum/go-ethereum/internal/ethapi"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/miner"
+	"github.com/ethereum/go-ethereum/p2p/peerpolicy"
 	"github.com/ethereum/go-ethereum/params"
 )
 
@@ -81,6 +82,7 @@ var FullNodeGPO = gasprice.Config{
 // Defaults contains default settings for use on the Ethereum main net.
 var Defaults = Config{
 	PeerReputation:        true,
+	PeerBurstLimits:       peerpolicy.DefaultBurstLimits(),
 	SyncMode:              downloader.SnapSync,
 	HistoryMode:           history.KeepAll,
 	NetworkId:             0, // enable auto configuration of networkID == chainID
@@ -115,6 +117,7 @@ var Defaults = Config{
 
 // Config contains configuration options for ETH and LES protocols.
 type Config struct {
+	PeerBurstLimits              peerpolicy.BurstLimits
 	PeerReputation               bool // Enable observation-only peer scoring.
 	PeerReputationPerPeerMetrics bool
 	// The genesis block, which is inserted if the database is empty.

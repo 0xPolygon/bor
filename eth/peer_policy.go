@@ -24,11 +24,21 @@ const (
 	contributionHeadFutureTolerance = 30 * time.Second
 )
 
-func (h *handler) initPeerPolicy(enabled, perPeerMetrics bool) {
-	if !enabled {
+func newHandlerPeerPolicy(config *handlerConfig) (*peerpolicy.Tracker, error) {
+	limits := config.peerBurstLimits.WithDefaults()
+	if err := limits.Validate(); err != nil {
+		return nil, err
+	}
+	if !config.peerReputation {
+		return nil, nil
+	}
+	return peerpolicy.NewWithBurstLimits(mclock.System{}, limits)
+}
+
+func (h *handler) initPeerPolicy(perPeerMetrics bool) {
+	if h.peerPolicy == nil {
 		return
 	}
-	h.peerPolicy = peerpolicy.New(mclock.System{})
 	h.peerPolicy.SetClassResolver(h.peerPolicyClass)
 	if h.p2pServer != nil {
 		h.p2pServer.SetPeerPolicy(h.peerPolicy)

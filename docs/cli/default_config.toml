@@ -34,6 +34,10 @@ devfakeauthor = false
   enable-block-tracking = false
 
 [p2p]
+  peer-request-burst = 128
+  peer-gossip-burst = 64
+  peer-hash-burst = 256
+  peer-byte-burst = 67108864
   peer-idle-eviction = true
   peer-idle-occupancy-threshold = 75
   peer-idle-grace-period = "10m"
