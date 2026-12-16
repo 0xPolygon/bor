@@ -2,6 +2,9 @@
 set -euo pipefail
 
 version=2.11.4
+if [[ "$(build/bin/golangci-lint version 2>/dev/null)" == *"version $version "* ]]; then
+  exit 0
+fi
 archive="golangci-lint-$version-$(go env GOHOSTOS)-$(go env GOHOSTARCH)"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
