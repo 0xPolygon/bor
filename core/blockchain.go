@@ -2332,6 +2332,9 @@ func (bc *BlockChain) SnapSyncCommitHead(hash common.Hash) error {
 	if block == nil {
 		return fmt.Errorf("non existent block [%x..]", hash[:4])
 	}
+	if bc.GetCanonicalHash(block.NumberU64()) != hash {
+		return fmt.Errorf("%w: #%d [%x..]", errNonCanonicalBlock, block.NumberU64(), hash[:4])
+	}
 	// Reset the trie database with the fresh snap synced state.
 	root := block.Root()
 	if bc.triedb.Scheme() == rawdb.PathScheme {
@@ -2786,6 +2789,11 @@ func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain [
 		}
 		defer bc.chainmu.Unlock()
 
+		// ReorgNeeded compares against the snap head, which lags the header
+		// chain during sync, so it can't tell a side block from a canonical one.
+		if bc.GetCanonicalHash(head.NumberU64()) != head.Hash() {
+			return false
+		}
 		// Rewind may have occurred, skip in that case.
 		if bc.CurrentHeader().Number.Cmp(head.Number()) >= 0 {
 			reorg, err := bc.forker.ReorgNeeded(bc.CurrentSnapBlock(), head.Header())
@@ -2963,6 +2971,15 @@ func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain [
 			// Short circuit if the owner header is unknown
 			if !bc.HasHeader(block.Hash(), block.NumberU64()) {
 				return i, fmt.Errorf("containing header #%d [%x..] unknown", block.Number(), block.Hash().Bytes()[:4])
+			}
+			// The header chain has already run fork choice on these headers. A
+			// block it kept as a side chain must not take over the canonical
+			// mapping; skip it rather than fail, since losing a fork-choice race
+			// mid-sync isn't the serving peer's fault.
+			if bc.GetCanonicalHash(block.NumberU64()) != block.Hash() {
+				log.Debug("Skipping receipts of non-canonical block", "number", block.Number(), "hash", block.Hash())
+				stats.ignored++
+				continue
 			}
 
 			if !skipPresenceCheck {
