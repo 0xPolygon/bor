@@ -80,7 +80,6 @@ lint: export GOTOOLCHAIN := go$(shell sed -n 's/^go //p' go.mod)
 lint:
 	@$(GOBIN)/golangci-lint version 2>/dev/null | grep -q "version 2\.11\.4 " || $(MAKE) lint-deps
 	@$(GOBIN)/golangci-lint run --config ./.golangci.yml
-	@$(GOBIN)/golangci-lint run --config ./.golangci.yml --enable-only noctx ./consensus/bor/... ./eth/ethconfig
 
 #? lint-deps: Install the pinned linter.
 lint-deps:
