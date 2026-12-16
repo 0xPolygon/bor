@@ -79,17 +79,23 @@ test-integration:
 escape:
 	cd $(path) && go test -gcflags "-m -m" -run none -bench=BenchmarkJumpdest* -benchmem -memprofile mem.out
 
-lint:
-	@./build/bin/golangci-lint run --config ./.golangci.yml
+#? lintci: Alias for lint.
+lintci: lint
 
+#? lint: Run the CI linter.
+lint:
+	@$(GOBIN)/golangci-lint version 2>/dev/null | grep -q "version 2\.11\.4 " || $(MAKE) lint-deps
+	@$(GOBIN)/golangci-lint run --config ./.golangci.yml
+	@$(GOBIN)/golangci-lint run --config ./.golangci.yml --enable-only noctx ./consensus/bor/... ./eth/ethconfig
+
+#? lint-deps: Install the pinned linter.
 lint-deps:
-	rm -f ./build/bin/golangci-lint
-	curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b ./build/bin v2.11.4
+	@./scripts/install-lint.sh
 
 .PHONY: vulncheck
-
+#? vulncheck: Scan reachable Go dependencies.
 vulncheck:
-	@go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+	@go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
 goimports:
 	goimports -local "$(PACKAGE)" -w .
