@@ -696,6 +696,117 @@ func TestRejectedPrefixWaitsForCanonicalComparison(t *testing.T) {
 	}
 }
 
+// deferredSealWithoutWorker preconfirms a transaction at the next height and
+// seals it while an earlier seal verification is still running, which defers
+// this one: the block is published as an unsealed view and parked with no
+// worker left on it. With openNext the stream then opens the following height
+// on the parked state and preconfirms a second transaction there. It returns
+// the session, the sealed block and the transactions served at and above its
+// height.
+func deferredSealWithoutWorker(t *testing.T, h *execHarness, openNext bool) (*session, *types.Block, types.Transactions) {
+	t.Helper()
+	s := h.session()
+	cur := handleOK(t, s, openOn(h.chain.CurrentBlock(), h.config, commitment.Head{0x56}))
+	served := types.Transactions{h.transfer(t, 0)}
+	cur = handleOK(t, s, recordEntry(marshalTransaction(t, served[0]), cur))
+	sealed := sealedFromEnv(t, s)
+	s.consumer.sealVerify.Store(true)
+	cur = handleOK(t, s, sealEntry(encodeHeader(t, sealed), cur))
+	s.consumer.sealVerify.Store(false)
+	block := s.consumer.PendingBlock()
+	if block == nil || block.Hash() != sealed.Hash() || s.consumer.worker.Load() != nil {
+		t.Fatal("deferred seal was not parked as an unsealed view of its block")
+	}
+	if openNext {
+		cur = handleOK(t, s, openOn(sealed, h.config, cur))
+		served = append(served, h.transfer(t, 1))
+		handleOK(t, s, recordEntry(marshalTransaction(t, served[1]), cur))
+	}
+	return s, block, served
+}
+
+func assertPreconfsServed(t *testing.T, consumer *Consumer, txs types.Transactions) {
+	t.Helper()
+	for _, tx := range txs {
+		if _, _, ok := consumer.LookupPreconf(tx.Hash()); !ok {
+			t.Fatalf("preconf receipt of %s is no longer served", tx.Hash())
+		}
+	}
+}
+
+func assertPendingEntryUnclaimed(t *testing.T, store *PendingStore, block *types.Block) {
+	t.Helper()
+	key := pendingKey{number: block.NumberU64(), parent: block.ParentHash()}
+	store.mu.RLock()
+	entry := store.entries[key]
+	unclaimed := entry != nil && entry.phase == PendingBuilding && entry.claimedHash == (common.Hash{}) && !entry.partialClaim
+	store.mu.RUnlock()
+	if !unclaimed {
+		t.Fatal("declined prefix claim did not leave the pending entry unclaimed")
+	}
+}
+
+// assertImportClaimsDeclined makes the claims BlockChain.claimPreconf tries
+// before executing block and asserts that both are declined.
+func assertImportClaimsDeclined(t *testing.T, consumer *Consumer, block *types.Block) {
+	t.Helper()
+	consumer.BeginPreconfImport(block)
+	if _, ok := consumer.ClaimPreconf(block); ok {
+		t.Fatal("unverified seal was claimed whole")
+	}
+	if execution, ok := consumer.ClaimPreconfPrefix(block); ok || execution != nil {
+		t.Fatalf("prefix claim without a worker = %+v, %v", execution, ok)
+	}
+}
+
+func assertNoRemovedLogs(t *testing.T, consumer *Consumer, logs <-chan []*types.Log) {
+	t.Helper()
+	consumer.logsWG.Wait()
+	for len(logs) > 0 {
+		for _, entry := range <-logs {
+			if entry.Removed {
+				t.Fatalf("pending log subscribers saw a log of block %d removed", entry.BlockNumber)
+			}
+		}
+	}
+}
+
+// A deferred seal leaves no worker on its block, so a prefix claim from the
+// block's canonical import has nothing to interrupt. Declining it must keep the
+// view and the receipts served at and above the block's height, so the head
+// write still lands the block as a match.
+func TestPrefixClaimWithoutWorkerKeepsDeferredSeal(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		openNext bool
+	}{
+		{name: "no worker"},
+		{name: "worker on next height", openNext: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := partialReuseHarness(t)
+			s, block, served := deferredSealWithoutWorker(t, h, test.openNext)
+			logs := make(chan []*types.Log, 16)
+			sub := s.consumer.SubscribePendingLogs(logs)
+			defer sub.Unsubscribe()
+
+			assertImportClaimsDeclined(t, s.consumer, block)
+			assertPreconfsServed(t, s.consumer, served)
+			assertPendingEntryUnclaimed(t, s.consumer.pendingStore(), block)
+
+			h.chain.SetPreconfProvider(s.consumer)
+			if _, err := h.chain.InsertChain(types.Blocks{block}, false); err != nil {
+				t.Fatalf("import deferred seal: %v", err)
+			}
+			if marker := s.consumer.reconciled.Load(); marker == nil || marker.Hash() != block.Hash() {
+				t.Fatal("canonical import did not land the deferred seal as a match")
+			}
+			assertPreconfsServed(t, s.consumer, served[1:])
+			assertNoRemovedLogs(t, s.consumer, logs)
+		})
+	}
+}
+
 func TestPrefixClaimSerializesWorkerPublication(t *testing.T) {
 	h := partialReuseHarness(t)
 	txs := types.Transactions{h.transfer(t, 0), h.transfer(t, 1)}

@@ -65,7 +65,7 @@ func (c *Consumer) ClaimPreconfPrefix(block *types.Block) (*core.PreconfExecutio
 		return nil, false
 	}
 	if !c.interruptPreconfWorker(worker, prefix.Generation) {
-		c.releasePreconfClaim(block)
+		c.declinePreconfPrefix(block)
 		return nil, false
 	}
 	if prefix.State == nil {
@@ -96,6 +96,21 @@ func (c *Consumer) releasePreconfClaim(block *types.Block) {
 	c.enqueuePendingLogs(logs)
 	c.publishMu.Unlock()
 	c.pendingStore().writeInvalidations(invalidations)
+}
+
+// declinePreconfPrefix hands back a prefix claim that found no worker on the
+// entry's generation to interrupt, as when the block's seal verification was
+// deferred. Nothing ran on the claim, so the entry goes back to building with
+// its view and the receipts served at and above its height, for the head
+// write to reconcile; releasing it would drop them before block lands. A
+// claim that an invalidation reached in the meantime is still released.
+func (c *Consumer) declinePreconfPrefix(block *types.Block) {
+	c.publishMu.Lock()
+	unclaimed := c.pendingStore().unclaimPreconfPrefix(block)
+	c.publishMu.Unlock()
+	if !unclaimed {
+		c.releasePreconfClaim(block)
+	}
 }
 
 func (c *Consumer) RejectClaimedPreconf(block *types.Block) {
@@ -470,6 +485,24 @@ func (s *PendingStore) claimPreconfPrefix(block *types.Block) (*pendingPrefix, b
 	generation := entry.generation
 	s.mu.Unlock()
 	return &pendingPrefix{Transactions: txs, State: view.State, Result: result, Generation: generation}, true
+}
+
+// unclaimPreconfPrefix returns block's prefix claim to building. It reports
+// false, changing nothing, when block no longer holds the claim or an
+// invalidation was deferred to the claimed entry.
+func (s *PendingStore) unclaimPreconfPrefix(block *types.Block) bool {
+	key := pendingKey{number: block.NumberU64(), parent: block.ParentHash()}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry := s.entries[key]
+	if entry == nil || entry.phase != PendingImporting || entry.claimedHash != block.Hash() ||
+		!entry.partialClaim || entry.deferredInvalidation != "" {
+		return false
+	}
+	entry.phase = PendingBuilding
+	entry.claimedHash = common.Hash{}
+	entry.partialClaim = false
+	return true
 }
 
 func prefixEntryMatches(entry *pendingEntry, block *types.Block) bool {
