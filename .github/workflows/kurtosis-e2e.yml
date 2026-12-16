@@ -91,7 +91,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 0xPolygon/kurtosis-pos
-          ref: 5ff2dc293a84c44ce015f1d79d40fb3e98c746ba # v1.5.1
+          ref: v1.5.1
           persist-credentials: false
 
       # This step will free disk space and thus remove any docker images previously built
@@ -137,7 +137,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 0xPolygon/pos-workflows
-          ref: ed54fee8804f8c966044bf56a62ffcba4970523c # pos-workflows main
+          ref: main
           path: pos-workflows
           persist-credentials: false
 
@@ -239,7 +239,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 0xPolygon/kurtosis-pos
-          ref: 5ff2dc293a84c44ce015f1d79d40fb3e98c746ba # v1.5.1
+          ref: v1.5.1
           persist-credentials: false
 
       # This step will free disk space and thus remove any docker images previously built
@@ -285,7 +285,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 0xPolygon/pos-workflows
-          ref: ed54fee8804f8c966044bf56a62ffcba4970523c # pos-workflows main
+          ref: main
           path: pos-workflows
           persist-credentials: false
 
@@ -377,7 +377,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 0xPolygon/kurtosis-pos
-          ref: 5ff2dc293a84c44ce015f1d79d40fb3e98c746ba # v1.5.1
+          ref: v1.5.1
           persist-credentials: false
 
       # This step will free disk space and thus remove any docker images previously built
@@ -423,7 +423,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 0xPolygon/pos-workflows
-          ref: ed54fee8804f8c966044bf56a62ffcba4970523c # pos-workflows main
+          ref: main
           path: pos-workflows
           persist-credentials: false
 
@@ -539,7 +539,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 0xPolygon/kurtosis-pos
-          ref: 5ff2dc293a84c44ce015f1d79d40fb3e98c746ba # v1.5.1
+          ref: v1.5.1
           persist-credentials: false
 
       - name: Pre kurtosis run
@@ -553,7 +553,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 0xPolygon/pos-workflows
-          ref: ed54fee8804f8c966044bf56a62ffcba4970523c # pos-workflows main
+          ref: main
           path: pos-workflows
           persist-credentials: false
 
