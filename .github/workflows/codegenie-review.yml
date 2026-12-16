@@ -57,7 +57,7 @@ jobs:
 
       - uses: 0xPolygon/codegenie@0eaf839c0f75fe3356f11ac0a2babde15185fea5 # v0.12.0
         with:
-          model: "anthropic/claude-opus-5:high"
+          model: "anthropic/claude-opus-5-5:high"
           llm-api-key: ${{ secrets.CLAUDE_API_KEY }}
           trigger-phrase: "codegenie review"
           post-inline-comments: "true"
