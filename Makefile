@@ -117,36 +117,26 @@ help:
 	@awk '/^#\? / { sub(/^#\? /, ""); print }' Makefile
 
 PACKAGE_NAME          := github.com/0xPolygon/bor
-GOLANG_CROSS_VERSION  ?= v1.22.1
+GOLANG_CROSS_VERSION ?= v1.27.3-7@sha256:91549420904aa33c337c1a7f80158fae9fb37e810ec6bb77abf0a65e87ff51a4
 
 .PHONY: release-dry-run
+#? release-dry-run: Build a snapshot without publishing.
 release-dry-run:
-	@docker run \
-		--rm \
-		--privileged \
-		-e CGO_ENABLED=1 \
-		-e GITHUB_TOKEN \
-		-e DOCKER_USERNAME \
-		-e DOCKER_PASSWORD \
-		-v /var/run/docker.sock:/var/run/docker.sock \
-		-v `pwd`:/go/src/$(PACKAGE_NAME) \
-		-w /go/src/$(PACKAGE_NAME) \
-		mirror.gcr.io/goreleaser/goreleaser-cross:${GOLANG_CROSS_VERSION} \
-		--clean --skip-validate --skip-publish
+	CGO_ENABLED=1 goreleaser release --snapshot --clean --skip=publish,announce,docker
 
 .PHONY: release
+#? release: Publish release artifacts.
 release:
 	@docker run \
 		--rm \
-		--privileged \
 		-e CGO_ENABLED=1 \
 		-e GITHUB_TOKEN \
 		-e DOCKER_USERNAME \
 		-e DOCKER_PASSWORD \
 		-e SLACK_WEBHOOK \
 		-v /var/run/docker.sock:/var/run/docker.sock \
-		-v $(HOME)/.docker/config.json:/root/.docker/config.json \
+		-v $(HOME)/.docker/config.json:/root/.docker/config.json:ro \
 		-v `pwd`:/go/src/$(PACKAGE_NAME) \
 		-w /go/src/$(PACKAGE_NAME) \
-		mirror.gcr.io/goreleaser/goreleaser-cross:${GOLANG_CROSS_VERSION} \
-		--clean --skip-validate
+		goreleaser/goreleaser-cross:${GOLANG_CROSS_VERSION} \
+		--clean --skip=validate
