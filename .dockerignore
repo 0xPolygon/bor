@@ -3,7 +3,6 @@
 build/_workspace
 build/bin
 tests/testdata
-.git
 .env*
 **/*.pem
 **/*.key

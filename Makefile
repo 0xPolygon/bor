@@ -32,7 +32,7 @@ bor:
 
 #? docker: Build bor:local.
 docker:
-	docker build --build-arg GIT_COMMIT=$(GIT_COMMIT) -t bor:local .
+	docker build -t bor:local .
 
 #? protoc: Generate CLI bindings with pinned protoc and Go plugins.
 protoc:
