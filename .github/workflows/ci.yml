@@ -49,6 +49,12 @@ jobs:
       - name: Build
         run: make all
 
+      - name: Verify generated files
+        run: |
+          make generate-mocks protoc docs
+          git diff --exit-code
+          test -z "$(git ls-files --others --exclude-standard)"
+
   lint:
     strategy:
       matrix:

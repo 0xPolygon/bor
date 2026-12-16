@@ -30,14 +30,15 @@ bor:
 	cp $(GOBIN)/bor $(GOPATH)/bin/
 	@echo "Done building."
 
+#? protoc: Generate CLI bindings with pinned protoc and Go plugins.
 protoc:
-	protoc --go_out=. --go-grpc_out=. ./internal/cli/server/proto/*.proto
+	./scripts/tools-protobuf.sh
+	PATH="$(GOBIN):$$PATH" $(GOBIN)/protoc --go_out=. --go-grpc_out=. ./internal/cli/server/proto/*.proto
 
+#? generate-mocks: Rebuild the GoMock fixtures.
 generate-mocks:
-	go generate ./internal/ethapi
-	go generate ./consensus/bor
-	go generate ./eth/filters
-	go generate ./ethdb
+	go build -mod=readonly -o $(GOBIN)/mockgen go.uber.org/mock/mockgen
+	PATH="$(GOBIN):$$PATH" go generate ./internal/ethapi ./consensus/bor ./eth/filters ./ethdb
 
 #? geth: Build geth.
 geth:
@@ -113,23 +114,12 @@ clean:
 	go clean -cache
 	rm -fr build/_workspace/pkg/ $(GOBIN)/*
 
-# The devtools target installs tools required for 'go generate'.
-# You need to put $GOBIN (or $GOPATH/bin) in your PATH to use 'go generate'.
-
-#? devtools: Install recommended developer tools.
+#? devtools: Install generator tools in build/bin.
 devtools:
-	# Notice! If you adding new binary - add it also to tests/deps/fake.go file
-	$(GOBUILD) -o $(GOBIN)/stringer github.com/golang.org/x/tools/cmd/stringer
-	$(GOBUILD) -o $(GOBIN)/go-bindata github.com/kevinburke/go-bindata/go-bindata
-	$(GOBUILD) -o $(GOBIN)/codecgen github.com/ugorji/go/codec/codecgen
-	$(GOBUILD) -o $(GOBIN)/abigen ./cmd/abigen
-	$(GOBUILD) -o $(GOBIN)/mockgen github.com/golang/mock/mockgen
-	$(GOBUILD) -o $(GOBIN)/protoc-gen-go google.golang.org/protobuf/cmd/protoc-gen-go
-	PATH=$(GOBIN):$(PATH) go generate ./common
-	PATH=$(GOBIN):$(PATH) go generate ./core/types
-	PATH=$(GOBIN):$(PATH) go generate ./consensus/bor
-	@type "solc" 2> /dev/null || echo 'Please install solc'
-	@type "protoc" 2> /dev/null || echo 'Please install protoc'
+	go build -o $(GOBIN)/abigen ./cmd/abigen
+	go build -mod=readonly -o $(GOBIN)/mockgen go.uber.org/mock/mockgen
+	GOBIN=$(GOBIN) go install golang.org/x/tools/cmd/stringer@v0.52.0 golang.org/x/tools/cmd/goimports@v0.52.0
+	./scripts/tools-protobuf.sh
 
 # Cross Compilation Targets (xgo)
 geth-cross: geth-linux geth-darwin geth-windows geth-android geth-ios

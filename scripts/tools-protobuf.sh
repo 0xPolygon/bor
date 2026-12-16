@@ -1,25 +1,24 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-# Install protobuf
-if [[ "$OSTYPE" == "linux-gnu"* ]]; then
-    os="linux"
-elif [[ "$OSTYPE" == "darwin"* ]]; then
-    os="osx"
-else
-    echo "Unsupported platform"
-    exit 1
-fi
+cd "$(dirname "$0")/.."
+case "$(go env GOHOSTOS)-$(go env GOHOSTARCH)" in
+  darwin-*) platform=osx-universal_binary ;;
+  linux-amd64) platform=linux-x86_64 ;;
+  linux-arm64) platform=linux-aarch_64 ;;
+  *) echo "Unsupported protoc platform" >&2; exit 1 ;;
+esac
 
-PROTOC_ZIP=protoc-3.19.3-$os-x86_64.zip
-curl -OL https://github.com/protocolbuffers/protobuf/releases/download/v3.19.3/$PROTOC_ZIP
-sudo unzip -o $PROTOC_ZIP -d /usr/local bin/protoc
-sudo unzip -o $PROTOC_ZIP -d /usr/local 'include/*'
-rm -f $PROTOC_ZIP
-
-# Change permissions to use the binary
-sudo chmod -R 755 /usr/local/bin/protoc
-sudo chmod -R 755 /usr/local/include
-
-# Install golang extensions (DO NOT CHANGE THE VERSIONS)
-go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.25.0
-go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.1
+archive="protoc-21.12-$platform.zip"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+curl -fsSL "https://github.com/protocolbuffers/protobuf/releases/download/v21.12/$archive" -o "$tmp/$archive"
+(cd "$tmp" && grep -F "  $archive" - | shasum -a 256 -c -) <<'SUMS'
+3a4c1e5f2516c639d3079b1586e703fc7bcfa2136d58bda24d1d54f949c315e8  protoc-21.12-linux-x86_64.zip
+2dd17f75d66a682640b136e31848da9fb2eefe68d55303baf8b32617374f6711  protoc-21.12-linux-aarch_64.zip
+1acab3d1f774d120d5a38bccb78fd379d35226b254dc258978bc45593478ca4c  protoc-21.12-osx-universal_binary.zip
+SUMS
+unzip -oq "$tmp/$archive" 'bin/protoc' 'include/*' -d build
+export GOBIN="$PWD/build/bin"
+go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.28.1
+go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.2.0
