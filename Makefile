@@ -38,6 +38,7 @@ docker:
 protoc:
 	./scripts/tools-protobuf.sh
 	PATH="$(GOBIN):$$PATH" $(GOBIN)/protoc --go_out=. --go-grpc_out=. ./internal/cli/server/proto/*.proto
+	go run golang.org/x/tools/cmd/goimports@v0.52.0 -w ./internal/cli/server/proto/*.pb.go
 
 #? generate-mocks: Rebuild the GoMock fixtures.
 generate-mocks:
