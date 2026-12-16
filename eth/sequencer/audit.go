@@ -114,6 +114,35 @@ type auditSummary struct {
 	// (Retention-skipped heights are counted separately, in skipped.)
 	unheld  uint64
 	skipped uint64
+	// unrecorded is the first height whose mismatch the pass could not write
+	// to the ledger, or zero while every mismatch is on record (the walk
+	// starts above the watermark, so it never reaches zero). The walk goes on
+	// past it; the watermark does not (see holdBelow).
+	unrecorded uint64
+}
+
+// holdBelow keeps the watermark under a height whose mismatch could not be
+// written to the ledger. Nothing at or below the watermark is walked again,
+// and reconcileSkippedServed only revisits the heights there that still hold
+// a served commitment, so a mark past this height would lose the verdict for
+// good and report the range as compared and clean. The next pass starts from
+// here and retries the write. The walk ascends, so the first height held is
+// the lowest.
+func (s *auditSummary) holdBelow(height uint64) {
+	if s.unrecorded == 0 {
+		s.unrecorded = height
+	}
+}
+
+// capped bounds a mark the walk is about to persist: number itself, or the
+// height just below the first mismatch the pass could not record, whichever
+// is lower.
+func (s *auditSummary) capped(number uint64) uint64 {
+	if s.unrecorded == 0 {
+		return number
+	}
+
+	return min(number, s.unrecorded-1)
 }
 
 // ceiling is the highest height a pass may judge. ok is false when nothing
@@ -210,21 +239,21 @@ func (a *auditor) run(ctx context.Context) (auditSummary, error) {
 
 	for height := summary.from; height <= through; height++ {
 		if err := ctx.Err(); err != nil {
-			a.persist(height - 1)
+			a.persist(summary.capped(height - 1))
 			return summary, err
 		}
 
 		if err := a.auditHeightInto(ctx, height, &summary); err != nil {
-			a.persist(height - 1)
+			a.persist(summary.capped(height - 1))
 			return summary, err
 		}
 
 		if (height-summary.from+1)%auditCheckpointInterval == 0 {
-			a.persist(height)
+			a.persist(summary.capped(height))
 		}
 	}
 
-	a.persist(through)
+	a.persist(summary.capped(through))
 	a.report(&summary)
 
 	return summary, nil
@@ -341,6 +370,7 @@ func (a *auditor) auditHeightInto(ctx context.Context, height uint64, summary *a
 
 	summary.compared++
 	if !a.recordVerdict(height, verdict, summary) {
+		summary.holdBelow(height)
 		return nil
 	}
 
