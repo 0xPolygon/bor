@@ -69,5 +69,4 @@ cmd/keeper/keeper
 CLAUDE.local.md
 /dist/
 /data/
-coverage.out
 /build/include/

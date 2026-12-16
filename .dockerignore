@@ -8,5 +8,4 @@ tests/testdata
 **/*.key
 data/
 dist/
-coverage.*
 cover.out
