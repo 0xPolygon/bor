@@ -22,7 +22,7 @@ GO_LDFLAGS += -ldflags "-X ${PACKAGE}/params.GitCommit=${GIT_COMMIT}"
 
 TESTALL = $$(go list ./... | grep -v go-ethereum/cmd/)
 TESTE2E = ./tests/...
-GOTEST = GODEBUG=cgocheck=0 go test $(GO_FLAGS) $(GO_LDFLAGS) -p 1
+GOTEST = GODEBUG=cgocheck=0 go test -count=1 $(GO_FLAGS) $(GO_LDFLAGS) -p 1
 
 bor:
 	mkdir -p $(GOPATH)/bin/
@@ -65,7 +65,7 @@ test:
 	$(GOTEST) --timeout 30m -cover -short -coverprofile=cover.out -covermode=atomic $(TESTALL)
 
 test-txpool-race:
-	$(GOTEST) -run=TestPoolMiningDataRaces --timeout 600m -race -v ./core/
+	$(GOTEST) --timeout 30m -race ./core/txpool/legacypool
 
 test-race:
 	$(GOTEST) --timeout 45m -race -shuffle=on $(TESTALL)
