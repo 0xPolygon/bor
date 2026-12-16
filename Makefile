@@ -9,6 +9,7 @@
 GOBIN = $(CURDIR)/build/bin
 GORUN = env GO111MODULE=on go run
 GOPATH = $(shell go env GOPATH)
+GO_VERSION := $(shell sed -n 's/^go //p' go.mod)
 
 GIT_COMMIT ?= $(shell git rev-parse HEAD 2>/dev/null || echo unknown)
 
@@ -76,7 +77,7 @@ lintci: lint
 
 #? lint: Run the CI linter.
 # The pinned linter cannot type-check a standard library newer than the one it was built with.
-lint: export GOTOOLCHAIN := go$(shell sed -n 's/^go //p' go.mod)
+lint: export GOTOOLCHAIN := go$(GO_VERSION)
 lint: lint-deps
 	@$(GOBIN)/golangci-lint run --config ./.golangci.yml
 
@@ -118,19 +119,30 @@ help:
 	@awk '/^#\? / { sub(/^#\? /, ""); print }' Makefile
 
 PACKAGE_NAME          := github.com/0xPolygon/bor
+# The image ships its own Go. GOTOOLCHAIN makes the release build with the go.mod version.
 GOLANG_CROSS_VERSION ?= v1.27.3-7@sha256:91549420904aa33c337c1a7f80158fae9fb37e810ec6bb77abf0a65e87ff51a4
 
 .PHONY: release-dry-run
 #? release-dry-run: Build a snapshot without publishing.
 release-dry-run:
-	CGO_ENABLED=1 goreleaser release --snapshot --clean --skip=publish,announce,docker
+	@docker run \
+		--rm \
+		--platform linux/amd64 \
+		-e CGO_ENABLED=1 \
+		-e GOTOOLCHAIN=go$(GO_VERSION) \
+		-v `pwd`:/go/src/$(PACKAGE_NAME) \
+		-w /go/src/$(PACKAGE_NAME) \
+		goreleaser/goreleaser-cross:${GOLANG_CROSS_VERSION} \
+		--snapshot --clean --skip=publish,announce,docker
 
 .PHONY: release
 #? release: Publish release artifacts.
 release:
 	@docker run \
 		--rm \
+		--platform linux/amd64 \
 		-e CGO_ENABLED=1 \
+		-e GOTOOLCHAIN=go$(GO_VERSION) \
 		-e GITHUB_TOKEN \
 		-e DOCKER_USERNAME \
 		-e DOCKER_PASSWORD \
