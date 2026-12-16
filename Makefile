@@ -43,7 +43,7 @@ protoc:
 #? generate-mocks: Rebuild the GoMock fixtures.
 generate-mocks:
 	go build -mod=readonly -o $(GOBIN)/mockgen go.uber.org/mock/mockgen
-	PATH="$(GOBIN):$$PATH" go generate ./internal/ethapi ./consensus/bor ./consensus/bor/abi ./consensus/bor/api ./eth/filters ./ethdb
+	PATH="$(GOBIN):$$PATH" go generate ./internal/ethapi ./consensus/bor ./consensus/bor/abi ./consensus/bor/api ./eth ./eth/filters ./ethdb
 
 #? geth: Build geth.
 geth:
