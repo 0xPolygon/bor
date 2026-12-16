@@ -296,9 +296,9 @@ The ```bor server``` command runs the Bor client.
 
 ### Logging Options
 
-- ```log.backtrace```: Request a stack trace at a specific logging statement (e.g. 'block.go:271')
+- ```log.backtrace```: Request a stack trace at a specific logging statement (deprecated, has no effect)
 
-- ```log.debug```: Prepends log messages with call-site location (file and line number) (default: false)
+- ```log.debug```: Prepends log messages with call-site location (deprecated, has no effect) (default: false)
 
 - ```log.enable-block-tracking```: Enables additional logging of information collected while tracking block lifecycle (default: false)
 
