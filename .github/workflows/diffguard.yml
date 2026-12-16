@@ -14,6 +14,12 @@ jobs:
   diffguard:
     name: Quality metrics
     if: (github.event.action != 'closed' || github.event.pull_request.merged == true)
+    env:
+      DIFFGUARD_VERSION: 835413b44e3820700cea0d5e391d1948b458f2e6
+      MUTATION_SAMPLE_RATE: '20'
+      MUTATION_TEST_TIMEOUT: 5m
+      TIER1_THRESHOLD: '80'
+      TIER2_THRESHOLD: '60'
     # Mutation testing is CPU-heavy (one `go test` invocation per mutant,
     # parallelized across cores). The 16-core runner matches the one used
     # by govulncheck and keeps PR turnaround under ~10 min on typical diffs.
@@ -38,15 +44,75 @@ jobs:
           key: ${{ runner.os }}-diffguard-${{ hashFiles('**/go.sum') }}
           restore-keys: ${{ runner.os }}-diffguard-
 
+      - name: Fingerprint mutation inputs
+        id: mutation_inputs
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! digest="$(
+            {
+              repo_root="$(git rev-parse --show-toplevel)" || exit 1
+              printf '%s\n' \
+                "diffguard=$DIFFGUARD_VERSION" \
+                "sample-rate=$MUTATION_SAMPLE_RATE" \
+                "test-timeout=$MUTATION_TEST_TIMEOUT" \
+                "tier1-threshold=$TIER1_THRESHOLD" \
+                "tier2-threshold=$TIER2_THRESHOLD" || exit 1
+              git ls-files -z -- \
+                ':(glob)**/go.sum' \
+                ':(glob)**/testdata/**' \
+                'builder/files/**' \
+                'internal/cli/server/chains/test_files/**' \
+                'crypto/secp256k1/libsecp256k1/**' |
+                xargs -0 -r sha256sum || exit 1
+              go list -json ./... |
+                jq -j '(.Dir // empty) as $dir | ((.EmbedFiles // []) + (.TestEmbedFiles // []) + (.XTestEmbedFiles // []))[] | "\($dir)/\(.)\u0000"' |
+                while IFS= read -r -d '' file; do
+                  file_hash="$(sha256sum "$file" | cut -d ' ' -f 1)" || exit 1
+                  printf '%s  %s\n' "$file_hash" "${file#"$repo_root/"}" || exit 1
+                done || exit 1
+            } |
+              sha256sum |
+              cut -d ' ' -f 1
+          )"; then
+            echo "valid=false" >> "$GITHUB_OUTPUT"
+            echo "cache_dir=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "valid=true" >> "$GITHUB_OUTPUT"
+          echo "cache_dir=$RUNNER_TEMP/diffguard-mutations" >> "$GITHUB_OUTPUT"
+          echo "hash=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Restore mutation results
+        if: github.run_attempt == 1 && steps.mutation_inputs.outputs.valid == 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/diffguard-mutations
+          key: ${{ runner.os }}-diffguard-mutations-v1-${{ steps.mutation_inputs.outputs.hash }}-pr-${{ github.event.pull_request.number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ runner.os }}-diffguard-mutations-v1-${{ steps.mutation_inputs.outputs.hash }}-pr-${{ github.event.pull_request.number }}-
+
+      - name: Drop runtime-loaded package results
+        if: steps.mutation_inputs.outputs.valid == 'true'
+        shell: bash
+        run: |
+          [[ -d "$RUNNER_TEMP/diffguard-mutations" ]] || exit 0
+          find "$RUNNER_TEMP/diffguard-mutations" -type f -name '*.json' -print0 |
+            while IFS= read -r -d '' file; do
+              if jq -e 'type == "object" and (keys | any(startswith("rlp/rlpgen/")))' "$file" > /dev/null; then
+                rm -f "$file"
+              fi
+            done
+
       - name: Install diffguard
-        run: go install github.com/0xPolygon/diffguard/cmd/diffguard@835413b44e3820700cea0d5e391d1948b458f2e6
+        run: go install github.com/0xPolygon/diffguard/cmd/diffguard@"$DIFFGUARD_VERSION"
 
       - name: Run diffguard
         id: diffguard
         shell: bash
         run: |
-          # Keep diffguard's exit code when tee writes the step summary.
           set -o pipefail
+          set +e
           diffguard \
             --base origin/${{ github.base_ref }} \
             --complexity-threshold 15 \
@@ -56,13 +122,46 @@ jobs:
             --file-size-threshold 800 \
             --file-size-delta-tolerance-pct 10 \
             --file-size-delta-tolerance-floor 20 \
-            --tier1-threshold 80 \
-            --tier2-threshold 60 \
-            --mutation-sample-rate 20 \
-            --test-timeout 5m \
+            --tier1-threshold "$TIER1_THRESHOLD" \
+            --tier2-threshold "$TIER2_THRESHOLD" \
+            --mutation-sample-rate "$MUTATION_SAMPLE_RATE" \
+            --mutation-cache-dir "${{ steps.mutation_inputs.outputs.cache_dir }}" \
+            --test-timeout "$MUTATION_TEST_TIMEOUT" \
             --output text \
             --fail-on error \
-            . | tee "$GITHUB_STEP_SUMMARY"
+            . | tee "$RUNNER_TEMP/diffguard-report.txt"
+          statuses=("${PIPESTATUS[@]}")
+          set -e
+          [[ "${statuses[1]}" -eq 0 ]]
+          if grep -q '^=== Mutation Testing ===$' "$RUNNER_TEMP/diffguard-report.txt"; then
+            echo "mutation_complete=true" >> "$GITHUB_OUTPUT"
+          fi
+          cat "$RUNNER_TEMP/diffguard-report.txt" >> "$GITHUB_STEP_SUMMARY"
+          exit "${statuses[0]}"
+
+      - name: Remove retryable mutation results
+        id: clean_mutation_cache
+        if: ${{ !cancelled() && steps.mutation_inputs.outputs.valid == 'true' && steps.diffguard.outputs.mutation_complete == 'true' && (steps.diffguard.outcome == 'success' || steps.diffguard.outcome == 'failure') }}
+        shell: bash
+        run: |
+          [[ -d "$RUNNER_TEMP/diffguard-mutations" ]] || exit 0
+          find "$RUNNER_TEMP/diffguard-mutations" -type f -name '*.json' -print0 |
+            while IFS= read -r -d '' file; do
+              tmp="$file.tmp"
+              if jq -e 'type == "object" and all(.[]; type == "string")' "$file" > /dev/null &&
+                jq -c 'with_entries(select(.value == "survived"))' "$file" > "$tmp"; then
+                mv "$tmp" "$file"
+              else
+                rm -f "$tmp" "$file"
+              fi
+            done
+
+      - name: Save mutation results
+        if: ${{ !cancelled() && steps.mutation_inputs.outputs.valid == 'true' && steps.diffguard.outputs.mutation_complete == 'true' && steps.clean_mutation_cache.outcome == 'success' && (steps.diffguard.outcome == 'success' || steps.diffguard.outcome == 'failure') }}
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/diffguard-mutations
+          key: ${{ runner.os }}-diffguard-mutations-v1-${{ steps.mutation_inputs.outputs.hash }}-pr-${{ github.event.pull_request.number }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload JSON report
         # Run even on failure so the survivor list is available for
