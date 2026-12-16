@@ -167,7 +167,7 @@ func (h *HeimdallClient) GetLatestSpan(ctx context.Context) (*types.Span, error)
 		return nil, err
 	}
 
-	ctx = WithRequestType(ctx, SpanRequest)
+	ctx = WithRequestType(ctx, LatestSpanRequest)
 
 	response, err := FetchOnce[types.QueryLatestSpanResponse](ctx, h.client, url, h.closeCh)
 	if err != nil {
