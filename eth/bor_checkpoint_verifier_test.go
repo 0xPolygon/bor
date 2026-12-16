@@ -14,13 +14,17 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/keystore"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus/bor/heimdall/checkpoint"
+	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/txpool/legacypool"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/eth/downloader"
+	"github.com/ethereum/go-ethereum/eth/downloader/whitelist"
 	"github.com/ethereum/go-ethereum/eth/ethconfig"
 	"github.com/ethereum/go-ethereum/ethdb/memorydb"
+	"github.com/ethereum/go-ethereum/event"
+	"github.com/ethereum/go-ethereum/internal/ethapi"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/miner"
 	"github.com/ethereum/go-ethereum/node"
@@ -403,6 +407,91 @@ func TestCheckpointMismatch_DoesNotRewind(t *testing.T) {
 	// Chain should still contain canonical blocks at `end`.
 	blockAtEnd := ethBackend.BlockChain().GetBlockByNumber(end)
 	require.NotNil(t, blockAtEnd, "canonical block at end=%d must remain present", end)
+}
+
+// rootHashHookBackend serves a fixed checkpoint root hash and runs
+// afterRootHash before returning it, so a test can rewind the chain between
+// borVerify's root hash check and its end block lookup.
+type rootHashHookBackend struct {
+	*EthAPIBackend
+	root          string
+	afterRootHash func()
+}
+
+func (b *rootHashHookBackend) GetRootHash(context.Context, uint64, uint64) (string, error) {
+	if b.afterRootHash != nil {
+		b.afterRootHash()
+	}
+	return b.root, nil
+}
+
+// A matching checkpoint is whitelisted with its canonical end block hash. If a
+// rewind drops the end block after the root hash matched, verification must fail
+// and keep the previous whitelist entry instead of whitelisting a zero hash.
+func TestCheckpointMatch_WhitelistsCanonicalEndBlockHash(t *testing.T) {
+	const (
+		prevEnd = 3 // end block of the checkpoint whitelisted before the test
+		start   = 4
+		end     = 8
+	)
+
+	gspec := &core.Genesis{Config: params.TestChainConfig}
+	_, blocks, _ := core.GenerateChainWithGenesis(gspec, ethash.NewFaker(), 10, nil)
+	root := common.HexToHash("0x01")
+
+	tests := []struct {
+		name       string
+		rewind     bool
+		wantErr    error
+		wantNumber uint64
+		wantHash   common.Hash
+	}{
+		{
+			name:       "end block canonical",
+			wantNumber: end,
+			wantHash:   blocks[end-1].Hash(),
+		},
+		{
+			name:       "end block rewound after root hash check",
+			rewind:     true,
+			wantErr:    errEndBlock,
+			wantNumber: prevEnd,
+			wantHash:   blocks[prevEnd-1].Hash(),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db := rawdb.NewMemoryDatabase()
+			chain, err := core.NewBlockChain(db, gspec, ethash.NewFaker(), core.DefaultConfig())
+			require.NoError(t, err)
+			defer chain.Stop()
+
+			_, err = chain.InsertChain(blocks, false)
+			require.NoError(t, err)
+
+			eth := &Ethereum{blockchain: chain, chainDb: db}
+			backend := &rootHashHookBackend{EthAPIBackend: &EthAPIBackend{eth: eth}, root: root.Hex()[2:]}
+			if tt.rewind {
+				backend.afterRootHash = func() { require.NoError(t, chain.SetHead(end-1)) }
+			}
+
+			dl := downloader.New(db, new(event.TypeMux), chain, nil, func(string) {}, func() {}, whitelist.NewService(db, false, 0), 0, false)
+			defer dl.Terminate()
+			dl.ProcessCheckpoint(prevEnd, blocks[prevEnd-1].Hash())
+
+			handler := &ethHandler{ethAPI: ethapi.NewBlockChainAPI(backend), downloader: dl}
+			cp := &checkpoint.Checkpoint{StartBlock: start, EndBlock: end, RootHash: root}
+
+			_, err = handler.handleWhitelistCheckpoint(t.Context(), cp, eth, newBorVerifier(), true)
+			require.ErrorIs(t, err, tt.wantErr)
+
+			exists, number, hash := dl.GetWhitelistedCheckpoint()
+			require.True(t, exists)
+			require.Equal(t, tt.wantNumber, number)
+			require.Equal(t, tt.wantHash, hash)
+		})
+	}
 }
 
 // Whitelist matches local at rewindTo < end: blind rewind fires and purges
