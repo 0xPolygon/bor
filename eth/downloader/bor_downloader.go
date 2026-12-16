@@ -184,7 +184,7 @@ type Downloader struct {
 	fastForwardBlock      uint64
 	futureCandidateBlocks []uint64
 	fastForwardMu         sync.Mutex
-	fastForwardBlockCh    chan uint64
+	fastForwardBlockCh    chan uint64 // Buffered so a wakeup sent before the sync starts waiting is not lost
 
 	// syncAndProduceWitnesses
 	syncAndProduceWitnesses bool // Whether to produce witnesses while syncing
@@ -278,7 +278,7 @@ func New(stateDb ethdb.Database, mux *event.TypeMux, chain BlockChain, lightchai
 		ChainValidator:          whitelistService,
 		maxValidationThreshold:  maxValidationThreshold,
 		futureCandidateBlocks:   make([]uint64, 0),
-		fastForwardBlockCh:      make(chan uint64),
+		fastForwardBlockCh:      make(chan uint64, 1),
 		FastForwardThreshold:    fastForwardThreshold,
 		syncAndProduceWitnesses: syncAndProduceWitnesses,
 	}
@@ -2635,18 +2635,18 @@ func (d *Downloader) UpdateFastForwardBlockFromCheckpoint(checkpoint *checkpoint
 func (d *Downloader) GetOrWaitFastForwardBlock(timeout time.Duration) uint64 {
 	localHeight := d.blockchain.CurrentBlock().Number.Uint64()
 
-	var fastForwardBlock uint64
-	if d.fastForwardBlock != 0 {
-		fastForwardBlock = d.fastForwardBlock
-	} else {
+	fastForwardBlock := d.currentFastForwardBlock()
+	if fastForwardBlock == 0 {
 		// wait until receive a fast forward block with a timeout
 		// This prevents indefinite blocking when no milestones/checkpoints are available
 		timer := time.NewTimer(timeout)
 		defer timer.Stop()
 
 		select {
-		case fastForwardBlock = <-d.fastForwardBlockCh:
-			// Got a fast forward block
+		case <-d.fastForwardBlockCh:
+			// Got a fast forward block. Read the latest one, since updates
+			// published while the channel was full only changed the field.
+			fastForwardBlock = d.currentFastForwardBlock()
 		case <-timer.C:
 			// Timeout - use current height + threshold as fallback
 			log.Warn("Timeout waiting for fast forward block, using fallback",
@@ -2664,6 +2664,15 @@ func (d *Downloader) GetOrWaitFastForwardBlock(timeout time.Duration) uint64 {
 	} else {
 		return localHeight
 	}
+}
+
+// currentFastForwardBlock returns the fast forward block, which the milestone
+// and checkpoint handlers update under fastForwardMu.
+func (d *Downloader) currentFastForwardBlock() uint64 {
+	d.fastForwardMu.Lock()
+	defer d.fastForwardMu.Unlock()
+
+	return d.fastForwardBlock
 }
 
 func (d *Downloader) setFastForwardBlock(nextFastForward uint64) {
