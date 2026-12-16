@@ -360,8 +360,13 @@ func ReadCanonicalRawReceipt(db ethdb.Reader, blockHash common.Hash, blockNumber
 			if err := rlp.DecodeBytes(receiptIt.Value(), &stored); err != nil {
 				return nil, RawReceiptContext{}, err
 			}
+			// Report zero rather than a wrapped value if cumulative gas decreases.
+			var gasUsed uint64
+			if stored.CumulativeGasUsed > cumulativeGasUsed {
+				gasUsed = stored.CumulativeGasUsed - cumulativeGasUsed
+			}
 			return (*types.Receipt)(&stored), RawReceiptContext{
-				GasUsed:  stored.CumulativeGasUsed - cumulativeGasUsed,
+				GasUsed:  gasUsed,
 				LogIndex: logIndex,
 			}, nil
 		} else {
