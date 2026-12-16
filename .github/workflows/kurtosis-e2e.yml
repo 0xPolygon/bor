@@ -34,7 +34,7 @@ jobs:
           persist-credentials: false
 
       - name: Build bor docker image
-        run: docker build -t bor:local --file Dockerfile .
+        run: docker build --build-arg GIT_COMMIT="$(git rev-parse HEAD)" -t bor:local --file Dockerfile .
 
       - name: Save bor docker image
         run: docker save bor:local | gzip > bor-image.tar.gz
@@ -60,7 +60,7 @@ jobs:
           persist-credentials: false
 
       - name: Build heimdall-v2 docker image
-        run: docker build -t heimdall-v2:local --file Dockerfile .
+        run: docker build --build-arg COMMIT="$(git rev-parse HEAD)" -t heimdall-v2:local --file Dockerfile .
 
       - name: Save heimdall-v2 docker image
         run: docker save heimdall-v2:local | gzip > heimdall-v2-image.tar.gz

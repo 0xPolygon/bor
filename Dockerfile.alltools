@@ -1,13 +1,15 @@
 # Build Geth in a stock Go builder container
-FROM golang:1.26.12-alpine AS builder
+FROM golang:1.26.12-alpine@sha256:b82b693a5d1505a9addd21e8ffdd78df3911b2d2189f355418aa5cd13f3a7031 AS builder
 
 RUN apk add --no-cache make gcc musl-dev linux-headers git
 
-ADD . /bor
-RUN cd /bor && make bor-all
+WORKDIR /bor
+COPY . .
+ARG GIT_COMMIT=unknown
+RUN make all bor
 
 # Pull all binaries into a second stage deploy alpine container
-FROM alpine:3.23
+FROM alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2
 
 RUN set -x \
     && apk add --update --no-cache \

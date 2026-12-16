@@ -67,3 +67,7 @@ cmd/keeper/keeper
 .env
 .env.local
 CLAUDE.local.md
+/dist/
+/data/
+coverage.out
+/build/include/
