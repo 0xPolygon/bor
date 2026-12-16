@@ -9,7 +9,8 @@ archive="golangci-lint-$version-$(go env GOHOSTOS)-$(go env GOHOSTARCH)"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 curl -fsSL "https://github.com/golangci/golangci-lint/releases/download/v$version/$archive.tar.gz" -o "$tmp/$archive.tar.gz"
-(cd "$tmp" && grep -F "  $archive.tar.gz" - | shasum -a 256 -c -) <<'SUMS'
+if command -v sha256sum >/dev/null; then verify=(sha256sum -c -); else verify=(shasum -a 256 -c -); fi
+(cd "$tmp" && grep -F "  $archive.tar.gz" - | "${verify[@]}") <<'SUMS'
 c900d4048db75d1edfd550fd11cf6a9b3008e7caa8e119fcddbc700412d63e60  golangci-lint-2.11.4-darwin-amd64.tar.gz
 02db2a2dae8b26812e53b0688a6f617e3ef1f489790e829ea22862cf76945675  golangci-lint-2.11.4-darwin-arm64.tar.gz
 200c5b7503f67b59a6743ccf32133026c174e272b930ee79aa2aa6f37aca7ef1  golangci-lint-2.11.4-linux-amd64.tar.gz

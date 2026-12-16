@@ -13,7 +13,8 @@ archive="protoc-21.12-$platform.zip"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 curl -fsSL "https://github.com/protocolbuffers/protobuf/releases/download/v21.12/$archive" -o "$tmp/$archive"
-(cd "$tmp" && grep -F "  $archive" - | shasum -a 256 -c -) <<'SUMS'
+if command -v sha256sum >/dev/null; then verify=(sha256sum -c -); else verify=(shasum -a 256 -c -); fi
+(cd "$tmp" && grep -F "  $archive" - | "${verify[@]}") <<'SUMS'
 3a4c1e5f2516c639d3079b1586e703fc7bcfa2136d58bda24d1d54f949c315e8  protoc-21.12-linux-x86_64.zip
 2dd17f75d66a682640b136e31848da9fb2eefe68d55303baf8b32617374f6711  protoc-21.12-linux-aarch_64.zip
 1acab3d1f774d120d5a38bccb78fd379d35226b254dc258978bc45593478ca4c  protoc-21.12-osx-universal_binary.zip
