@@ -103,6 +103,22 @@ func TestCachedSpanProducerDepthBound(t *testing.T) {
 	}
 	c := &Bor{spanStore: s}
 
+	shallow := NewSpanStore(nil, nil, "1", nil)
+	for id := uint64(0); id <= 2; id++ {
+		sp := &borTypes.Span{
+			Id:                id,
+			StartBlock:        100 * id,
+			EndBlock:          100*id + 99,
+			SelectedProducers: []stakeTypes.Validator{{ValId: 1, Signer: producer.Hex(), VotingPower: 1}},
+		}
+		shallow.recordSpanRange(shallow.rangeGeneration(), id, sp)
+		shallow.cacheSpan(shallow.rangeGeneration(), id, sp)
+		if id == 2 {
+			shallow.storeLatestSpan(sp)
+		}
+	}
+	require.True(t, (&Bor{spanStore: shallow}).IsCachedSpanProducer(50, producer), "span 0 is within reach")
+
 	deepest := latestId - cachedProducerSpanDepth
 	require.True(t, c.IsCachedSpanProducer(100*deepest, producer), "span at the depth bound")
 	require.False(t, c.IsCachedSpanProducer(100*(deepest-1), producer), "span past the depth bound")
