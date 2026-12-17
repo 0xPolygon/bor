@@ -17,7 +17,10 @@ import (
 // spanWarmupRetry is how long startRangeWarmup waits before retrying a walk that failed.
 var spanWarmupRetry = 5 * time.Second
 
-var errSpanNotFound = errors.New("span not found")
+var (
+	errSpanNotFound        = errors.New("span not found")
+	errSpanChainIdMismatch = errors.New("span chain id mismatch")
+)
 
 type spanRange struct {
 	start, end uint64
