@@ -430,13 +430,15 @@ func (c *deferredAnnounceCache) peekPeer(blockHash common.Hash, isLive func(peer
 // bindingCandidatesLocked returns the fresh candidates for blockHash that pushed
 // bytes are bound against: the producer candidates if any is on file, all of
 // them otherwise. Without the restriction a single non-producer signature with a
-// large signed size would widen the accepted band for the block. Caller must
-// hold the lock.
-func (c *deferredAnnounceCache) bindingCandidatesLocked(blockHash common.Hash) []*deferredAnnounceEntry {
+// large signed size would widen the accepted band for the block. A candidate
+// whose signed BlockNumber differs from the pushed header's is skipped first:
+// the hash commits to the number, so it can't be the block's commitment, and its
+// producer tier was judged against the wrong span. Caller must hold the lock.
+func (c *deferredAnnounceCache) bindingCandidatesLocked(blockHash common.Hash, blockNumber uint64) []*deferredAnnounceEntry {
 	cutoff := time.Now().Add(-wit2AnnounceTTL)
 	var fresh, producers []*deferredAnnounceEntry
 	for _, e := range c.entries[blockHash] {
-		if e.receivedAt.Before(cutoff) {
+		if e.receivedAt.Before(cutoff) || e.announcement.BlockNumber != blockNumber {
 			continue
 		}
 		fresh = append(fresh, e)
@@ -453,10 +455,10 @@ func (c *deferredAnnounceCache) bindingCandidatesLocked(blockHash common.Hash) [
 // hasWitnessHash reports whether a binding candidate for blockHash commits to
 // witnessHash. Used by the broadcast path to bind pushed bytes to a pending
 // (deferred, not yet producer-verified) commitment without consuming it.
-func (c *deferredAnnounceCache) hasWitnessHash(blockHash common.Hash, witnessHash common.Hash) bool {
+func (c *deferredAnnounceCache) hasWitnessHash(blockHash common.Hash, blockNumber uint64, witnessHash common.Hash) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	for _, e := range c.bindingCandidatesLocked(blockHash) {
+	for _, e := range c.bindingCandidatesLocked(blockHash, blockNumber) {
 		if e.announcement.WitnessHash == witnessHash {
 			return true
 		}
@@ -469,10 +471,10 @@ func (c *deferredAnnounceCache) hasWitnessHash(blockHash common.Hash, witnessHas
 // Used by the broadcast path to bind pushed bytes to a pending (deferred, not
 // yet producer-verified) commitment under the non-determinism-tolerant size
 // oracle when no candidate's hash matches the bytes exactly.
-func (c *deferredAnnounceCache) hasWitnessSizeWithin(blockHash common.Hash, size uint64, ceiling func(signedSize uint64) uint64) bool {
+func (c *deferredAnnounceCache) hasWitnessSizeWithin(blockHash common.Hash, blockNumber uint64, size uint64, ceiling func(signedSize uint64) uint64) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	for _, e := range c.bindingCandidatesLocked(blockHash) {
+	for _, e := range c.bindingCandidatesLocked(blockHash, blockNumber) {
 		if size <= ceiling(e.announcement.WitnessSize) {
 			return true
 		}

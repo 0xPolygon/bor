@@ -246,8 +246,9 @@ func (h *witHandler) acceptDeferredBroadcast(peer *wit.Peer, witness *stateless.
 	// time, and import validates the content.
 	hh := (*handler)(h)
 	bodyHash := stateless.WitnessCommitHash(bodyBytes)
-	hashMatch := hh.deferredAnnounces.hasWitnessHash(hash, bodyHash)
-	if !hashMatch && !hh.deferredAnnounces.hasWitnessSizeWithin(hash, uint64(len(bodyBytes)), hh.witnessSizeCeiling) {
+	number := witness.Header().Number.Uint64()
+	hashMatch := hh.deferredAnnounces.hasWitnessHash(hash, number, bodyHash)
+	if !hashMatch && !hh.deferredAnnounces.hasWitnessSizeWithin(hash, number, uint64(len(bodyBytes)), hh.witnessSizeCeiling) {
 		wit2BroadcastOversizeMeter.Mark(1)
 		peer.Log().Warn("wit2: broadcast witness exceeds the size band of every deferred announce; dropping",
 			"blockHash", hash, "received", len(bodyBytes))

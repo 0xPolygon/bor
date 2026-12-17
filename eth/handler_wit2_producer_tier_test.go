@@ -148,10 +148,10 @@ func TestDeferredAnnounceBindingPrefersProducers(t *testing.T) {
 			c.putObserved(honest, "honest", nil, tt.honestProducer)
 			c.putObserved(forged, "forger", nil, false)
 
-			require.Equal(t, tt.wantHonestMatch, c.hasWitnessHash(honest.BlockHash, honest.WitnessHash))
-			require.Equal(t, tt.wantHonestMatch, c.hasWitnessSizeWithin(honest.BlockHash, 900, ceiling))
-			require.Equal(t, tt.wantForgedHash, c.hasWitnessHash(honest.BlockHash, forged.WitnessHash))
-			require.Equal(t, tt.wantForgedSize, c.hasWitnessSizeWithin(honest.BlockHash, 500_000, ceiling))
+			require.Equal(t, tt.wantHonestMatch, c.hasWitnessHash(honest.BlockHash, honest.BlockNumber, honest.WitnessHash))
+			require.Equal(t, tt.wantHonestMatch, c.hasWitnessSizeWithin(honest.BlockHash, honest.BlockNumber, 900, ceiling))
+			require.Equal(t, tt.wantForgedHash, c.hasWitnessHash(honest.BlockHash, honest.BlockNumber, forged.WitnessHash))
+			require.Equal(t, tt.wantForgedSize, c.hasWitnessSizeWithin(honest.BlockHash, honest.BlockNumber, 500_000, ceiling))
 		})
 	}
 
@@ -166,7 +166,29 @@ func TestDeferredAnnounceBindingPrefersProducers(t *testing.T) {
 		}
 	}
 	c.mu.Unlock()
-	require.True(t, c.hasWitnessHash(honest.BlockHash, forged.WitnessHash))
+	require.True(t, c.hasWitnessHash(honest.BlockHash, honest.BlockNumber, forged.WitnessHash))
+}
+
+func TestDeferredAnnounceBindingSkipsMismatchedNumber(t *testing.T) {
+	ceiling := func(signed uint64) uint64 { return signed }
+	honest := tierAnn(1, 0xaa, 1000)
+
+	// Same block hash, signed with another number: a producer-tier candidate
+	// judged against the wrong span, and a wide-band non-producer.
+	misnumberedProducer := tierAnn(1, 0xbb, 10)
+	misnumberedProducer.BlockNumber = honest.BlockNumber + 100
+	misnumberedWide := tierAnn(1, 0xcc, 1_000_000)
+	misnumberedWide.BlockNumber = honest.BlockNumber + 100
+
+	c := newDeferredAnnounceCache(64)
+	c.putObserved(honest, "honest", nil, false)
+	c.putObserved(misnumberedProducer, "former", nil, true)
+	c.putObserved(misnumberedWide, "wide", nil, false)
+
+	require.True(t, c.hasWitnessHash(honest.BlockHash, honest.BlockNumber, honest.WitnessHash))
+	require.True(t, c.hasWitnessSizeWithin(honest.BlockHash, honest.BlockNumber, 900, ceiling))
+	require.False(t, c.hasWitnessHash(honest.BlockHash, honest.BlockNumber, misnumberedProducer.WitnessHash))
+	require.False(t, c.hasWitnessSizeWithin(honest.BlockHash, honest.BlockNumber, 500_000, ceiling))
 }
 
 func TestDrainRestashKeepsProducerTier(t *testing.T) {
