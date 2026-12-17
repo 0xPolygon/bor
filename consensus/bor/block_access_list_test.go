@@ -123,10 +123,60 @@ func TestBlockAccessListHashOutsideSeal(t *testing.T) {
 	chain, b := newChainAndBorForTest(t, sp, borCfg, false, common.Address{}, uint64(time.Now().Unix()))
 	t.Cleanup(chain.Stop)
 	require.ErrorIs(t, b.VerifyHeader(chain.HeaderChain(), mutated), errUnexpectedBlockAccessList)
+}
 
-	// Over the wire the field only decodes with the withdrawals and requests
-	// hashes present, which are rejected too.
-	enc, err := rlp.EncodeToBytes(mutated)
-	require.NoError(t, err)
-	require.Error(t, rlp.DecodeBytes(enc, new(types.Header)))
+// Over the wire the access-list hash only decodes when every optional field
+// before it is present, including WithdrawalsHash and RequestsHash, which
+// verifyHeader already rejects. So no valid Bor header could carry it before
+// the explicit check either.
+func TestBlockAccessListHashWireDecoding(t *testing.T) {
+	t.Parallel()
+
+	withPrefix := func() *types.Header {
+		zero := uint64(0)
+		return &types.Header{
+			Number:              big.NewInt(1),
+			Difficulty:          big.NewInt(1),
+			GasLimit:            8_000_000,
+			Extra:               make([]byte, types.ExtraVanityLength+types.ExtraSealLength),
+			BaseFee:             big.NewInt(params.InitialBaseFee),
+			WithdrawalsHash:     &types.EmptyWithdrawalsHash,
+			BlobGasUsed:         &zero,
+			ExcessBlobGas:       &zero,
+			ParentBeaconRoot:    &common.Hash{},
+			RequestsHash:        &types.EmptyRequestsHash,
+			BlockAccessListHash: &common.Hash{0x01},
+		}
+	}
+
+	tests := []struct {
+		name    string
+		omit    func(*types.Header)
+		wantErr string
+	}{
+		{"all preceding fields present", func(*types.Header) {}, ""},
+		{"withdrawals hash missing", func(h *types.Header) { h.WithdrawalsHash = nil }, "(types.Header).WithdrawalsHash"},
+		{"requests hash missing", func(h *types.Header) { h.RequestsHash = nil }, "(types.Header).RequestsHash"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			h := withPrefix()
+			tt.omit(h)
+			enc, err := rlp.EncodeToBytes(h)
+			require.NoError(t, err)
+
+			var dec types.Header
+			err = rlp.DecodeBytes(enc, &dec)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, h.BlockAccessListHash, dec.BlockAccessListHash)
+			require.Equal(t, h.WithdrawalsHash, dec.WithdrawalsHash)
+			require.Equal(t, h.RequestsHash, dec.RequestsHash)
+		})
+	}
 }
