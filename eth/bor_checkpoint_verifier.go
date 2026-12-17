@@ -71,18 +71,22 @@ func borVerify(ctx context.Context, eth *Ethereum, handler *ethHandler, start ui
 		return hash, errChainOutOfSync
 	}
 
-	var localHash string
+	var (
+		localHash string
+		endHash   common.Hash // checkpoint only: the end block the root covers
+	)
 
 	// verify the hash
 	if isCheckpoint {
 		var err error
 
 		// in case of checkpoint get the rootHash
-		localHash, err = handler.ethAPI.GetRootHash(ctx, start, end)
-
+		localHash, endHash, err = checkpointRootAt(eth.BlockChain().GetCanonicalHash, end, func() (string, error) {
+			return handler.ethAPI.GetRootHash(ctx, start, end)
+		})
 		if err != nil {
 			log.Debug("Failed to calculate root hash of given block range while whitelisting checkpoint", "start", start, "end", end, "err", err)
-			return hash, fmt.Errorf("%w: %v", errRootHash, err)
+			return hash, err
 		}
 	} else {
 		// in case of milestone(isCheckpoint==false) get the hash of endBlock
@@ -217,16 +221,35 @@ func borVerify(ctx context.Context, eth *Ethereum, handler *ethHandler, start ui
 		return hash, errHashMismatch
 	}
 
-	// fetch the end block hash
-	block, err := handler.ethAPI.GetBlockByNumber(ctx, rpc.BlockNumber(end), false, nil)
-	if err != nil {
-		log.Debug("Failed to get end block hash while whitelisting", "err", err)
-		return hash, fmt.Errorf("%w: %v", errEndBlock, err)
+	// Return the end hash that was verified, not a fresh lookup: the canonical
+	// block at end can change after the check.
+	if isCheckpoint {
+		return endHash.Hex(), nil
 	}
 
-	hash = fmt.Sprintf("%v", block["hash"])
+	return "0x" + localHash, nil
+}
 
-	return hash, nil
+// checkpointRootAt returns the root over a checkpoint range together with the
+// canonical end hash it covers. The end hash is read before and after the root
+// computation, and a change in between is an error, so a caller never pairs
+// the root of one branch with the end hash of another.
+func checkpointRootAt(canonicalHash func(uint64) common.Hash, end uint64, computeRoot func() (string, error)) (string, common.Hash, error) {
+	endHash := canonicalHash(end)
+	if endHash == (common.Hash{}) {
+		return "", common.Hash{}, fmt.Errorf("%w: no canonical block at %d", errEndBlock, end)
+	}
+
+	root, err := computeRoot()
+	if err != nil {
+		return "", common.Hash{}, fmt.Errorf("%w: %v", errRootHash, err)
+	}
+
+	if canonicalHash(end) != endHash {
+		return "", common.Hash{}, fmt.Errorf("%w: canonical block at %d changed during verification", errRootHash, end)
+	}
+
+	return root, endHash, nil
 }
 
 // reorgToFinalized rewinds head to rewindTo and inserts canonicalChain. Returns
