@@ -2975,15 +2975,6 @@ func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain [
 			if !bc.HasHeader(block.Hash(), block.NumberU64()) {
 				return i, fmt.Errorf("containing header #%d [%x..] unknown", block.Number(), block.Hash().Bytes()[:4])
 			}
-			// The header chain has already run fork choice on these headers. A
-			// block it kept as a side chain must not take over the canonical
-			// mapping; skip it rather than fail, since losing a fork-choice race
-			// mid-sync isn't the serving peer's fault.
-			if bc.GetCanonicalHash(block.NumberU64()) != block.Hash() {
-				log.Debug("Skipping receipts of non-canonical block", "number", block.Number(), "hash", block.Hash())
-				stats.ignored++
-				continue
-			}
 
 			if !skipPresenceCheck {
 				// Ignore if the entire data is already known
@@ -3002,8 +2993,8 @@ func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain [
 			var borReceiptRaw rlp.RawValue
 			receiptChain[i], borReceiptRaw = splitReceiptsAndDeriveFields(receiptChain[i], block.NumberU64(), block.Hash(), bc.chainConfig.Bor)
 
-			// Write all the data out into the database
-			rawdb.WriteCanonicalHash(batch, block.Hash(), block.NumberU64())
+			// Write all the data out into the database. The canonical hash is
+			// left to the header chain, which ran fork choice on these headers.
 			rawdb.WriteBlock(batch, block)
 			rawdb.WriteRawReceipts(batch, block.Hash(), block.NumberU64(), receiptChain[i])
 

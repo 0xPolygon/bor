@@ -41,23 +41,23 @@ func TestSnapImportRejectsSideChainPivot(t *testing.T) {
 
 	_, err = chain.InsertReceiptChain(types.Blocks{side[0], pivot}, []rlp.RawValue{rlp.EmptyList, rlp.EmptyList}, 0)
 	require.NoError(t, err)
-	require.False(t, chain.HasBlock(pivot.Hash(), pivot.NumberU64()))
+	require.True(t, chain.HasBlock(pivot.Hash(), pivot.NumberU64()))
 	require.Equal(t, canonAtPivot, chain.GetCanonicalHash(pivot.NumberU64()))
 	require.Equal(t, canonical[0].Hash(), chain.GetCanonicalHash(1))
+	require.Equal(t, canonicalHead, chain.CurrentSnapBlock().Hash())
 
-	rawdb.WriteBlock(chain.db, pivot)
 	err = chain.SnapSyncCommitHead(pivot.Hash())
 	require.ErrorIs(t, err, errNonCanonicalBlock)
 	require.Equal(t, canonicalHead, chain.CurrentBlock().Hash())
 	require.Equal(t, canonicalHead, rawdb.ReadHeadBlockHash(chain.db))
 }
 
-func TestInsertLiveReceiptChainSkipsSideChain(t *testing.T) {
-	testInsertLiveReceiptChainSkipsSideChain(t, rawdb.HashScheme)
-	testInsertLiveReceiptChainSkipsSideChain(t, rawdb.PathScheme)
+func TestInsertLiveReceiptChainKeepsCanonicalMapping(t *testing.T) {
+	testInsertLiveReceiptChainKeepsCanonicalMapping(t, rawdb.HashScheme)
+	testInsertLiveReceiptChainKeepsCanonicalMapping(t, rawdb.PathScheme)
 }
 
-func testInsertLiveReceiptChainSkipsSideChain(t *testing.T, scheme string) {
+func testInsertLiveReceiptChainKeepsCanonicalMapping(t *testing.T, scheme string) {
 	tmpChain, sideblocks, canonblocks, gspec, err := getLongAndShortChains(scheme)
 	require.NoError(t, err)
 	defer tmpChain.Stop()
@@ -101,7 +101,8 @@ func testInsertLiveReceiptChainSkipsSideChain(t *testing.T, scheme string) {
 	}
 	sideTip := sideblocks[len(sideblocks)-1]
 	require.Equal(t, common.Hash{}, chain.GetCanonicalHash(sideTip.NumberU64()))
-	require.False(t, chain.HasBlock(sideTip.Hash(), sideTip.NumberU64()))
+	// Side blocks stay available by hash in case fork choice later flips.
+	require.True(t, chain.HasBlock(sideTip.Hash(), sideTip.NumberU64()))
 
 	_, err = chain.InsertReceiptChain(canonblocks, canonReceipts, 0)
 	require.NoError(t, err)
