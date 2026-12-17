@@ -33,6 +33,11 @@ type rawdbChain struct {
 type reorgPlan struct {
 	triggerAfterReads int
 	performed         bool
+
+	// revertAfterReads > 0 switches back to chain A once that many reads have
+	// been served, after the switch to B.
+	revertAfterReads int
+	reverted         bool
 }
 
 func newRawDBChain(db ethdb.Database, cfg *params.ChainConfig, current *types.Header,
@@ -71,6 +76,12 @@ func (c *rawdbChain) GetHeaderByNumber(number uint64) *types.Header {
 			number, c.readCount)
 		c.plan.performed = true
 		c.reorgToChainBLocked()
+	}
+
+	if c.plan != nil && c.plan.performed && c.plan.revertAfterReads > 0 && !c.plan.reverted &&
+		c.readCount > c.plan.revertAfterReads {
+		c.plan.reverted = true
+		c.reorgToChainALocked()
 	}
 
 	hash := rawdb.ReadCanonicalHash(c.db, number)
@@ -125,10 +136,7 @@ func (c *rawdbChain) reorgToChainB() {
 	}
 }
 
-func (c *rawdbChain) reorgToChainA() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
+func (c *rawdbChain) reorgToChainALocked() {
 	for number, hash := range c.chainALabel {
 		rawdb.WriteCanonicalHash(c.db, hash, number)
 	}
@@ -137,6 +145,13 @@ func (c *rawdbChain) reorgToChainA() {
 		rawdb.WriteHeadHeaderHash(c.db, hashA)
 		c.current = rawdb.ReadHeader(c.db, hashA, 4)
 	}
+}
+
+func (c *rawdbChain) reorgToChainA() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.reorgToChainALocked()
 
 	c.readCount = 0
 	if c.plan != nil {
@@ -284,6 +299,43 @@ func TestRootHashAt_ReturnsEndHashOfComputedRange(t *testing.T) {
 	require.Equal(t, endA, end)
 }
 
+// The end block is A for the first read, B for every header read of [1, 4],
+// and A again for the re-read: all reads of the end that are compared against
+// each other agree, but the leaves belong to B.
+func TestGetRootHash_ReorgAwayAndBackDuringCall_ReturnsError(t *testing.T) {
+	t.Parallel()
+
+	chain := newTestRawDBChain(t)
+	api := &API{chain: chain}
+
+	// Read 1 is the end snapshot, reads 2-5 the headers, read 6 the re-read.
+	chain.setReorgPlan(1)
+	chain.mu.Lock()
+	chain.plan.revertAfterReads = 5
+	chain.mu.Unlock()
+
+	root, end, err := RootHashAt(api, 1, 4)
+	require.ErrorIs(t, err, errReorgDuringRootComputation)
+	require.Empty(t, root)
+	require.Equal(t, common.Hash{}, end)
+
+	chain.mu.Lock()
+	require.True(t, chain.plan.reverted, "plan must have switched back to A")
+	require.Equal(t, 6, chain.readCount)
+	chain.mu.Unlock()
+	chain.clearReorgPlan()
+
+	// Nothing was cached for A: a clean call returns A's root and hash.
+	rootA, endA, err := RootHashAt(api, 1, 4)
+	require.NoError(t, err)
+	require.Equal(t, chain.chainALabel[4], endA)
+
+	chain.reorgToChainB()
+	rootB, _, err := RootHashAt(api, 1, 4)
+	require.NoError(t, err)
+	require.NotEqual(t, rootA, rootB)
+}
+
 func TestRootHashAt_ErrorReturnsZeroHash(t *testing.T) {
 	t.Parallel()
 
@@ -301,6 +353,62 @@ func TestRootHashAt_ErrorReturnsZeroHash(t *testing.T) {
 	require.Error(t, err)
 	require.Empty(t, root)
 	require.Equal(t, common.Hash{}, end)
+}
+
+func TestRootHashAt_RejectsUnusableRange(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		setup   func(c *rawdbChain) (start, end uint64)
+		wantErr error
+	}{
+		{
+			name: "no current header",
+			setup: func(c *rawdbChain) (uint64, uint64) {
+				c.current = nil
+				return 1, 4
+			},
+			wantErr: errUnknownBlock,
+		},
+		{
+			name: "no canonical end header",
+			setup: func(c *rawdbChain) (uint64, uint64) {
+				rawdb.DeleteCanonicalHash(c.db, 4)
+				return 1, 4
+			},
+			wantErr: errUnknownBlock,
+		},
+		{
+			name: "range longer than a checkpoint",
+			setup: func(c *rawdbChain) (uint64, uint64) {
+				far := &types.Header{Number: new(big.Int).SetUint64(MaxCheckpointLength), Extra: make([]byte, 32+65)}
+				rawdb.WriteHeader(c.db, far)
+				rawdb.WriteCanonicalHash(c.db, far.Hash(), MaxCheckpointLength)
+				c.current = far
+				return 0, MaxCheckpointLength
+			},
+			wantErr: &MaxCheckpointLengthExceededError{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			chain := newTestRawDBChain(t)
+			start, end := tt.setup(chain)
+
+			root, endHash, err := RootHashAt(&API{chain: chain}, start, end)
+			if target, ok := tt.wantErr.(*MaxCheckpointLengthExceededError); ok {
+				require.ErrorAs(t, err, &target)
+			} else {
+				require.ErrorIs(t, err, tt.wantErr)
+			}
+			require.Empty(t, root)
+			require.Equal(t, common.Hash{}, endHash)
+		})
+	}
 }
 
 func newTestRawDBChain(t *testing.T) *rawdbChain {

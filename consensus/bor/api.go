@@ -385,6 +385,13 @@ func (api *API) computeRootHash(start, end, length uint64, key string, endHash c
 		return "", errReorgDuringRootComputation
 	}
 
+	// The re-read above can match again after the end flips away and back; the
+	// header actually read at end must be endHash too, so that the continuity
+	// check below binds every leaf to endHash.
+	if last := blockHeaders[length-1]; last != nil && last.Hash() != endHash {
+		return "", errReorgDuringRootComputation
+	}
+
 	headers := make([][32]byte, nextPowerOfTwo(length))
 
 	// Check continuity and build Merkle leaves.
