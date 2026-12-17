@@ -81,12 +81,10 @@ func borVerify(ctx context.Context, eth *Ethereum, handler *ethHandler, start ui
 		var err error
 
 		// in case of checkpoint get the rootHash
-		localHash, endHash, err = checkpointRootAt(eth.BlockChain().GetCanonicalHash, end, func() (string, error) {
-			return handler.ethAPI.GetRootHash(ctx, start, end)
-		})
+		localHash, endHash, err = eth.APIBackend.GetRootHashAt(start, end)
 		if err != nil {
 			log.Debug("Failed to calculate root hash of given block range while whitelisting checkpoint", "start", start, "end", end, "err", err)
-			return hash, err
+			return hash, fmt.Errorf("%w: %v", errRootHash, err)
 		}
 	} else {
 		// in case of milestone(isCheckpoint==false) get the hash of endBlock
@@ -221,35 +219,13 @@ func borVerify(ctx context.Context, eth *Ethereum, handler *ethHandler, start ui
 		return hash, errHashMismatch
 	}
 
-	// Return the end hash that was verified, not a fresh lookup: the canonical
-	// block at end can change after the check.
+	// Return the end hash the root was computed over, not a fresh lookup: the
+	// canonical block at end can change after the check.
 	if isCheckpoint {
 		return endHash.Hex(), nil
 	}
 
 	return "0x" + localHash, nil
-}
-
-// checkpointRootAt returns the root over a checkpoint range together with the
-// canonical end hash it covers. The end hash is read before and after the root
-// computation, and a change in between is an error, so a caller never pairs
-// the root of one branch with the end hash of another.
-func checkpointRootAt(canonicalHash func(uint64) common.Hash, end uint64, computeRoot func() (string, error)) (string, common.Hash, error) {
-	endHash := canonicalHash(end)
-	if endHash == (common.Hash{}) {
-		return "", common.Hash{}, fmt.Errorf("%w: no canonical block at %d", errEndBlock, end)
-	}
-
-	root, err := computeRoot()
-	if err != nil {
-		return "", common.Hash{}, fmt.Errorf("%w: %v", errRootHash, err)
-	}
-
-	if canonicalHash(end) != endHash {
-		return "", common.Hash{}, fmt.Errorf("%w: canonical block at %d changed during verification", errRootHash, end)
-	}
-
-	return root, endHash, nil
 }
 
 // reorgToFinalized rewinds head to rewindTo and inserts canonicalChain. Returns

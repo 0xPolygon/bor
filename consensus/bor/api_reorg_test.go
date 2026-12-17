@@ -252,6 +252,57 @@ func TestGetRootHashCacheInvalidatedOnReorg(t *testing.T) {
 	require.NotEqual(t, rootA, rootB, "root after reorg must be recomputed for the new canonical fork")
 }
 
+func TestRootHashAt_ReturnsEndHashOfComputedRange(t *testing.T) {
+	t.Parallel()
+
+	chain := newTestRawDBChain(t)
+	api := &API{chain: chain}
+
+	rootA, endA, err := RootHashAt(api, 1, 4)
+	require.NoError(t, err)
+	require.Equal(t, chain.chainALabel[4], endA)
+
+	// The canonical end is A when the call starts and flips to B before the
+	// first header read: the result must pair B's root with B's hash.
+	chain.setReorgPlan(0)
+	rootB, endB, err := RootHashAt(api, 1, 4)
+	require.NoError(t, err)
+	require.Equal(t, chain.chainBLabel[4], endB)
+	require.NotEqual(t, rootA, rootB)
+	chain.clearReorgPlan()
+
+	// Cache hit returns the same pair.
+	root, end, err := RootHashAt(api, 1, 4)
+	require.NoError(t, err)
+	require.Equal(t, rootB, root)
+	require.Equal(t, endB, end)
+
+	chain.reorgToChainA()
+	root, end, err = RootHashAt(api, 1, 4)
+	require.NoError(t, err)
+	require.Equal(t, rootA, root)
+	require.Equal(t, endA, end)
+}
+
+func TestRootHashAt_ErrorReturnsZeroHash(t *testing.T) {
+	t.Parallel()
+
+	chain := newTestRawDBChain(t)
+	api := &API{chain: chain}
+
+	chain.setReorgPlan(2)
+	root, end, err := RootHashAt(api, 1, 4)
+	require.ErrorIs(t, err, errReorgDuringRootComputation)
+	require.Empty(t, root)
+	require.Equal(t, common.Hash{}, end)
+	chain.clearReorgPlan()
+
+	root, end, err = RootHashAt(api, 1, 9)
+	require.Error(t, err)
+	require.Empty(t, root)
+	require.Equal(t, common.Hash{}, end)
+}
+
 func newTestRawDBChain(t *testing.T) *rawdbChain {
 	t.Helper()
 
