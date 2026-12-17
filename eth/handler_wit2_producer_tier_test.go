@@ -85,6 +85,8 @@ func TestDeferredAnnounceProducerTierAtBlockCap(t *testing.T) {
 				}
 			}
 			totalBefore := c.total
+			displacedBefore := wit2DeferredProducerDisplaceMeter.Snapshot().Count()
+			perPeerDropsBefore := wit2DeferredPerPeerDropMeter.Snapshot().Count()
 
 			c.putObserved(ann, "newcomer", nil, tt.newcomerProducer)
 
@@ -95,6 +97,17 @@ func TestDeferredAnnounceProducerTierAtBlockCap(t *testing.T) {
 			_, oldestKept := peers["filler-0"]
 			require.Equal(t, !tt.wantKept, oldestKept, "only the oldest non-producer candidate is displaced")
 			require.Equal(t, totalBefore, c.total)
+
+			wantDisplaced := int64(0)
+			if tt.wantKept {
+				wantDisplaced = 1
+			}
+			require.Equal(t, wantDisplaced, wit2DeferredProducerDisplaceMeter.Snapshot().Count()-displacedBefore)
+			wantPerPeerDrops := int64(0)
+			if tt.newcomerAtCap {
+				wantPerPeerDrops = 1
+			}
+			require.Equal(t, wantPerPeerDrops, wit2DeferredPerPeerDropMeter.Snapshot().Count()-perPeerDropsBefore)
 		})
 	}
 }
@@ -118,7 +131,13 @@ func TestDeferredAnnounceRefreshKeepsProducerSlot(t *testing.T) {
 			// The producer announcement displaces the oldest filler, then the
 			// same peer tries to overwrite its slot.
 			c.putObserved(ann, "relayer", nil, true)
+			downgradesBefore := wit2DeferredProducerDowngradeDropMeter.Snapshot().Count()
 			c.putObserved(tierAnn(1, 2, 1000), "relayer", nil, tt.refreshTier)
+			wantDowngrades := int64(0)
+			if !tt.refreshTier {
+				wantDowngrades = 1
+			}
+			require.Equal(t, wantDowngrades, wit2DeferredProducerDowngradeDropMeter.Snapshot().Count()-downgradesBefore)
 
 			c.mu.Lock()
 			defer c.mu.Unlock()
