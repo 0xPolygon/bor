@@ -1,6 +1,7 @@
 package bor
 
 import (
+	"crypto/ecdsa"
 	"math/big"
 	"testing"
 	"time"
@@ -10,73 +11,81 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus/bor/valset"
+	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
 )
 
+// newAmsterdamTestChain returns a chain whose only validator is key, with
+// Amsterdam at amsterdam (nil leaves it unscheduled).
+func newAmsterdamTestChain(t *testing.T, amsterdam *big.Int) (*core.BlockChain, *Bor, *ecdsa.PrivateKey) {
+	t.Helper()
+
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+
+	sp := &fakeSpanner{vals: []*valset.Validator{{Address: crypto.PubkeyToAddress(key.PublicKey), VotingPower: 1}}}
+	borCfg := &params.BorConfig{
+		Sprint:      map[string]uint64{"0": 64},
+		Period:      map[string]uint64{"0": 2},
+		LisovoBlock: big.NewInt(0),
+	}
+	cfg := newAllForksChainConfig(borCfg)
+	cfg.ShanghaiBlock = big.NewInt(0)
+	cfg.AmsterdamBlock = amsterdam
+
+	chain, b := newChainAndBorForTestWithConfig(t, sp, cfg, false, common.Address{}, boundsGenesisTime,
+		func(g *core.Genesis) { g.BaseFee = big.NewInt(params.InitialBaseFee) })
+	t.Cleanup(chain.Stop)
+
+	return chain, b, key
+}
+
 func TestVerifyHeaderRejectsBlockAccessListHash(t *testing.T) {
 	t.Parallel()
 
-	const amsterdamBlock = 5
-
+	// The header under test is block 2, so these put it at N+1, N and N-1
+	// around Amsterdam. Amsterdam can't be active at genesis here, because the
+	// test chain then fails to start.
 	tests := []struct {
 		name      string
 		amsterdam *big.Int
-		number    int64
-		balHash   bool
 	}{
-		{"no amsterdam, with hash", nil, 1, true},
-		{"no amsterdam, without hash", nil, 1, false},
-		{"before amsterdam, with hash", big.NewInt(amsterdamBlock), amsterdamBlock - 1, true},
-		{"at amsterdam, with hash", big.NewInt(amsterdamBlock), amsterdamBlock, true},
-		{"after amsterdam, with hash", big.NewInt(amsterdamBlock), amsterdamBlock + 1, true},
-		{"at amsterdam, without hash", big.NewInt(amsterdamBlock), amsterdamBlock, false},
+		{"amsterdam unscheduled", nil},
+		{"after amsterdam", big.NewInt(1)},
+		{"at amsterdam", big.NewInt(2)},
+		{"before amsterdam", big.NewInt(3)},
 	}
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
+		for _, withHash := range []bool{false, true} {
+			name := tt.name + ", without hash"
+			if withHash {
+				name = tt.name + ", with hash"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
 
-			cfg := &params.ChainConfig{
-				ChainID:             big.NewInt(1),
-				HomesteadBlock:      big.NewInt(0),
-				EIP150Block:         big.NewInt(0),
-				EIP155Block:         big.NewInt(0),
-				EIP158Block:         big.NewInt(0),
-				ByzantiumBlock:      big.NewInt(0),
-				ConstantinopleBlock: big.NewInt(0),
-				PetersburgBlock:     big.NewInt(0),
-				IstanbulBlock:       big.NewInt(0),
-				BerlinBlock:         big.NewInt(0),
-				LondonBlock:         big.NewInt(0),
-				ShanghaiBlock:       big.NewInt(0),
-				AmsterdamBlock:      tt.amsterdam,
-				Bor:                 defaultBorConfig(),
-			}
-			sp := &fakeSpanner{vals: []*valset.Validator{{Address: common.HexToAddress("0x1"), VotingPower: 1}}}
-			chain, b := newChainAndBorForTestWithConfig(t, sp, cfg, false, common.Address{}, uint64(time.Now().Unix()))
+				chain, b, key := newAmsterdamTestChain(t, tt.amsterdam)
+				genesis := chain.HeaderChain().GetHeaderByNumber(0)
+				require.NotNil(t, genesis)
 
-			h := &types.Header{
-				Number:     big.NewInt(tt.number),
-				Time:       uint64(time.Now().Unix()),
-				Extra:      make([]byte, types.ExtraVanityLength+types.ExtraSealLength),
-				UncleHash:  uncleHash,
-				Difficulty: big.NewInt(1),
-				GasLimit:   8_000_000,
-				BaseFee:    big.NewInt(params.InitialBaseFee),
-			}
-			if tt.balHash {
-				h.BlockAccessListHash = &common.Hash{0x01}
-			}
+				parent := sealedChildHeader(t, b, key, genesis, big.NewInt(1), genesis.BaseFee)
+				header := sealedChildHeader(t, b, key, parent, big.NewInt(2), parent.BaseFee)
+				if withHash {
+					header.BlockAccessListHash = &common.Hash{0x01}
+				}
 
-			err := b.VerifyHeader(chain.HeaderChain(), h)
-			if tt.balHash {
-				require.ErrorIs(t, err, errUnexpectedBlockAccessList)
-			} else {
-				require.NotErrorIs(t, err, errUnexpectedBlockAccessList)
-			}
-		})
+				require.NoError(t, b.verifyHeader(chain.HeaderChain(), parent, nil))
+				err := b.verifyHeader(chain.HeaderChain(), header, []*types.Header{parent})
+				if withHash {
+					require.ErrorIs(t, err, errUnexpectedBlockAccessList)
+				} else {
+					require.NoError(t, err)
+				}
+			})
+		}
 	}
 }
 
@@ -112,6 +121,7 @@ func TestBlockAccessListHashOutsideSeal(t *testing.T) {
 
 	sp := &fakeSpanner{vals: []*valset.Validator{{Address: common.HexToAddress("0x1"), VotingPower: 1}}}
 	chain, b := newChainAndBorForTest(t, sp, borCfg, false, common.Address{}, uint64(time.Now().Unix()))
+	t.Cleanup(chain.Stop)
 	require.ErrorIs(t, b.VerifyHeader(chain.HeaderChain(), mutated), errUnexpectedBlockAccessList)
 
 	// Over the wire the field only decodes with the withdrawals and requests
