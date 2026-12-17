@@ -264,6 +264,8 @@ func TestBlobScheduleFollowsBlockNumber(t *testing.T) {
 						t.Fatal("expected CalcBlobFee to panic before cancun")
 					}
 				}()
+				CalcBlobFee(&cfg, header)
+				return
 			}
 			fee := CalcBlobFee(&cfg, header)
 			want := fakeExponential(minBlobGasPrice, new(big.Int).SetUint64(excess), new(big.Int).SetUint64(tt.want.UpdateFraction))
