@@ -374,8 +374,9 @@ func newSpanCachedHandler(t *testing.T, span *borTypes.Span, producer common.Add
 }
 
 // TestIsCachedSpanProducerJudgesTheNextBlock pins that the signed number can't
-// choose the span: with the head at genesis, the signer is judged against the
-// span governing block 1, and only numbers above the head are ranked.
+// choose the span: with the head at genesis, the signer must produce the span
+// governing block 1 and the one governing the signed number, and only numbers
+// above the head are ranked.
 func TestIsCachedSpanProducerJudgesTheNextBlock(t *testing.T) {
 	signer := common.HexToAddress("0x5157")
 	tests := []struct {
@@ -387,6 +388,8 @@ func TestIsCachedSpanProducerJudgesTheNextBlock(t *testing.T) {
 		{name: "next block's span, next block", span: &borTypes.Span{Id: 1, StartBlock: 0, EndBlock: 1000}, number: 1, want: true},
 		{name: "next block's span, later number", span: &borTypes.Span{Id: 1, StartBlock: 0, EndBlock: 1000}, number: 500, want: true},
 		{name: "number at the head", span: &borTypes.Span{Id: 1, StartBlock: 0, EndBlock: 1000}, number: 0},
+		{name: "last block of the next block's span", span: &borTypes.Span{Id: 1, StartBlock: 0, EndBlock: 1000}, number: 1000, want: true},
+		{name: "number past the next block's span", span: &borTypes.Span{Id: 1, StartBlock: 0, EndBlock: 1000}, number: 1001},
 		{name: "span starting at the next block", span: &borTypes.Span{Id: 1, StartBlock: 1, EndBlock: 1000}, number: 1, want: true},
 		{name: "future span, number in its range", span: &borTypes.Span{Id: 2, StartBlock: 500, EndBlock: 1000}, number: 600},
 		{name: "future span, next block", span: &borTypes.Span{Id: 2, StartBlock: 500, EndBlock: 1000}, number: 1},

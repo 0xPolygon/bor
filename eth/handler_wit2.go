@@ -431,18 +431,19 @@ func (h *handler) isScheduledProducer(signer common.Address, blockNumber uint64,
 	return verifyScheduledProducer(borEngine, header, signer, blockNumber, blockHash)
 }
 
-// isCachedSpanProducer reports whether signer is a selected producer of the
-// locally cached span that governs the next block, head+1. It ranks deferred
-// announcements, whose header isn't local yet, and never binds one: see
-// bor.IsCachedSpanProducer.
+// isCachedSpanProducer reports whether signer is a selected producer of both
+// the locally cached span that governs the next block, head+1, and the one that
+// governs the signed blockNumber. It ranks deferred announcements, whose header
+// isn't local yet, and never binds one: see bor.IsCachedSpanProducer.
 //
 // Before the header is local nothing ties the signed blockNumber to the block
-// hash, so the signer picks it, and it can't be used to choose the span: the
+// hash, so the signer picks it, and it can't be what chooses the span: the
 // producer of any cached span, past or already committed for the future, could
 // sign a number from its own range. The block an announcement races is the next
-// one, so the signer is judged against the span governing head+1, and only
-// numbers above the head are ranked at all. Announcements that race further
-// ahead, across a span boundary, stay unranked as before.
+// one, so the signer must produce head+1's span. It must also produce the span
+// of the number it signed, so a producer of head+1's span can't claim the tier
+// for blocks past that span's end, which belong to whoever produces the next
+// span. Numbers at or below the head are never ranked.
 func (h *handler) isCachedSpanProducer(signer common.Address, blockNumber uint64) bool {
 	borEngine, ok := h.chain.Engine().(*bor.Bor)
 	if !ok {
@@ -452,7 +453,7 @@ func (h *handler) isCachedSpanProducer(signer common.Address, blockNumber uint64
 	if blockNumber <= head {
 		return false
 	}
-	return borEngine.IsCachedSpanProducer(head+1, signer)
+	return borEngine.IsCachedSpanProducer(head+1, signer) && borEngine.IsCachedSpanProducer(blockNumber, signer)
 }
 
 // drainDeferredAnnouncesFor re-evaluates every deferred candidate announcement
