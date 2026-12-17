@@ -298,7 +298,7 @@ func (t *StateTest) RunNoVerify(subtest StateSubtest, vmconfig vm.Config, snapsh
 	// Here, we just do this shortcut smaller fix, since state tests do not
 	// utilize those codepaths.
 	if config.IsCancun(new(big.Int)) {
-		if len(msg.BlobHashes) > eip4844.MaxBlobsPerBlock(config, block.Time()) {
+		if len(msg.BlobHashes) > eip4844.MaxBlobsPerBlock(config, block.NumberU64()) {
 			return st, common.Hash{}, 0, errors.New("blob gas exceeds maximum")
 		}
 	}
