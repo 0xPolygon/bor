@@ -1116,12 +1116,9 @@ func makeValidatePreStateFixture() (*Witness, HeaderReader, *types.Header) {
 		State:   make(map[string]struct{}),
 	}
 
-	// expectedBlock mirrors the context header — tests mutate individual fields
-	// (ParentHash / Number) to exercise the ValidateWitnessPreState guards.
-	expectedBlock := &types.Header{
-		Number:     big.NewInt(100),
-		ParentHash: parentHash,
-	}
+	// expectedBlock is the context header itself; tests mutate individual
+	// fields to exercise the ValidateWitnessPreState guards.
+	expectedBlock := types.CopyHeader(contextHeader)
 	return witness, mockReader, expectedBlock
 }
 
@@ -1168,6 +1165,35 @@ func TestValidateWitnessPreState_ExpectedBlockNumberMismatch(t *testing.T) {
 	}
 }
 
+// TestValidateWitnessPreState_ExpectedBlockHashMismatch rejects a witness whose
+// context keeps the expected block's parent and number but differs in any
+// other field, since the witness is stored under the expected block's hash.
+func TestValidateWitnessPreState_ExpectedBlockHashMismatch(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(h *types.Header)
+	}{
+		{"Extra", func(h *types.Header) { h.Extra = []byte{0xff} }},
+		{"Root", func(h *types.Header) { h.Root = common.HexToHash("0x01") }},
+		{"ReceiptHash", func(h *types.Header) { h.ReceiptHash = common.HexToHash("0x02") }},
+		{"Coinbase", func(h *types.Header) { h.Coinbase = common.HexToAddress("0x03") }},
+		{"Time", func(h *types.Header) { h.Time++ }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			witness, reader, expectedBlock := makeValidatePreStateFixture()
+			context := types.CopyHeader(witness.Header())
+			tt.mutate(context)
+			witness.SetHeader(context)
+
+			err := ValidateWitnessPreState(witness, reader, expectedBlock)
+			if !errors.Is(err, ErrInvalidWitness) || !containsSubstring(err.Error(), "witness context hash mismatch") {
+				t.Fatalf("got %v, want ErrInvalidWitness containing %q", err, "witness context hash mismatch")
+			}
+		})
+	}
+}
+
 func containsSubstring(s, sub string) bool {
 	for i := 0; i+len(sub) <= len(s); i++ {
 		if s[i:i+len(sub)] == sub {
@@ -1183,10 +1209,11 @@ func containsSubstring(s, sub string) bool {
 // honest peer is never struck for them. Messages stay unchanged.
 func TestValidateWitnessPreState_ErrInvalidWitness(t *testing.T) {
 	mutations := map[string]func(w *Witness, expected *types.Header){
-		"NoHeaders":          func(w *Witness, _ *types.Header) { w.Headers = nil },
-		"InvalidNumber":      func(w *Witness, _ *types.Header) { w.context.Number = big.NewInt(0) },
-		"ParentHashMismatch": func(_ *Witness, e *types.Header) { e.ParentHash = common.HexToHash("0xdead") },
-		"NumberMismatch":     func(_ *Witness, e *types.Header) { e.Number = big.NewInt(999) },
+		"NoHeaders":           func(w *Witness, _ *types.Header) { w.Headers = nil },
+		"InvalidNumber":       func(w *Witness, _ *types.Header) { w.context.Number = big.NewInt(0) },
+		"ParentHashMismatch":  func(_ *Witness, e *types.Header) { e.ParentHash = common.HexToHash("0xdead") },
+		"NumberMismatch":      func(_ *Witness, e *types.Header) { e.Number = big.NewInt(999) },
+		"ContextHashMismatch": func(_ *Witness, e *types.Header) { e.Extra = []byte{0x01} },
 		"PreStateRootMismatch": func(w *Witness, _ *types.Header) {
 			forged := types.CopyHeader(w.Headers[0])
 			forged.Root = common.HexToHash("0xdeadbeef")

@@ -56,8 +56,9 @@ func invalidWitnessf(format string, args ...any) error {
 
 // ValidateWitnessPreState validates that the witness pre-state root matches
 // the parent block's state root. The expectedBlock header is the block being
-// imported — the witness context must match it (ParentHash and Number) to
-// prevent a malicious peer from substituting a witness for a different block.
+// imported, and the witness context must be that exact header: the witness is
+// stored and served under the block's hash, so a context that only shares its
+// parent and number would be kept under the wrong key.
 func ValidateWitnessPreState(witness *Witness, headerReader HeaderReader, expectedBlock *types.Header) error {
 	if witness == nil {
 		return fmt.Errorf("witness is nil")
@@ -94,6 +95,10 @@ func ValidateWitnessPreState(witness *Witness, headerReader HeaderReader, expect
 		if contextHeader.Number.Uint64() != expectedBlock.Number.Uint64() {
 			return invalidWitnessf("witness block number mismatch: witness=%d, expected=%d",
 				contextHeader.Number.Uint64(), expectedBlock.Number.Uint64())
+		}
+		if contextHash, expectedHash := contextHeader.Hash(), expectedBlock.Hash(); contextHash != expectedHash {
+			return invalidWitnessf("witness context hash mismatch: witness=%x, expected=%x, blockNumber=%d",
+				contextHash, expectedHash, expectedBlock.Number.Uint64())
 		}
 	}
 
