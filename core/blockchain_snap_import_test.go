@@ -50,6 +50,10 @@ func TestSnapImportRejectsSideChainPivot(t *testing.T) {
 	require.ErrorIs(t, err, errNonCanonicalBlock)
 	require.Equal(t, canonicalHead, chain.CurrentBlock().Hash())
 	require.Equal(t, canonicalHead, rawdb.ReadHeadBlockHash(chain.db))
+
+	// A canonical pivot still commits.
+	require.NoError(t, chain.SnapSyncCommitHead(canonical[1].Hash()))
+	require.Equal(t, canonical[1].Hash(), chain.CurrentBlock().Hash())
 }
 
 func TestInsertLiveReceiptChainKeepsCanonicalMapping(t *testing.T) {
