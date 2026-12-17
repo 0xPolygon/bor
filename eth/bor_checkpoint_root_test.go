@@ -8,7 +8,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus/beacon"
 	"github.com/ethereum/go-ethereum/consensus/bor/heimdall/checkpoint"
+	"github.com/ethereum/go-ethereum/consensus/ethash"
 )
 
 func TestCheckpointMatch_ReturnsVerifiedEndHash(t *testing.T) {
@@ -41,4 +43,36 @@ func TestCheckpointMatch_ReturnsVerifiedEndHash(t *testing.T) {
 	require.True(t, exists)
 	require.Equal(t, end, num)
 	require.Equal(t, got, hash)
+
+	// A matching milestone returns the end hash it was checked against.
+	endHash := ethBackend.BlockChain().GetCanonicalHash(end)
+	gotMilestone, err := borVerify(ctx, ethBackend, ethHandler, start, end, endHash.Hex()[2:], false)
+	require.NoError(t, err)
+	require.Equal(t, endHash.Hex(), gotMilestone)
+
+	// A range the root can't be computed for fails and leaves the whitelist alone.
+	bad := &checkpoint.Checkpoint{StartBlock: end, EndBlock: start, RootHash: cp.RootHash, BorChainID: "15001"}
+	_, err = ethHandler.handleWhitelistCheckpoint(ctx, bad, ethBackend, newBorVerifier(), true)
+	require.ErrorIs(t, err, errRootHash)
+
+	exists, num, hash = ethHandler.downloader.GetWhitelistedCheckpoint()
+	require.True(t, exists)
+	require.Equal(t, end, num)
+	require.Equal(t, got, hash)
+}
+
+func TestGetRootHashAt_NonBorEngine(t *testing.T) {
+	t.Parallel()
+
+	b := initBackend(false)
+	b.eth.engine = beacon.New(ethash.NewFaker())
+
+	root, end, err := b.GetRootHashAt(0, 0)
+	require.ErrorIs(t, err, errBorEngineNotAvailable)
+	require.Empty(t, root)
+	require.Equal(t, common.Hash{}, end)
+
+	root, err = b.GetRootHash(context.Background(), 0, 0)
+	require.ErrorIs(t, err, errBorEngineNotAvailable)
+	require.Empty(t, root)
 }
