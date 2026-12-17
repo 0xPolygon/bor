@@ -165,9 +165,9 @@ type blockOrHeaderInject struct {
 
 	// WIT2 witness provenance, set by the witness manager whether the witness
 	// was obtained by paged fetch or pushed by broadcast. importBlocks uses it
-	// to charge an import failure to the peer that chose the bytes and re-fetch
-	// from another source when the witness was accepted on the size oracle
-	// alone (hash differs from the BP-signed one).
+	// to charge an import failure to the peer that served the bytes and
+	// re-fetch from another source when the bytes are not proven to be the
+	// BP's (WitnessProvenance).
 	witnessPeer           string             // Peer that served or pushed the witness; empty when local.
 	witnessDiverged       bool               // Bytes not proven to be the BP's (WitnessProvenance.diverged).
 	witnessNotProducer    bool               // Bytes contradict the verified BP commitment (WitnessNotProducer).
@@ -231,7 +231,7 @@ type BlockFetcher struct {
 	bodyFilter   chan chan *bodyFilterTask
 
 	done         chan common.Hash
-	witnessRetry chan *blockOrHeaderInject // Import failed with a size-oracle-accepted witness: forget, then re-fetch the witness
+	witnessRetry chan *blockOrHeaderInject // Import failed with a witness not proven to be the BP's: forget, then re-fetch the witness
 	quit         chan struct{}
 
 	// Protect concurrent map access from goroutines
@@ -1261,9 +1261,12 @@ func (f *BlockFetcher) importHeaders(peer string, header *types.Header) {
 // witness again from someone else (bounded by maxWitnessImportRetries). The
 // peer is also struck only when its bytes contradict the verified BP commitment
 // and the witness alone decides the failure (chargeDivergedWitnessImportFailure).
-// Without this, one peer could make the node drop a valid block at no cost. A
-// BP-identical witness (hash match) that fails import is the BP's fault and is
-// handled as before: logged and forgotten.
+// Without this, one peer could make the node drop a valid block at no cost.
+// Only a witness byte-identical to a verified BP commitment that fails import
+// is logged and forgotten. A commitment is verified only once the block's
+// header is local, so a stateless node at the tip never takes that path: there
+// the BP's own bytes are unproven and their failure is re-fetched like any
+// other.
 func (f *BlockFetcher) importBlocks(op *blockOrHeaderInject) {
 	block := op.block
 	hash := block.Hash()
