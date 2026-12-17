@@ -217,6 +217,14 @@ type HealthConfig struct {
 
 	// WarnPeerThreshold is the minimum number of peers before bor health check warns.
 	WarnPeerThreshold int `hcl:"warn_peer_threshold,optional" toml:"warn_peer_threshold,optional"`
+
+	// MaxHeadAge is the maximum age of the latest block, while peers hold a newer one,
+	// before bor health check fails.
+	MaxHeadAge    time.Duration `hcl:"-,optional" toml:"-"`
+	MaxHeadAgeRaw string        `hcl:"max_head_age,optional" toml:"max_head_age,optional"`
+
+	// CriticalReturns503 makes /health answer HTTP 503 instead of 200 when the status is critical.
+	CriticalReturns503 bool `hcl:"critical_returns_503,optional" toml:"critical_returns_503,optional"`
 }
 
 type LoggingConfig struct {
@@ -407,16 +415,11 @@ type TxPoolConfig struct {
 	StrandedLifetime    time.Duration `hcl:"-,optional" toml:"-"`
 	StrandedLifetimeRaw string        `hcl:"strandedlifetime,optional" toml:"strandedlifetime,optional"`
 
-	// Conditional enables PIP-15 conditional transactions (bor_sendRawTransactionConditional).
-	// They are never gossiped, so only a block producer can include them
-	Conditional bool `hcl:"conditional,optional" toml:"conditional,optional"`
-
-	// ConditionalLifetime is the maximum amount of time a conditional transaction can stay in the pool
-	ConditionalLifetime    time.Duration `hcl:"-,optional" toml:"-"`
-	ConditionalLifetimeRaw string        `hcl:"conditionallifetime,optional" toml:"conditionallifetime,optional"`
-
-	// ConditionalSlots is the maximum number of known accounts and slots across all pooled conditional transactions
-	ConditionalSlots uint64 `hcl:"conditionalslots,optional" toml:"conditionalslots,optional"`
+	// Deprecated: PIP-15 conditional transactions were removed. These keys are
+	// still parsed so existing config files keep loading, and have no effect.
+	Conditional            bool   `hcl:"conditional,optional" toml:"conditional,omitempty"`
+	ConditionalLifetimeRaw string `hcl:"conditionallifetime,optional" toml:"conditionallifetime,omitempty"`
+	ConditionalSlots       uint64 `hcl:"conditionalslots,optional" toml:"conditionalslots,omitzero"`
 
 	// FilteredAddressesFile is the path to newline-separated list of addresses whose transactions will be filtered
 	FilteredAddressesFile string `hcl:"filtered-addresses,optional" toml:"filtered-addresses,optional"`
@@ -1028,9 +1031,6 @@ func DefaultConfig() *Config {
 			GlobalQueue:          131072,
 			LifeTime:             3 * time.Hour,
 			StrandedLifetime:     3 * time.Hour,
-			Conditional:          false,
-			ConditionalLifetime:  5 * time.Minute,
-			ConditionalSlots:     10000,
 			Rebroadcast:          true,
 			RebroadcastInterval:  30 * time.Second,
 			RebroadcastMaxAge:    10 * time.Minute,
@@ -1217,6 +1217,8 @@ func DefaultConfig() *Config {
 			WarnGoRoutineThreshold: 0,
 			MinPeerThreshold:       0,
 			WarnPeerThreshold:      0,
+			MaxHeadAge:             0,
+			CriticalReturns503:     false,
 		},
 		Relay: &RelayConfig{
 			EnablePreconfs:            false,
@@ -1272,12 +1274,15 @@ func (c *Config) fillBigInt() error {
 	return nil
 }
 
+// durationField pairs a parsed duration with the raw string it is read from.
+type durationField struct {
+	path string
+	td   *time.Duration
+	str  *string
+}
+
 func (c *Config) fillTimeDurations() error {
-	tds := []struct {
-		path string
-		td   *time.Duration
-		str  *string
-	}{
+	tds := []durationField{
 		{"jsonrpc.evmtimeout", &c.JsonRPC.RPCEVMTimeout, &c.JsonRPC.RPCEVMTimeoutRaw},
 		{"miner.recommit", &c.Sealer.Recommit, &c.Sealer.RecommitRaw},
 		{"miner.blocktime", &c.Sealer.BlockTime, &c.Sealer.BlockTimeRaw},
@@ -1290,7 +1295,6 @@ func (c *Config) fillTimeDurations() error {
 		{"txpool.lifetime", &c.TxPool.LifeTime, &c.TxPool.LifeTimeRaw},
 		{"txpool.strandedlifetime", &c.TxPool.StrandedLifetime, &c.TxPool.StrandedLifetimeRaw},
 		{"txpool.filter-reload", &c.TxPool.FilterReload, &c.TxPool.FilterReloadRaw},
-		{"txpool.conditionallifetime", &c.TxPool.ConditionalLifetime, &c.TxPool.ConditionalLifetimeRaw},
 		{"txpool.rejournal", &c.TxPool.Rejournal, &c.TxPool.RejournalRaw},
 		{"txpool.rebroadcast-interval", &c.TxPool.RebroadcastInterval, &c.TxPool.RebroadcastIntervalRaw},
 		{"txpool.rebroadcast-max-age", &c.TxPool.RebroadcastMaxAge, &c.TxPool.RebroadcastMaxAgeRaw},
@@ -1303,11 +1307,12 @@ func (c *Config) fillTimeDurations() error {
 	}
 
 	if c.Sequencer != nil {
-		tds = append(tds, struct {
-			path string
-			td   *time.Duration
-			str  *string
-		}{"sequencer.poll", &c.Sequencer.Poll, &c.Sequencer.PollRaw})
+		tds = append(tds, durationField{"sequencer.poll", &c.Sequencer.Poll, &c.Sequencer.PollRaw})
+	}
+
+	// HCL configs without a [health] block leave Health nil.
+	if c.Health != nil {
+		tds = append(tds, durationField{"health.max_head_age", &c.Health.MaxHeadAge, &c.Health.MaxHeadAgeRaw})
 	}
 
 	for _, x := range tds {
@@ -1323,6 +1328,12 @@ func (c *Config) fillTimeDurations() error {
 	}
 
 	return nil
+}
+
+// setsDeprecatedConditional reports whether any of the removed PIP-15
+// conditional transaction settings is set.
+func (t *TxPoolConfig) setsDeprecatedConditional() bool {
+	return t.Conditional || t.ConditionalLifetimeRaw != "" || t.ConditionalSlots != 0
 }
 
 func readConfigFile(path string) (*Config, error) {
@@ -1486,9 +1497,9 @@ func (c *Config) buildEth(stack *node.Node, accountManager *accounts.Manager) (*
 		n.TxPool.GlobalQueue = c.TxPool.GlobalQueue
 		n.TxPool.Lifetime = c.TxPool.LifeTime
 		n.TxPool.StrandedLifetime = c.TxPool.StrandedLifetime
-		n.TxPool.ConditionalTxs = c.TxPool.Conditional
-		n.TxPool.ConditionalLifetime = c.TxPool.ConditionalLifetime
-		n.TxPool.ConditionalSlots = c.TxPool.ConditionalSlots
+		if c.TxPool.setsDeprecatedConditional() {
+			log.Warn("txpool.conditional, txpool.conditionallifetime and txpool.conditionalslots are deprecated and have no effect: bor_sendRawTransactionConditional (PIP-15) was removed")
+		}
 
 		filteredAddrs, err := legacypool.LoadFilteredAddresses(c.TxPool.FilteredAddressesFile)
 		if err != nil {

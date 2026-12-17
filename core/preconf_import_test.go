@@ -3,7 +3,10 @@ package core
 import (
 	"context"
 	"errors"
+	"math/big"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -15,6 +18,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/params"
 )
 
 func TestPipelinedPreconfLifecycleUsesInnerWritePath(t *testing.T) {
@@ -396,9 +400,196 @@ func TestPreconfCompatibility(t *testing.T) {
 			}
 			provider := new(testPreconfProvider)
 			chain.preconfProvider = provider
-			chain.claimPreconf(types.NewBlockWithHeader(&types.Header{}), test.witness, true, true)
+			chain.claimPreconf(types.NewBlockWithHeader(&types.Header{}), nil, test.witness, true, true)
 			if provider.claims != 0 || provider.prefixClaims != 0 {
 				t.Fatalf("unsafe import mode attempted claims: full=%d prefix=%d", provider.claims, provider.prefixClaims)
+			}
+		})
+	}
+}
+
+// blockingPrefetcher records its call and runs until interrupted.
+type blockingPrefetcher struct {
+	started chan struct{}
+	stopped chan struct{}
+	block   common.Hash
+	root    common.Hash
+	tries   bool
+}
+
+func newBlockingPrefetcher() *blockingPrefetcher {
+	return &blockingPrefetcher{started: make(chan struct{}), stopped: make(chan struct{})}
+}
+
+func (p *blockingPrefetcher) Prefetch(block *types.Block, statedb *state.StateDB, _ vm.Config, tries bool, interrupt *atomic.Bool) *PrefetchResult {
+	p.block, p.root, p.tries = block.Hash(), statedb.IntermediateRoot(false), tries
+	close(p.started)
+	for !interrupt.Load() {
+		time.Sleep(time.Millisecond)
+	}
+	close(p.stopped)
+	return nil
+}
+
+func isClosed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+func closesWithin(ch <-chan struct{}, wait time.Duration) bool {
+	select {
+	case <-ch:
+		return true
+	case <-time.After(wait):
+		return false
+	}
+}
+
+type prefixPrefetchProvider struct {
+	full         bool
+	prefetcher   *blockingPrefetcher
+	await        bool
+	claims       int
+	prefixClaims int
+	running      bool
+}
+
+func (p *prefixPrefetchProvider) ClaimPreconf(*types.Block) (*PreconfExecution, bool) {
+	p.claims++
+	return nil, p.full
+}
+
+func (p *prefixPrefetchProvider) ClaimPreconfPrefix(*types.Block) (*PreconfExecution, bool) {
+	p.prefixClaims++
+	if p.await {
+		p.running = closesWithin(p.prefetcher.started, 10*time.Second) && !isClosed(p.prefetcher.stopped)
+	}
+	return nil, false
+}
+
+func (p *prefixPrefetchProvider) RejectClaimedPreconf(*types.Block) {}
+
+func (p *prefixPrefetchProvider) CompletePreconf(*types.Block, types.Receipts, bool) string {
+	return ""
+}
+
+func TestPrefixClaimPrefetch(t *testing.T) {
+	engine := ethash.NewFaker()
+	_, genesis, chain, err := newCanonical(engine, 0, true, "hash")
+	require.NoError(t, err)
+	defer chain.Stop()
+
+	_, blocks := makeBlockChainWithGenesis(genesis, 1, engine, canonicalSeed)
+	block := blocks[0]
+	parent := chain.GetHeaderByHash(block.ParentHash())
+
+	for _, test := range []struct {
+		name         string
+		full         bool
+		allowPrefix  bool
+		noPrefix     bool
+		parent       *types.Header
+		prefetch     bool
+		prefixClaims int
+		claimed      bool
+	}{
+		{name: "prefix claim", allowPrefix: true, parent: parent, prefetch: true, prefixClaims: 1},
+		{name: "full claim", full: true, allowPrefix: true, parent: parent, claimed: true},
+		{name: "prefix not allowed", parent: parent},
+		{name: "no prefix support", allowPrefix: true, noPrefix: true, parent: parent},
+		{name: "no parent", allowPrefix: true, prefixClaims: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			prefetcher := newBlockingPrefetcher()
+			chain.prefetcher = prefetcher
+			provider := &prefixPrefetchProvider{full: test.full, prefetcher: prefetcher, await: test.prefetch}
+			chain.preconfProvider = provider
+			if test.noPrefix {
+				chain.preconfProvider = struct{ PreconfProvider }{provider}
+			}
+
+			_, _, claimed := chain.claimPreconf(block, test.parent, false, true, test.allowPrefix)
+
+			require.Equal(t, test.claimed, claimed)
+			require.Equal(t, 1, provider.claims)
+			require.Equal(t, test.prefixClaims, provider.prefixClaims)
+			if !test.prefetch {
+				require.False(t, closesWithin(prefetcher.started, 50*time.Millisecond), "prefetch started")
+				return
+			}
+			require.True(t, provider.running, "prefetch not running during the prefix claim")
+			require.True(t, closesWithin(prefetcher.stopped, 10*time.Second), "prefetch not stopped after the prefix claim")
+			require.Equal(t, block.Hash(), prefetcher.block)
+			require.Equal(t, parent.Root, prefetcher.root)
+			require.True(t, prefetcher.tries)
+		})
+	}
+}
+
+type capturingPrefetcher struct {
+	inner  Prefetcher
+	calls  int
+	result *PrefetchResult
+}
+
+func (p *capturingPrefetcher) Prefetch(block *types.Block, statedb *state.StateDB, cfg vm.Config, tries bool, interrupt *atomic.Bool) *PrefetchResult {
+	p.calls++
+	p.result = p.inner.Prefetch(block, statedb, cfg, tries, interrupt)
+	return p.result
+}
+
+func TestPrefetchPrefixBlock(t *testing.T) {
+	genesis := &Genesis{
+		Config:  params.AllEthashProtocolChanges,
+		BaseFee: big.NewInt(params.InitialBaseFee),
+		Alloc:   types.GenesisAlloc{benchRootAddr: {Balance: big.NewInt(params.Ether)}},
+	}
+	engine := ethash.NewFaker()
+	signer := types.LatestSigner(genesis.Config)
+	_, blocks, _ := GenerateChainWithGenesis(genesis, engine, 1, func(_ int, gen *BlockGen) {
+		for nonce := uint64(0); nonce < 3; nonce++ {
+			gen.AddTx(types.MustSignNewTx(benchRootKey, signer, &types.LegacyTx{
+				Nonce:    nonce,
+				To:       &common.Address{0xaa},
+				Value:    big.NewInt(1),
+				Gas:      params.TxGas,
+				GasPrice: gen.BaseFee(),
+			}))
+		}
+	})
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), genesis, engine, DefaultConfig().WithStateScheme(rawdb.HashScheme))
+	require.NoError(t, err)
+	defer chain.Stop()
+
+	block := blocks[0]
+	parent := chain.GetHeaderByHash(block.ParentHash())
+	interrupted := new(atomic.Bool)
+	interrupted.Store(true)
+
+	for _, test := range []struct {
+		name      string
+		parent    *types.Header
+		interrupt *atomic.Bool
+		calls     int
+		warmed    int
+	}{
+		{name: "runs every transaction", parent: parent, interrupt: new(atomic.Bool), calls: 1, warmed: 3},
+		{name: "interrupted", parent: parent, interrupt: interrupted, calls: 1},
+		{name: "parent state missing", parent: &types.Header{Root: common.Hash{1}}, interrupt: new(atomic.Bool)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			capture := &capturingPrefetcher{inner: NewStatePrefetcher(chain.Config(), chain.hc)}
+			chain.prefetcher = capture
+
+			chain.prefetchPrefixBlock(block, test.parent, test.interrupt)
+
+			require.Equal(t, test.calls, capture.calls)
+			if test.calls > 0 {
+				require.Len(t, capture.result.SuccessfulTxs, test.warmed)
 			}
 		})
 	}
