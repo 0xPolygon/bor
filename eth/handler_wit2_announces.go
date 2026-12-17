@@ -283,12 +283,8 @@ func (c *deferredAnnounceCache) putObserved(ann wit.SignedWitnessAnnouncement, p
 		producer:     producer,
 	}
 	cands := c.entries[ann.BlockHash]
-	// One candidate per (blockHash, peerID): refresh this peer's slot in place.
-	for i, e := range cands {
-		if e.peerID == peerID {
-			cands[i] = entry
-			return
-		}
+	if refreshPeerSlot(cands, entry) {
+		return
 	}
 
 	victim := -1
@@ -313,6 +309,28 @@ func (c *deferredAnnounceCache) putObserved(ann wit.SignedWitnessAnnouncement, p
 	c.entries[ann.BlockHash] = append(c.entries[ann.BlockHash], entry)
 	c.perPeer[peerID]++
 	c.total++
+}
+
+// refreshPeerSlot handles a re-put from a peer that already has a candidate for
+// the block, reporting whether it did: one candidate per (blockHash, peerID), so
+// the peer's slot is refreshed in place. A producer candidate is never replaced
+// by a non-producer one. Otherwise a peer could relay the producer's
+// announcement to displace the oldest non-producer candidate (which may be the
+// producer's own, deferred before its span was cached), then overwrite its slot
+// with a signature of its own and leave the block with no producer candidate.
+func refreshPeerSlot(cands []*deferredAnnounceEntry, entry *deferredAnnounceEntry) bool {
+	for i, e := range cands {
+		if e.peerID != entry.peerID {
+			continue
+		}
+		if e.producer && !entry.producer {
+			wit2DeferredProducerDowngradeDropMeter.Mark(1)
+			return true
+		}
+		cands[i] = entry
+		return true
+	}
+	return false
 }
 
 // blockVictim picks the candidate a new one displaces in a full bucket: the

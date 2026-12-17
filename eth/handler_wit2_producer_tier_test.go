@@ -99,6 +99,49 @@ func TestDeferredAnnounceProducerTierAtBlockCap(t *testing.T) {
 	}
 }
 
+func TestDeferredAnnounceRefreshKeepsProducerSlot(t *testing.T) {
+	ann := tierAnn(1, 1, 1000)
+	tests := []struct {
+		name         string
+		refreshTier  bool
+		wantProducer bool
+		wantWitness  byte
+	}{
+		{name: "downgrade is dropped", refreshTier: false, wantProducer: true, wantWitness: 1},
+		{name: "producer refresh replaces", refreshTier: true, wantProducer: true, wantWitness: 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newDeferredAnnounceCache(256)
+			fillBucket(c, ann, false)
+
+			// The producer announcement displaces the oldest filler, then the
+			// same peer tries to overwrite its slot.
+			c.putObserved(ann, "relayer", nil, true)
+			c.putObserved(tierAnn(1, 2, 1000), "relayer", nil, tt.refreshTier)
+
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			var got *deferredAnnounceEntry
+			for _, e := range c.entries[ann.BlockHash] {
+				if e.peerID == "relayer" {
+					got = e
+				}
+			}
+			require.NotNil(t, got)
+			require.Equal(t, tt.wantProducer, got.producer)
+			require.Equal(t, tierAnn(1, tt.wantWitness, 1000).WitnessHash, got.announcement.WitnessHash)
+			require.Len(t, c.entries[ann.BlockHash], deferredAnnounceMaxCandidatesPerBlock)
+		})
+	}
+
+	// A non-producer slot can be upgraded in place.
+	c := newDeferredAnnounceCache(256)
+	c.putObserved(ann, "relayer", nil, false)
+	c.putObserved(ann, "relayer", nil, true)
+	require.Equal(t, map[string]bool{"relayer": true}, bucketPeers(c, ann.BlockHash))
+}
+
 func TestDeferredAnnounceGlobalEvictionPrefersNonProducers(t *testing.T) {
 	c := newDeferredAnnounceCache(16)
 	producerAnn := tierAnn(1, 1, 1000)
