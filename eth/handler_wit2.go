@@ -32,6 +32,7 @@ var (
 	wit2BroadcastUnverifiedSkippedMeter  = metrics.NewRegisteredMeter("eth/wit2/serve/broadcast_unverified_skipped", nil)
 	wit2DeferredPerPeerDropMeter         = metrics.NewRegisteredMeter("eth/wit2/announce/deferred_per_peer_drop", nil)
 	wit2DeferredPerBlockDropMeter        = metrics.NewRegisteredMeter("eth/wit2/announce/deferred_per_block_drop", nil)
+	wit2DeferredProducerDisplaceMeter    = metrics.NewRegisteredMeter("eth/wit2/announce/deferred_producer_displace", nil)
 	wit2HeaderUnknownMeter               = metrics.NewRegisteredMeter("eth/wit2/announce/header_unknown", nil)
 	wit2ConflictingWitnessHashMeter      = metrics.NewRegisteredMeter("eth/wit2/announce/conflicting_witness_hash", nil)
 	wit2RateLimitDropMeter               = metrics.NewRegisteredMeter("eth/wit2/announce/rate_limit_drop", nil)
@@ -429,6 +430,18 @@ func (h *handler) isScheduledProducer(signer common.Address, blockNumber uint64,
 	return verifyScheduledProducer(borEngine, header, signer, blockNumber, blockHash)
 }
 
+// isCachedSpanProducer reports whether signer is a selected producer of the
+// locally cached span governing blockNumber. It ranks deferred announcements,
+// whose header isn't local yet, and never binds one: see
+// bor.IsCachedSpanProducer.
+func (h *handler) isCachedSpanProducer(signer common.Address, blockNumber uint64) bool {
+	borEngine, ok := h.chain.Engine().(*bor.Bor)
+	if !ok {
+		return false
+	}
+	return borEngine.IsCachedSpanProducer(blockNumber, signer)
+}
+
 // drainDeferredAnnouncesFor re-evaluates every deferred candidate announcement
 // for blockHash once its header is local. Multiple candidates may be on file
 // (an honest producer's announce plus any forged header-racing ones); the one
@@ -479,7 +492,7 @@ func (h *handler) drainDeferredCandidate(blockHash common.Hash, entry *deferredA
 		if !headerAvailable {
 			// Header still not local — re-stash with fresh receivedAt so the
 			// next chain-head event can try again before the TTL expires.
-			h.deferredAnnounces.putObserved(entry.announcement, entry.peerID, entry.observe)
+			h.deferredAnnounces.putObserved(entry.announcement, entry.peerID, entry.observe, entry.producer)
 			return false
 		}
 		wit2NotValidatorMeter.Mark(1)

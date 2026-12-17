@@ -1371,5 +1371,5 @@ func TestFetcherWitnessPenaltiesAreWiredToHandler(t *testing.T) {
 }
 
 func (c *deferredAnnounceCache) put(ann wit.SignedWitnessAnnouncement, peerID string) {
-	c.putObserved(ann, peerID, nil)
+	c.putObserved(ann, peerID, nil, false)
 }

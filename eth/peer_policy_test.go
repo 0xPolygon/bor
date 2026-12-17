@@ -158,7 +158,7 @@ func TestPeerPolicyDeferredAnnouncementEvidence(t *testing.T) {
 	ann := wit.SignedWitnessAnnouncement{BlockHash: header.Hash(), BlockNumber: 3334}
 	signTestAnnouncement(t, &ann)
 	for range wit2MisbehaviorStrikeLimit {
-		h.handler.deferredAnnounces.putObserved(ann, peer.ID(), peer.Observer())
+		h.handler.deferredAnnounces.putObserved(ann, peer.ID(), peer.Observer(), false)
 		h.handler.drainDeferredAnnouncesFor(ann.BlockHash)
 	}
 	got := h.handler.peerPolicy.Snapshot(peer.ID())

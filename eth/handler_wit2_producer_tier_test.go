@@ -1,0 +1,281 @@
+package eth
+
+import (
+	"crypto/ecdsa"
+	"fmt"
+	"math/big"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
+
+	ctypes "github.com/cometbft/cometbft/rpc/core/types"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus/bor"
+	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/eth/downloader"
+	"github.com/ethereum/go-ethereum/eth/protocols/wit"
+	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/tests/bor/mocks"
+
+	borTypes "github.com/0xPolygon/heimdall-v2/x/bor/types"
+	stakeTypes "github.com/0xPolygon/heimdall-v2/x/stake/types"
+)
+
+func tierAnn(block byte, witness byte, size uint64) wit.SignedWitnessAnnouncement {
+	return wit.SignedWitnessAnnouncement{
+		BlockHash:   common.BytesToHash([]byte{block}),
+		BlockNumber: uint64(block),
+		WitnessHash: common.BytesToHash([]byte{0xc0, witness}),
+		WitnessSize: size,
+		Signature:   make([]byte, wit.SignatureLength),
+	}
+}
+
+// fillBucket puts maxPerBlock candidates for ann's block from distinct peers,
+// each older than the one after it, the first being the oldest.
+func fillBucket(c *deferredAnnounceCache, ann wit.SignedWitnessAnnouncement, producer bool) {
+	for i := range deferredAnnounceMaxCandidatesPerBlock {
+		c.putObserved(ann, fmt.Sprintf("filler-%d", i), nil, producer)
+	}
+	c.mu.Lock()
+	for i, e := range c.entries[ann.BlockHash] {
+		e.receivedAt = time.Now().Add(-time.Duration(deferredAnnounceMaxCandidatesPerBlock-i) * time.Second)
+	}
+	c.mu.Unlock()
+}
+
+func bucketPeers(c *deferredAnnounceCache, hash common.Hash) map[string]bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	peers := make(map[string]bool)
+	for _, e := range c.entries[hash] {
+		peers[e.peerID] = e.producer
+	}
+	return peers
+}
+
+func TestDeferredAnnounceProducerTierAtBlockCap(t *testing.T) {
+	ann := tierAnn(1, 1, 1000)
+	tests := []struct {
+		name             string
+		fillProducers    bool
+		newcomerProducer bool
+		newcomerAtCap    bool
+		wantKept         bool
+	}{
+		{name: "producer displaces a non-producer", newcomerProducer: true, wantKept: true},
+		{name: "non-producer is dropped", newcomerProducer: false},
+		{name: "producer is dropped by a producer bucket", fillProducers: true, newcomerProducer: true},
+		{name: "producer at its per-peer cap displaces nothing", newcomerProducer: true, newcomerAtCap: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newDeferredAnnounceCache(256)
+			fillBucket(c, ann, tt.fillProducers)
+			if tt.newcomerAtCap {
+				for i := range c.perPeerCap {
+					c.putObserved(tierAnn(byte(100+i), 0, 1000), "newcomer", nil, false)
+				}
+			}
+			totalBefore := c.total
+
+			c.putObserved(ann, "newcomer", nil, tt.newcomerProducer)
+
+			peers := bucketPeers(c, ann.BlockHash)
+			require.Len(t, peers, deferredAnnounceMaxCandidatesPerBlock)
+			_, kept := peers["newcomer"]
+			require.Equal(t, tt.wantKept, kept)
+			_, oldestKept := peers["filler-0"]
+			require.Equal(t, !tt.wantKept, oldestKept, "only the oldest non-producer candidate is displaced")
+			require.Equal(t, totalBefore, c.total)
+		})
+	}
+}
+
+func TestDeferredAnnounceGlobalEvictionPrefersNonProducers(t *testing.T) {
+	c := newDeferredAnnounceCache(16)
+	producerAnn := tierAnn(1, 1, 1000)
+	c.putObserved(producerAnn, "relayer", nil, true)
+	c.mu.Lock()
+	c.entries[producerAnn.BlockHash][0].receivedAt = time.Now().Add(-10 * time.Second)
+	c.mu.Unlock()
+
+	// Distinct peers fill the global cap with arbitrary block hashes.
+	for i := range 40 {
+		c.putObserved(tierAnn(byte(10+i), 0, 1000), fmt.Sprintf("filler-%d", i), nil, false)
+	}
+	require.True(t, c.has(producerAnn.BlockHash), "the oldest entry is kept while a non-producer one can go")
+	require.Equal(t, c.capacity, c.total)
+
+	// With only producer entries left, the oldest of them goes.
+	all := newDeferredAnnounceCache(2)
+	all.putObserved(tierAnn(1, 1, 1000), "p1", nil, true)
+	all.mu.Lock()
+	all.entries[tierAnn(1, 1, 1000).BlockHash][0].receivedAt = time.Now().Add(-10 * time.Second)
+	all.mu.Unlock()
+	all.putObserved(tierAnn(2, 2, 1000), "p2", nil, true)
+	all.putObserved(tierAnn(3, 3, 1000), "p3", nil, false)
+	require.False(t, all.has(tierAnn(1, 1, 1000).BlockHash))
+	require.True(t, all.has(tierAnn(2, 2, 1000).BlockHash))
+	require.True(t, all.has(tierAnn(3, 3, 1000).BlockHash))
+}
+
+func TestDeferredAnnounceBindingPrefersProducers(t *testing.T) {
+	ceiling := func(signed uint64) uint64 { return signed }
+	honest := tierAnn(1, 0xaa, 1000)
+	forged := tierAnn(1, 0xbb, 1_000_000)
+
+	tests := []struct {
+		name            string
+		honestProducer  bool
+		wantForgedHash  bool
+		wantForgedSize  bool
+		wantHonestMatch bool
+	}{
+		{name: "producer candidate on file", honestProducer: true, wantHonestMatch: true},
+		{name: "no producer candidate", wantForgedHash: true, wantForgedSize: true, wantHonestMatch: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newDeferredAnnounceCache(64)
+			c.putObserved(honest, "honest", nil, tt.honestProducer)
+			c.putObserved(forged, "forger", nil, false)
+
+			require.Equal(t, tt.wantHonestMatch, c.hasWitnessHash(honest.BlockHash, honest.WitnessHash))
+			require.Equal(t, tt.wantHonestMatch, c.hasWitnessSizeWithin(honest.BlockHash, 900, ceiling))
+			require.Equal(t, tt.wantForgedHash, c.hasWitnessHash(honest.BlockHash, forged.WitnessHash))
+			require.Equal(t, tt.wantForgedSize, c.hasWitnessSizeWithin(honest.BlockHash, 500_000, ceiling))
+		})
+	}
+
+	// An expired producer candidate doesn't narrow binding to nothing.
+	c := newDeferredAnnounceCache(64)
+	c.putObserved(honest, "honest", nil, true)
+	c.putObserved(forged, "forger", nil, false)
+	c.mu.Lock()
+	for _, e := range c.entries[honest.BlockHash] {
+		if e.producer {
+			e.receivedAt = time.Now().Add(-2 * wit2AnnounceTTL)
+		}
+	}
+	c.mu.Unlock()
+	require.True(t, c.hasWitnessHash(honest.BlockHash, forged.WitnessHash))
+}
+
+func TestDrainRestashKeepsProducerTier(t *testing.T) {
+	h := newTestHandler()
+	defer h.close()
+
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	ann := signTierAnn(t, key, common.HexToHash("0x0abc"), 7, common.HexToHash("0x01"))
+	h.handler.deferredAnnounces.putObserved(ann, "relayer", nil, true)
+
+	// The header isn't local, so the drain puts the candidate back.
+	h.handler.drainDeferredAnnouncesFor(ann.BlockHash)
+
+	require.Equal(t, map[string]bool{"relayer": true}, bucketPeers(h.handler.deferredAnnounces, ann.BlockHash))
+}
+
+func signTierAnn(t *testing.T, key *ecdsa.PrivateKey, blockHash common.Hash, number uint64, witnessHash common.Hash) wit.SignedWitnessAnnouncement {
+	t.Helper()
+	ann := wit.SignedWitnessAnnouncement{
+		BlockHash:   blockHash,
+		BlockNumber: number,
+		WitnessHash: witnessHash,
+		WitnessSize: 1000,
+	}
+	digest := wit.WitnessAnnouncementSigningHash(ann.BlockHash, ann.BlockNumber, ann.WitnessHash, ann.WitnessSize)
+	sig, err := crypto.Sign(digest.Bytes(), key)
+	require.NoError(t, err)
+	ann.Signature = sig
+	return ann
+}
+
+// TestDeferredAnnounceProducerSurvivesFullBucket fills a header-unknown block's
+// bucket with valid signatures from non-producers before the producer's own
+// announcement arrives. With the producer in the cached span, its announcement
+// displaces one of them and is promoted once the header is local.
+func TestDeferredAnnounceProducerSurvivesFullBucket(t *testing.T) {
+	producerKey, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	producer := crypto.PubkeyToAddress(producerKey.PublicKey)
+
+	ctrl := gomock.NewController(t)
+	heimdall := mocks.NewMockIHeimdallClient(ctrl)
+	heimdall.EXPECT().GetLatestSpan(gomock.Any()).Return(&borTypes.Span{
+		Id:         1,
+		StartBlock: 0,
+		EndBlock:   1000,
+		ValidatorSet: stakeTypes.ValidatorSet{
+			Validators: []*stakeTypes.Validator{{ValId: 1, Signer: producer.Hex(), VotingPower: 1}},
+		},
+		SelectedProducers: []stakeTypes.Validator{{ValId: 1, Signer: producer.Hex(), VotingPower: 1}},
+	}, nil).AnyTimes()
+	heimdall.EXPECT().FetchStatus(gomock.Any()).Return(&ctypes.SyncInfo{}, nil).AnyTimes()
+	heimdall.EXPECT().Close().AnyTimes()
+
+	db := rawdb.NewMemoryDatabase()
+	engine := bor.New(params.BorUnittestChainConfig, db, nil, nil, heimdall, nil, nil, false, time.Second, vm.Config{})
+	chain, err := core.NewBlockChain(db, &core.Genesis{Config: params.BorUnittestChainConfig}, engine, nil)
+	require.NoError(t, err)
+	h, err := newHandler(&handlerConfig{
+		Database:   db,
+		Chain:      chain,
+		TxPool:     newTestTxPool(),
+		Network:    1,
+		Sync:       downloader.SnapSync,
+		BloomCache: 1,
+	})
+	require.NoError(t, err)
+	h.Start(1000)
+	defer func() {
+		h.Stop()
+		chain.Stop()
+		engine.Close()
+	}()
+	witH := (*witHandler)(h)
+
+	header := &types.Header{
+		Number:     big.NewInt(200),
+		Difficulty: big.NewInt(1),
+		Extra:      make([]byte, types.ExtraVanityLength+types.ExtraSealLength),
+	}
+	seal, err := crypto.Sign(bor.SealHash(header, params.BorUnittestChainConfig.Bor).Bytes(), producerKey)
+	require.NoError(t, err)
+	copy(header.Extra[len(header.Extra)-types.ExtraSealLength:], seal)
+	blockHash := header.Hash()
+
+	require.Eventually(t, func() bool { return engine.IsCachedSpanProducer(200, producer) }, 5*time.Second, 50*time.Millisecond)
+
+	for i := range deferredAnnounceMaxCandidatesPerBlock {
+		peer, cleanup := newTestWit2PeerWithReader()
+		defer cleanup()
+		key, keyErr := crypto.GenerateKey()
+		require.NoError(t, keyErr)
+		ann := signTierAnn(t, key, blockHash, 200, common.Hash{byte(i + 1)})
+		require.NoError(t, witH.handleSignedWitnessAnnouncements(peer, []wit.SignedWitnessAnnouncement{ann}))
+	}
+
+	honestPeer, honestCleanup := newTestWit2PeerWithReader()
+	defer honestCleanup()
+	honest := signTierAnn(t, producerKey, blockHash, 200, common.HexToHash("0x9999"))
+	require.NoError(t, witH.handleSignedWitnessAnnouncements(honestPeer, []wit.SignedWitnessAnnouncement{honest}))
+
+	peers := bucketPeers(h.deferredAnnounces, blockHash)
+	require.Len(t, peers, deferredAnnounceMaxCandidatesPerBlock)
+	require.True(t, peers[honestPeer.ID()], "the producer's announcement is kept as a producer candidate")
+
+	rawdb.WriteHeader(db, header)
+	h.drainDeferredAnnouncesFor(blockHash)
+	signed, ok := h.signedWitnesses.get(blockHash)
+	require.True(t, ok, "the producer's commitment is promoted")
+	require.Equal(t, honest.WitnessHash, signed.WitnessHash)
+}

@@ -181,9 +181,11 @@ const deferredAnnouncePerPeerDivisor = 8
 // entry fails producer-binding and is dropped, leaving no signed hash on file
 // and silently downgrading the block to WIT1 byte-handling. Holding several
 // candidates and letting the post-import drain promote the one whose signer is
-// the real producer closes that vector; an attacker now has to crowd out every
-// honest candidate from distinct peer connections to win. One candidate per
-// (blockHash, peerID) keeps a single peer to a single slot per block.
+// the real producer closes that vector. One candidate per (blockHash, peerID)
+// keeps a single peer to a single slot per block. Crowding out the honest
+// candidate from distinct peer connections is closed by the producer tier: a
+// candidate whose signer is a producer of a locally cached span displaces a
+// non-producer one when the bucket is full, never the reverse.
 const deferredAnnounceMaxCandidatesPerBlock = 8
 
 // deferredAnnounceEntry holds a signed announcement whose producer-binding
@@ -194,6 +196,11 @@ type deferredAnnounceEntry struct {
 	announcement wit.SignedWitnessAnnouncement
 	peerID       string
 	receivedAt   time.Time
+	// producer is set when the signer is a selected producer of the locally
+	// cached span for the block (bor.IsCachedSpanProducer). It only ranks
+	// candidates for admission and pre-import binding; the drain still binds
+	// the signer to the header's seal.
+	producer bool
 }
 
 // deferredAnnounceCache holds signed announcements deferred on header-unknown
@@ -259,69 +266,102 @@ func (c *deferredAnnounceCache) removeAtLocked(blockHash common.Hash, idx int) {
 // the same peer for the same block refreshes that peer's single candidate in
 // place (net-zero slot change). A new peer adds a distinct candidate, subject to
 // (in order) the per-block candidate cap, the per-peer cap, and the global cap
-// (which evicts the oldest entry across all blocks). Each cap drop records a
-// metric. Holding multiple candidates is deliberate — see
-// deferredAnnounceMaxCandidatesPerBlock.
-func (c *deferredAnnounceCache) putObserved(ann wit.SignedWitnessAnnouncement, peerID string, observe func(peerpolicy.Reason)) {
+// (which evicts the oldest entry across all blocks, non-producer entries first).
+// At the per-block cap a producer candidate displaces the oldest non-producer
+// one; anything else is dropped. Each cap drop records a metric. Holding
+// multiple candidates is deliberate — see deferredAnnounceMaxCandidatesPerBlock.
+func (c *deferredAnnounceCache) putObserved(ann wit.SignedWitnessAnnouncement, peerID string, observe func(peerpolicy.Reason), producer bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.gcLocked()
 
+	entry := &deferredAnnounceEntry{
+		observe:      observe,
+		announcement: ann,
+		peerID:       peerID,
+		receivedAt:   time.Now(),
+		producer:     producer,
+	}
 	cands := c.entries[ann.BlockHash]
 	// One candidate per (blockHash, peerID): refresh this peer's slot in place.
 	for i, e := range cands {
 		if e.peerID == peerID {
-			cands[i] = &deferredAnnounceEntry{announcement: ann, peerID: peerID, receivedAt: time.Now(), observe: observe}
-			c.entries[ann.BlockHash] = cands
+			cands[i] = entry
 			return
 		}
 	}
 
-	// New distinct peer for this block. Keep early candidates rather than
-	// evicting them: the per-block cap is the structural defense that stops a
-	// burst of sybil peers from crowding out the honest producer's announce.
+	victim := -1
 	if len(cands) >= c.maxPerBlock {
-		wit2DeferredPerBlockDropMeter.Mark(1)
-		return
+		victim = blockVictim(cands, producer)
+		if victim < 0 {
+			wit2DeferredPerBlockDropMeter.Mark(1)
+			return
+		}
 	}
 	if c.perPeer[peerID] >= c.perPeerCap {
 		wit2DeferredPerPeerDropMeter.Mark(1)
 		return
 	}
-	if c.total >= c.capacity {
+	if victim >= 0 {
+		c.removeAtLocked(ann.BlockHash, victim)
+		wit2DeferredProducerDisplaceMeter.Mark(1)
+	} else if c.total >= c.capacity {
 		c.evictOldestLocked()
-		cands = c.entries[ann.BlockHash] // re-read: eviction may have touched this block
 	}
 
-	c.entries[ann.BlockHash] = append(cands, &deferredAnnounceEntry{
-		observe:      observe,
-		announcement: ann,
-		peerID:       peerID,
-		receivedAt:   time.Now(),
-	})
+	c.entries[ann.BlockHash] = append(c.entries[ann.BlockHash], entry)
 	c.perPeer[peerID]++
 	c.total++
 }
 
-// evictOldestLocked drops the single oldest candidate across all blocks and
-// peers to make room for a new one (linear scan is cheap at the configured
-// size). Caller must hold the write lock.
+// blockVictim picks the candidate a new one displaces in a full bucket: the
+// oldest non-producer candidate, and only for a producer newcomer. Otherwise it
+// returns -1 and the newcomer is dropped, so early candidates are kept against
+// a burst of non-producer signatures (which any key can make before the header
+// is local).
+func blockVictim(cands []*deferredAnnounceEntry, producer bool) int {
+	if !producer {
+		return -1
+	}
+	victim := -1
+	for i, e := range cands {
+		if !e.producer && (victim < 0 || e.receivedAt.Before(cands[victim].receivedAt)) {
+			victim = i
+		}
+	}
+	return victim
+}
+
+// evictOldestLocked drops the oldest non-producer candidate across all blocks
+// and peers to make room for a new one, or the oldest producer candidate if
+// none is left (linear scan is cheap at the configured size). Preferring
+// non-producer entries stops peers from flushing a producer candidate out by
+// filling the global cap with announces for arbitrary hashes. Caller must hold
+// the write lock.
 func (c *deferredAnnounceCache) evictOldestLocked() {
 	var oldestHash common.Hash
 	oldestIdx := -1
-	var oldest time.Time
+	var oldest *deferredAnnounceEntry
 	for h, cands := range c.entries {
 		for i, e := range cands {
-			if oldestIdx == -1 || e.receivedAt.Before(oldest) {
-				oldest = e.receivedAt
-				oldestHash = h
-				oldestIdx = i
+			if oldest == nil || evictsBefore(e, oldest) {
+				oldest, oldestHash, oldestIdx = e, h, i
 			}
 		}
 	}
 	if oldestIdx >= 0 {
 		c.removeAtLocked(oldestHash, oldestIdx)
 	}
+}
+
+// evictsBefore orders candidates for global eviction: non-producer first, then
+// oldest first.
+func evictsBefore(a, b *deferredAnnounceEntry) bool {
+	if a.producer != b.producer {
+		return !a.producer
+	}
+	return a.receivedAt.Before(b.receivedAt)
 }
 
 // take removes and returns all fresh candidates for blockHash. Returns
@@ -387,17 +427,36 @@ func (c *deferredAnnounceCache) peekPeer(blockHash common.Hash, isLive func(peer
 	return best.peerID, true
 }
 
-// hasWitnessHash reports whether a fresh candidate for blockHash commits to
+// bindingCandidatesLocked returns the fresh candidates for blockHash that pushed
+// bytes are bound against: the producer candidates if any is on file, all of
+// them otherwise. Without the restriction a single non-producer signature with a
+// large signed size would widen the accepted band for the block. Caller must
+// hold the lock.
+func (c *deferredAnnounceCache) bindingCandidatesLocked(blockHash common.Hash) []*deferredAnnounceEntry {
+	cutoff := time.Now().Add(-wit2AnnounceTTL)
+	var fresh, producers []*deferredAnnounceEntry
+	for _, e := range c.entries[blockHash] {
+		if e.receivedAt.Before(cutoff) {
+			continue
+		}
+		fresh = append(fresh, e)
+		if e.producer {
+			producers = append(producers, e)
+		}
+	}
+	if len(producers) > 0 {
+		return producers
+	}
+	return fresh
+}
+
+// hasWitnessHash reports whether a binding candidate for blockHash commits to
 // witnessHash. Used by the broadcast path to bind pushed bytes to a pending
 // (deferred, not yet producer-verified) commitment without consuming it.
 func (c *deferredAnnounceCache) hasWitnessHash(blockHash common.Hash, witnessHash common.Hash) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	cutoff := time.Now().Add(-wit2AnnounceTTL)
-	for _, e := range c.entries[blockHash] {
-		if e.receivedAt.Before(cutoff) {
-			continue
-		}
+	for _, e := range c.bindingCandidatesLocked(blockHash) {
 		if e.announcement.WitnessHash == witnessHash {
 			return true
 		}
@@ -405,7 +464,7 @@ func (c *deferredAnnounceCache) hasWitnessHash(blockHash common.Hash, witnessHas
 	return false
 }
 
-// hasWitnessSizeWithin reports whether a fresh candidate for blockHash has a
+// hasWitnessSizeWithin reports whether a binding candidate for blockHash has a
 // signed WitnessSize whose accepted band (ceiling(candidateSize)) admits size.
 // Used by the broadcast path to bind pushed bytes to a pending (deferred, not
 // yet producer-verified) commitment under the non-determinism-tolerant size
@@ -413,11 +472,7 @@ func (c *deferredAnnounceCache) hasWitnessHash(blockHash common.Hash, witnessHas
 func (c *deferredAnnounceCache) hasWitnessSizeWithin(blockHash common.Hash, size uint64, ceiling func(signedSize uint64) uint64) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	cutoff := time.Now().Add(-wit2AnnounceTTL)
-	for _, e := range c.entries[blockHash] {
-		if e.receivedAt.Before(cutoff) {
-			continue
-		}
+	for _, e := range c.bindingCandidatesLocked(blockHash) {
 		if size <= ceiling(e.announcement.WitnessSize) {
 			return true
 		}
