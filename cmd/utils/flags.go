@@ -2254,13 +2254,13 @@ func RegisterFilterAPI(stack *node.Node, backend ethapi.Backend, ethcfg *ethconf
 	})
 
 	filterAPI := filters.NewFilterAPI(filterSystem, ethcfg.BorLogs)
-	stack.RegisterAPIs([]rpc.API{{
-		Namespace: "eth",
-		Service:   filters.NewFilterAPI(filterSystem, ethcfg.BorLogs),
-	}})
-
 	// avoiding constructor changed by introducing new method to set genesis
 	filterAPI.SetChainConfig(ethcfg.Genesis.Config)
+
+	stack.RegisterAPIs([]rpc.API{{
+		Namespace: "eth",
+		Service:   filterAPI,
+	}})
 
 	return filterSystem
 }
