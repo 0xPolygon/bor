@@ -1048,6 +1048,12 @@ func (q *queue) DeliverReceipts(id string, receiptList []rlp.RawValue, getReceip
 		// Checked here rather than at import so the peer that served the list
 		// is the one charged for it.
 		if err := core.CheckReceiptsAgainstHeader(header, receiptList[index], q.borConfig); err != nil {
+			// Once the receipt root covers every receipt (from Madhugiri on), a
+			// list that matches it but not the header means the header itself
+			// is inconsistent, and no other peer can deliver a better list.
+			if q.borConfig == nil || q.borConfig.IsMadhugiri(header.Number) {
+				return fmt.Errorf("%w: %v", errInvalidChain, err)
+			}
 			return fmt.Errorf("%w: %v", errInvalidReceipt, err)
 		}
 
