@@ -2349,6 +2349,12 @@ func (bc *BlockChain) SnapSyncCommitHead(hash common.Hash) error {
 	if !bc.chainmu.TryLock() {
 		return errChainStopped
 	}
+	// Header insertion holds chainmu, so recheck here: the header chain may
+	// have reorged the pivot away since the check above.
+	if bc.GetCanonicalHash(block.NumberU64()) != hash {
+		bc.chainmu.Unlock()
+		return fmt.Errorf("%w: #%d [%x..]", errNonCanonicalBlock, block.NumberU64(), hash[:4])
+	}
 
 	bc.currentBlock.Store(block.Header())
 	headBlockGauge.Update(int64(block.NumberU64()))
