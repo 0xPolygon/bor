@@ -435,9 +435,18 @@ func (h *handler) isScheduledProducer(signer common.Address, blockNumber uint64,
 // locally cached span governing blockNumber. It ranks deferred announcements,
 // whose header isn't local yet, and never binds one: see
 // bor.IsCachedSpanProducer.
+//
+// Before the header is local nothing ties the signed blockNumber to the block
+// hash, so the signer picks it. Only a number above the local head is ranked:
+// the block an announcement races is ahead of the head, while the spans of past
+// producers lie at or below it. Otherwise the producer of any recently cached
+// span could claim the tier by signing a number from its own span.
 func (h *handler) isCachedSpanProducer(signer common.Address, blockNumber uint64) bool {
 	borEngine, ok := h.chain.Engine().(*bor.Bor)
 	if !ok {
+		return false
+	}
+	if blockNumber <= h.chain.CurrentHeader().Number.Uint64() {
 		return false
 	}
 	return borEngine.IsCachedSpanProducer(blockNumber, signer)

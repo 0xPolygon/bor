@@ -320,6 +320,12 @@ func TestDeferredAnnounceProducerSurvivesFullBucket(t *testing.T) {
 
 	require.Eventually(t, func() bool { return engine.IsCachedSpanProducer(200, producer) }, 5*time.Second, 50*time.Millisecond)
 
+	// The span covers block 0, but the local head is block 0: a number at or
+	// below the head isn't ranked.
+	require.True(t, engine.IsCachedSpanProducer(0, producer))
+	require.False(t, h.isCachedSpanProducer(producer, 0))
+	require.True(t, h.isCachedSpanProducer(producer, 1))
+
 	for i := range deferredAnnounceMaxCandidatesPerBlock {
 		peer, cleanup := newTestWit2PeerWithReader()
 		defer cleanup()
