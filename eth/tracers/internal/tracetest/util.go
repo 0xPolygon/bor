@@ -73,9 +73,9 @@ func (c *traceContext) toBlockContext(genesis *core.Genesis) vm.BlockContext {
 	}
 
 	if genesis.ExcessBlobGas != nil && genesis.BlobGasUsed != nil {
-		header := &types.Header{Number: genesis.Config.LondonBlock}
-		excess := eip4844.CalcExcessBlobGas(genesis.Config, header, genesis.Timestamp)
-		header.ExcessBlobGas = &excess
+		parent := &types.Header{Number: new(big.Int).Sub(context.BlockNumber, common.Big1)}
+		excess := eip4844.CalcExcessBlobGas(genesis.Config, parent, genesis.Timestamp)
+		header := &types.Header{Number: context.BlockNumber, ExcessBlobGas: &excess}
 		context.BlobBaseFee = eip4844.CalcBlobFee(genesis.Config, header)
 	}
 	return context

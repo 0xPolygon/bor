@@ -333,6 +333,7 @@ func (t *StateTest) RunNoVerify(subtest StateSubtest, vmconfig vm.Config, snapsh
 	}
 	if config.IsCancun(block.Number()) && t.json.Env.ExcessBlobGas != nil {
 		header := &types.Header{
+			Number:        block.Number(),
 			Time:          block.Time(),
 			ExcessBlobGas: t.json.Env.ExcessBlobGas,
 		}
