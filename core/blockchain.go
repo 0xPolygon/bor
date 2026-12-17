@@ -2779,9 +2779,6 @@ func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain [
 				return 0, fmt.Errorf("block #%d contains unexpected blob sidecar in tx at index %d", block.NumberU64(), txIndex)
 			}
 		}
-		if err := checkReceiptsAgainstHeader(block.Header(), receiptChain[i], bc.chainConfig.Bor); err != nil {
-			return i, fmt.Errorf("block #%d [%x..]: %w", block.NumberU64(), block.Hash().Bytes()[:4], err)
-		}
 	}
 
 	var (

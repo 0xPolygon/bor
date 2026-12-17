@@ -10,11 +10,11 @@ import (
 	"github.com/ethereum/go-ethereum/rlp"
 )
 
-// checkReceiptsAgainstHeader verifies what the receipt root alone doesn't
-// cover for receipts imported without executing the block: cumulative gas must
-// not decrease or exceed the header's gas used, and the logs must produce the
-// header's bloom.
-func checkReceiptsAgainstHeader(header *types.Header, encoded rlp.RawValue, borCfg *params.BorConfig) error {
+// CheckReceiptsAgainstHeader verifies what the receipt root alone doesn't
+// cover for a storage-encoded receipt list fetched without executing its
+// block: cumulative gas must not decrease or exceed the header's gas used, and
+// the logs must produce the header's bloom.
+func CheckReceiptsAgainstHeader(header *types.Header, encoded rlp.RawValue, borCfg *params.BorConfig) error {
 	if len(encoded) == 0 {
 		encoded = rlp.EmptyList
 	}
