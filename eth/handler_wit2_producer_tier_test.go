@@ -21,6 +21,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/eth/downloader"
 	"github.com/ethereum/go-ethereum/eth/protocols/wit"
+	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/tests/bor/mocks"
 
@@ -292,39 +293,7 @@ func TestDeferredAnnounceProducerSurvivesFullBucket(t *testing.T) {
 	require.NoError(t, err)
 	producer := crypto.PubkeyToAddress(producerKey.PublicKey)
 
-	ctrl := gomock.NewController(t)
-	heimdall := mocks.NewMockIHeimdallClient(ctrl)
-	heimdall.EXPECT().GetLatestSpan(gomock.Any()).Return(&borTypes.Span{
-		Id:         1,
-		StartBlock: 0,
-		EndBlock:   1000,
-		ValidatorSet: stakeTypes.ValidatorSet{
-			Validators: []*stakeTypes.Validator{{ValId: 1, Signer: producer.Hex(), VotingPower: 1}},
-		},
-		SelectedProducers: []stakeTypes.Validator{{ValId: 1, Signer: producer.Hex(), VotingPower: 1}},
-	}, nil).AnyTimes()
-	heimdall.EXPECT().FetchStatus(gomock.Any()).Return(&ctypes.SyncInfo{}, nil).AnyTimes()
-	heimdall.EXPECT().Close().AnyTimes()
-
-	db := rawdb.NewMemoryDatabase()
-	engine := bor.New(params.BorUnittestChainConfig, db, nil, nil, heimdall, nil, nil, false, time.Second, vm.Config{})
-	chain, err := core.NewBlockChain(db, &core.Genesis{Config: params.BorUnittestChainConfig}, engine, nil)
-	require.NoError(t, err)
-	h, err := newHandler(&handlerConfig{
-		Database:   db,
-		Chain:      chain,
-		TxPool:     newTestTxPool(),
-		Network:    1,
-		Sync:       downloader.SnapSync,
-		BloomCache: 1,
-	})
-	require.NoError(t, err)
-	h.Start(1000)
-	defer func() {
-		h.Stop()
-		chain.Stop()
-		engine.Close()
-	}()
+	h, engine, db := newSpanCachedHandler(t, &borTypes.Span{Id: 1, StartBlock: 0, EndBlock: 1000}, producer)
 	witH := (*witHandler)(h)
 
 	header := &types.Header{
@@ -337,13 +306,7 @@ func TestDeferredAnnounceProducerSurvivesFullBucket(t *testing.T) {
 	copy(header.Extra[len(header.Extra)-types.ExtraSealLength:], seal)
 	blockHash := header.Hash()
 
-	require.Eventually(t, func() bool { return engine.IsCachedSpanProducer(200, producer) }, 5*time.Second, 50*time.Millisecond)
-
-	// The span covers block 0, but the local head is block 0: a number at or
-	// below the head isn't ranked.
-	require.True(t, engine.IsCachedSpanProducer(0, producer))
-	require.False(t, h.isCachedSpanProducer(producer, 0))
-	require.True(t, h.isCachedSpanProducer(producer, 1))
+	require.True(t, engine.IsCachedSpanProducer(200, producer))
 
 	for i := range deferredAnnounceMaxCandidatesPerBlock {
 		peer, cleanup := newTestWit2PeerWithReader()
@@ -368,4 +331,70 @@ func TestDeferredAnnounceProducerSurvivesFullBucket(t *testing.T) {
 	signed, ok := h.signedWitnesses.get(blockHash)
 	require.True(t, ok, "the producer's commitment is promoted")
 	require.Equal(t, honest.WitnessHash, signed.WitnessHash)
+}
+
+// newSpanCachedHandler starts a handler on a bor chain at genesis whose
+// Heimdall serves span as the latest, with producer as its only producer. It
+// returns once the span store has cached the span.
+func newSpanCachedHandler(t *testing.T, span *borTypes.Span, producer common.Address) (*handler, *bor.Bor, ethdb.Database) {
+	t.Helper()
+	val := stakeTypes.Validator{ValId: 1, Signer: producer.Hex(), VotingPower: 1}
+	span.ValidatorSet = stakeTypes.ValidatorSet{Validators: []*stakeTypes.Validator{&val}}
+	span.SelectedProducers = []stakeTypes.Validator{val}
+
+	ctrl := gomock.NewController(t)
+	heimdall := mocks.NewMockIHeimdallClient(ctrl)
+	heimdall.EXPECT().GetLatestSpan(gomock.Any()).Return(span, nil).AnyTimes()
+	heimdall.EXPECT().FetchStatus(gomock.Any()).Return(&ctypes.SyncInfo{}, nil).AnyTimes()
+	heimdall.EXPECT().Close().AnyTimes()
+
+	db := rawdb.NewMemoryDatabase()
+	engine := bor.New(params.BorUnittestChainConfig, db, nil, nil, heimdall, nil, nil, false, time.Second, vm.Config{})
+	chain, err := core.NewBlockChain(db, &core.Genesis{Config: params.BorUnittestChainConfig}, engine, nil)
+	require.NoError(t, err)
+	h, err := newHandler(&handlerConfig{
+		Database:   db,
+		Chain:      chain,
+		TxPool:     newTestTxPool(),
+		Network:    1,
+		Sync:       downloader.SnapSync,
+		BloomCache: 1,
+	})
+	require.NoError(t, err)
+	h.Start(1000)
+	t.Cleanup(func() {
+		h.Stop()
+		chain.Stop()
+		engine.Close()
+	})
+
+	require.Eventually(t, func() bool { return engine.IsCachedSpanProducer(span.StartBlock, producer) },
+		5*time.Second, 50*time.Millisecond)
+	return h, engine, db
+}
+
+// TestIsCachedSpanProducerJudgesTheNextBlock pins that the signed number can't
+// choose the span: with the head at genesis, the signer is judged against the
+// span governing block 1, and only numbers above the head are ranked.
+func TestIsCachedSpanProducerJudgesTheNextBlock(t *testing.T) {
+	signer := common.HexToAddress("0x5157")
+	tests := []struct {
+		name   string
+		span   *borTypes.Span
+		number uint64
+		want   bool
+	}{
+		{name: "next block's span, next block", span: &borTypes.Span{Id: 1, StartBlock: 0, EndBlock: 1000}, number: 1, want: true},
+		{name: "next block's span, later number", span: &borTypes.Span{Id: 1, StartBlock: 0, EndBlock: 1000}, number: 500, want: true},
+		{name: "number at the head", span: &borTypes.Span{Id: 1, StartBlock: 0, EndBlock: 1000}, number: 0},
+		{name: "span starting at the next block", span: &borTypes.Span{Id: 1, StartBlock: 1, EndBlock: 1000}, number: 1, want: true},
+		{name: "future span, number in its range", span: &borTypes.Span{Id: 2, StartBlock: 500, EndBlock: 1000}, number: 600},
+		{name: "future span, next block", span: &borTypes.Span{Id: 2, StartBlock: 500, EndBlock: 1000}, number: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h, _, _ := newSpanCachedHandler(t, tt.span, signer)
+			require.Equal(t, tt.want, h.isCachedSpanProducer(signer, tt.number))
+		})
+	}
 }

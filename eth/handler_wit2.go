@@ -432,24 +432,27 @@ func (h *handler) isScheduledProducer(signer common.Address, blockNumber uint64,
 }
 
 // isCachedSpanProducer reports whether signer is a selected producer of the
-// locally cached span governing blockNumber. It ranks deferred announcements,
-// whose header isn't local yet, and never binds one: see
+// locally cached span that governs the next block, head+1. It ranks deferred
+// announcements, whose header isn't local yet, and never binds one: see
 // bor.IsCachedSpanProducer.
 //
 // Before the header is local nothing ties the signed blockNumber to the block
-// hash, so the signer picks it. Only a number above the local head is ranked:
-// the block an announcement races is ahead of the head, while the spans of past
-// producers lie at or below it. Otherwise the producer of any recently cached
-// span could claim the tier by signing a number from its own span.
+// hash, so the signer picks it, and it can't be used to choose the span: the
+// producer of any cached span, past or already committed for the future, could
+// sign a number from its own range. The block an announcement races is the next
+// one, so the signer is judged against the span governing head+1, and only
+// numbers above the head are ranked at all. Announcements that race further
+// ahead, across a span boundary, stay unranked as before.
 func (h *handler) isCachedSpanProducer(signer common.Address, blockNumber uint64) bool {
 	borEngine, ok := h.chain.Engine().(*bor.Bor)
 	if !ok {
 		return false
 	}
-	if blockNumber <= h.chain.CurrentHeader().Number.Uint64() {
+	head := h.chain.CurrentHeader().Number.Uint64()
+	if blockNumber <= head {
 		return false
 	}
-	return borEngine.IsCachedSpanProducer(blockNumber, signer)
+	return borEngine.IsCachedSpanProducer(head+1, signer)
 }
 
 // drainDeferredAnnouncesFor re-evaluates every deferred candidate announcement
