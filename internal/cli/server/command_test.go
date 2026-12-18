@@ -268,3 +268,33 @@ func TestDeprecatedConditionalTxPoolWarning(t *testing.T) {
 		require.Equal(t, set, warned, "conditional=%v", set)
 	}
 }
+
+func TestTxLookupLimitFromConfigFile(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		file    string
+		content string
+		args    []string
+		want    uint64
+	}{
+		"hcl txlookuplimit":      {"config.hcl", "cache {\n  txlookuplimit = 0\n}\n", nil, 0},
+		"hcl without the field":  {"config.hcl", "identity = \"node\"\n", nil, 2350000},
+		"hcl with the flag":      {"config.hcl", "cache {\n  txlookuplimit = 0\n}\n", []string{"--txlookuplimit", "7"}, 7},
+		"json txlookuplimit":     {"config.json", `{"cache": {"txlookuplimit": 5}}`, nil, 5},
+		"toml txlookuplimit":     {"config.toml", "[cache]\ntxlookuplimit = 0\n", nil, 0},
+		"toml history overrides": {"config.toml", "[cache]\ntxlookuplimit = 3\n[history]\ntransactions = 4\n", nil, 4},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			path := filepath.Join(t.TempDir(), tc.file)
+			require.NoError(t, os.WriteFile(path, []byte(tc.content), 0o600))
+
+			var c Command
+
+			require.NoError(t, c.extractFlags(append([]string{"--config", path}, tc.args...)))
+			require.Equal(t, tc.want, c.config.Cache.TxLookupLimit)
+		})
+	}
+}
