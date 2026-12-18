@@ -1658,6 +1658,10 @@ func TestCheckCompatibleBorScheduleActivation(t *testing.T) {
 	if err := (&ChainConfig{Bor: rio}).CheckCompatible(&ChainConfig{Bor: zero}, head, 0); err != nil {
 		t.Errorf("nil coinbase vs zero address: %v", err)
 	}
+	empty := &BorConfig{RioBlock: new(big.Int), Coinbase: map[string]string{}}
+	if err := (&ChainConfig{Bor: rio}).CheckCompatible(&ChainConfig{Bor: empty}, head, 0); err == nil {
+		t.Error("nil coinbase vs empty schedule: got none, want a change")
+	}
 }
 
 // The producer delay and backup multiplier stop being read at Rio, and the
@@ -1690,6 +1694,12 @@ func TestCheckCompatibleBorReadWindows(t *testing.T) {
 		{"producer delay dropped, read at the first sprint start", nil, map[string]uint64{"0": 4}, func(c *BorConfig, v uint64) {
 			if v == 0 {
 				c.ProducerDelay = map[string]uint64{"0": 0}
+			}
+		}, 0},
+		{"backup multiplier with an unparsable key", nil, nil, func(c *BorConfig, v uint64) {
+			c.BackupMultiplier = map[string]uint64{"0": 1}
+			if v == 1 {
+				c.BackupMultiplier["x"] = 1
 			}
 		}, 0},
 		{"backup multiplier with rio at genesis", new(big.Int), nil, func(c *BorConfig, v uint64) { c.BackupMultiplier = map[string]uint64{"0": 1 + v} }, none},

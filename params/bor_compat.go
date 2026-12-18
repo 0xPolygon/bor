@@ -170,8 +170,8 @@ func scheduleChange[T comparable](a, b map[string]T, w readWindow) *big.Int {
 		end = w.until.Uint64()
 	}
 
-	// Reading an empty schedule panics, so one only on one side differs at
-	// every block in the window.
+	// Reading an empty or unparsable schedule panics, so one only on one side
+	// differs at every block in the window.
 	if (len(na) == 0) != (len(nb) == 0) {
 		return w.readIn(w.from.Uint64(), end)
 	}
@@ -259,10 +259,10 @@ func nextKey(keys []uint64, n, limit uint64) uint64 {
 	return limit
 }
 
-// coinbaseSchedule is the coinbase schedule as read: without one, the coinbase
-// is the zero address.
+// coinbaseSchedule is the coinbase schedule as read: without one (nil, not
+// empty), the coinbase is the zero address.
 func coinbaseSchedule(m map[string]string) map[string]common.Address {
-	if len(m) == 0 {
+	if m == nil {
 		return map[string]common.Address{"0": {}}
 	}
 
@@ -281,13 +281,16 @@ func addressSchedule(m map[string]string) map[string]common.Address {
 }
 
 // scheduleByBlock parses the keys the way borKeyValueConfigHelper does, so
-// "01" and "1" are the same block.
+// "01" and "1" are the same block. The helper panics on a key it can't parse,
+// so such a schedule reads like an empty one: unusable.
 func scheduleByBlock[T any](m map[string]T) map[uint64]T {
 	out := make(map[uint64]T, len(m))
 	for k, v := range m {
-		if n, err := strconv.ParseUint(k, 10, 64); err == nil {
-			out[n] = v
+		n, err := strconv.ParseUint(k, 10, 64)
+		if err != nil {
+			return nil
 		}
+		out[n] = v
 	}
 
 	return out
