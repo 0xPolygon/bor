@@ -237,14 +237,15 @@ func schedulePoints[T any](a, b map[uint64]T, start, end uint64) []uint64 {
 }
 
 // sprintStartReader returns the first sprint start in [lo, hi) under a sprint
-// schedule, the blocks IsSprintStart picks. A zero sprint counts every block,
-// so a change there isn't missed.
+// schedule, the blocks IsSprintStart picks, from block 1: genesis is never
+// produced or state-synced. A zero sprint counts every block, so a change
+// there isn't missed.
 func sprintStartReader(sprint map[string]uint64) func(lo, hi uint64) (uint64, bool) {
 	ns := scheduleByBlock(sprint)
 	keys := slices.Sorted(maps.Keys(ns))
 
 	return func(lo, hi uint64) (uint64, bool) {
-		for n := lo; n < hi; {
+		for n := max(lo, 1); n < hi; {
 			s := scheduleValue(ns, n)
 			if s == 0 || n%s == 0 {
 				return n, true

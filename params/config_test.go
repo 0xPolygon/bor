@@ -1701,7 +1701,10 @@ func TestCheckCompatibleBorReadWindows(t *testing.T) {
 			if v == 0 {
 				c.ProducerDelay = map[string]uint64{"0": 0}
 			}
-		}, 0},
+		}, 3},
+		{"producer delay changed only at genesis", nil, map[string]uint64{"0": 4}, func(c *BorConfig, v uint64) {
+			c.ProducerDelay = map[string]uint64{"0": 1 + v, "1": 1}
+		}, none},
 		{"backup multiplier with an unparsable key", nil, nil, func(c *BorConfig, v uint64) {
 			c.BackupMultiplier = map[string]uint64{"0": 1}
 			if v == 1 {
