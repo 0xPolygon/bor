@@ -367,9 +367,13 @@ func backfillStart(info tailInfo, number uint64) (from uint64, dangling bool) {
 	case info.tipOpen && info.tipOpenHeight < number:
 		// A window below us with no seal in view: its producer died before
 		// sealing it, or its seal is late. The canonical parent supersedes
-		// it. The read began at that open, so it can't vouch for the height
-		// below either (it may have been reopened out of view): that is owed
-		// too.
+		// it. The read began at that open, so it can't vouch for the heights
+		// below: owe the scanned unsealed run under it, or without a scan the
+		// height below as well.
+		if info.unsealedFrom != 0 {
+			return info.unsealedFrom, true
+		}
+
 		return max(info.tipOpenHeight, 2) - 1, true
 	}
 
@@ -380,8 +384,8 @@ func backfillStart(info tailInfo, number uint64) (from uint64, dangling bool) {
 // the read's last seal, zero for none. A decoded seal's reopen is tracked even
 // after a later open moved the tip on; an inferred seal only has the tip.
 func reopenedBelow(info tailInfo, number uint64) uint64 {
-	if info.reopenedAt != 0 && info.reopenedAt < number {
-		return info.reopenedAt
+	if h := info.lowestReopen(); h != 0 && h < number {
+		return h
 	}
 
 	if info.tipOpen && info.haveSeal && info.tipOpenHeight < number && info.tipOpenHeight <= info.lastSealHeight {

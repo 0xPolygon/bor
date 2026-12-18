@@ -2,6 +2,7 @@ package sequencer
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -99,7 +100,10 @@ func (p *Publisher) buildStartRead(ctx context.Context, number uint64) (tailInfo
 	case info.tipOpen && info.tipOpenHeight < number:
 		// A dangling unsealed window at our parent's height: its producer
 		// died before the seal flushed. The store is owed the canonical
-		// parent — the backfill supersedes the dangling window with it.
+		// parent — the backfill supersedes the dangling window with it. The
+		// walk began at that open, so the windows under it are out of view.
+		info.unsealedFrom = p.unsealedRunStart(ctx, info.tipOpenHeight)
+
 		return info, buildBehind
 
 	case h == number || info.tipOpen ||
@@ -126,6 +130,35 @@ func (p *Publisher) buildStartRead(ctx context.Context, number uint64) (tailInfo
 	}
 
 	return info, boundaryOrHold(info)
+}
+
+// unsealedRunStart returns the lowest height of the run of unsealed newest
+// generations ending at top, read down to the first sealed one. The scan
+// stops at the backfill floor, below which nothing is owed, and a height it
+// cannot read is owed too: a redundant generation is cheaper than a hole.
+func (p *Publisher) unsealedRunStart(ctx context.Context, top uint64) uint64 {
+	p.mu.Lock()
+	floor := max(p.backfillFloorLocked(), 1)
+	p.mu.Unlock()
+
+	rctx, cancel := recoverCtx(ctx)
+	defer cancel()
+
+	k := top
+	for k > floor {
+		entries, err := p.read.generation(rctx, k-1)
+		if err == nil && slices.ContainsFunc(entries, func(e *pb.Entry) bool { return e.GetBlockSeal() != nil }) {
+			break
+		}
+
+		k--
+
+		if err != nil {
+			break
+		}
+	}
+
+	return k
 }
 
 // boundaryOrHold refuses to mint a generation on a head we cannot derive.

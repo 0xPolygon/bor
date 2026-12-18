@@ -99,10 +99,14 @@ type tailInfo struct {
 	// and recording it as sealed told every backfill the height was owed
 	// nothing — pinning an outage's partial delivery as a permanent hole.
 	sealDecoded bool
-	// reopenedAt is the lowest height a window opened at or below the decoded
-	// seal's height after it, zero for none. It outlives a later open moving
-	// the tip past it: that height's newest generation is still unsealed.
-	reopenedAt uint64
+	// reopened holds the heights opened at or below a decoded seal and not
+	// sealed since. A seal discharges only its own height, so each one
+	// outlives later opens and seals: its newest generation is still unsealed.
+	reopened []uint64
+	// unsealedFrom is the lowest height of the unsealed run under a dangling
+	// window, set by the build-start read, which cannot see below that
+	// window's open; zero when not scanned.
+	unsealedFrom uint64
 
 	// window collects the trailing open window's entries for adoption,
 	// capped at the journal byte bound; an over-cap window is not
@@ -484,30 +488,12 @@ func trackTip(info *tailInfo, entry *pb.Entry) {
 		info.sealDecoded = true
 		info.lastSealHeight = header.Number.Uint64()
 
-		// A seal closes only its own height's window: a reopen below it stays
-		// unsealed.
-		if info.reopenedAt >= info.lastSealHeight {
-			info.reopenedAt = 0
-		}
+		closeReopen(info, info.lastSealHeight)
 
 		info.lastSealHash = header.Hash()
 		info.lastSealHeader = header
 		info.window = nil
 		info.windowBytes = 0
-	}
-}
-
-// noteReopen records an open at n at or below the last decoded seal, keeping
-// the lowest such height.
-func noteReopen(info *tailInfo, n uint64) {
-	if !info.sealDecoded || n > info.lastSealHeight {
-		return
-	}
-
-	if info.reopenedAt == 0 {
-		info.reopenedAt = n
-	} else {
-		info.reopenedAt = min(info.reopenedAt, n)
 	}
 }
 

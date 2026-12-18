@@ -351,8 +351,8 @@ func TestBuildStartBackfillsDanglingParentWindow(t *testing.T) {
 	from, to, kind := second.pendingFrom, second.pendingTo, second.hold.kind
 	second.mu.Unlock()
 
-	if from != 1 || to != 2 || kind != holdBuild {
-		t.Fatalf("the dangling parent and the height below it must be owed and the build held: debt %d..%d hold %d", from, to, kind)
+	if from != 2 || to != 2 || kind != holdBuild {
+		t.Fatalf("the dangling parent must be owed and the build held: debt %d..%d hold %d", from, to, kind)
 	}
 
 	child := testHeader(3, parent.Hash())
@@ -382,9 +382,9 @@ func TestBuildStartBackfillsDanglingParentWindow(t *testing.T) {
 	}
 }
 
-// A height reopened after its seal, followed by an open above it: the cold
+// A height reopened after its seal, followed by opens above it: the cold
 // build-start read is served from the live window and never sees the reopen,
-// so the height below that window is owed as well.
+// so the unsealed run under that window is owed as well.
 func TestBuildStartOwesAReopenOutOfView(t *testing.T) {
 	h := startHarness(t)
 
@@ -409,15 +409,21 @@ func TestBuildStartOwesAReopenOutOfView(t *testing.T) {
 	appendForeignOpen(t, h, 4, headers[2].Hash())
 	appendForeignOpen(t, h, 5, headers[3].Hash())
 
-	top := testHeader(5, headers[3].Hash())
-	chain.canonical[5] = top.Hash()
-	chain.blocks[5] = blockFor(top, nil)
+	five := testHeader(5, headers[3].Hash())
+	chain.canonical[5] = five.Hash()
+	chain.blocks[5] = blockFor(five, nil)
+
+	appendForeignOpen(t, h, 6, five.Hash())
+
+	top := testHeader(6, five.Hash())
+	chain.canonical[6] = top.Hash()
+	chain.blocks[6] = blockFor(top, nil)
 	chain.current = top
 
 	second := newTestPublisher(t, h, chain)
 	waitFor(t, 5*time.Second, second.isAnchored)
 
-	if w := second.AdoptWindow(6, top.Hash()); w != nil {
+	if w := second.AdoptWindow(7, top.Hash()); w != nil {
 		t.Fatal("a dangling parent window must not adopt")
 	}
 
@@ -426,7 +432,33 @@ func TestBuildStartOwesAReopenOutOfView(t *testing.T) {
 	drained := drainedHeights(second.journal)
 	second.mu.Unlock()
 
-	if to != 5 || (from > 4 && !slices.Contains(drained, uint64(4))) {
+	if to != 6 || (from > 4 && !slices.Contains(drained, uint64(4))) {
 		t.Fatalf("the reopened height must be owed: debt %d..%d, drained %v", from, to, drained)
+	}
+
+	if from != 0 && from < 4 {
+		t.Fatalf("the sealed height under the run must not be owed: debt %d..%d", from, to)
+	}
+}
+
+// The scan under a dangling window stops at the floor, and owes the height it
+// could not read.
+func TestUnsealedRunStart(t *testing.T) {
+	h := startHarness(t)
+
+	appendForeignOpen(t, h, 1, common.Hash{0xef})
+	appendForeignOpen(t, h, 2, common.Hash{0x01})
+
+	p := newTestPublisher(t, h, nil)
+	waitFor(t, 5*time.Second, p.isAnchored)
+
+	if got := p.unsealedRunStart(context.Background(), 2); got != 1 {
+		t.Fatalf("an unsealed run down to the floor starts at %d, want 1", got)
+	}
+
+	h.srv.Stop()
+
+	if got := p.unsealedRunStart(context.Background(), 5); got != 4 {
+		t.Fatalf("an unreadable height below the window starts at %d, want 4", got)
 	}
 }

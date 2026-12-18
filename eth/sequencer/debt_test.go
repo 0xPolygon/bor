@@ -320,12 +320,13 @@ func TestBackfillStart(t *testing.T) {
 		"decoded seal":                        {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 7}, 8, false},
 		"inferred seal":                       {tailInfo{haveSeal: true, lastSealHeight: 7}, 7, false},
 		"open window below":                   {tailInfo{tipOpen: true, tipOpenHeight: 9}, 8, true},
+		"scanned unsealed run below":          {tailInfo{tipOpen: true, tipOpenHeight: 9, unsealedFrom: 6}, 6, true},
 		"open window at number":               {tailInfo{tipOpen: true, tipOpenHeight: 10}, 0, false},
 		"nothing in view":                     {tailInfo{}, 0, false},
 		"parent reopened after its seal":      {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 9, tipOpen: true, tipOpenHeight: 9}, 9, true},
-		"reopened at our height":              {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 10, reopenedAt: 10, tipOpen: true, tipOpenHeight: 10}, 11, false},
-		"reopened parent behind a later open": {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 4, reopenedAt: 4, tipOpen: true, tipOpenHeight: 5}, 4, true},
-		"reopened below the seal":             {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 4, reopenedAt: 3, tipOpen: true, tipOpenHeight: 5}, 3, true},
+		"reopened at our height":              {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 10, reopened: []uint64{10}, tipOpen: true, tipOpenHeight: 10}, 11, false},
+		"reopened parent behind a later open": {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 4, reopened: []uint64{4}, tipOpen: true, tipOpenHeight: 5}, 4, true},
+		"reopened below the seal":             {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 4, reopened: []uint64{3}, tipOpen: true, tipOpenHeight: 5}, 3, true},
 		"next window after the seal":          {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 8, tipOpen: true, tipOpenHeight: 9}, 9, false},
 	} {
 		t.Run(name, func(t *testing.T) {

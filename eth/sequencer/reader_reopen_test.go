@@ -30,15 +30,17 @@ func TestTrackTipRemembersAReopenedSeal(t *testing.T) {
 		entries  []*pb.Entry
 		reopened uint64
 	}{
-		"seal, reopen, next open":  {[]*pb.Entry{seal, open(4), open(5)}, 4},
-		"seal, reopen":             {[]*pb.Entry{seal, open(4)}, 4},
-		"lowest reopen kept":       {[]*pb.Entry{seal, open(4), open(3), open(4)}, 3},
-		"seal, next open":          {[]*pb.Entry{seal, open(5)}, 0},
-		"reopen sealed again":      {[]*pb.Entry{seal, open(4), seal}, 0},
-		"open before any seal":     {[]*pb.Entry{open(3), seal}, 0},
-		"next height sealed":       {[]*pb.Entry{seal, open(4), open(5), sealAt(5)}, 4},
-		"lower reopen, seal above": {[]*pb.Entry{seal, open(3), open(4), seal}, 3},
-		"reopen, seal far above":   {[]*pb.Entry{seal, open(4), sealAt(9)}, 4},
+		"seal, reopen, next open":   {[]*pb.Entry{seal, open(4), open(5)}, 4},
+		"seal, reopen":              {[]*pb.Entry{seal, open(4)}, 4},
+		"lowest reopen kept":        {[]*pb.Entry{seal, open(4), open(3), open(4)}, 3},
+		"seal, next open":           {[]*pb.Entry{seal, open(5)}, 0},
+		"reopen sealed again":       {[]*pb.Entry{seal, open(4), seal}, 0},
+		"open before any seal":      {[]*pb.Entry{open(3), seal}, 0},
+		"next height sealed":        {[]*pb.Entry{seal, open(4), open(5), sealAt(5)}, 4},
+		"lower reopen, seal above":  {[]*pb.Entry{seal, open(3), open(4), seal}, 3},
+		"reopen, seal far above":    {[]*pb.Entry{seal, open(4), sealAt(9)}, 4},
+		"reopen below a later seal": {[]*pb.Entry{open(6), sealAt(6), open(4), open(7), sealAt(7), open(8)}, 4},
+		"two reopens, one sealed":   {[]*pb.Entry{sealAt(6), open(4), open(5), sealAt(4)}, 5},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var info tailInfo
@@ -46,8 +48,8 @@ func TestTrackTipRemembersAReopenedSeal(t *testing.T) {
 				trackTip(&info, e)
 			}
 
-			if info.reopenedAt != tc.reopened {
-				t.Fatalf("reopenedAt = %d, want %d", info.reopenedAt, tc.reopened)
+			if got := info.lowestReopen(); got != tc.reopened {
+				t.Fatalf("lowest reopen = %d, want %d", got, tc.reopened)
 			}
 
 			if from, dangling := backfillStart(info, 10); tc.reopened != 0 && (from != tc.reopened || !dangling) {
