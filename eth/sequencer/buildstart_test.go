@@ -2,18 +2,21 @@ package sequencer
 
 import (
 	"context"
+	"math/big"
 	"slices"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/0xPolygon/sequence-store-proto/commitment"
 	pb "github.com/0xPolygon/sequence-store-proto/sequencestore/v1"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 )
 
 // classifierPublisher reads the harness store but runs no transport loop,
@@ -66,6 +69,21 @@ func TestBuildStartStoreShapes(t *testing.T) {
 
 		if holdKind(p) != holdBuild {
 			t.Fatal("a blind build start must hold and buffer")
+		}
+	})
+
+	t.Run("own flush still draining holds the build", func(t *testing.T) {
+		h := startHarness(t)
+
+		fresh := classifierPublisher(t, h, nil)
+		sealed := publishBlock(t, fresh, 1, common.Hash{0xef}, 1)
+
+		if w := fresh.AdoptWindow(2, sealed.Hash()); w != nil {
+			t.Fatal("a build behind our own flush must not adopt")
+		}
+
+		if holdKind(fresh) != holdBuild {
+			t.Fatal("a build behind our own undelivered seal must hold until it lands")
 		}
 	})
 
@@ -644,4 +662,110 @@ func TestScanBehind(t *testing.T) {
 			}
 		})
 	}
+
+	p.mu.Lock()
+	p.pendingFrom, p.pendingTo = 2, 2
+	p.mu.Unlock()
+
+	dangling := tailInfo{tipOpen: true, tipOpenHeight: 2, scanBelow: true}
+	if got := p.scanBehind(ctx, dangling, buildBehind, 3, common.Hash{0x03}); got.unsealedFrom != 0 {
+		t.Fatalf("the scan read into the standing debt: %d", got.unsealedFrom)
+	}
+}
+
+// A build held behind our own draining flush keeps the debt its behind scan
+// found; the flush's ack must not release it over the hole.
+func TestHoldForFlushKeepsScannedDebt(t *testing.T) {
+	for name, tc := range map[string]struct {
+		state    buildStartState
+		acked    bool
+		held     bool
+		from, to uint64
+	}{
+		"behind, flushing":   {buildBehind, false, true, 2, 3},
+		"boundary, flushing": {buildAtBoundary, false, true, 0, 0},
+		"no flush":           {buildBehind, true, false, 0, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := barePublisher()
+			p.chain = &fakeChain{}
+			publishBlock(t, p, 1, common.Hash{0xef}, 1)
+
+			if tc.acked {
+				p.ackedSeq = p.journal.nextSeq - 1
+			}
+
+			p.mu.Lock()
+			held := p.holdForFlushLocked(tailInfo{unsealedFrom: 2}, tc.state, 4)
+			from, to, kind := p.pendingFrom, p.pendingTo, p.hold.kind
+			p.mu.Unlock()
+
+			if held != tc.held || from != tc.from || to != tc.to {
+				t.Fatalf("held %v debt %d..%d, want %v %d..%d", held, from, to, tc.held, tc.from, tc.to)
+			}
+
+			if held && kind != holdBuild {
+				t.Fatalf("a held build must gate its entries, hold %d", kind)
+			}
+		})
+	}
+}
+
+// A generation past gRPC's default receive cap reads back whole, so a behind
+// scan doesn't owe it forever.
+func TestReaderTakesALargeGeneration(t *testing.T) {
+	h := startHarness(t)
+	p := newTestPublisher(t, h, nil)
+
+	header := testHeader(1, common.Hash{0xef})
+	p.OpenBlock(1, header.Time, header.ParentHash, header.GasLimit, header.BaseFee)
+
+	var body []*types.Transaction
+
+	for i := uint64(0); i < 40; i++ {
+		tx := largeTx(t, i, 128*1024)
+		body = append(body, tx)
+		p.PublishTx(tx)
+	}
+
+	p.SealBlock(blockFor(header, body))
+	waitHead(t, h, p, 10*time.Second)
+
+	entries, err := p.read.generation(context.Background(), 1)
+	if err != nil {
+		t.Fatalf("large generation unreadable: %v", err)
+	}
+
+	size := 0
+	for _, e := range entries {
+		size += proto.Size(e)
+	}
+
+	if size <= 4<<20 || entries[len(entries)-1].GetBlockSeal() == nil {
+		t.Fatalf("want a whole sealed generation past 4MiB, got %d bytes in %d entries", size, len(entries))
+	}
+}
+
+func largeTx(t *testing.T, nonce uint64, size int) *types.Transaction {
+	t.Helper()
+
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("key: %v", err)
+	}
+
+	tx, err := types.SignNewTx(key, types.LatestSignerForChainID(big.NewInt(testChainID)), &types.DynamicFeeTx{
+		ChainID:   big.NewInt(testChainID),
+		Nonce:     nonce,
+		GasTipCap: big.NewInt(1),
+		GasFeeCap: big.NewInt(30_000_000_000),
+		Gas:       21000,
+		To:        &common.Address{0x01},
+		Data:      make([]byte, size),
+	})
+	if err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+
+	return tx
 }

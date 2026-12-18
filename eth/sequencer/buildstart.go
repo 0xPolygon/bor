@@ -146,13 +146,18 @@ func (p *Publisher) scanBehind(ctx context.Context, info tailInfo, state buildSt
 
 	p.mu.Lock()
 	trails := p.pendingFrom == 0 && p.readTrailsOurSealLocked(info, parent)
+	below := number
+	if p.pendingFrom != 0 {
+		// Everything from the standing debt up is owed already.
+		below = min(below, p.pendingFrom)
+	}
 	p.mu.Unlock()
 
 	if trails {
 		return info
 	}
 
-	info.unsealedFrom = p.lowestUnsealed(ctx, number)
+	info.unsealedFrom = p.lowestUnsealed(ctx, below)
 	if info.haveSeal && !info.sealDecoded {
 		// The probed height stays owed: the probe can't tell a seal from a
 		// partial delivery. Heights above it hold no generation, so the scan
@@ -163,7 +168,7 @@ func (p *Publisher) scanBehind(ctx context.Context, info tailInfo, state buildSt
 	return info
 }
 
-// lowestUnsealed returns the lowest height in [floor, number) whose newest
+// lowestUnsealed returns the lowest height in [floor, below) whose newest
 // store generation is not sealed, zero when all are. A behind read can't
 // vouch for the store's history: a live window is served from its own open,
 // and a probe finds a generation without telling whether it is sealed. So
@@ -171,7 +176,7 @@ func (p *Publisher) scanBehind(ctx context.Context, info tailInfo, state buildSt
 // being where the drain stops anyway. A missing or unreadable generation is
 // owed like an unsealed one: a redundant generation is acceptable, a hole
 // never is.
-func (p *Publisher) lowestUnsealed(ctx context.Context, number uint64) uint64 {
+func (p *Publisher) lowestUnsealed(ctx context.Context, below uint64) uint64 {
 	p.mu.Lock()
 	floor := max(p.backfillFloorLocked(), 1)
 	p.mu.Unlock()
@@ -179,7 +184,7 @@ func (p *Publisher) lowestUnsealed(ctx context.Context, number uint64) uint64 {
 	rctx, cancel := recoverCtx(ctx)
 	defer cancel()
 
-	for k := floor; k < number; k++ {
+	for k := floor; k < below; k++ {
 		entries, err := p.read.generation(rctx, k)
 		if err != nil || !slices.ContainsFunc(entries, func(e *pb.Entry) bool { return e.GetBlockSeal() != nil }) {
 			return k

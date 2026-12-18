@@ -209,11 +209,7 @@ func (p *Publisher) AdoptWindow(number uint64, parent common.Hash) *miner.Adopte
 		return p.muteLocked(number)
 	}
 
-	// A draining flush is not a foreign tail — gate only the new build's
-	// entries so the flush finishes delivering first.
-	if _, flushing := p.pendingFlushLocked(); flushing {
-		p.holdNewLocked(holdBuild)
-
+	if p.holdForFlushLocked(info, state, number) {
 		return nil
 	}
 
@@ -269,6 +265,24 @@ func (p *Publisher) stateWindowLocked(info tailInfo, state buildStartState,
 	}
 
 	return nil, false
+}
+
+// holdForFlushLocked holds the build behind a draining flush: that is not a
+// foreign tail, so gate only the new build's entries and let the flush finish
+// delivering first. Debt a behind scan found is recorded first, or the flush's
+// ack would release the build over it.
+func (p *Publisher) holdForFlushLocked(info tailInfo, state buildStartState, number uint64) bool {
+	if _, flushing := p.pendingFlushLocked(); !flushing {
+		return false
+	}
+
+	if state == buildBehind && info.unsealedFrom != 0 {
+		p.primeBackfillLocked(info, number)
+	}
+
+	p.holdNewLocked(holdBuild)
+
+	return true
 }
 
 // boundaryWindowLocked resolves a build start whose height holds live
