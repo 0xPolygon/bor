@@ -215,18 +215,22 @@ func TestPrimeDanglingWindow(t *testing.T) {
 		name     string
 		info     tailInfo
 		number   uint64
+		standing uint64
 		from, to uint64
 	}{
 		{name: "dangling parent", info: tailInfo{tipOpen: true, tipOpenHeight: 4}, number: 5, from: 4, to: 4},
 		{name: "dangling at height 1", info: tailInfo{tipOpen: true, tipOpenHeight: 1}, number: 2, from: 1, to: 1},
 		{name: "window at our height", info: tailInfo{tipOpen: true, tipOpenHeight: 5}, number: 5},
 		{name: "seal edge at 1", info: tailInfo{haveSeal: true, lastSealHeight: 1}, number: 2},
+		{name: "seal edge at 1 under standing debt", info: tailInfo{haveSeal: true, lastSealHeight: 1}, number: 5, standing: 1, from: 1, to: 4},
+		{name: "no edge under standing debt", info: tailInfo{}, number: 5, standing: 2, from: 2, to: 4},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			p := barePublisher()
 			p.chain = &fakeChain{}
+			p.pendingFrom, p.pendingTo = tc.standing, tc.standing
 
 			p.mu.Lock()
 			p.primeBackfillLocked(tc.info, tc.number)

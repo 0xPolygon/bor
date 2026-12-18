@@ -330,9 +330,15 @@ func (p *Publisher) primeBackfillLocked(info tailInfo, number uint64) {
 	from, dangling := backfillStart(info, number)
 	if from == 0 || (from == 1 && !dangling) {
 		// The store's seal edge is unknown; priming from genesis would
-		// republish the world. Leave it to the collapse machinery. A dangling
-		// window names its height exactly, so it is owed even at height 1.
-		return
+		// republish the world. Leave it to the collapse machinery, unless
+		// debt already stands: then it still has to reach our parent. A
+		// dangling window names its height exactly, so it is owed even at
+		// height 1.
+		if p.pendingFrom == 0 {
+			return
+		}
+
+		from = p.pendingFrom
 	}
 
 	to := number - 1
