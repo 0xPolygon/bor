@@ -134,9 +134,10 @@ func (p *Publisher) buildStartRead(ctx context.Context, number uint64) (tailInfo
 
 // scanBehind owes, for a behind read that can't vouch for the store's
 // history, everything from the lowest height whose newest generation isn't
-// sealed. It runs outside the lock and skips a read that only trails our own
-// acked parent seal, which owes nothing: a lagging replica must not cost
-// every build start a scan.
+// sealed. It runs outside the lock, and skips a read that only trails our own
+// acked parent seal or shows our own flush still draining: neither owes
+// anything, since what lies under our own window was scanned and owed by the
+// build start that opened it.
 func (p *Publisher) scanBehind(ctx context.Context, info tailInfo, state buildStartState,
 	number uint64, parent common.Hash,
 ) tailInfo {
@@ -145,7 +146,8 @@ func (p *Publisher) scanBehind(ctx context.Context, info tailInfo, state buildSt
 	}
 
 	p.mu.Lock()
-	trails := p.pendingFrom == 0 && p.readTrailsOurSealLocked(info, parent)
+	_, flushing := p.pendingFlushLocked()
+	trails := flushing || (p.pendingFrom == 0 && p.readTrailsOurSealLocked(info, parent))
 	below := number
 	if p.pendingFrom != 0 {
 		// Everything from the standing debt up is owed already.

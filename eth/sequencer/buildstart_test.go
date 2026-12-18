@@ -87,6 +87,26 @@ func TestBuildStartStoreShapes(t *testing.T) {
 		}
 	})
 
+	t.Run("own window in flight owes nothing", func(t *testing.T) {
+		h := startHarness(t)
+		appendForeignOpen(t, h, 1, common.Hash{0xef})
+
+		fresh := classifierPublisher(t, h, &fakeChain{})
+		sealed := publishBlock(t, fresh, 1, common.Hash{0xef}, 1)
+
+		if w := fresh.AdoptWindow(2, sealed.Hash()); w != nil {
+			t.Fatal("a build behind our own flush must not adopt")
+		}
+
+		fresh.mu.Lock()
+		from, to := fresh.pendingFrom, fresh.pendingTo
+		fresh.mu.Unlock()
+
+		if from != 0 || holdKind(fresh) != holdBuild {
+			t.Fatalf("our own window still sealing is not a hole: debt %d..%d hold %d", from, to, holdKind(fresh))
+		}
+	})
+
 	t.Run("empty store is a clean boundary", func(t *testing.T) {
 		h := startHarness(t)
 
@@ -635,6 +655,12 @@ func TestScanBehind(t *testing.T) {
 		t.Fatalf("a read trailing our acked seal must pass through unscanned: %+v", got)
 	}
 
+	bare.ackedSeq = items[1].seq
+
+	if got := bare.scanBehind(ctx, trailing, buildBehind, 2, sealed.Hash()); got.unsealedFrom != 0 || got.tipOpenHeight != 1 {
+		t.Fatalf("a read over our own draining flush must pass through unscanned: %+v", got)
+	}
+
 	h := startHarness(t)
 	first := newTestPublisher(t, h, nil)
 	one := publishBlock(t, first, 1, common.Hash{0xef}, 1)
@@ -670,44 +696,6 @@ func TestScanBehind(t *testing.T) {
 	dangling := tailInfo{tipOpen: true, tipOpenHeight: 2, scanBelow: true}
 	if got := p.scanBehind(ctx, dangling, buildBehind, 3, common.Hash{0x03}); got.unsealedFrom != 0 {
 		t.Fatalf("the scan read into the standing debt: %d", got.unsealedFrom)
-	}
-}
-
-// A build held behind our own draining flush keeps the debt its behind scan
-// found; the flush's ack must not release it over the hole.
-func TestHoldForFlushKeepsScannedDebt(t *testing.T) {
-	for name, tc := range map[string]struct {
-		state    buildStartState
-		acked    bool
-		held     bool
-		from, to uint64
-	}{
-		"behind, flushing":   {buildBehind, false, true, 2, 3},
-		"boundary, flushing": {buildAtBoundary, false, true, 0, 0},
-		"no flush":           {buildBehind, true, false, 0, 0},
-	} {
-		t.Run(name, func(t *testing.T) {
-			p := barePublisher()
-			p.chain = &fakeChain{}
-			publishBlock(t, p, 1, common.Hash{0xef}, 1)
-
-			if tc.acked {
-				p.ackedSeq = p.journal.nextSeq - 1
-			}
-
-			p.mu.Lock()
-			held := p.holdForFlushLocked(tailInfo{unsealedFrom: 2}, tc.state, 4)
-			from, to, kind := p.pendingFrom, p.pendingTo, p.hold.kind
-			p.mu.Unlock()
-
-			if held != tc.held || from != tc.from || to != tc.to {
-				t.Fatalf("held %v debt %d..%d, want %v %d..%d", held, from, to, tc.held, tc.from, tc.to)
-			}
-
-			if held && kind != holdBuild {
-				t.Fatalf("a held build must gate its entries, hold %d", kind)
-			}
-		})
 	}
 }
 
