@@ -27,8 +27,16 @@ import (
 )
 
 func TestCheckSigner(t *testing.T) {
-	key, _ := crypto.GenerateKey()
-	other, _ := crypto.GenerateKey()
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	other, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	hash := crypto.Keccak256([]byte("data"))
 	account := accounts.Account{Address: crypto.PubkeyToAddress(key.PublicKey)}
 
