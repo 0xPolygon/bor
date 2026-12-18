@@ -256,6 +256,113 @@ func TestDeleteRemoveFailureKeepsAccount(t *testing.T) {
 	}
 }
 
+func TestDeleteLocksWhenCachedDuplicateIsGone(t *testing.T) {
+	t.Parallel()
+	_, ks := tmpKeyStore(t)
+
+	a, err := ks.NewAccount("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	keyjson, err := os.ReadFile(a.URL.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Outside the keystore directory, so no reload drops it from the cache.
+	dup := accounts.Account{Address: a.Address, URL: accounts.URL{Scheme: KeyStoreScheme, Path: filepath.Join(t.TempDir(), "duplicate")}}
+	if err := os.WriteFile(dup.URL.Path, keyjson, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ks.cache.add(dup)
+
+	if err := os.Remove(dup.URL.Path); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ks.Unlock(a, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ks.Delete(a, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := ks.SignHash(accounts.Account{Address: a.Address}, testSigData); err != ErrLocked {
+		t.Fatalf("have %v, want %v", err, ErrLocked)
+	}
+}
+
+func TestUnlockZeroesReplacedTimedKey(t *testing.T) {
+	t.Parallel()
+	_, ks := tmpKeyStore(t)
+
+	a, err := ks.NewAccount("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ks.TimedUnlock(a, "", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+
+	ks.mu.RLock()
+	old := ks.unlocked[a.Address].PrivateKey
+	ks.mu.RUnlock()
+
+	if err := ks.TimedUnlock(a, "", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, w := range old.D.Bits() {
+		if w != 0 {
+			t.Fatal("replaced key was not zeroed")
+		}
+	}
+
+	if _, err := ks.SignHash(accounts.Account{Address: a.Address}, testSigData); err != nil {
+		t.Fatalf("new unlock can't sign: %v", err)
+	}
+}
+
+func TestTimedUnlockKeepsIndefiniteUnlock(t *testing.T) {
+	t.Parallel()
+	_, ks := tmpKeyStore(t)
+
+	a, err := ks.NewAccount("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ks.Unlock(a, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	a, key, err := ks.getDecryptedKey(a, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ks.publishUnlocked(a, key, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, w := range key.PrivateKey.D.Bits() {
+		if w != 0 {
+			t.Fatal("unused key was not zeroed")
+		}
+	}
+
+	ks.mu.RLock()
+	u := ks.unlocked[a.Address]
+	ks.mu.RUnlock()
+
+	if u.abort != nil || u.Key == key {
+		t.Fatal("indefinite unlock was replaced")
+	}
+}
+
 func TestDeleteLocksBeforeWalletEvents(t *testing.T) {
 	t.Parallel()
 	_, ks := tmpKeyStore(t)

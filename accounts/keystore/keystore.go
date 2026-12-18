@@ -262,7 +262,7 @@ func (ks *KeyStore) Delete(a accounts.Account, passphrase string) error {
 
 	// Drop the unlocked key unless a duplicate key file still holds it. Done
 	// before refreshWallets, which can block on wallet event subscribers.
-	if !ks.cache.hasAddress(a.Address) {
+	if !ks.keyFileRemains(a.Address) {
 		ks.lock(a.Address)
 	}
 
@@ -365,41 +365,6 @@ func (ks *KeyStore) TimedUnlock(a accounts.Account, passphrase string, timeout t
 	}
 
 	return ks.publishUnlocked(a, key, timeout)
-}
-
-func (ks *KeyStore) publishUnlocked(a accounts.Account, key *Key, timeout time.Duration) error {
-	ks.mu.Lock()
-	defer ks.mu.Unlock()
-
-	// Delete removes the file before locking the account under ks.mu, so a
-	// key whose file is gone must not be published.
-	if _, err := os.Stat(a.URL.Path); err != nil {
-		zeroKey(key.PrivateKey)
-		return err
-	}
-
-	u, found := ks.unlocked[a.Address]
-	if found {
-		if u.abort == nil {
-			// The address was unlocked indefinitely, so unlocking
-			// it with a timeout would be confusing.
-			zeroKey(key.PrivateKey)
-			return nil
-		}
-		// Terminate the expire goroutine and replace it below.
-		close(u.abort)
-	}
-
-	if timeout > 0 {
-		u = &unlocked{Key: key, abort: make(chan struct{})}
-		go ks.expire(a.Address, u, timeout)
-	} else {
-		u = &unlocked{Key: key}
-	}
-
-	ks.unlocked[a.Address] = u
-
-	return nil
 }
 
 // Find resolves the given account into a unique entry in the keystore.
