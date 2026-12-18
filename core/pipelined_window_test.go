@@ -652,6 +652,59 @@ func TestPipelinedImportSRC_LocalWriteJoinsCollector(t *testing.T) {
 	}
 }
 
+// TestPipelinedImportSRC_ReimportOfFailedHeadStaysRolledBack re-imports a
+// pipelined head while its failing SRC is still running. Block 0 validates as
+// known before the batch settles it; the block must not be written back as the
+// head without state.
+func TestPipelinedImportSRC_ReimportOfFailedHeadStaysRolledBack(t *testing.T) {
+	var (
+		key, _    = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+		addr      = crypto.PubkeyToAddress(key.PublicKey)
+		recipient = common.HexToAddress("0x00000000000000000000000000000000deadbeef")
+		funds     = new(big.Int).Mul(big.NewInt(1000), big.NewInt(params.Ether))
+		gspec     = &Genesis{
+			Config:  params.AllEthashProtocolChanges,
+			Alloc:   types.GenesisAlloc{addr: {Balance: funds}},
+			BaseFee: big.NewInt(params.InitialBaseFee),
+		}
+		signer = types.LatestSigner(gspec.Config)
+		engine = ethash.NewFaker()
+	)
+
+	_, blocks, _ := GenerateChainWithGenesis(gspec, engine, 1, func(i int, gen *BlockGen) {
+		tx, _ := types.SignTx(
+			types.NewTransaction(gen.TxNonce(addr), recipient, big.NewInt(10000), params.TxGas, gen.header.BaseFee, nil),
+			signer, key,
+		)
+		gen.AddTx(tx)
+	})
+	badHeader := types.CopyHeader(blocks[0].Header())
+	badHeader.Root = common.HexToHash("0xdeadbeef")
+	bad := types.NewBlockWithHeader(badHeader).WithBody(*blocks[0].Body())
+
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), gspec, engine, pipelinedConfig(rawdb.PathScheme))
+	require.NoError(t, err)
+	gate := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(gate) }) }
+	chain.srcHoldForTesting = func(uint64) { <-gate }
+	defer func() {
+		release()
+		chain.Stop()
+	}()
+
+	_, err = chain.InsertChain(types.Blocks{bad}, false)
+	require.NoError(t, err)
+
+	time.AfterFunc(100*time.Millisecond, release)
+	_, _ = chain.InsertChain(types.Blocks{bad}, false)
+	chain.settlePendingImport()
+
+	head := chain.CurrentBlock()
+	require.Equal(t, uint64(0), head.Number.Uint64())
+	require.True(t, chain.HasState(head.Root))
+}
+
 // TestSettlePendingImportRollsBackFailedHead settles a pending pipelined head
 // whose root its SRC disproved, the way a rewind does before touching the head.
 func TestSettlePendingImportRollsBackFailedHead(t *testing.T) {
