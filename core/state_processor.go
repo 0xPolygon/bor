@@ -276,6 +276,10 @@ func ApplyTransactionWithEVM(msg *Message, gp *GasPool, statedb *state.StateDB, 
 		return nil, result.Err
 	}
 
+	if err := checkNonPaymentBudget(evm, result); err != nil {
+		return nil, err
+	}
+
 	// Update the state with pending changes.
 	var root []byte
 
@@ -308,6 +312,7 @@ func MakeReceipt(evm *vm.EVM, result *ExecutionResult, statedb *state.StateDB, b
 
 	receipt.TxHash = tx.Hash()
 	receipt.GasUsed = result.UsedGas
+	receipt.PaymentLaneCapacityGas = result.PaymentLaneCapacityGas
 
 	if tx.Type() == types.BlobTxType {
 		receipt.BlobGasUsed = uint64(len(tx.BlobHashes()) * params.BlobTxBlobGasPerBlob)

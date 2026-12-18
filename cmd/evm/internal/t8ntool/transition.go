@@ -208,7 +208,7 @@ func applyLondonChecks(env *stEnv, chainConfig *params.ChainConfig) error {
 	env.BaseFee = eip1559.CalcBaseFee(chainConfig, &types.Header{
 		Number:   new(big.Int).SetUint64(env.Number - 1),
 		BaseFee:  env.ParentBaseFee,
-		GasUsed:  env.ParentGasUsed,
+		GasUsed:  parentGasUsed(env),
 		GasLimit: env.ParentGasLimit,
 	})
 	return nil
@@ -372,4 +372,12 @@ func dispatchOutput(ctx *cli.Context, baseDir string, result *ExecutionResult, a
 	}
 
 	return nil
+}
+
+func parentGasUsed(env *stEnv) uint64 {
+	if env.ParentGasUsed == nil {
+		return 0
+	}
+
+	return *env.ParentGasUsed
 }
