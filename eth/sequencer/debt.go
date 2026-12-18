@@ -48,45 +48,39 @@ func (p *Publisher) restoreAbandonedDebtLocked(suffix []journalItem) {
 }
 
 // settleDanglingDebtLocked drops a dangling window's debt once a read decodes
-// the canonical seal at that very height. An open window only showed that its
-// seal had not landed yet: on an honest handover it is merely late, and
-// rebuilding the height then reopens it as a redundant generation. Only that
-// exact height is settled; a seal elsewhere proves nothing about it. With
-// lower debt still owed, the read's drain skips the height instead.
+// the canonical seal at that very height and the drain has reached it. An
+// open window only showed that its seal had not landed yet: on an honest
+// handover it is merely late, and rebuilding the height then reopens it as a
+// redundant generation. Only that exact height is settled; a seal elsewhere
+// proves nothing about it, and neither does one whose height was reopened
+// after it. With lower debt still owed the drain rebuilds the height anyway:
+// a redundant generation is cheaper than a hole if the store goes back before
+// the batch lands.
 func (p *Publisher) settleDanglingDebtLocked(info tailInfo) {
 	h := p.danglingDebt
 	if p.pendingFrom == 0 || p.pendingFrom > h {
 		// Drained or dropped since it was primed: the marker no longer names
 		// owed debt. Clearing on every read keeps it off every debt writer.
-		p.danglingDebt, p.danglingSeal = 0, common.Hash{}
+		p.danglingDebt = 0
 
 		return
 	}
 
-	// The proof lives for this read only: the drain runs on the same read,
-	// and a later read may show a store that went back and lost the seal.
-	// A newer window reopened at h is the generation dangling now, and the
-	// seal proves nothing about it.
-	p.danglingSeal = common.Hash{}
-	if info.sealDecoded && info.lastSealHeight == h && (!info.tipOpen || info.tipOpenHeight != h) {
-		p.danglingSeal = info.lastSealHash
-	}
-
-	if p.pendingFrom == h && p.danglingProvenLocked(h) {
+	if p.pendingFrom == h && p.sealsDanglingLocked(info, h) {
 		p.settleDanglingLocked(h)
 	}
 }
 
-// danglingProvenLocked reports whether the seal read at the dangling height h
-// is still the canonical block there; a reorg since the read voids it.
-func (p *Publisher) danglingProvenLocked(h uint64) bool {
-	return p.danglingSeal != (common.Hash{}) && p.chain != nil &&
-		p.chain.GetCanonicalHash(h) == p.danglingSeal
+// sealsDanglingLocked reports whether info decoded the canonical seal at h
+// and nothing reopened h since.
+func (p *Publisher) sealsDanglingLocked(info tailInfo, h uint64) bool {
+	return info.sealDecoded && info.lastSealHeight == h && !info.sealReopened &&
+		p.chain != nil && p.chain.GetCanonicalHash(h) == info.lastSealHash
 }
 
 // settleDanglingLocked drops the settled dangling height h, the lowest owed.
 func (p *Publisher) settleDanglingLocked(h uint64) {
-	p.danglingDebt, p.danglingSeal = 0, common.Hash{}
+	p.danglingDebt = 0
 
 	if p.pendingTo == h {
 		p.pendingFrom, p.pendingTo, p.pendingEntries = 0, 0, 0
@@ -231,10 +225,6 @@ func (p *Publisher) drainDebtLocked(fresh *journal, cur commitment.Head, lo, hi 
 	)
 
 	for ; n <= hi; n++ {
-		if n == p.danglingDebt && p.danglingProvenLocked(n) {
-			continue // its producer sealed it: rebuilding only adds a generation
-		}
-
 		block := p.chain.GetBlockByNumber(n)
 		if block == nil {
 			jumped = true // pruned: unfillable
