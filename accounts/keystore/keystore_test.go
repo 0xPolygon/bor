@@ -294,6 +294,97 @@ func TestDeleteLocksWhenCachedDuplicateIsGone(t *testing.T) {
 	}
 }
 
+func TestDeleteLocksWhenCachedDuplicateHoldsAnotherKey(t *testing.T) {
+	t.Parallel()
+	_, ks := tmpKeyStore(t)
+
+	a, err := ks.NewAccount("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	b, err := ks.NewAccount("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	other, err := os.ReadFile(b.URL.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Outside the keystore directory, so no reload corrects the cache.
+	dup := accounts.Account{Address: a.Address, URL: accounts.URL{Scheme: KeyStoreScheme, Path: filepath.Join(t.TempDir(), "duplicate")}}
+	if err := os.WriteFile(dup.URL.Path, other, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ks.cache.add(dup)
+
+	if err := ks.Unlock(a, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ks.Delete(a, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := ks.SignHash(accounts.Account{Address: a.Address}, testSigData); err != ErrLocked {
+		t.Fatalf("have %v, want %v", err, ErrLocked)
+	}
+}
+
+func TestPublishRejectsReusedKeyPath(t *testing.T) {
+	t.Parallel()
+
+	for name, other := range map[string]func(b accounts.Account) ([]byte, error){
+		"another account": func(b accounts.Account) ([]byte, error) { return os.ReadFile(b.URL.Path) },
+		"not a key file":  func(accounts.Account) ([]byte, error) { return []byte("{"), nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, ks := tmpKeyStore(t)
+
+			a, err := ks.NewAccount("")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			b, err := ks.NewAccount("")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			a, key, err := ks.getDecryptedKey(a, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// The path is reused between decrypt and publish.
+			data, err := other(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(a.URL.Path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := ks.publishUnlocked(a, key, 0); err == nil {
+				t.Fatal("key published for a path that no longer holds it")
+			}
+
+			for _, w := range key.PrivateKey.D.Bits() {
+				if w != 0 {
+					t.Fatal("rejected key was not zeroed")
+				}
+			}
+
+			if _, err := ks.SignHash(accounts.Account{Address: a.Address}, testSigData); err != ErrLocked {
+				t.Fatalf("have %v, want %v", err, ErrLocked)
+			}
+		})
+	}
+}
+
 func TestUnlockZeroesReplacedTimedKey(t *testing.T) {
 	t.Parallel()
 	_, ks := tmpKeyStore(t)

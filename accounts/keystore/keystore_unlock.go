@@ -1,6 +1,7 @@
 package keystore
 
 import (
+	"encoding/json"
 	"os"
 	"slices"
 	"time"
@@ -9,20 +10,31 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 )
 
-// keyFileRemains reports whether a cached key file for addr is still on disk.
-// The cache can lag behind the directory, so it isn't trusted on its own.
+// keyFileRemains reports whether a cached key file for addr still holds its
+// key. The cache can lag behind the directory, so it isn't trusted on its own.
 func (ks *KeyStore) keyFileRemains(addr common.Address) bool {
 	ks.cache.mu.Lock()
 	accs := slices.Clone(ks.cache.byAddr[addr])
 	ks.cache.mu.Unlock()
 
-	for _, acc := range accs {
-		if _, err := os.Stat(acc.URL.Path); err == nil {
-			return true
-		}
+	return slices.ContainsFunc(accs, func(acc accounts.Account) bool {
+		return keyFileHolds(acc.URL.Path, addr)
+	})
+}
+
+// keyFileHolds reports whether the key file at path exists and is for addr,
+// reading only the address the way the account cache does.
+func keyFileHolds(path string, addr common.Address) bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
 	}
 
-	return false
+	var key struct {
+		Address string `json:"address"`
+	}
+
+	return json.Unmarshal(data, &key) == nil && common.HexToAddress(key.Address) == addr
 }
 
 func (ks *KeyStore) publishUnlocked(a accounts.Account, key *Key, timeout time.Duration) error {
@@ -30,10 +42,11 @@ func (ks *KeyStore) publishUnlocked(a accounts.Account, key *Key, timeout time.D
 	defer ks.mu.Unlock()
 
 	// Delete removes the file before locking the account under ks.mu, so a
-	// key whose file is gone must not be published.
-	if _, err := os.Stat(a.URL.Path); err != nil {
+	// key whose file is gone, or now holds another account, must not be
+	// published.
+	if !keyFileHolds(a.URL.Path, a.Address) {
 		zeroKey(key.PrivateKey)
-		return err
+		return ErrNoMatch
 	}
 
 	u, found := ks.unlocked[a.Address]
