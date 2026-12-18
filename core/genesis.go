@@ -310,6 +310,15 @@ func SetupGenesisBlock(db ethdb.Database, triedb *triedb.Database, genesis *Gene
 	return SetupGenesisBlockWithOverride(db, triedb, genesis, nil)
 }
 
+// warnBorOverrideChanges logs the overrides a new config changes for blocks the
+// node already has. They apply without a rewind, see params.BorOverrideChanges.
+func warnBorOverrideChanges(stored, newcfg *params.BorConfig, head *big.Int) {
+	for _, c := range params.BorOverrideChanges(stored, newcfg, head) {
+		log.Warn("Bor override changed for blocks this node already has, applying without a rewind",
+			"override", c.Field, "block", c.Block, "head", head)
+	}
+}
+
 func SetupGenesisBlockWithOverride(db ethdb.Database, triedb *triedb.Database, genesis *Genesis, overrides *ChainOverrides) (*params.ChainConfig, common.Hash, *params.ConfigCompatError, error) {
 	// Copy the genesis, so we can operate on a copy.
 	genesis = genesis.copy()
@@ -367,38 +376,12 @@ func SetupGenesisBlockWithOverride(db ethdb.Database, triedb *triedb.Database, g
 		}
 		return genesis.Config, block.Hash(), nil, nil
 	}
-	// The genesis block has already been committed previously. Verify that the
-	// provided genesis with chain overrides matches the existing one, and update
-	// the stored chain config if necessary.
-	if genesis != nil {
-		if err := overrides.apply(genesis.Config); err != nil {
-			return nil, common.Hash{}, nil, err
-		}
-
-		if hash := genesis.ToBlock().Hash(); hash != ghash {
-			return nil, common.Hash{}, nil, &GenesisMismatchError{ghash, hash}
-		}
-	}
-	// Check config compatibility and write the config. Compatibility errors
-	// are returned to the caller unless we're already at block zero.
-	head := rawdb.ReadHeadHeader(db)
-	if head == nil {
-		return nil, common.Hash{}, nil, errors.New("missing head header")
-	}
-	newCfg := genesis.chainConfigOrDefault(ghash, storedCfg)
-	if err := overrides.apply(newCfg); err != nil {
+	newCfg, head, compatErr, err := storedConfigCompat(db, ghash, storedCfg, genesis, overrides)
+	if err != nil {
 		return nil, common.Hash{}, nil, err
 	}
-
-	// Sanity-check the new configuration.
-	if err := newCfg.CheckConfigForkOrder(); err != nil {
-		return nil, common.Hash{}, nil, err
-	}
-
-	// TODO(rjl493456442) better to define the comparator of chain config
-	// and short circuit if the chain config is not changed.
-	compatErr := storedCfg.CheckCompatible(newCfg, head.Number.Uint64(), head.Time)
-	if compatErr != nil && ((head.Number.Uint64() != 0 && compatErr.RewindToBlock != 0) || (head.Time != 0 && compatErr.RewindToTime != 0)) {
+	warnBorOverrideChanges(storedCfg.Bor, newCfg.Bor, head.Number)
+	if compatErr != nil {
 		return newCfg, ghash, compatErr, nil
 	}
 	// Don't overwrite if the old is identical to the new. It's useful
@@ -408,6 +391,50 @@ func SetupGenesisBlockWithOverride(db ethdb.Database, triedb *triedb.Database, g
 		rawdb.WriteChainConfig(db, ghash, newCfg)
 	}
 	return newCfg, ghash, nil, nil
+}
+
+// storedConfigCompat checks the config a restart runs with against the one
+// stored with an initialized chain, without writing anything. compatErr is set
+// only for a change that needs a rewind.
+func storedConfigCompat(db ethdb.Database, ghash common.Hash, storedCfg *params.ChainConfig, genesis *Genesis, overrides *ChainOverrides) (*params.ChainConfig, *types.Header, *params.ConfigCompatError, error) {
+	// The genesis block has already been committed previously. Verify that the
+	// provided genesis with chain overrides matches the existing one.
+	if genesis != nil {
+		if err := overrides.apply(genesis.Config); err != nil {
+			return nil, nil, nil, err
+		}
+
+		if hash := genesis.ToBlock().Hash(); hash != ghash {
+			return nil, nil, nil, &GenesisMismatchError{ghash, hash}
+		}
+	}
+	// Compatibility errors are returned to the caller unless we're already at
+	// block zero.
+	head := rawdb.ReadHeadHeader(db)
+	if head == nil {
+		return nil, nil, nil, errors.New("missing head header")
+	}
+	newCfg := genesis.chainConfigOrDefault(ghash, storedCfg)
+	if err := overrides.apply(newCfg); err != nil {
+		return nil, nil, nil, err
+	}
+
+	// Sanity-check the new configuration.
+	if err := newCfg.CheckConfigForkOrder(); err != nil {
+		return nil, nil, nil, err
+	}
+
+	// TODO(rjl493456442) better to define the comparator of chain config
+	// and short circuit if the chain config is not changed.
+	compatErr := storedCfg.CheckCompatible(newCfg, head.Number.Uint64(), head.Time)
+	// Bor genesis rules apply from block 0, so on a Bor chain (or one moving to
+	// or from Bor) a rewind to genesis is a rewind, not a silent config swap.
+	isBor := newCfg.Bor != nil || storedCfg.Bor != nil
+	if compatErr != nil && ((head.Number.Uint64() != 0 && (compatErr.RewindToBlock != 0 || isBor)) || (head.Time != 0 && compatErr.RewindToTime != 0)) {
+		return newCfg, head, compatErr, nil
+	}
+
+	return newCfg, head, nil, nil
 }
 
 // LoadChainConfig loads the stored chain config if it is already present in
