@@ -3867,6 +3867,11 @@ func (bc *BlockChain) insertChainWithWitnesses(chain types.Blocks, setHead bool,
 			bc.chainHeadFeed.Send(ChainHeadEvent{Header: lastCanon.Header()})
 		}
 	}()
+	// Settle the pending pipelined block before block 0 is validated against
+	// the head or fork choice reads it.
+	if err := bc.flushBeforeBatch(chain, witnesses); err != nil {
+		return nil, 0, err
+	}
 	// Start the parallel header verifier
 	headers := make([]*types.Header, len(chain))
 	for i, block := range chain {
@@ -3883,10 +3888,6 @@ func (bc *BlockChain) insertChainWithWitnesses(chain types.Blocks, setHead bool,
 	// from other peers. (Note that the actual chain which gets imported would be
 	// quite low).
 	blockImportTimer.Mark(int64(len(headers)))
-
-	if err := bc.flushBeforeBatch(chain, witnesses); err != nil {
-		return nil, it.index, err
-	}
 
 	// Check the validity of incoming chain
 	isValid, err1 := bc.forker.ValidateReorg(bc.CurrentBlock(), headers)
