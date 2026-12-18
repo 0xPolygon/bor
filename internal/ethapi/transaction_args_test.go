@@ -538,3 +538,26 @@ func (b *backendMock) HistoryPruningCutoff() uint64 { return 0 }
 func (b *backendMock) IsParallelImportActive() bool {
 	return false
 }
+
+func TestToTransactionGasPriceWithAccessList(t *testing.T) {
+	var (
+		to     = common.Address{1}
+		nonce  = hexutil.Uint64(1)
+		gas    = hexutil.Uint64(50000)
+		price  = (*hexutil.Big)(big.NewInt(10))
+		chain  = (*hexutil.Big)(big.NewInt(137))
+		list   = types.AccessList{{Address: common.Address{2}, StorageKeys: []common.Hash{{3}}}}
+		legacy = TransactionArgs{To: &to, Nonce: &nonce, Gas: &gas, GasPrice: price, ChainID: chain, Value: new(hexutil.Big)}
+	)
+
+	withList := legacy
+	withList.AccessList = &list
+
+	if tx := withList.ToTransaction(types.LegacyTxType); tx.Type() != types.AccessListTxType || !reflect.DeepEqual(tx.AccessList(), list) {
+		t.Fatalf("got type %d, access list %v", tx.Type(), tx.AccessList())
+	}
+
+	if tx := legacy.ToTransaction(types.LegacyTxType); tx.Type() != types.LegacyTxType {
+		t.Fatalf("got type %d, want legacy", tx.Type())
+	}
+}
