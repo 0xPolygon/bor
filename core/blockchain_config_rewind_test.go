@@ -3,6 +3,7 @@ package core
 import (
 	"maps"
 	"math/big"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/ethereum/go-ethereum/ethdb/pebble"
 	"github.com/ethereum/go-ethereum/params"
 )
 
@@ -134,6 +136,9 @@ func TestConfigRewindRefusal(t *testing.T) {
 		if err != nil && !strings.Contains(err.Error(), "("+tt.err.What+")") {
 			t.Errorf("%s: refusal %q doesn't name the rule", tt.name, err)
 		}
+		if err != nil && !strings.Contains(err.Error(), "--maxpeers 0 --nodiscover") {
+			t.Errorf("%s: refusal %q doesn't keep the rewound node off the network", tt.name, err)
+		}
 	}
 }
 
@@ -226,6 +231,91 @@ func TestBorConfigRefusalBeforeStateRepair(t *testing.T) {
 	}
 	if got := rawdb.ReadHeadBlockHash(db); got != head.Hash() {
 		t.Fatalf("head block moved to %x", got)
+	}
+}
+
+// A refused path-scheme restart opens nothing: the trie database would repair
+// its state history and hold the state freezer, so the next start on a
+// compatible config couldn't open it.
+func TestBorConfigRefusalPathScheme(t *testing.T) {
+	datadir := t.TempDir()
+	open := func() ethdb.Database {
+		pdb, err := pebble.New(datadir, 0, 0, "", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		db, err := rawdb.Open(pdb, rawdb.OpenOptions{Ancient: filepath.Join(datadir, "ancient")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+	cfg := DefaultConfig()
+	cfg.StateScheme = rawdb.PathScheme
+	cfg.TriesInMemory = 10
+	stored := borGenesis(map[string]uint64{"0": 16})
+
+	db := open()
+	bc, err := NewBlockChain(db, stored, ethash.NewFaker(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, blocks, _ := GenerateChainWithGenesis(stored, ethash.NewFaker(), 30, nil)
+	if _, err := bc.InsertChain(blocks, false); err != nil {
+		t.Fatal(err)
+	}
+	bc.Stop()
+	db.Close()
+
+	db = open()
+	defer db.Close()
+	if _, err := NewBlockChain(db, borGenesis(map[string]uint64{"0": 16, "5": 32}), ethash.NewFaker(), cfg); err == nil || !strings.Contains(err.Error(), "refusing to rewind") {
+		t.Fatalf("got %v, want a refusal", err)
+	}
+	bc, err = NewBlockChain(db, stored, ethash.NewFaker(), cfg)
+	if err != nil {
+		t.Fatalf("restart on the stored config: %v", err)
+	}
+	defer bc.Stop()
+	if head := bc.CurrentBlock().Hash(); head != blocks[len(blocks)-1].Hash() {
+		t.Fatalf("head moved to %d", bc.CurrentBlock().Number)
+	}
+}
+
+// The preflight returns the errors genesis setup would, before anything opens
+// the database for writing.
+func TestConfigRewindPreflightErrors(t *testing.T) {
+	t.Parallel()
+
+	badOrder := *params.TestChainConfig
+	badOrder.BerlinBlock, badOrder.LondonBlock = big.NewInt(10), big.NewInt(5)
+	overrides := &ChainOverrides{OverrideOsaka: params.TestChainConfig.OsakaBlock}
+	for _, tt := range []struct {
+		name      string
+		head      bool
+		genesis   *Genesis
+		overrides *ChainOverrides
+		want      string
+	}{
+		{"missing head header", false, nil, nil, "missing head header"},
+		{"bad fork order", true, nil, nil, "unsupported fork ordering"},
+		{"bad fork order with overrides", true, nil, overrides, "unsupported fork ordering"},
+		{"bad genesis fork order with overrides", true, &Genesis{Config: &badOrder}, overrides, "unsupported fork ordering"},
+	} {
+		db := rawdb.NewMemoryDatabase()
+		ghash := common.HexToHash("0x01")
+		rawdb.WriteCanonicalHash(db, ghash, 0)
+		rawdb.WriteChainConfig(db, ghash, &badOrder)
+		if tt.head {
+			header := &types.Header{Number: big.NewInt(5)}
+			rawdb.WriteHeader(db, header)
+			rawdb.WriteHeadHeaderHash(db, header.Hash())
+		}
+		cfg := DefaultConfig()
+		cfg.Overrides = tt.overrides
+		if err := configRewindPreflight(db, tt.genesis, cfg); err == nil || !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("%s: got %v, want %q", tt.name, err, tt.want)
+		}
 	}
 }
 

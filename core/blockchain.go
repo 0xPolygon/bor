@@ -720,6 +720,9 @@ func NewBlockChain(db ethdb.Database, genesis *Genesis, engine consensus.Engine,
 		pipelineImportEnabledGauge.Update(0)
 	}
 
+	if err := configRewindPreflight(db, genesis, cfg); err != nil {
+		return nil, err
+	}
 	// Open trie database with provided config
 	enableVerkle, err := EnableVerkleAtGenesis(db, genesis)
 	if err != nil {
@@ -733,10 +736,6 @@ func NewBlockChain(db ethdb.Database, genesis *Genesis, engine consensus.Engine,
 	// has already been initialized.
 	chainConfig, genesisHash, compatErr, err := SetupGenesisBlockWithOverride(db, triedb, genesis, cfg.Overrides)
 	if err != nil {
-		return nil, err
-	}
-	// Refuse before startup repair, which can persist lower heads.
-	if err := configRewindRefusal(rawdb.ReadChainConfig(db, genesisHash), chainConfig, compatErr, storedHeadNumber(db), cfg.GetTriesInMemory()); err != nil {
 		return nil, err
 	}
 
@@ -978,6 +977,24 @@ func (bc *BlockChain) IsParallelStatelessImportEnabled() bool {
 	return bc.parallelStatelessImportEnabled.Load()
 }
 
+// configRewindPreflight refuses a config rewind on an initialized chain before
+// anything opens the database for writing: the path-scheme trie database
+// repairs its state history on open, and startup repair can persist lower
+// heads. It only reads.
+func configRewindPreflight(db ethdb.Database, genesis *Genesis, cfg *BlockChainConfig) error {
+	ghash := rawdb.ReadCanonicalHash(db, 0)
+	stored := rawdb.ReadChainConfig(db, ghash)
+	if stored == nil {
+		return nil
+	}
+	newCfg, _, compatErr, err := storedConfigCompat(db, ghash, stored, genesis.copy(), cfg.Overrides)
+	if err != nil {
+		return err
+	}
+
+	return configRewindRefusal(stored, newCfg, compatErr, storedHeadNumber(db), cfg.GetTriesInMemory())
+}
+
 // storedHeadNumber is the highest persisted head (header, block or snap
 // block), the deepest a config rewind would discard. It's read before startup
 // repair, which only moves heads down. A missing head reads as 0.
@@ -1008,8 +1025,9 @@ func configRewindRefusal(stored, config *params.ChainConfig, compatErr *params.C
 	}
 
 	return fmt.Errorf("refusing to rewind %d blocks, from head %d to %d, to apply a changed chain config (%s): "+
-		"if this node ran past block %d on a release with the old rule, resync it, or rewind it to block %d "+
-		"(debug_setHead on the previous release) and restart",
+		"if this node ran past block %d on a release with the old rule, resync it, or rewind it to block %d: "+
+		"run the previous release isolated from peers (--maxpeers 0 --nodiscover), call debug_setHead, "+
+		"stop it and restart on this release",
 		head-compatErr.RewindToBlock, head, compatErr.RewindToBlock, compatErr.What, compatErr.RewindToBlock, compatErr.RewindToBlock)
 }
 
