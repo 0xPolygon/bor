@@ -34,6 +34,7 @@ type finalityService interface {
 	Get() (bool, uint64, common.Hash)
 	Process(block uint64, hash common.Hash)
 	Purge()
+	active() (bool, uint64, common.Hash)
 }
 
 // IsValidPeer checks if the chain we're about to receive from a peer is valid or not
@@ -103,6 +104,15 @@ func (f *finality[T]) Get() (bool, uint64, common.Hash) {
 	}
 
 	return true, block, hash
+}
+
+// active returns the in-memory entry, without Get's fallback to the persisted one:
+// a purged entry is inactive even though it stays on disk.
+func (f *finality[T]) active() (bool, uint64, common.Hash) {
+	f.RLock()
+	defer f.RUnlock()
+
+	return f.doExist, f.Number, f.Hash
 }
 
 // Purge removes the whitelisted checkpoint

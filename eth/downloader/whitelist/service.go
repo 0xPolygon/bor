@@ -41,9 +41,12 @@ type Service struct {
 	disableBlindForkValidation bool   // Flag to disable additional fork validation and accept blind forks without tracing back to last whitelisted entry
 	maxForkCorrectnessLimit    uint64 // Maximum number of blocks to iterate backwards for fork correctness check
 
+	// forkValidationCacheMu guards the cache, lastValidForkBlock and finalityGeneration
+	// writes; the generation moves with every finality change, exposing stale validations.
 	lastValidForkBlock    atomic.Uint64
 	forkValidationCache   map[common.Hash]bool
 	forkValidationCacheMu sync.RWMutex
+	finalityGeneration    atomic.Uint64
 }
 
 func NewService(db ethdb.Database, disableBlindForkValidation bool, maxBlindForkValidationLimit uint64) *Service {
@@ -186,11 +189,17 @@ func (s *Service) IsValidPeer(fetchHeadersByNumber func(number uint64, amount in
 }
 
 func (s *Service) PurgeWhitelistedCheckpoint() {
+	s.forkValidationCacheMu.Lock()
+	defer s.forkValidationCacheMu.Unlock()
 	s.checkpointService.Purge()
+	s.invalidateForkValidationLocked()
 }
 
 func (s *Service) PurgeWhitelistedMilestone() {
+	s.forkValidationCacheMu.Lock()
+	defer s.forkValidationCacheMu.Unlock()
 	s.milestoneService.Purge()
+	s.invalidateForkValidationLocked()
 }
 
 // PurgeMilestonesAfter drops milestone state above block, clears the fork
@@ -198,16 +207,11 @@ func (s *Service) PurgeWhitelistedMilestone() {
 // uses max(milestoneNumber, lastValidForkBlock) as its canonical bound, so a
 // stale lastValidForkBlock would blind-accept peer chains past the rewind anchor.
 func (s *Service) PurgeMilestonesAfter(block uint64) {
-	s.milestoneService.PurgeAfter(block)
 	s.forkValidationCacheMu.Lock()
-	clear(s.forkValidationCache)
-	s.forkValidationCacheMu.Unlock()
-	for {
-		cur := s.lastValidForkBlock.Load()
-		if cur <= block || s.lastValidForkBlock.CompareAndSwap(cur, block) {
-			break
-		}
-	}
+	defer s.forkValidationCacheMu.Unlock()
+	s.milestoneService.PurgeAfter(block)
+	s.invalidateForkValidationLocked()
+	s.lastValidForkBlock.Store(min(s.lastValidForkBlock.Load(), block))
 }
 
 func (s *Service) GetWhitelistedCheckpoint() (bool, uint64, common.Hash) {
@@ -218,157 +222,29 @@ func (s *Service) GetWhitelistedMilestone() (bool, uint64, common.Hash) {
 	return s.milestoneService.Get()
 }
 
+// ProcessMilestone publishes the milestone and invalidates the cache in one step, so
+// no validation can pair the new milestone with entries proven against the old one.
 func (s *Service) ProcessMilestone(endBlockNum uint64, endBlockHash common.Hash) {
-	s.milestoneService.Process(endBlockNum, endBlockHash)
-	s.resetForkValidationCache()
+	s.forkValidationCacheMu.Lock()
+	defer s.forkValidationCacheMu.Unlock()
+	s.processFinalityLocked(s.milestoneService, endBlockNum, endBlockHash)
 }
 
 func (s *Service) ProcessCheckpoint(endBlockNum uint64, endBlockHash common.Hash) {
-	s.checkpointService.Process(endBlockNum, endBlockHash)
-	s.resetForkValidationCache()
-}
-
-func (s *Service) IsValidChain(currentHeader *types.Header, chain []*types.Header) (bool, error) {
-	checkpointBool, err := s.checkpointService.IsValidChain(currentHeader, chain)
-	if !checkpointBool {
-		return checkpointBool, err
-	}
-
-	milestoneBool, err := s.milestoneService.IsValidChain(currentHeader, chain)
-	if !milestoneBool {
-		return milestoneBool, err
-	}
-
-	if s.disableBlindForkValidation {
-		return true, nil
-	}
-
-	// At last, check for fork correctness
-	return s.checkForkCorrectness(chain), nil
-}
-
-// checkForkCorrectness checks if the chain being imported belongs to the correct fork
-// by iterating backwards until the last whitelisted milestone or checkpoint. This helps
-// in cases where the chain being imported doesn't overlap with any whitelisted entry and
-// we have to blindly accept it.
-func (s *Service) checkForkCorrectness(chain []*types.Header) bool {
-	if len(chain) == 0 {
-		return true
-	}
-	firstBlock := chain[0]
-	headerNumber := firstBlock.Number.Uint64()
-	lastHeaderNumber := chain[len(chain)-1].Number.Uint64()
-
-	// Recent most whitelisted entry
-	var (
-		number uint64
-		hash   common.Hash
-	)
-
-	// Fetch the latest whitelisted entry using both checkpoint and milestone
-	milestoneExists, milestoneNumber, milestoneHash := s.milestoneService.Get()
-	checkpointExists, checkpointNumber, checkpointHash := s.checkpointService.Get()
-	if !milestoneExists && !checkpointExists {
-		return true
-	}
-	if milestoneExists {
-		number = milestoneNumber
-		hash = milestoneHash
-	}
-	if checkpointExists {
-		// Only choose checkpoint if it's more recent than last milestone
-		if checkpointNumber > number {
-			number = checkpointNumber
-			hash = checkpointHash
-		}
-	}
-
-	var lastKnownValidBlock uint64 = number
-	if v := s.lastValidForkBlock.Load(); v > number {
-		lastKnownValidBlock = v
-	}
-
-	// Blind accept the chain if we've to iterate more than `maxForkCorrectnessLimit` blocks
-	if headerNumber > lastKnownValidBlock && headerNumber-lastKnownValidBlock > s.maxForkCorrectnessLimit {
-		log.Debug("Skipping fork correctness check as block is too far ahead", "block", headerNumber, "last whitelisted", number)
-		return true
-	}
-
-	// Track all blocks iterated for caching. Keep the configured traversal limit
-	// unchanged, but bound the initial allocation to avoid oversized preallocation.
-	blocksCheckedCapacity := forkValidationInitialCapacity(s.maxForkCorrectnessLimit)
-	blocksChecked := make([]common.Hash, 0, blocksCheckedCapacity)
-	// Cache the incoming chain by default
-	for _, header := range chain {
-		blocksChecked = append(blocksChecked, header.Hash())
-	}
-
-	// Acquire lock over the cache
 	s.forkValidationCacheMu.Lock()
 	defer s.forkValidationCacheMu.Unlock()
-
-	// Only perform checks if first block being imported is ahead of last whitelisted entry. We can
-	// skip checking for fork correctness otherwise as chain would be already validated before.
-	if headerNumber > number {
-		parentNumber := headerNumber - 1
-		parentHash := firstBlock.ParentHash
-		for {
-			// Check against cache if this block has been already validated
-			if s.forkValidationCache[parentHash] {
-				// Cache suggests that this fork is already validated. Accept the fork
-				// and update the cache.
-				s.updateForkValidationCache(blocksChecked)
-				s.lastValidForkBlock.Store(lastHeaderNumber)
-				return true
-			}
-			// Fetch the parent block by number and hash
-			header := rawdb.ReadHeader(s.db, parentHash, parentNumber)
-			if header == nil {
-				// This shouldn't happen as the db should have all blocks before the first block
-				// Log the issue and accept blindly (falling back to previous behaviour instead of rejecting)
-				log.Warn("Missing parent block while checking fork correctness", "number", parentNumber, "hash", parentHash, "import block", headerNumber, "import hash", firstBlock.Hash())
-				return true
-			}
-
-			// Check if we're at the whitelisted block
-			if header.Number.Uint64() == number {
-				// Check if hash matches and return
-				res := header.Hash() == hash
-				if res {
-					// If valid, cache the blocks checked already to avoid re-checking
-					// them in next import.
-					s.updateForkValidationCache(blocksChecked)
-					s.lastValidForkBlock.Store(lastHeaderNumber)
-				} else {
-					log.Info("Rejecting invalid fork after validating against last whitelisted entry", "number", number, "expected", hash, "got", header.Hash())
-				}
-				return res
-			} else {
-				blocksChecked = append(blocksChecked, header.Hash())
-			}
-
-			// Header not reached yet, move to parent
-			parentHash = header.ParentHash
-			parentNumber--
-		}
-	}
-
-	return true
+	s.processFinalityLocked(s.checkpointService, endBlockNum, endBlockHash)
 }
 
-// updateForkValidationCache inserts all block hashes which have been
-// validated to the cache. Caller must hold the lock over the cache.
-func (s *Service) updateForkValidationCache(blocks []common.Hash) {
-	for _, hash := range blocks {
-		s.forkValidationCache[hash] = true
+// processFinalityLocked publishes an entry and invalidates the cache only if the
+// active entry changed: every Heimdall poll re-processes the latest one. A purged
+// entry is inactive, so re-processing it invalidates too. Hold forkValidationCacheMu.
+func (s *Service) processFinalityLocked(f finalityService, number uint64, hash common.Hash) {
+	exists, oldNumber, oldHash := f.active()
+	f.Process(number, hash)
+	if !exists || oldNumber != number || oldHash != hash {
+		s.invalidateForkValidationLocked()
 	}
-}
-
-// resetForkValidationCache resets the cache when a new block is whitelisted.
-func (s *Service) resetForkValidationCache() {
-	s.forkValidationCacheMu.Lock()
-	clear(s.forkValidationCache)
-	s.forkValidationCacheMu.Unlock()
 }
 
 func (s *Service) GetMilestoneIDsList() []string {
