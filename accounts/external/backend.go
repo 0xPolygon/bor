@@ -17,9 +17,11 @@
 package external
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"sync"
 
 	ethereum "github.com/ethereum/go-ethereum"
@@ -212,17 +214,32 @@ type signTransactionResult struct {
 // SignTx sends the transaction to the external signer.
 // If chainID is nil, or tx.ChainID is zero, the chain ID will be assigned
 // by the external signer. For non-legacy transactions, the chain ID of the
-// transaction overrides the chainID parameter.
+// transaction overrides the chainID parameter. The signer UI may change the
+// nonce, gas and fees; any other change to the request is rejected.
 func (api *ExternalSigner) SignTx(account accounts.Account, tx *types.Transaction, chainID *big.Int) (*types.Transaction, error) {
 	// SendTxArgs cannot carry an authorization list.
 	if tx.Type() == types.SetCodeTxType {
 		return nil, errors.New("set-code transactions are not supported by the external signer")
 	}
 
+	args, err := signTxArgs(account, tx, chainID)
+	if err != nil {
+		return nil, err
+	}
+
+	var res signTransactionResult
+	if err := api.client.Call(&res, "account_signTransaction", args); err != nil {
+		return nil, err
+	}
+
+	return checkSignedTx(account, tx, chainID, res.Tx)
+}
+
+// signTxArgs builds the account_signTransaction request for tx.
+func signTxArgs(account accounts.Account, tx *types.Transaction, chainID *big.Int) (*apitypes.SendTxArgs, error) {
 	data := hexutil.Bytes(tx.Data())
 
 	var to *common.MixedcaseAddress
-
 	if tx.To() != nil {
 		t := common.NewMixedcaseAddress(*tx.To())
 		to = &t
@@ -262,46 +279,53 @@ func (api *ExternalSigner) SignTx(account accounts.Account, tx *types.Transactio
 		args.AccessList = &accessList
 	}
 	if tx.Type() == types.BlobTxType {
-		args.BlobHashes = tx.BlobHashes()
-		sidecar := tx.BlobTxSidecar()
-		if sidecar == nil {
-			return nil, errors.New("blobs must be present for signing")
+		if err := setBlobArgs(args, tx); err != nil {
+			return nil, err
 		}
-		args.Blobs = sidecar.Blobs
-		args.Commitments = sidecar.Commitments
-		args.Proofs = sidecar.Proofs
 	}
 
-	var res signTransactionResult
-	if err := api.client.Call(&res, "account_signTransaction", args); err != nil {
-		return nil, err
+	return args, nil
+}
+
+func setBlobArgs(args *apitypes.SendTxArgs, tx *types.Transaction) error {
+	sidecar := tx.BlobTxSidecar()
+	if sidecar == nil {
+		return errors.New("blobs must be present for signing")
 	}
 
-	return checkSignedTx(account, tx, chainID, res.Tx)
+	args.BlobHashes = tx.BlobHashes()
+	args.BlobFeeCap = (*hexutil.Big)(tx.BlobGasFeeCap())
+	args.Blobs = sidecar.Blobs
+	args.Commitments = sidecar.Commitments
+	args.Proofs = sidecar.Proofs
+
+	return nil
 }
 
 // checkSignedTx verifies that the transaction returned by the external signer
-// has the same signing hash and chain ID as the request and is signed by the
-// requested account.
+// is the requested one, up to the nonce, gas and fees the signer UI may edit,
+// and that it is signed by the requested account.
 func checkSignedTx(account accounts.Account, want *types.Transaction, chainID *big.Int, got *types.Transaction) (*types.Transaction, error) {
 	if got == nil {
 		return nil, errors.New("external signer returned no transaction")
 	}
 
-	// The signing hash of typed txs takes the chain ID from the signer, so the
-	// requested chain ID has to be pinned separately. A zero one is left to
-	// the external signer.
+	if got.Type() != want.Type() {
+		return nil, fmt.Errorf("external signer returned tx type %d, requested %d", got.Type(), want.Type())
+	}
+
+	// A zero requested chain ID is left to the external signer.
 	if id := requestedChainID(want, chainID); id.Sign() != 0 && id.Cmp(got.ChainId()) != 0 {
 		return nil, fmt.Errorf("external signer returned chain id %v, requested %v", got.ChainId(), id)
+	}
+
+	if !samePayload(want, got) {
+		return nil, errors.New("external signer returned a transaction that differs from the request")
 	}
 
 	signer := types.Signer(types.HomesteadSigner{})
 	if got.Protected() {
 		signer = types.LatestSignerForChainID(got.ChainId())
-	}
-
-	if signer.Hash(want) != signer.Hash(got) {
-		return nil, errors.New("external signer returned a transaction that differs from the request")
 	}
 
 	from, err := types.Sender(signer, got)
@@ -314,6 +338,29 @@ func checkSignedTx(account accounts.Account, want *types.Transaction, chainID *b
 	}
 
 	return got, nil
+}
+
+// samePayload reports whether got keeps the recipient, value, data, access
+// list and blob fields of want.
+func samePayload(want, got *types.Transaction) bool {
+	return sameRecipient(want.To(), got.To()) &&
+		want.Value().Cmp(got.Value()) == 0 &&
+		bytes.Equal(want.Data(), got.Data()) &&
+		slices.EqualFunc(want.AccessList(), got.AccessList(), sameAccessTuple) &&
+		slices.Equal(want.BlobHashes(), got.BlobHashes()) &&
+		want.BlobGasFeeCap().Cmp(got.BlobGasFeeCap()) == 0 // both nil unless a blob tx
+}
+
+func sameRecipient(a, b *common.Address) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+
+	return *a == *b
+}
+
+func sameAccessTuple(a, b types.AccessTuple) bool {
+	return a.Address == b.Address && slices.Equal(a.StorageKeys, b.StorageKeys)
 }
 
 func requestedChainID(tx *types.Transaction, chainID *big.Int) *big.Int {
