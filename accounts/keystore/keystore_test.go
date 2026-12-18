@@ -19,6 +19,7 @@ package keystore
 import (
 	"math/rand"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -97,6 +98,28 @@ func TestSign(t *testing.T) {
 	}
 }
 
+func TestLock(t *testing.T) {
+	t.Parallel()
+	_, ks := tmpKeyStore(t)
+
+	a, err := ks.NewAccount("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ks.Unlock(a, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ks.Lock(a.Address); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := ks.SignHash(accounts.Account{Address: a.Address}, testSigData); err != ErrLocked {
+		t.Fatalf("have %v, want %v", err, ErrLocked)
+	}
+}
+
 func TestDeleteLocksAccount(t *testing.T) {
 	t.Parallel()
 	_, ks := tmpKeyStore(t)
@@ -142,8 +165,139 @@ func TestUnlockInFlightWhileDeleteCompletes(t *testing.T) {
 		t.Fatal("deleted key was published")
 	}
 
+	for _, w := range key.PrivateKey.D.Bits() {
+		if w != 0 {
+			t.Fatal("rejected key was not zeroed")
+		}
+	}
+
 	if _, err := ks.SignHash(accounts.Account{Address: a.Address}, testSigData); err == nil {
 		t.Fatal("deleted account can sign")
+	}
+}
+
+func TestDeleteDuplicateKeepsAccountUnlocked(t *testing.T) {
+	t.Parallel()
+	dir, ks := tmpKeyStore(t)
+
+	a, err := ks.NewAccount("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	keyjson, err := os.ReadFile(a.URL.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dup := accounts.Account{Address: a.Address, URL: accounts.URL{Scheme: KeyStoreScheme, Path: filepath.Join(dir, "duplicate")}}
+	if err := os.WriteFile(dup.URL.Path, keyjson, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ks.cache.add(dup)
+
+	if err := ks.Unlock(a, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ks.Delete(dup, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := ks.SignHash(accounts.Account{Address: a.Address}, testSigData); err != nil {
+		t.Fatalf("account locked while another key file remains: %v", err)
+	}
+
+	if err := ks.Delete(a, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := ks.SignHash(accounts.Account{Address: a.Address}, testSigData); err == nil {
+		t.Fatal("deleted account can still sign")
+	}
+}
+
+func TestDeleteRemoveFailureKeepsAccount(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs a directory the test user can't write")
+	}
+
+	t.Parallel()
+	dir, ks := tmpKeyStore(t)
+
+	a, err := ks.NewAccount("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ks.Unlock(a, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(dir, 0500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(dir, 0700); err != nil {
+			t.Error(err)
+		}
+	})
+
+	if err := ks.Delete(a, ""); err == nil {
+		t.Fatal("delete succeeded on a read-only keystore")
+	}
+
+	if !ks.HasAddress(a.Address) {
+		t.Fatal("account dropped although its file remains")
+	}
+
+	if _, err := ks.SignHash(accounts.Account{Address: a.Address}, testSigData); err != nil {
+		t.Fatalf("account locked although its file remains: %v", err)
+	}
+}
+
+func TestDeleteLocksBeforeWalletEvents(t *testing.T) {
+	t.Parallel()
+	_, ks := tmpKeyStore(t)
+
+	a, err := ks.NewAccount("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ks.Unlock(a, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Nobody reads events until the account is locked.
+	events := make(chan accounts.WalletEvent)
+	sub := ks.Subscribe(events)
+	defer sub.Unsubscribe()
+
+	done := make(chan error, 1)
+	go func() { done <- ks.Delete(a, "") }()
+
+	deadline := time.After(5 * time.Second)
+	for {
+		if _, err := ks.SignHash(accounts.Account{Address: a.Address}, testSigData); err != nil {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("account still unlocked while wallet events are pending")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+
+	for {
+		select {
+		case <-events:
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
 	}
 }
 

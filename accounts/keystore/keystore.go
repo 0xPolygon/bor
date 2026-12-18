@@ -254,15 +254,21 @@ func (ks *KeyStore) Delete(a accounts.Account, passphrase string) error {
 	// The order is crucial here. The key is dropped from the
 	// cache after the file is gone so that a reload happening in
 	// between won't insert it into the cache again.
-	err = os.Remove(a.URL.Path)
-	if err == nil {
-		ks.cache.delete(a)
-		ks.refreshWallets()
-		// Drop any unlocked copy so the deleted key can't keep signing.
-		_ = ks.Lock(a.Address)
+	if err := os.Remove(a.URL.Path); err != nil {
+		return err
 	}
 
-	return err
+	ks.cache.delete(a)
+
+	// Drop the unlocked key unless a duplicate key file still holds it. Done
+	// before refreshWallets, which can block on wallet event subscribers.
+	if !ks.cache.hasAddress(a.Address) {
+		ks.lock(a.Address)
+	}
+
+	ks.refreshWallets()
+
+	return nil
 }
 
 // SignHash calculates a ECDSA signature for the given hash. The produced
@@ -331,14 +337,18 @@ func (ks *KeyStore) Unlock(a accounts.Account, passphrase string) error {
 
 // Lock removes the private key with the given address from memory.
 func (ks *KeyStore) Lock(addr common.Address) error {
+	ks.lock(addr)
+
+	return nil
+}
+
+func (ks *KeyStore) lock(addr common.Address) {
 	ks.mu.Lock()
 	unl, found := ks.unlocked[addr]
 	ks.mu.Unlock()
 	if found {
 		ks.expire(addr, unl, time.Duration(0)*time.Nanosecond)
 	}
-
-	return nil
 }
 
 // TimedUnlock unlocks the given account with the passphrase. The account
