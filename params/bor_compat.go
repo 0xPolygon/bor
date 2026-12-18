@@ -171,9 +171,10 @@ func scheduleChange[T comparable](a, b map[string]T, w readWindow) *big.Int {
 	}
 
 	// Reading an empty or unparsable schedule panics, so one only on one side
-	// differs at every block in the window.
+	// is a change from the window start, past its end too: some reads there
+	// remain, such as the backup multiplier logged at sealing.
 	if (len(na) == 0) != (len(nb) == 0) {
-		return w.readIn(w.from.Uint64(), end)
+		return w.readIn(w.from.Uint64(), math.MaxUint64)
 	}
 
 	points := schedulePoints(na, nb, w.from.Uint64(), end)
@@ -281,13 +282,14 @@ func addressSchedule(m map[string]string) map[string]common.Address {
 }
 
 // scheduleByBlock parses the keys the way borKeyValueConfigHelper does, so
-// "01" and "1" are the same block. The helper panics on a key it can't parse,
-// so such a schedule reads like an empty one: unusable.
-func scheduleByBlock[T any](m map[string]T) map[uint64]T {
+// "01" and "1" are the same block. The helper panics on a key it can't parse
+// and picks either value for aliases like "0" and "00", so a schedule with
+// either reads like an empty one: unusable.
+func scheduleByBlock[T comparable](m map[string]T) map[uint64]T {
 	out := make(map[uint64]T, len(m))
 	for k, v := range m {
 		n, err := strconv.ParseUint(k, 10, 64)
-		if err != nil {
+		if prev, dup := out[n]; err != nil || (dup && prev != v) {
 			return nil
 		}
 		out[n] = v

@@ -1513,6 +1513,7 @@ func TestCheckCompatibleBorRules(t *testing.T) {
 	}{
 		{"unchanged", func(*BorConfig) {}, 1000, none},
 		{"same schedule, redundant key", func(c *BorConfig) { c.Period["40"] = 2 }, 1000, none},
+		{"same value under two aliases", func(c *BorConfig) { c.Period["00"] = 2 }, 1000, none},
 		{"same schedule, non-canonical key", func(c *BorConfig) { delete(c.Period, "100"); c.Period["0100"] = 1 }, 1000, none},
 		{"schedule changed above head", func(c *BorConfig) { c.Period["100"] = 3 }, 99, none},
 		{"schedule changed below head", func(c *BorConfig) { c.Period["100"] = 3 }, 150, 99},
@@ -1686,11 +1687,11 @@ func TestCheckCompatibleBorReadWindows(t *testing.T) {
 				c.BackupMultiplier = map[string]uint64{"0": 0}
 			}
 		}, 0},
-		{"backup multiplier dropped after rio", new(big.Int), nil, func(c *BorConfig, v uint64) {
+		{"backup multiplier dropped after rio, still read at sealing", new(big.Int), nil, func(c *BorConfig, v uint64) {
 			if v == 0 {
 				c.BackupMultiplier = map[string]uint64{"0": 0}
 			}
-		}, none},
+		}, 0},
 		{"producer delay dropped, read at the first sprint start", nil, map[string]uint64{"0": 4}, func(c *BorConfig, v uint64) {
 			if v == 0 {
 				c.ProducerDelay = map[string]uint64{"0": 0}
@@ -1814,6 +1815,71 @@ func TestCheckCompatibleCoversEveryBorField(t *testing.T) {
 		genesisRule := slices.Contains([]string{"ValidatorContract", "StateReceiverContract", "IndoreBlock", "RioBlock"}, field.Name)
 		if err == nil || (!genesisRule && err.RewindToBlock != 9) {
 			t.Errorf("%s: got %v, want a compatibility error", field.Name, err)
+		}
+	}
+}
+
+// A schedule the consensus code can't read (empty, a key it can't parse,
+// aliases with different values) is a change against a usable one from the
+// window start on, even past the window's end.
+func TestCheckCompatibleBorUnusableSchedules(t *testing.T) {
+	t.Parallel()
+
+	usable := map[string]uint64{"0": 1}
+	for _, tt := range []struct {
+		name   string
+		period map[string]uint64
+		want   bool
+	}{
+		{"usable", map[string]uint64{"0": 1}, false},
+		{"equal aliases", map[string]uint64{"0": 1, "00": 1}, false},
+		{"missing", nil, true},
+		{"empty", map[string]uint64{}, true},
+		{"unparsable key", map[string]uint64{"0": 1, "x": 1}, true},
+		{"aliases with different values", map[string]uint64{"0": 1, "00": 2}, true},
+	} {
+		for _, rio := range []*big.Int{nil, new(big.Int)} {
+			for _, field := range []string{"Period", "BackupMultiplier"} {
+				cfg := func(m map[string]uint64) *ChainConfig {
+					b := &BorConfig{RioBlock: rio}
+					reflect.ValueOf(b).Elem().FieldByName(field).Set(reflect.ValueOf(m))
+					return &ChainConfig{Bor: b}
+				}
+				for range 8 {
+					err := cfg(usable).CheckCompatible(cfg(tt.period), 1000, 0)
+					if got := err != nil && err.RewindToBlock == 0; got != tt.want {
+						t.Errorf("%s %s, rio %v: got %v, want a change %v", field, tt.name, rio, err, tt.want)
+						break
+					}
+				}
+			}
+		}
+	}
+}
+
+// The lowest change wins whatever order the schedule keys come out of the map.
+func TestCheckCompatibleBorScheduleKeyOrder(t *testing.T) {
+	t.Parallel()
+
+	stored := &ChainConfig{Bor: &BorConfig{Period: map[string]uint64{"0": 2, "100": 1}}}
+	newer := &ChainConfig{Bor: &BorConfig{Period: map[string]uint64{"0": 2, "40": 5, "45": 6, "100": 3}}}
+	for range 64 {
+		if err := stored.CheckCompatible(newer, 1000, 0); err == nil || err.RewindToBlock != 39 {
+			t.Fatalf("got %v, want a rewind to block 39", err)
+		}
+	}
+}
+
+// Aliases with different values read either one, in map order, so the
+// schedule is unusable whichever value a single read happens to pick.
+func TestCheckCompatibleBorScheduleAliases(t *testing.T) {
+	t.Parallel()
+
+	stored := &ChainConfig{Bor: &BorConfig{Period: map[string]uint64{"0": 2}}}
+	newer := &ChainConfig{Bor: &BorConfig{Period: map[string]uint64{"0": 2, "00": 3}}}
+	for range 32 {
+		if err := stored.CheckCompatible(newer, 1000, 0); err == nil || err.RewindToBlock != 0 {
+			t.Fatalf("got %v, want a rewind to block 0", err)
 		}
 	}
 }
