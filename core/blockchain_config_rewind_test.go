@@ -115,9 +115,11 @@ func TestConfigRewindRefusal(t *testing.T) {
 		refuse         bool
 	}{
 		{"no change", bor, bor, nil, 1000, false},
-		{"at the window edge", bor, bor, deep, 228, false},
+		{"inside the window", bor, bor, deep, 227, false},
+		{"at the window edge", bor, bor, deep, 228, true},
 		{"past the window", bor, bor, deep, 229, true},
-		{"genesis rewind past the window", bor, bor, &params.ConfigCompatError{What: "Bor sprint schedule"}, 129, true},
+		{"genesis rewind inside the window", bor, bor, &params.ConfigCompatError{What: "Bor sprint schedule"}, 127, false},
+		{"genesis rewind at the window edge", bor, bor, &params.ConfigCompatError{What: "Bor sprint schedule"}, 128, true},
 		{"Bor config removed", bor, plain, &params.ConfigCompatError{What: "Bor config"}, 1000, true},
 		{"Bor config added", plain, bor, &params.ConfigCompatError{What: "Bor config"}, 1000, true},
 		{"no stored config", nil, bor, deep, 1000, true},

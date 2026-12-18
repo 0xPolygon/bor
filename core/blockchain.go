@@ -996,13 +996,14 @@ func logConfigRewind(compatErr *params.ConfigCompatError, head *big.Int) {
 }
 
 // configRewindRefusal refuses to start a Bor chain, stored or new, whose config
-// change needs a rewind deeper than the in-memory state window. Geth rewinds
+// change needs a rewind of window blocks or more: hash-scheme nodes keep no
+// state that far back, so SetHead would walk back further still. Geth rewinds
 // silently, but some Bor forks leave no trace in the blocks they cover, so a
 // node that followed past one on an older release would lose that whole range,
 // often falling back to a resync, with only a warning to show for it.
 func configRewindRefusal(stored, config *params.ChainConfig, compatErr *params.ConfigCompatError, head uint64, window uint64) error {
 	isBor := config.Bor != nil || (stored != nil && stored.Bor != nil)
-	if !isBor || compatErr == nil || compatErr.RewindToTime > 0 || head <= compatErr.RewindToBlock+window {
+	if !isBor || compatErr == nil || compatErr.RewindToTime > 0 || head < compatErr.RewindToBlock+window {
 		return nil
 	}
 
