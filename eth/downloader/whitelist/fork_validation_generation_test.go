@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -96,8 +97,8 @@ func (d *countingDB) Get(key []byte) ([]byte, error) {
 }
 
 // A cache clear keeps lastValidForkBlock, so the distance check passes for a
-// block far above the whitelisted entry; the walk itself must stop at the limit.
-func TestCheckForkCorrectnessBoundsTheWalk(t *testing.T) {
+// block far above the whitelisted entry: the walk must still reach the entry.
+func TestCheckForkCorrectnessWalksToTheEntryAfterCacheClear(t *testing.T) {
 	db := &countingDB{Database: rawdb.NewMemoryDatabase()}
 	s := NewMockService(db)
 	s.maxForkCorrectnessLimit = 16
@@ -110,8 +111,7 @@ func TestCheckForkCorrectnessBoundsTheWalk(t *testing.T) {
 	s.ProcessMilestone(7, [32]byte{7})
 	s.lastValidForkBlock.Store(99)
 
-	require.False(t, checkFork(s, canonical[23:24]), "a walk within the limit reaches the entry")
-	require.True(t, checkFork(s, canonical[24:25]), "a walk past the limit is cut short")
+	require.False(t, checkFork(s, canonical[100:]), "a walk longer than the limit still reaches the entry")
 	require.Empty(t, s.forkValidationCache)
 
 	// At exactly the limit the segment is still walked.
@@ -130,6 +130,102 @@ func TestCheckForkCorrectnessBoundsTheWalk(t *testing.T) {
 	valid, current := s.checkForkCorrectness(nil, s.finalityGeneration.Load()+1)
 	require.True(t, valid)
 	require.True(t, current, "an empty chain doesn't depend on the finality")
+
+	_, current = s.checkForkCorrectness(canonical[7:8], s.finalityGeneration.Load()+1)
+	require.False(t, current, "a result read at another generation is discarded")
+}
+
+// Heimdall polls re-process the latest entries every tick: an unchanged entry
+// must keep the cache, a changed one must clear it.
+func TestProcessUnchangedEntryKeepsForkValidation(t *testing.T) {
+	processes := map[string]func(*Service, uint64, common.Hash){
+		"milestone":  (*Service).ProcessMilestone,
+		"checkpoint": (*Service).ProcessCheckpoint,
+	}
+
+	for name, process := range processes {
+		t.Run(name, func(t *testing.T) {
+			s := NewMockService(rawdb.NewMemoryDatabase())
+			process(s, 7, common.Hash{7})
+			s.forkValidationCache[common.Hash{1}] = true
+			generation := s.finalityGeneration.Load()
+
+			process(s, 7, common.Hash{7})
+			require.Equal(t, generation, s.finalityGeneration.Load())
+			require.True(t, s.forkValidationCache[common.Hash{1}])
+
+			process(s, 7, common.Hash{8})
+			require.Equal(t, generation+1, s.finalityGeneration.Load())
+			require.Empty(t, s.forkValidationCache)
+
+			process(s, 8, common.Hash{8})
+			require.Equal(t, generation+2, s.finalityGeneration.Load())
+		})
+	}
+}
+
+// headerReadGate blocks the first header read once armed.
+type headerReadGate struct {
+	ethdb.Database
+	armed   atomic.Bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (d *headerReadGate) Get(key []byte) ([]byte, error) {
+	if len(key) == 41 && key[0] == 'h' && d.armed.CompareAndSwap(true, false) {
+		close(d.entered)
+		<-d.release
+	}
+	return d.Database.Get(key)
+}
+
+// Publishing a milestone must not wait for a fork walk, and the walk proven
+// against the old milestone must be discarded.
+func TestProcessMilestoneDoesNotWaitForTheWalk(t *testing.T) {
+	db := &headerReadGate{
+		Database: rawdb.NewMemoryDatabase(),
+		entered:  make(chan struct{}),
+		release:  make(chan struct{}),
+	}
+	s := NewMockService(db)
+
+	canonical := createMockChain(0, 10, [32]byte{})
+	for _, h := range canonical {
+		rawdb.WriteHeader(db, h)
+	}
+	s.ProcessCheckpoint(2, canonical[2].Hash())
+	s.ProcessMilestone(2, canonical[2].Hash())
+	generation := s.finalityGeneration.Load()
+
+	db.armed.Store(true)
+	type result struct{ valid, current bool }
+	walked := make(chan result, 1)
+	go func() {
+		valid, current := s.checkForkCorrectness(canonical[6:7], generation)
+		walked <- result{valid, current}
+	}()
+	select {
+	case <-db.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the walk did not read a header")
+	}
+
+	published := make(chan struct{})
+	go func() {
+		s.ProcessMilestone(4, canonical[4].Hash())
+		close(published)
+	}()
+	select {
+	case <-published:
+	case <-time.After(5 * time.Second):
+		close(db.release)
+		t.Fatal("milestone publication waited for the walk")
+	}
+	close(db.release)
+
+	require.Equal(t, result{false, false}, <-walked)
+	require.Empty(t, s.forkValidationCache)
 }
 
 func TestPurgeMilestonesAfterInvalidatesForkValidation(t *testing.T) {
