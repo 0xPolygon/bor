@@ -346,7 +346,7 @@ func (p *Publisher) primeBackfillLocked(info tailInfo, number uint64) {
 	p.pendingFrom, p.pendingTo = from, to
 
 	if dangling {
-		p.danglingDebt, p.danglingSealed = exact, false
+		p.danglingDebt, p.danglingSeal = exact, common.Hash{}
 	}
 }
 
@@ -358,6 +358,10 @@ func (p *Publisher) primeBackfillLocked(info tailInfo, number uint64) {
 // a partial delivery, and a duplicate generation is cheaper than a hole.
 func backfillStart(info tailInfo, number uint64) (from uint64, dangling bool) {
 	switch {
+	case reopenedBelow(info, number):
+		// A window reopened at or below the last seal: the newest generation
+		// there is unsealed, so the older seal says nothing about it.
+		return info.tipOpenHeight, true
 	case info.sealDecoded:
 		return info.lastSealHeight + 1, false
 	case info.haveSeal:
@@ -370,6 +374,13 @@ func backfillStart(info tailInfo, number uint64) (from uint64, dangling bool) {
 	}
 
 	return 0, false
+}
+
+// reopenedBelow reports a trailing open window below number that sits at or
+// below the read's last seal, i.e. a height reopened after it was sealed.
+func reopenedBelow(info tailInfo, number uint64) bool {
+	return info.tipOpen && info.haveSeal && info.tipOpenHeight < number &&
+		info.tipOpenHeight <= info.lastSealHeight
 }
 
 // holdNewLocked gates entries appended from here on while letting

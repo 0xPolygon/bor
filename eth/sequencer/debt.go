@@ -58,7 +58,7 @@ func (p *Publisher) settleDanglingDebtLocked(info tailInfo) {
 	if p.pendingFrom == 0 || p.pendingFrom > h {
 		// Drained or dropped since it was primed: the marker no longer names
 		// owed debt. Clearing on every read keeps it off every debt writer.
-		p.danglingDebt, p.danglingSealed = 0, false
+		p.danglingDebt, p.danglingSeal = 0, common.Hash{}
 
 		return
 	}
@@ -66,29 +66,30 @@ func (p *Publisher) settleDanglingDebtLocked(info tailInfo) {
 	if info.tipOpen && info.tipOpenHeight == h {
 		// A newer window reopened the height after its seal: that generation
 		// is the one dangling now, and the seal proves nothing about it.
-		p.danglingSealed = false
+		p.danglingSeal = common.Hash{}
 
 		return
 	}
 
-	if p.sealsDanglingLocked(info, h) {
-		p.danglingSealed = true
+	if info.sealDecoded && info.lastSealHeight == h {
+		p.danglingSeal = info.lastSealHash
 	}
 
-	if p.danglingSealed && p.pendingFrom == h {
+	if p.pendingFrom == h && p.danglingProvenLocked(h) {
 		p.settleDanglingLocked(h)
 	}
 }
 
-// sealsDanglingLocked reports whether info decoded the canonical seal at h.
-func (p *Publisher) sealsDanglingLocked(info tailInfo, h uint64) bool {
-	return info.sealDecoded && info.lastSealHeight == h &&
-		p.chain != nil && p.chain.GetCanonicalHash(h) == info.lastSealHash
+// danglingProvenLocked reports whether the seal read at the dangling height h
+// is still the canonical block there; a reorg since the read voids it.
+func (p *Publisher) danglingProvenLocked(h uint64) bool {
+	return p.danglingSeal != (common.Hash{}) && p.chain != nil &&
+		p.chain.GetCanonicalHash(h) == p.danglingSeal
 }
 
 // settleDanglingLocked drops the settled dangling height h, the lowest owed.
 func (p *Publisher) settleDanglingLocked(h uint64) {
-	p.danglingDebt, p.danglingSealed = 0, false
+	p.danglingDebt, p.danglingSeal = 0, common.Hash{}
 
 	if p.pendingTo == h {
 		p.pendingFrom, p.pendingTo, p.pendingEntries = 0, 0, 0
@@ -233,7 +234,7 @@ func (p *Publisher) drainDebtLocked(fresh *journal, cur commitment.Head, lo, hi 
 	)
 
 	for ; n <= hi; n++ {
-		if n == p.danglingDebt && p.danglingSealed {
+		if n == p.danglingDebt && p.danglingProvenLocked(n) {
 			continue // its producer sealed it: rebuilding only adds a generation
 		}
 

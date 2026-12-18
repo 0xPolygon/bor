@@ -309,8 +309,8 @@ func TestDanglingDebtSurvivesMerge(t *testing.T) {
 	// Height 3 is still owed first: the seal at 4 is kept, not applied yet.
 	p.settleDanglingDebtLocked(sealAt4)
 
-	if p.pendingFrom != 3 || p.danglingDebt != 4 || !p.danglingSealed {
-		t.Fatalf("pending from %d dangling %d sealed %v, want 3, 4 and the seal kept", p.pendingFrom, p.danglingDebt, p.danglingSealed)
+	if p.pendingFrom != 3 || p.danglingDebt != 4 || p.danglingSeal != canonical {
+		t.Fatalf("pending from %d dangling %d seal %x, want 3, 4 and the seal kept", p.pendingFrom, p.danglingDebt, p.danglingSeal)
 	}
 
 	fresh := newJournal()
@@ -355,18 +355,61 @@ func TestDanglingSealProofAppliesAtItsHeight(t *testing.T) {
 			p.pendingFrom = 4 // a drain batch ended below the dangling height
 			p.settleDanglingDebtLocked(tailInfo{})
 
-			if p.pendingFrom != tc.wantFrom || p.danglingSealed {
-				t.Fatalf("pending from %d sealed %v, want %d and no proof left", p.pendingFrom, p.danglingSealed, tc.wantFrom)
+			if p.pendingFrom != tc.wantFrom || p.danglingSeal != (common.Hash{}) {
+				t.Fatalf("pending from %d seal %x, want %d and no proof left", p.pendingFrom, p.danglingSeal, tc.wantFrom)
 			}
 
 			// A fresh dangling window starts without a proof.
-			p.danglingSealed = true
+			p.danglingSeal = canonical
 			p.primeBackfillLocked(reopened, 5)
 
-			if p.danglingSealed {
+			if p.danglingSeal != (common.Hash{}) {
 				t.Fatal("priming a dangling window kept a stale seal proof")
 			}
 		})
+	}
+}
+
+// A reorg that replaces the sealed block voids the proof: the height is owed
+// again, so neither the drain nor a later read may skip it.
+func TestDanglingSealProofVoidedByReorg(t *testing.T) {
+	sealed := common.Hash{0x04}
+	sealAt4 := tailInfo{sealDecoded: true, haveSeal: true, lastSealHeight: 4, lastSealHash: sealed}
+
+	chain := &fakeChain{canonical: map[uint64]common.Hash{4: sealed}, blocks: map[uint64]*types.Block{}}
+	for n := uint64(3); n <= 5; n++ {
+		chain.blocks[n] = types.NewBlockWithHeader(&types.Header{Number: new(big.Int).SetUint64(n)})
+	}
+
+	p := barePublisher()
+	p.chain = chain
+	p.danglingDebt, p.pendingFrom, p.pendingTo = 4, 3, 5
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.settleDanglingDebtLocked(sealAt4)
+	chain.canonical[4] = common.Hash{0x44} // reorged
+
+	fresh := newJournal()
+	p.drainDebtLocked(fresh, p.head, 3, 5)
+
+	var heights []uint64
+	for _, it := range fresh.items {
+		if it.kind == entryOpen {
+			heights = append(heights, it.height)
+		}
+	}
+
+	if !slices.Equal(heights, []uint64{3, 4, 5}) {
+		t.Fatalf("drained %v, want [3 4 5]: a reorged height is owed again", heights)
+	}
+
+	p.danglingDebt, p.pendingFrom, p.pendingTo = 4, 4, 5
+	p.settleDanglingDebtLocked(tailInfo{})
+
+	if p.pendingFrom != 4 {
+		t.Fatalf("pending from %d, want 4: a reorged seal must not settle", p.pendingFrom)
 	}
 }
 
@@ -383,14 +426,14 @@ func TestDanglingDebtMarkerClearsPastTheDebt(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p := barePublisher()
 			p.chain = &fakeChain{}
-			p.danglingDebt, p.danglingSealed, p.pendingFrom, p.pendingTo = 4, true, tc.pendingFrom, tc.pendingTo
+			p.danglingDebt, p.danglingSeal, p.pendingFrom, p.pendingTo = 4, common.Hash{0x04}, tc.pendingFrom, tc.pendingTo
 
 			p.mu.Lock()
 			p.settleDanglingDebtLocked(tailInfo{})
-			marked, sealed, from := p.danglingDebt, p.danglingSealed, p.pendingFrom
+			marked, seal, from := p.danglingDebt, p.danglingSeal, p.pendingFrom
 			p.mu.Unlock()
 
-			if marked != 0 || sealed || from != tc.pendingFrom {
+			if marked != 0 || seal != (common.Hash{}) || from != tc.pendingFrom {
 				t.Fatalf("dangling %d pending from %d, want the marker cleared and the debt untouched", marked, from)
 			}
 		})
@@ -403,11 +446,14 @@ func TestBackfillStart(t *testing.T) {
 		from     uint64
 		dangling bool
 	}{
-		"decoded seal":          {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 7}, 8, false},
-		"inferred seal":         {tailInfo{haveSeal: true, lastSealHeight: 7}, 7, false},
-		"open window below":     {tailInfo{tipOpen: true, tipOpenHeight: 9}, 9, true},
-		"open window at number": {tailInfo{tipOpen: true, tipOpenHeight: 10}, 0, false},
-		"nothing in view":       {tailInfo{}, 0, false},
+		"decoded seal":                   {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 7}, 8, false},
+		"inferred seal":                  {tailInfo{haveSeal: true, lastSealHeight: 7}, 7, false},
+		"open window below":              {tailInfo{tipOpen: true, tipOpenHeight: 9}, 9, true},
+		"open window at number":          {tailInfo{tipOpen: true, tipOpenHeight: 10}, 0, false},
+		"nothing in view":                {tailInfo{}, 0, false},
+		"parent reopened after its seal": {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 9, tipOpen: true, tipOpenHeight: 9}, 9, true},
+		"reopened at our height":         {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 10, tipOpen: true, tipOpenHeight: 10}, 11, false},
+		"next window after the seal":     {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 8, tipOpen: true, tipOpenHeight: 9}, 9, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			from, dangling := backfillStart(tc.info, 10)
