@@ -3181,8 +3181,8 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 		log.Warn("Slow block batch flush", "block", block.NumberU64(), "elapsed", common.PrettyDuration(batchFlushDuration))
 	}
 
-	if bc.skipSideState(block) {
-		return nil, nil
+	if skip, err := bc.prepareStateCommit(block); skip || err != nil {
+		return nil, err
 	}
 	// Commit all cached state changes into underlying memory database.
 	commitStart := time.Now()
@@ -3304,9 +3304,6 @@ func (bc *BlockChain) ValidateLocalBlock(block *types.Block) error {
 // writeBlockAndSetHead is the internal implementation of WriteBlockAndSetHead.
 // This function expects the chain mutex to be held.
 func (bc *BlockChain) writeBlockAndSetHead(block *types.Block, receipts []*types.Receipt, logs []*types.Log, state *state.StateDB, emitHeadEvent bool, stateless bool) (status WriteStatus, err error) {
-	if err := bc.retryFailedCap(); err != nil {
-		return NonStatTy, err
-	}
 	stateSyncLogs, err := bc.writeBlockWithState(block, receipts, logs, state)
 	if err != nil {
 		return NonStatTy, err
@@ -3347,17 +3344,27 @@ type stateCapFailure struct {
 	err  error
 }
 
-// retryFailedCap retries a failed cap from the head (or from the failed root
-// while the head's state is still being committed) and returns the error if it
-// still fails. Block writes stop on it, as they did when pathdb capped inside
-// Update, instead of growing the layer tree without bound.
+// prepareStateCommit stops a state commit while a cap keeps failing and reports
+// whether the block's state should be skipped (see skipSideState).
+func (bc *BlockChain) prepareStateCommit(block *types.Block) (bool, error) {
+	if err := bc.retryFailedCap(); err != nil {
+		return false, err
+	}
+	return bc.skipSideState(block), nil
+}
+
+// retryFailedCap retries a failed cap and returns the error if it still fails.
+// State commits stop on it, as they did when pathdb capped inside Update,
+// instead of growing the layer tree without bound. It retries from the head,
+// or from the failed root while a selected branch is being replayed or the
+// head's state is still being committed.
 func (bc *BlockChain) retryFailedCap() error {
 	failed := bc.capFailure.Load()
 	if failed == nil {
 		return nil
 	}
 	root := bc.CurrentBlock().Root
-	if !bc.HasCommittedState(root) {
+	if bc.replayChosen || !bc.HasCommittedState(root) {
 		root = failed.root
 	}
 	bc.capCanonicalState(root)

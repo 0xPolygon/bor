@@ -9988,10 +9988,12 @@ func TestFailedCapStopsBlockWrites(t *testing.T) {
 	tests := []struct {
 		name      string
 		persist   bool
+		replay    bool
 		wantError bool
 	}{
-		{"cap recovers from the head", false, false},
-		{"cap keeps failing", true, true},
+		{"cap recovers from the head", false, false, false},
+		{"cap keeps failing", true, false, true},
+		{"selected replay retries the failed root", false, true, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -10006,6 +10008,9 @@ func TestFailedCapStopsBlockWrites(t *testing.T) {
 			require.NotNil(t, chain.capFailure.Load())
 			if tt.persist {
 				require.NoError(t, chain.triedb.Disable())
+			}
+			if tt.replay {
+				defer chain.keepAncestorState(true)()
 			}
 
 			_, err = chain.InsertChain(blocks[1:], false)
