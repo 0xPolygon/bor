@@ -310,6 +310,15 @@ func SetupGenesisBlock(db ethdb.Database, triedb *triedb.Database, genesis *Gene
 	return SetupGenesisBlockWithOverride(db, triedb, genesis, nil)
 }
 
+// warnBorOverrideChanges logs the overrides a new config changes for blocks the
+// node already has. They apply without a rewind, see params.BorOverrideChanges.
+func warnBorOverrideChanges(stored, newcfg *params.BorConfig, head *big.Int) {
+	for _, c := range params.BorOverrideChanges(stored, newcfg, head) {
+		log.Warn("Bor override changed for blocks this node already has, applying without a rewind",
+			"override", c.Field, "block", c.Block, "head", head)
+	}
+}
+
 func SetupGenesisBlockWithOverride(db ethdb.Database, triedb *triedb.Database, genesis *Genesis, overrides *ChainOverrides) (*params.ChainConfig, common.Hash, *params.ConfigCompatError, error) {
 	// Copy the genesis, so we can operate on a copy.
 	genesis = genesis.copy()
@@ -398,10 +407,9 @@ func SetupGenesisBlockWithOverride(db ethdb.Database, triedb *triedb.Database, g
 	// TODO(rjl493456442) better to define the comparator of chain config
 	// and short circuit if the chain config is not changed.
 	compatErr := storedCfg.CheckCompatible(newCfg, head.Number.Uint64(), head.Time)
-	// Bor rules such as the genesis schedule keys and system contracts take
-	// effect at block 0, so on a Bor chain, or one moving to or from Bor, a
-	// rewind to genesis is still a rewind (or a refusal), not a silent config
-	// swap.
+	warnBorOverrideChanges(storedCfg.Bor, newCfg.Bor, head.Number)
+	// Bor genesis rules apply from block 0, so on a Bor chain (or one moving to
+	// or from Bor) a rewind to genesis is a rewind, not a silent config swap.
 	isBor := newCfg.Bor != nil || storedCfg.Bor != nil
 	if compatErr != nil && ((head.Number.Uint64() != 0 && (compatErr.RewindToBlock != 0 || isBor)) || (head.Time != 0 && compatErr.RewindToTime != 0)) {
 		return newCfg, ghash, compatErr, nil

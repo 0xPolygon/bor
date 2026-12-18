@@ -2,11 +2,14 @@ package core
 
 import (
 	"maps"
+	"math/big"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/params"
 )
@@ -119,9 +122,97 @@ func TestConfigRewindRefusal(t *testing.T) {
 		{"no stored config", nil, bor, deep, 1000, true},
 		{"not a Bor chain", plain, plain, deep, 1000, false},
 		{"time based", bor, bor, &params.ConfigCompatError{RewindToTime: 5}, 1000, false},
+		{"newly scheduled fork", bor, bor, &params.ConfigCompatError{What: "Bor Rio fork block", NewBlock: big.NewInt(101), RewindToBlock: 100}, 1000, true},
 	} {
-		if err := configRewindRefusal(tt.stored, tt.config, tt.err, tt.head, 128); (err != nil) != tt.refuse {
+		err := configRewindRefusal(tt.stored, tt.config, tt.err, tt.head, 128)
+		if (err != nil) != tt.refuse {
 			t.Errorf("%s: got %v, want refusal %v", tt.name, err, tt.refuse)
 		}
+		if err != nil && !strings.Contains(err.Error(), "("+tt.err.What+")") {
+			t.Errorf("%s: refusal %q doesn't name the rule", tt.name, err)
+		}
+	}
+}
+
+// insertBorChain stores a chain of n blocks on a Bor genesis with the given
+// config, and returns the blocks.
+func insertBorChain(t *testing.T, db ethdb.Database, genesis *Genesis, n int) []*types.Block {
+	t.Helper()
+	bc, err := NewBlockChain(db, genesis, ethash.NewFaker(), DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bc.Stop()
+	_, blocks, _ := GenerateChainWithGenesis(genesis, ethash.NewFaker(), n, nil)
+	if _, err := bc.InsertChain(blocks, false); err != nil {
+		t.Fatal(err)
+	}
+	return blocks
+}
+
+// Overrides added for blocks a node already has ship with incident fixes: the
+// node keeps its head and stores the new config.
+func TestBorOverrideChangeOnRestart(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	stored := borGenesis(map[string]uint64{"0": 16})
+	blocks := insertBorChain(t, db, stored, 10)
+
+	newer := borGenesis(map[string]uint64{"0": 16})
+	newer.Config.Bor.SkipValidatorByteCheck = []uint64{3}
+	cfg := DefaultConfig()
+	cfg.TriesInMemory = 2
+	bc, err := NewBlockChain(db, newer, ethash.NewFaker(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bc.Stop()
+	if head := bc.CurrentBlock().Hash(); head != blocks[len(blocks)-1].Hash() {
+		t.Fatalf("head moved to %d", bc.CurrentBlock().Number)
+	}
+	if got := rawdb.ReadChainConfig(db, rawdb.ReadCanonicalHash(db, 0)).Bor.SkipValidatorByteCheck; !slices.Equal(got, []uint64{3}) {
+		t.Fatalf("stored skipped byte checks %v, want [3]", got)
+	}
+}
+
+// The refusal depth counts headers above the block head, which a rewind would
+// also drop.
+func TestBorConfigRefusalCountsHeaders(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	stored := borGenesis(map[string]uint64{"0": 16})
+	bc, err := NewBlockChain(db, stored, ethash.NewFaker(), DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, blocks, _ := GenerateChainWithGenesis(stored, ethash.NewFaker(), 30, nil)
+	if _, err := bc.InsertChain(blocks[:6], false); err != nil {
+		t.Fatal(err)
+	}
+	headers := make([]*types.Header, 0, len(blocks)-6)
+	for _, b := range blocks[6:] {
+		headers = append(headers, b.Header())
+	}
+	if _, err := bc.InsertHeaderChain(headers); err != nil {
+		t.Fatal(err)
+	}
+	bc.Stop()
+
+	cfg := DefaultConfig()
+	cfg.TriesInMemory = 10
+	_, err = NewBlockChain(db, borGenesis(map[string]uint64{"0": 16, "5": 32}), ethash.NewFaker(), cfg)
+	if err == nil || !strings.Contains(err.Error(), "refusing to rewind 26 blocks, from head 30") {
+		t.Fatalf("got %v, want a refusal counted from header 30", err)
+	}
+}
+
+func TestStoredHeadNumber(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	if n := storedHeadNumber(db); n != 0 {
+		t.Fatalf("empty database: got %d", n)
+	}
+	header := &types.Header{Number: big.NewInt(42)}
+	rawdb.WriteHeader(db, header)
+	rawdb.WriteHeadHeaderHash(db, header.Hash())
+	if n := storedHeadNumber(db); n != 42 {
+		t.Fatalf("got %d, want 42", n)
 	}
 }

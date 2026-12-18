@@ -735,6 +735,7 @@ func NewBlockChain(db ethdb.Database, genesis *Genesis, engine consensus.Engine,
 	if err != nil {
 		return nil, err
 	}
+	storedHead := storedHeadNumber(db)
 
 	log.Info("")
 	log.Info(strings.Repeat("-", 153))
@@ -921,16 +922,14 @@ func NewBlockChain(db ethdb.Database, genesis *Genesis, engine consensus.Engine,
 			bc.logger.OnGenesisBlock(bc.genesisBlock, alloc)
 		}
 	}
-	if err := configRewindRefusal(rawdb.ReadChainConfig(db, genesisHash), chainConfig, compatErr, bc.CurrentBlock().Number.Uint64(), bc.cfg.GetTriesInMemory()); err != nil {
+	if err := configRewindRefusal(rawdb.ReadChainConfig(db, genesisHash), chainConfig, compatErr, bc.rewindDepthHead(storedHead), bc.cfg.GetTriesInMemory()); err != nil {
 		return nil, err
 	}
 	bc.setupSnapshot()
 
 	// Rewind the chain in case of an incompatible config upgrade.
 	if compatErr != nil {
-		log.Warn("Rewinding chain to apply a changed chain config", "rule", compatErr.What,
-			"stored", compatErr.StoredBlock, "new", compatErr.NewBlock,
-			"head", bc.CurrentBlock().Number, "rewindTo", compatErr.RewindToBlock)
+		logConfigRewind(compatErr, bc.CurrentBlock().Number)
 		if compatErr.RewindToTime > 0 {
 			bc.SetHeadWithTimestamp(compatErr.RewindToTime)
 		} else {
@@ -979,6 +978,25 @@ func (bc *BlockChain) IsParallelStatelessImportEnabled() bool {
 	return bc.parallelStatelessImportEnabled.Load()
 }
 
+// storedHeadNumber is the stored header head, read before startup repair,
+// which can move the block head below what a config rewind would discard. A
+// missing head reads as 0, which only leaves the depth to the other heads.
+func storedHeadNumber(db ethdb.Reader) uint64 {
+	n, _ := rawdb.ReadHeaderNumber(db, rawdb.ReadHeadHeaderHash(db))
+	return n
+}
+
+func logConfigRewind(compatErr *params.ConfigCompatError, head *big.Int) {
+	log.Warn("Rewinding chain to apply a changed chain config", "rule", compatErr.What,
+		"stored", compatErr.StoredBlock, "new", compatErr.NewBlock, "head", head, "rewindTo", compatErr.RewindToBlock)
+}
+
+// rewindDepthHead is the highest block a config rewind would discard: the
+// stored header head, or a full or snap-synced block above it.
+func (bc *BlockChain) rewindDepthHead(storedHead uint64) uint64 {
+	return max(storedHead, bc.CurrentBlock().Number.Uint64(), bc.CurrentSnapBlock().Number.Uint64(), bc.CurrentHeader().Number.Uint64())
+}
+
 // configRewindRefusal refuses to start a Bor chain, stored or new, whose config
 // change needs a rewind deeper than the in-memory state window. Geth rewinds
 // silently, but some Bor forks leave no trace in the blocks they cover, so a
@@ -990,10 +1008,10 @@ func configRewindRefusal(stored, config *params.ChainConfig, compatErr *params.C
 		return nil
 	}
 
-	return fmt.Errorf("refusing to rewind %d blocks, from head %d to %d, to apply a changed chain config (%v): "+
+	return fmt.Errorf("refusing to rewind %d blocks, from head %d to %d, to apply a changed chain config (%s): "+
 		"if this node ran past block %d on a release with the old rule, resync it, or rewind it to block %d "+
 		"(debug_setHead on the previous release) and restart",
-		head-compatErr.RewindToBlock, head, compatErr.RewindToBlock, compatErr, compatErr.RewindToBlock, compatErr.RewindToBlock)
+		head-compatErr.RewindToBlock, head, compatErr.RewindToBlock, compatErr.What, compatErr.RewindToBlock, compatErr.RewindToBlock)
 }
 
 // NewParallelBlockChain is similar to NewBlockChain and creates a new blockchain object,

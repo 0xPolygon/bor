@@ -461,19 +461,19 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 		eth.blockchain, err = core.NewBlockChain(chainDb, config.Genesis, eth.engine, options)
 	}
 
+	if err != nil {
+		return nil, err
+	}
+
 	// Set the chain head event subscription function for private tx store
 	relayService.SetchainEventSubFn(eth.blockchain.SubscribeChainEvent)
 
 	// Set parallel stateless import toggle on blockchain
-	if err == nil && eth.blockchain != nil && config.EnableParallelStatelessImport {
+	if config.EnableParallelStatelessImport {
 		eth.blockchain.ParallelStatelessImportEnable()
 		if config.EnableParallelStatelessImportWorkers > 0 {
 			eth.blockchain.SetParallelStatelessImportWorkers(config.EnableParallelStatelessImportWorkers)
 		}
-	}
-
-	if err != nil {
-		return nil, err
 	}
 
 	// Set blockchain reference for fork detection in whitelist service

@@ -11,8 +11,9 @@ import (
 )
 
 // checkBorCompatible treats adding or removing the Bor config as a change from
-// genesis; two non-Bor configs are left to the upstream checks.
-func checkBorCompatible(stored, newcfg *BorConfig, headNumber *big.Int) *ConfigCompatError {
+// genesis; two non-Bor configs are left to the upstream checks. london is the
+// London block, from which the burnt contract schedule applies.
+func checkBorCompatible(stored, newcfg *BorConfig, london, headNumber *big.Int) *ConfigCompatError {
 	switch {
 	case stored == nil && newcfg == nil:
 		return nil
@@ -20,21 +21,20 @@ func checkBorCompatible(stored, newcfg *BorConfig, headNumber *big.Int) *ConfigC
 		return newBlockCompatError("Bor config", new(big.Int), new(big.Int))
 	}
 
-	return stored.checkCompatible(newcfg, headNumber)
+	return stored.checkCompatible(newcfg, london, headNumber)
 }
 
 // checkCompatible reports a Bor rule whose behaviour changed at or below
-// headNumber: a fork block, a block-keyed schedule, a system contract, a code
-// swap, a skipped validator byte check or a state-sync / validator-set
-// override. ChainConfig.CheckCompatible re-runs the
-// check at each rewind target, so it settles on the lowest conflict. The
-// runtime miner knobs (json:"-") aren't stored and stay out.
-func (c *BorConfig) checkCompatible(newcfg *BorConfig, headNumber *big.Int) *ConfigCompatError {
+// headNumber: a fork block, a block-keyed schedule from the block it applies,
+// or a system contract. ChainConfig.CheckCompatible re-runs the check at each
+// rewind target, so it settles on the lowest conflict. Overrides are left to
+// BorOverrideChanges, and the runtime miner knobs (json:"-") aren't stored.
+func (c *BorConfig) checkCompatible(newcfg *BorConfig, london, headNumber *big.Int) *ConfigCompatError {
 	if err := c.checkForkBlocks(newcfg, headNumber); err != nil {
 		return err
 	}
 
-	return c.checkRules(newcfg, headNumber)
+	return c.checkRules(newcfg, london, headNumber)
 }
 
 func (c *BorConfig) checkForkBlocks(newcfg *BorConfig, headNumber *big.Int) *ConfigCompatError {
@@ -69,25 +69,24 @@ func (c *BorConfig) checkForkBlocks(newcfg *BorConfig, headNumber *big.Int) *Con
 	return nil
 }
 
-func (c *BorConfig) checkRules(newcfg *BorConfig, headNumber *big.Int) *ConfigCompatError {
+// checkRules compares each schedule from the block its consumer starts reading
+// it: the state-sync delay from Indore, the burnt contract from London and the
+// coinbase from Rio. The fork blocks themselves already agree up to the head.
+func (c *BorConfig) checkRules(newcfg *BorConfig, london, headNumber *big.Int) *ConfigCompatError {
+	genesis := new(big.Int)
 	for _, r := range []struct {
 		name  string
 		block *big.Int
 	}{
-		{"period schedule", scheduleChange(c.Period, newcfg.Period)},
-		{"producer delay schedule", scheduleChange(c.ProducerDelay, newcfg.ProducerDelay)},
-		{"sprint schedule", scheduleChange(c.Sprint, newcfg.Sprint)},
-		{"backup multiplier schedule", scheduleChange(c.BackupMultiplier, newcfg.BackupMultiplier)},
-		{"state-sync confirmation delay schedule", scheduleChange(c.StateSyncConfirmationDelay, newcfg.StateSyncConfirmationDelay)},
-		{"burnt contract schedule", scheduleChange(c.BurntContract, newcfg.BurntContract)},
-		{"coinbase schedule", scheduleChange(c.Coinbase, newcfg.Coinbase)},
+		{"period schedule", scheduleChange(c.Period, newcfg.Period, genesis)},
+		{"producer delay schedule", scheduleChange(c.ProducerDelay, newcfg.ProducerDelay, genesis)},
+		{"sprint schedule", scheduleChange(c.Sprint, newcfg.Sprint, genesis)},
+		{"backup multiplier schedule", scheduleChange(c.BackupMultiplier, newcfg.BackupMultiplier, genesis)},
+		{"state-sync confirmation delay schedule", scheduleChange(c.StateSyncConfirmationDelay, newcfg.StateSyncConfirmationDelay, newcfg.IndoreBlock)},
+		{"burnt contract schedule", scheduleChange(addressSchedule(c.BurntContract), addressSchedule(newcfg.BurntContract), london)},
+		{"coinbase schedule", scheduleChange(addressSchedule(c.Coinbase), addressSchedule(newcfg.Coinbase), newcfg.RioBlock)},
 		{"validator contract", addressChange(c.ValidatorContract, newcfg.ValidatorContract)},
 		{"state receiver contract", addressChange(c.StateReceiverContract, newcfg.StateReceiverContract)},
-		{"skipped validator byte checks", heightSetChange(c.SkipValidatorByteCheck, newcfg.SkipValidatorByteCheck)},
-		{"block alloc", exactHeightChange(c.BlockAlloc, newcfg.BlockAlloc)},
-		{"state-sync record overrides", exactHeightChange(c.OverrideStateSyncRecords, newcfg.OverrideStateSyncRecords)},
-		{"state-sync record range overrides", rangeChange(c.OverrideStateSyncRecordsInRange, newcfg.OverrideStateSyncRecordsInRange, func(r BlockRangeOverride) uint64 { return r.StartBlock })},
-		{"validator set range overrides", rangeChange(c.OverrideValidatorSetInRange, newcfg.OverrideValidatorSetInRange, func(r BlockRangeOverrideValidatorSet) uint64 { return r.StartBlock })},
 	} {
 		if isBlockForked(r.block, headNumber) {
 			return newBlockCompatError("Bor "+r.name, r.block, r.block)
@@ -95,6 +94,43 @@ func (c *BorConfig) checkRules(newcfg *BorConfig, headNumber *big.Int) *ConfigCo
 	}
 
 	return nil
+}
+
+// BorOverrideChange is an override that differs between two Bor configs at a
+// block the chain has already passed.
+type BorOverrideChange struct {
+	Field string
+	Block uint64
+}
+
+// BorOverrideChanges lists the overrides (skipped validator byte checks, code
+// swaps, state-sync and validator-set overrides) that differ at or below
+// headNumber. They don't rewind the chain: a release adds them for blocks
+// already produced so a fresh sync reproduces the canonical chain, and a node
+// that synced those blocks already has them.
+func BorOverrideChanges(stored, newcfg *BorConfig, headNumber *big.Int) []BorOverrideChange {
+	if stored == nil || newcfg == nil {
+		return nil
+	}
+
+	var out []BorOverrideChange
+
+	for _, r := range []struct {
+		name  string
+		block *big.Int
+	}{
+		{"skipped validator byte checks", heightSetChange(stored.SkipValidatorByteCheck, newcfg.SkipValidatorByteCheck)},
+		{"block alloc", exactHeightChange(stored.BlockAlloc, newcfg.BlockAlloc)},
+		{"state-sync record overrides", exactHeightChange(stored.OverrideStateSyncRecords, newcfg.OverrideStateSyncRecords)},
+		{"state-sync record range overrides", rangeChange(stored.OverrideStateSyncRecordsInRange, newcfg.OverrideStateSyncRecordsInRange, func(r BlockRangeOverride) uint64 { return r.StartBlock })},
+		{"validator set range overrides", rangeChange(stored.OverrideValidatorSetInRange, newcfg.OverrideValidatorSetInRange, func(r BlockRangeOverrideValidatorSet) uint64 { return r.StartBlock })},
+	} {
+		if isBlockForked(r.block, headNumber) {
+			out = append(out, BorOverrideChange{Field: r.name, Block: r.block.Uint64()})
+		}
+	}
+
+	return out
 }
 
 // lowest tracks the smallest block seen; nil until the first one.
@@ -108,21 +144,39 @@ func (l *lowest) add(n uint64) {
 	l.block.SetUint64(min(l.block.Uint64(), n))
 }
 
-// scheduleChange returns the first block at which a block-keyed schedule reads
-// differently in a and b, or nil. The value read at a block can only change at
-// a key, so it compares block 0 and every key of either schedule.
-func scheduleChange[T comparable](a, b map[string]T) *big.Int {
+// scheduleChange returns the first block from `from` on at which a
+// block-keyed schedule reads differently in a and b, or nil, also when from is
+// nil (the schedule is never read). The value read at a block can only change
+// at a key, so it compares from and every key above it.
+func scheduleChange[T comparable](a, b map[string]T, from *big.Int) *big.Int {
+	if from == nil {
+		return nil
+	}
+
 	na, nb := scheduleByBlock(a), scheduleByBlock(b)
+	start := from.Uint64()
 
 	var l lowest
 
-	for _, n := range slices.Concat([]uint64{0}, slices.Collect(maps.Keys(na)), slices.Collect(maps.Keys(nb))) {
-		if scheduleValue(na, n) != scheduleValue(nb, n) {
+	for _, n := range slices.Concat([]uint64{start}, slices.Collect(maps.Keys(na)), slices.Collect(maps.Keys(nb))) {
+		if n >= start && scheduleValue(na, n) != scheduleValue(nb, n) {
 			l.add(n)
 		}
 	}
 
 	return l.block
+}
+
+// addressSchedule reads an address schedule the way its consumers do, through
+// common.HexToAddress, so case and padding don't count as a change and a nil
+// schedule reads as the zero address.
+func addressSchedule(m map[string]string) map[string]common.Address {
+	out := make(map[string]common.Address, len(m))
+	for k, v := range m {
+		out[k] = common.HexToAddress(v)
+	}
+
+	return out
 }
 
 // scheduleByBlock parses the keys the way borKeyValueConfigHelper does, so
