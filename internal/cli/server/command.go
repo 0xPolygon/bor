@@ -181,8 +181,11 @@ func handleTxLookupLimitFlag(config *toml.Tree, args []string, cliConfig *Config
 		return cliConfig.History.TransactionHistory
 	}
 
+	// No TOML tree: there is no config file, so both fields hold the same
+	// default, or an HCL/JSON one, where history.transactions can't be set
+	// and cache.txlookuplimit is the file's only control.
 	if config == nil {
-		return cliConfig.History.TransactionHistory
+		return cliConfig.Cache.TxLookupLimit
 	}
 
 	oldSet = config.Has("cache.txlookuplimit")

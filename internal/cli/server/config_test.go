@@ -994,3 +994,32 @@ func TestHealthHeadAgeFlags(t *testing.T) {
 	require.Equal(t, 7*time.Second, c.config.Health.MaxHeadAge)
 	require.True(t, c.config.Health.CriticalReturns503)
 }
+
+func TestReadConfigFileHCLKeepsDefaults(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "config.hcl")
+	sparse := "identity = \"node\"\ngpo {}\nminer {\n  gasprice = \"1\"\n}\njsonrpc {\n  txfeecap = 2\n  http {}\n  ws {}\n  timeouts {}\n}\n"
+	if err := os.WriteFile(path, []byte(sparse), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := readConfigFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := DefaultConfig()
+	want.Identity = "node"
+	want.Sealer.GasPrice = big.NewInt(1)
+	want.JsonRPC.TxFeeCap = 2
+
+	assert.Equal(t, want, got)
+	assert.True(t, got.Sealer.CommitInterruptFlag)
+	if assert.NotNil(t, got.Accounts) {
+		assert.True(t, got.Accounts.DisableBorWallet)
+	}
+	assert.Equal(t, ethconfig.Defaults.TxSyncMaxConcurrent, got.JsonRPC.TxSyncMaxConcurrent)
+	assert.Equal(t, ethconfig.Defaults.TxSyncMaxTimeout, got.JsonRPC.TxSyncMaxTimeout)
+	assert.Equal(t, uint64(40), got.JsonRPC.Http.ExecutionPoolSize)
+}
