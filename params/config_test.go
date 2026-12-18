@@ -1692,6 +1692,11 @@ func TestCheckCompatibleBorReadWindows(t *testing.T) {
 				c.BackupMultiplier = map[string]uint64{"0": 0}
 			}
 		}, 0},
+		{"producer delay dropped after rio, never read", new(big.Int), map[string]uint64{"0": 4}, func(c *BorConfig, v uint64) {
+			if v == 0 {
+				c.ProducerDelay = map[string]uint64{"0": 0}
+			}
+		}, none},
 		{"producer delay dropped, read at the first sprint start", nil, map[string]uint64{"0": 4}, func(c *BorConfig, v uint64) {
 			if v == 0 {
 				c.ProducerDelay = map[string]uint64{"0": 0}

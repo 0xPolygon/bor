@@ -85,7 +85,7 @@ func (c *BorConfig) checkRules(newcfg *BorConfig, london, headNumber *big.Int) *
 		{"period schedule", scheduleChange(c.Period, newcfg.Period, always)},
 		{"producer delay schedule", scheduleChange(c.ProducerDelay, newcfg.ProducerDelay, readWindow{from: new(big.Int), until: newcfg.RioBlock, first: sprintStarts})},
 		{"sprint schedule", scheduleChange(c.Sprint, newcfg.Sprint, always)},
-		{"backup multiplier schedule", scheduleChange(c.BackupMultiplier, newcfg.BackupMultiplier, readWindow{from: new(big.Int), until: newcfg.RioBlock})},
+		{"backup multiplier schedule", scheduleChange(c.BackupMultiplier, newcfg.BackupMultiplier, readWindow{from: new(big.Int), until: newcfg.RioBlock, readAfter: true})},
 		{"state-sync confirmation delay schedule", scheduleChange(c.StateSyncConfirmationDelay, newcfg.StateSyncConfirmationDelay, readWindow{from: newcfg.IndoreBlock, first: sprintStarts})},
 		{"burnt contract schedule", scheduleChange(addressSchedule(c.BurntContract), addressSchedule(newcfg.BurntContract), readWindow{from: london})},
 		{"coinbase schedule", scheduleChange(coinbaseSchedule(c.Coinbase), coinbaseSchedule(newcfg.Coinbase), readWindow{from: newcfg.RioBlock})},
@@ -150,10 +150,12 @@ func (l *lowest) add(n uint64) {
 
 // readWindow is where a schedule is read: from `from` (nil: never) up to
 // `until` (nil: no end), at the first block first picks in a range (nil: every
-// block).
+// block). readAfter marks a schedule still read past until without affecting
+// consensus, such as the backup multiplier logged at sealing.
 type readWindow struct {
 	from, until *big.Int
 	first       func(lo, hi uint64) (uint64, bool)
+	readAfter   bool
 }
 
 // scheduleChange returns the first block in w at which a block-keyed schedule
@@ -165,17 +167,14 @@ func scheduleChange[T comparable](a, b map[string]T, w readWindow) *big.Int {
 	}
 
 	na, nb := scheduleByBlock(a), scheduleByBlock(b)
-	end := uint64(math.MaxUint64)
-	if w.until != nil {
-		end = w.until.Uint64()
-	}
 
 	// Reading an empty or unparsable schedule panics, so one only on one side
-	// is a change from the window start, past its end too: some reads there
-	// remain, such as the backup multiplier logged at sealing.
+	// is a change from the window start.
 	if (len(na) == 0) != (len(nb) == 0) {
-		return w.readIn(w.from.Uint64(), math.MaxUint64)
+		return w.readIn(w.from.Uint64(), w.end(true))
 	}
+
+	end := w.end(false)
 
 	points := schedulePoints(na, nb, w.from.Uint64(), end)
 	for i, lo := range points {
@@ -192,6 +191,16 @@ func scheduleChange[T comparable](a, b map[string]T, w readWindow) *big.Int {
 	}
 
 	return nil
+}
+
+// end is the block reads stop at, past until for an unusable schedule still
+// read there.
+func (w readWindow) end(unusable bool) uint64 {
+	if w.until == nil || (unusable && w.readAfter) {
+		return math.MaxUint64
+	}
+
+	return w.until.Uint64()
 }
 
 // readIn returns the first block read in [lo, hi), or nil.
