@@ -2910,9 +2910,11 @@ const sealGateTimeout = 500 * time.Millisecond
 //	milestone conflicts  -> refuse while the conflict holds: the local
 //	                        chain is provably a fork finality rejected
 func (w *worker) finalityConfirmed() bool {
+	// A re-arm can land anywhere in here, and a stopped miner doesn't drain
+	// commitWork, so every true is rechecked against the captured epoch.
 	epoch := w.finalityEpoch.Load()
 	if w.finalityLatchedAt.Load() == epoch+1 {
-		return true
+		return w.finalityEpoch.Load() == epoch
 	}
 
 	exists, number, hash := w.eth.WhitelistedMilestone()
@@ -2923,7 +2925,7 @@ func (w *worker) finalityConfirmed() bool {
 	if w.chain.GetCanonicalHash(number) == hash {
 		w.finalityLatchedAt.Store(epoch + 1)
 
-		return true
+		return w.finalityEpoch.Load() == epoch
 	}
 
 	return false

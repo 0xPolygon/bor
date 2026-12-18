@@ -192,7 +192,9 @@ func TestFinalityGateIgnoresConfirmationRacingARearm(t *testing.T) {
 	head := b.chain.CurrentBlock()
 	b.setMilestone(head.Number.Uint64(), head.Hash())
 	b.onNextMilestoneRead(w.rearmFinalityGrace)
-	w.finalityConfirmed()
+	if w.finalityConfirmed() {
+		t.Fatal("a confirmation that raced a re-arm reported the gate open")
+	}
 
 	restore := finalityGrace
 	finalityGrace = 0
