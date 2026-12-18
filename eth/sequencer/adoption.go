@@ -353,48 +353,22 @@ func (p *Publisher) primeBackfillLocked(info tailInfo, number uint64) {
 // boundary (probe inference) includes the boundary height itself — it may be
 // a partial delivery, and a duplicate generation is cheaper than a hole.
 func backfillStart(info tailInfo, number uint64) (from uint64, dangling bool) {
-	if info.unsealedFrom != 0 {
-		// The build-start read scanned the newest generations under what it
-		// saw; everything from the lowest unsealed one is owed.
-		return info.unsealedFrom, true
-	}
-
-	if h := reopenedBelow(info, number); h != 0 {
-		// A window reopened at or below the last seal: the newest generation
-		// there is unsealed, so the older seal says nothing about it.
-		return h, true
-	}
-
 	switch {
+	case info.unsealedFrom != 0:
+		// The build-start read scanned the store's newest generations below
+		// us: everything from the lowest unsealed one is owed.
+		return info.unsealedFrom, true
 	case info.sealDecoded:
 		return info.lastSealHeight + 1, false
 	case info.haveSeal:
 		return info.lastSealHeight, false
 	case info.tipOpen && info.tipOpenHeight < number:
-		// A window below us with no seal in view: its producer died before
-		// sealing it, or its seal is late. The canonical parent supersedes
-		// it. The read began at that open, so it can't vouch for the heights
-		// below: without a scan of the run under it, owe the height below as
-		// well.
-		return max(info.tipOpenHeight, 2) - 1, true
+		// A window below us with no seal in view, and no scan to say more:
+		// owe at least that dangling height.
+		return info.tipOpenHeight, true
 	}
 
 	return 0, false
-}
-
-// reopenedBelow returns the lowest height below number reopened at or below
-// the read's last seal, zero for none. A decoded seal's reopen is tracked even
-// after a later open moved the tip on; an inferred seal only has the tip.
-func reopenedBelow(info tailInfo, number uint64) uint64 {
-	if h := info.lowestReopen(); h != 0 && h < number {
-		return h
-	}
-
-	if info.tipOpen && info.haveSeal && info.tipOpenHeight < number && info.tipOpenHeight <= info.lastSealHeight {
-		return info.tipOpenHeight
-	}
-
-	return 0
 }
 
 // holdNewLocked gates entries appended from here on while letting

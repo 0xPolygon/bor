@@ -217,7 +217,7 @@ func TestPrimeDanglingWindow(t *testing.T) {
 		number   uint64
 		from, to uint64
 	}{
-		{name: "dangling parent", info: tailInfo{tipOpen: true, tipOpenHeight: 4}, number: 5, from: 3, to: 4},
+		{name: "dangling parent", info: tailInfo{tipOpen: true, tipOpenHeight: 4}, number: 5, from: 4, to: 4},
 		{name: "dangling at height 1", info: tailInfo{tipOpen: true, tipOpenHeight: 1}, number: 2, from: 1, to: 1},
 		{name: "window at our height", info: tailInfo{tipOpen: true, tipOpenHeight: 5}, number: 5},
 		{name: "seal edge at 1", info: tailInfo{haveSeal: true, lastSealHeight: 1}, number: 2},
@@ -317,18 +317,13 @@ func TestBackfillStart(t *testing.T) {
 		from     uint64
 		dangling bool
 	}{
-		"decoded seal":                        {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 7}, 8, false},
-		"inferred seal":                       {tailInfo{haveSeal: true, lastSealHeight: 7}, 7, false},
-		"inferred seal over an unsealed run":  {tailInfo{haveSeal: true, lastSealHeight: 7, unsealedFrom: 5}, 5, true},
-		"open window below":                   {tailInfo{tipOpen: true, tipOpenHeight: 9}, 8, true},
-		"scanned unsealed run below":          {tailInfo{tipOpen: true, tipOpenHeight: 9, unsealedFrom: 6}, 6, true},
-		"open window at number":               {tailInfo{tipOpen: true, tipOpenHeight: 10}, 0, false},
-		"nothing in view":                     {tailInfo{}, 0, false},
-		"parent reopened after its seal":      {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 9, tipOpen: true, tipOpenHeight: 9}, 9, true},
-		"reopened at our height":              {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 10, reopened: []uint64{10}, tipOpen: true, tipOpenHeight: 10}, 11, false},
-		"reopened parent behind a later open": {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 4, reopened: []uint64{4}, tipOpen: true, tipOpenHeight: 5}, 4, true},
-		"reopened below the seal":             {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 4, reopened: []uint64{3}, tipOpen: true, tipOpenHeight: 5}, 3, true},
-		"next window after the seal":          {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 8, tipOpen: true, tipOpenHeight: 9}, 9, false},
+		"decoded seal":              {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 7}, 8, false},
+		"inferred seal":             {tailInfo{haveSeal: true, lastSealHeight: 7}, 7, false},
+		"open window below":         {tailInfo{tipOpen: true, tipOpenHeight: 9}, 9, true},
+		"open window at number":     {tailInfo{tipOpen: true, tipOpenHeight: 10}, 0, false},
+		"nothing in view":           {tailInfo{}, 0, false},
+		"scan over a decoded seal":  {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 7, unsealedFrom: 5}, 5, true},
+		"scan under an open window": {tailInfo{tipOpen: true, tipOpenHeight: 9, unsealedFrom: 6}, 6, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			from, dangling := backfillStart(tc.info, 10)

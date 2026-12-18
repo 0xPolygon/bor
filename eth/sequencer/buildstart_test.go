@@ -501,24 +501,103 @@ func TestBuildStartOwesTheRunUnderAProbedWindow(t *testing.T) {
 	}
 }
 
-// The scan under a dangling window stops at the floor, and owes the height it
-// could not read.
-func TestUnsealedRunStart(t *testing.T) {
+// A reopen resealed at a lower height, then another reopen, then newer
+// windows sealed above it: only the store's newest generation per height
+// says which heights are still open, so 5 is owed and the resealed 4 is not.
+func TestBuildStartOwesAReopenUnderLaterSeals(t *testing.T) {
 	h := startHarness(t)
 
-	appendForeignOpen(t, h, 1, common.Hash{0xef})
-	appendForeignOpen(t, h, 2, common.Hash{0x01})
+	first := newTestPublisher(t, h, nil)
+	chain := &fakeChain{canonical: map[uint64]common.Hash{}, blocks: map[uint64]*types.Block{}}
+
+	parent := common.Hash{0xef}
+
+	var headers []*types.Header
+
+	for n := uint64(1); n <= 6; n++ {
+		header := publishBlock(t, first, n, parent, 1)
+		waitHead(t, h, first, 5*time.Second)
+		headers = append(headers, header)
+		parent = header.Hash()
+	}
+
+	first.Close()
+
+	appendForeignOpen(t, h, 4, headers[2].Hash())
+	appendForeignSeal(t, h, headers[3])
+	appendForeignOpen(t, h, 5, headers[3].Hash())
+	appendForeignOpen(t, h, 7, headers[5].Hash())
+
+	seven := testHeader(7, headers[5].Hash())
+	appendForeignSeal(t, h, seven)
+	appendForeignOpen(t, h, 8, seven.Hash())
+
+	headers = append(headers, seven)
+	parent = seven.Hash()
+
+	for n := uint64(8); n <= 9; n++ {
+		headers = append(headers, testHeader(n, parent))
+		parent = headers[n-1].Hash()
+	}
+
+	for i, header := range headers {
+		chain.canonical[uint64(i+1)] = header.Hash()
+		chain.blocks[uint64(i+1)] = blockFor(header, nil)
+		chain.current = header
+	}
+
+	second := newTestPublisher(t, h, chain)
+	waitFor(t, 5*time.Second, second.isAnchored)
+
+	if w := second.AdoptWindow(10, parent); w != nil {
+		t.Fatal("a store behind the parent must not adopt")
+	}
+
+	second.mu.Lock()
+	from, to := second.pendingFrom, second.pendingTo
+	drained := drainedHeights(second.journal)
+	second.mu.Unlock()
+
+	if to != 9 || (from > 5 && !slices.Contains(drained, uint64(5))) {
+		t.Fatalf("the reopen under later seals must be owed: debt %d..%d, drained %v", from, to, drained)
+	}
+
+	if from != 0 && from < 5 {
+		t.Fatalf("the resealed height must not be owed: debt %d..%d", from, to)
+	}
+}
+
+// The scan owes from the lowest height whose newest generation is unsealed,
+// nothing when the store is sealed through the parent, and everything from
+// the floor when the store can't be read.
+func TestLowestUnsealed(t *testing.T) {
+	h := startHarness(t)
+
+	first := newTestPublisher(t, h, nil)
+	one := publishBlock(t, first, 1, common.Hash{0xef}, 1)
+	waitHead(t, h, first, 5*time.Second)
+	two := publishBlock(t, first, 2, one.Hash(), 1)
+	waitHead(t, h, first, 5*time.Second)
+	first.Close()
+
+	appendForeignOpen(t, h, 3, two.Hash())
 
 	p := newTestPublisher(t, h, nil)
 	waitFor(t, 5*time.Second, p.isAnchored)
 
-	if got := p.unsealedRunStart(context.Background(), 2); got != 1 {
-		t.Fatalf("an unsealed run down to the floor starts at %d, want 1", got)
+	ctx := context.Background()
+
+	if got := p.lowestUnsealed(ctx, 3); got != 0 {
+		t.Fatalf("a store sealed through the parent owes from %d, want nothing", got)
+	}
+
+	if got := p.lowestUnsealed(ctx, 5); got != 3 {
+		t.Fatalf("an unsealed window at 3 owes from %d, want 3", got)
 	}
 
 	h.srv.Stop()
 
-	if got := p.unsealedRunStart(context.Background(), 5); got != 4 {
-		t.Fatalf("an unreadable height below the window starts at %d, want 4", got)
+	if got := p.lowestUnsealed(ctx, 5); got != 1 {
+		t.Fatalf("an unreadable store owes from %d, want the floor", got)
 	}
 }

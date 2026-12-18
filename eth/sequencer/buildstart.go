@@ -80,7 +80,7 @@ func (p *Publisher) buildStartRead(ctx context.Context, number uint64) (tailInfo
 
 	if h < number-1 {
 		// A generation at h proves no seal at or under it.
-		return tailInfo{unsealedFrom: p.unsealedRunStart(ctx, h)}, buildBehind
+		return tailInfo{unsealedFrom: min(h, p.lowestUnsealed(ctx, number))}, buildBehind
 	}
 
 	// h is our height or our parent's. Walk from its boundary: a live
@@ -102,8 +102,8 @@ func (p *Publisher) buildStartRead(ctx context.Context, number uint64) (tailInfo
 		// A dangling unsealed window at our parent's height: its producer
 		// died before the seal flushed. The store is owed the canonical
 		// parent — the backfill supersedes the dangling window with it, and
-		// the unsealed run under it, out of view of a walk from its open.
-		info.unsealedFrom = p.unsealedRunStart(ctx, info.tipOpenHeight)
+		// any unsealed window under it, out of view of a walk from its open.
+		info.unsealedFrom = p.lowestUnsealed(ctx, number)
 		return info, buildBehind
 
 	case h == number || info.tipOpen ||
@@ -132,11 +132,15 @@ func (p *Publisher) buildStartRead(ctx context.Context, number uint64) (tailInfo
 	return info, boundaryOrHold(info)
 }
 
-// unsealedRunStart returns the lowest height of the run of unsealed newest
-// generations ending at top, read down to the first sealed one. The scan
-// stops at the backfill floor, below which nothing is owed, and a height it
-// cannot read is owed too: a redundant generation is cheaper than a hole.
-func (p *Publisher) unsealedRunStart(ctx context.Context, top uint64) uint64 {
+// lowestUnsealed returns the lowest height in [floor, number) whose newest
+// store generation is not sealed, zero when all are. A behind read can't
+// vouch for the store's history: a live window is served from its own open,
+// and a probe finds a generation without telling whether it is sealed. So
+// read every height's newest generation from the backfill floor up, the floor
+// being where the drain stops anyway. A missing or unreadable generation is
+// owed like an unsealed one: a redundant generation is acceptable, a hole
+// never is.
+func (p *Publisher) lowestUnsealed(ctx context.Context, number uint64) uint64 {
 	p.mu.Lock()
 	floor := max(p.backfillFloorLocked(), 1)
 	p.mu.Unlock()
@@ -144,21 +148,14 @@ func (p *Publisher) unsealedRunStart(ctx context.Context, top uint64) uint64 {
 	rctx, cancel := recoverCtx(ctx)
 	defer cancel()
 
-	k := top
-	for k > floor {
-		entries, err := p.read.generation(rctx, k-1)
-		if err == nil && slices.ContainsFunc(entries, func(e *pb.Entry) bool { return e.GetBlockSeal() != nil }) {
-			break
-		}
-
-		k--
-
-		if err != nil {
-			break
+	for k := floor; k < number; k++ {
+		entries, err := p.read.generation(rctx, k)
+		if err != nil || !slices.ContainsFunc(entries, func(e *pb.Entry) bool { return e.GetBlockSeal() != nil }) {
+			return k
 		}
 	}
 
-	return k
+	return 0
 }
 
 // boundaryOrHold refuses to mint a generation on a head we cannot derive.
