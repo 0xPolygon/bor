@@ -9982,3 +9982,59 @@ func TestCapCanonicalStateLogsFailures(t *testing.T) {
 		})
 	}
 }
+
+func TestFailedCapStopsBlockWrites(t *testing.T) {
+	gspec := &Genesis{Config: params.TestChainConfig, BaseFee: big.NewInt(params.InitialBaseFee)}
+	tests := []struct {
+		name      string
+		persist   bool
+		wantError bool
+	}{
+		{"cap recovers from the head", false, false},
+		{"cap keeps failing", true, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, blocks, _ := GenerateChainWithGenesis(gspec, ethash.NewFaker(), 2, nil)
+			chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), gspec, ethash.NewFaker(), DefaultConfig().WithStateScheme(rawdb.PathScheme))
+			require.NoError(t, err)
+			defer chain.Stop()
+
+			_, err = chain.InsertChain(blocks[:1], false)
+			require.NoError(t, err)
+			chain.capCanonicalState(common.HexToHash("0xdead"))
+			require.NotNil(t, chain.capFailure.Load())
+			if tt.persist {
+				require.NoError(t, chain.triedb.Disable())
+			}
+
+			_, err = chain.InsertChain(blocks[1:], false)
+			if tt.wantError {
+				require.ErrorContains(t, err, "state layer cap failed")
+				require.Equal(t, blocks[0].Hash(), chain.CurrentBlock().Hash())
+				return
+			}
+			require.NoError(t, err)
+			require.Nil(t, chain.capFailure.Load())
+			require.Equal(t, blocks[1].Hash(), chain.CurrentBlock().Hash())
+		})
+	}
+}
+
+func TestFailedCapStopsPipelinedWrites(t *testing.T) {
+	gspec := &Genesis{Config: params.TestChainConfig, BaseFee: big.NewInt(params.InitialBaseFee)}
+	_, blocks, _ := GenerateChainWithGenesis(gspec, ethash.NewFaker(), 1, nil)
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), gspec, ethash.NewFaker(), DefaultConfig().WithStateScheme(rawdb.PathScheme))
+	require.NoError(t, err)
+	defer chain.Stop()
+
+	statedb, err := chain.StateAt(chain.Genesis().Root())
+	require.NoError(t, err)
+	chain.capCanonicalState(common.HexToHash("0xdead"))
+	require.NoError(t, chain.triedb.Disable())
+
+	status, err := chain.WriteBlockAndSetHeadPipelined(blocks[0], nil, nil, statedb, false, nil)
+	require.ErrorContains(t, err, "state layer cap failed")
+	require.Equal(t, NonStatTy, status)
+	require.Equal(t, uint64(0), chain.CurrentBlock().Number.Uint64())
+}

@@ -697,7 +697,8 @@ func TestPipelinedImportSRC_ReimportOfFailedHeadStaysRolledBack(t *testing.T) {
 	require.NoError(t, err)
 
 	time.AfterFunc(100*time.Millisecond, release)
-	_, _ = chain.InsertChain(types.Blocks{bad}, false)
+	_, err = chain.InsertChain(types.Blocks{bad}, false)
+	require.NoError(t, err)
 	chain.settlePendingImport()
 
 	head := chain.CurrentBlock()

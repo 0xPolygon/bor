@@ -680,6 +680,8 @@ type BlockChain struct {
 	// pendingImportSRC tracks a block whose SRC goroutine is in-flight during
 	// pipelined import. Persists across insertChain calls.
 	pendingImportSRC *pendingImportSRCState
+	// capFailure holds the last failed path-scheme cap until a cap succeeds.
+	capFailure atomic.Pointer[stateCapFailure]
 	// srcHoldForTesting, when non-nil, is invoked at the start of each SRC
 	// goroutine. Tests use it to hold the pipelined window (head advanced,
 	// state root not yet committed) open deterministically.
@@ -3302,6 +3304,9 @@ func (bc *BlockChain) ValidateLocalBlock(block *types.Block) error {
 // writeBlockAndSetHead is the internal implementation of WriteBlockAndSetHead.
 // This function expects the chain mutex to be held.
 func (bc *BlockChain) writeBlockAndSetHead(block *types.Block, receipts []*types.Receipt, logs []*types.Log, state *state.StateDB, emitHeadEvent bool, stateless bool) (status WriteStatus, err error) {
+	if err := bc.retryFailedCap(); err != nil {
+		return NonStatTy, err
+	}
 	stateSyncLogs, err := bc.writeBlockWithState(block, receipts, logs, state)
 	if err != nil {
 		return NonStatTy, err
@@ -3331,7 +3336,35 @@ func (bc *BlockChain) capCanonicalState(root common.Hash) {
 	if err := bc.triedb.CapDiffLayers(root); err != nil {
 		stateCapFailureCounter.Inc(1)
 		log.Error("Failed to cap state layers", "root", root, "err", err)
+		bc.capFailure.Store(&stateCapFailure{root: root, err: err})
+		return
 	}
+	bc.capFailure.Store(nil)
+}
+
+type stateCapFailure struct {
+	root common.Hash
+	err  error
+}
+
+// retryFailedCap retries a failed cap from the head (or from the failed root
+// while the head's state is still being committed) and returns the error if it
+// still fails. Block writes stop on it, as they did when pathdb capped inside
+// Update, instead of growing the layer tree without bound.
+func (bc *BlockChain) retryFailedCap() error {
+	failed := bc.capFailure.Load()
+	if failed == nil {
+		return nil
+	}
+	root := bc.CurrentBlock().Root
+	if !bc.HasCommittedState(root) {
+		root = failed.root
+	}
+	bc.capCanonicalState(root)
+	if failed = bc.capFailure.Load(); failed != nil {
+		return fmt.Errorf("state layer cap failed: %w", failed.err)
+	}
+	return nil
 }
 
 // keepAncestorState makes block imports keep side state until the returned
@@ -5322,6 +5355,9 @@ func (bc *BlockChain) writeBlockAndSetHeadPipelined(block *types.Block, receipts
 }
 
 func (bc *BlockChain) writePipelinedBlockAndResolveStatus(block *types.Block, receipts []*types.Receipt, logs []*types.Log, statedb *state.StateDB, witnessBytes []byte) (WriteStatus, []*types.Log, error) {
+	if err := bc.retryFailedCap(); err != nil {
+		return NonStatTy, nil, err
+	}
 	ptd := bc.GetTd(block.ParentHash(), block.NumberU64()-1)
 	if ptd == nil {
 		return NonStatTy, nil, consensus.ErrUnknownAncestor
