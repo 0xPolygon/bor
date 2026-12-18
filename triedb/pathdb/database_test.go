@@ -1021,3 +1021,68 @@ func TestDatabaseIndexRecovery(t *testing.T) {
 		}
 	}
 }
+
+func TestManualCapKeepsBranchesUntilCapped(t *testing.T) {
+	db := New(rawdb.NewMemoryDatabase(), &Config{
+		WriteBufferSize:   16 * 1024 * 1024,
+		NoAsyncGeneration: true,
+		MaxDiffLayers:     1,
+		ManualCap:         true,
+	}, false)
+	defer db.Close()
+
+	update := func(root, parent string, block uint64) {
+		t.Helper()
+		states := NewStateSetWithOrigin(randomAccountSet("0xaa"), nil, nil, nil, false)
+		if err := db.Update(common.HexToHash(root), common.HexToHash(parent), block, trienode.NewMergedNodeSet(), states); err != nil {
+			t.Fatalf("failed to update layer %s: %v", root, err)
+		}
+	}
+	empty := types.EmptyRootHash.Hex()
+	update("0x02", empty, 1)
+	update("0x03", "0x02", 2)
+	update("0x12", empty, 1)
+	update("0x13", "0x12", 2)
+	if n := db.DiffLayers(); n != 4 {
+		t.Fatalf("unexpected layer count before cap: have %d, want 4", n)
+	}
+	if err := db.CapDiffLayers(common.HexToHash("0x03")); err != nil {
+		t.Fatalf("failed to cap: %v", err)
+	}
+	if root := db.tree.bottom().rootHash(); root != common.HexToHash("0x02") {
+		t.Fatalf("unexpected disk layer: have %x, want 0x02", root)
+	}
+	if n := db.DiffLayers(); n != 1 {
+		t.Fatalf("unexpected layer count after cap: have %d, want 1", n)
+	}
+	if db.tree.get(common.HexToHash("0x13")) != nil {
+		t.Fatal("side branch survived the cap")
+	}
+	if err := db.CapDiffLayers(common.HexToHash("0x02")); err != nil {
+		t.Fatalf("capping the disk layer should be a no-op: %v", err)
+	}
+	if err := db.CapDiffLayers(common.HexToHash("0x13")); err == nil {
+		t.Fatal("capping a missing layer should fail")
+	}
+	db.readOnly = true
+	if err := db.CapDiffLayers(common.HexToHash("0x03")); !errors.Is(err, errDatabaseReadOnly) {
+		t.Fatalf("unexpected error on read-only database: %v", err)
+	}
+	db.readOnly = false
+}
+
+func TestDiffLayerLimit(t *testing.T) {
+	for _, tt := range []struct {
+		configured uint64
+		want       int
+	}{
+		{0, maxDiffLayers},
+		{1, 1},
+		{64, 64},
+	} {
+		db := &Database{config: &Config{MaxDiffLayers: tt.configured}}
+		if have := db.diffLayerLimit(); have != tt.want {
+			t.Fatalf("limit for %d: have %d, want %d", tt.configured, have, tt.want)
+		}
+	}
+}
