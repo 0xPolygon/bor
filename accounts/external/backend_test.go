@@ -63,9 +63,20 @@ func newTestSigner(t *testing.T, sign func(*apitypes.SendTxArgs) (*types.Transac
 	return &ExternalSigner{client: client}
 }
 
+func newKey(t *testing.T) *ecdsa.PrivateKey {
+	t.Helper()
+
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return key
+}
+
 func TestSignTxChecksSignerResponse(t *testing.T) {
-	key, _ := crypto.GenerateKey()
-	other, _ := crypto.GenerateKey()
+	key := newKey(t)
+	other := newKey(t)
 	account := accounts.Account{Address: crypto.PubkeyToAddress(key.PublicKey)}
 	chainID := big.NewInt(1337)
 	to := common.Address{1}
@@ -125,7 +136,7 @@ func TestSignTxChecksSignerResponse(t *testing.T) {
 }
 
 func TestSignTxRejectsSetCode(t *testing.T) {
-	key, _ := crypto.GenerateKey()
+	key := newKey(t)
 	account := accounts.Account{Address: crypto.PubkeyToAddress(key.PublicKey)}
 	called := false
 	s := newTestSigner(t, func(*apitypes.SendTxArgs) (*types.Transaction, error) {
@@ -148,8 +159,8 @@ func TestSignTxRejectsSetCode(t *testing.T) {
 }
 
 func TestSignTxLegacyChecksSigner(t *testing.T) {
-	key, _ := crypto.GenerateKey()
-	other, _ := crypto.GenerateKey()
+	key := newKey(t)
+	other := newKey(t)
 	account := accounts.Account{Address: crypto.PubkeyToAddress(key.PublicKey)}
 	chainID := big.NewInt(1337)
 	to := common.Address{1}
@@ -194,10 +205,7 @@ func TestSignTxLegacyChecksSigner(t *testing.T) {
 }
 
 func TestSignTxAllowsSignerEdits(t *testing.T) {
-	key, err := crypto.GenerateKey()
-	if err != nil {
-		t.Fatal(err)
-	}
+	key := newKey(t)
 	account := accounts.Account{Address: crypto.PubkeyToAddress(key.PublicKey)}
 	chainID := big.NewInt(1337)
 	to, other := common.Address{1}, common.Address{2}
@@ -245,10 +253,7 @@ func TestSignTxAllowsSignerEdits(t *testing.T) {
 }
 
 func TestSignTxRejectsOtherType(t *testing.T) {
-	key, err := crypto.GenerateKey()
-	if err != nil {
-		t.Fatal(err)
-	}
+	key := newKey(t)
 	account := accounts.Account{Address: crypto.PubkeyToAddress(key.PublicKey)}
 	to := common.Address{1}
 	request := types.NewTx(&types.DynamicFeeTx{
@@ -266,10 +271,7 @@ func TestSignTxRejectsOtherType(t *testing.T) {
 }
 
 func TestSignTxBlobKeepsBlobFeeCap(t *testing.T) {
-	key, err := crypto.GenerateKey()
-	if err != nil {
-		t.Fatal(err)
-	}
+	key := newKey(t)
 	account := accounts.Account{Address: crypto.PubkeyToAddress(key.PublicKey)}
 	chainID := big.NewInt(1337)
 
@@ -307,13 +309,31 @@ func TestSignTxBlobKeepsBlobFeeCap(t *testing.T) {
 	if got.BlobGasFeeCap().Cmp(big.NewInt(7)) != 0 {
 		t.Fatalf("blob fee cap %v, want 7", got.BlobGasFeeCap())
 	}
+
+	for name, edit := range map[string]func(*types.BlobTx){
+		"blob hashes":  func(tx *types.BlobTx) { tx.BlobHashes = []common.Hash{{1}} },
+		"blob fee cap": func(tx *types.BlobTx) { tx.BlobFeeCap = uint256.NewInt(8) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newTestSigner(t, func(*apitypes.SendTxArgs) (*types.Transaction, error) {
+				inner := &types.BlobTx{
+					ChainID: uint256.MustFromBig(chainID), Nonce: 1, GasTipCap: uint256.NewInt(1), GasFeeCap: uint256.NewInt(10),
+					Gas: 21000, To: common.Address{1}, BlobFeeCap: uint256.NewInt(7), BlobHashes: sidecar.BlobHashes(),
+				}
+				edit(inner)
+
+				return types.SignTx(types.NewTx(inner), types.LatestSignerForChainID(chainID), key)
+			})
+
+			if _, err := s.SignTx(account, request, chainID); err == nil || !strings.Contains(err.Error(), "differs from the request") {
+				t.Fatalf("got error %v, want a mismatch", err)
+			}
+		})
+	}
 }
 
 func TestSignTxContractCreation(t *testing.T) {
-	key, err := crypto.GenerateKey()
-	if err != nil {
-		t.Fatal(err)
-	}
+	key := newKey(t)
 	account := accounts.Account{Address: crypto.PubkeyToAddress(key.PublicKey)}
 	chainID := big.NewInt(1337)
 	request := types.NewTx(&types.DynamicFeeTx{
