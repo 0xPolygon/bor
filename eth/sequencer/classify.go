@@ -19,7 +19,6 @@ func (p *Publisher) applyTail(info tailInfo) reconcileOutcome {
 	defer p.mu.Unlock()
 
 	p.advanceStoreSealedTipLocked(info, "reconcile read")
-	p.settleDanglingDebtLocked(info)
 
 	// Row 1: the store head is on our lineage — retire through it and let
 	// the send loop replay the rest. A diverged flush branches *below* the

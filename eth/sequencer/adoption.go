@@ -333,7 +333,7 @@ func (p *Publisher) primeBackfillLocked(info tailInfo, number uint64) {
 		return
 	}
 
-	exact, to := from, number-1
+	to := number - 1
 
 	if p.pendingFrom != 0 {
 		from, to = min(from, p.pendingFrom), max(to, p.pendingTo)
@@ -344,10 +344,6 @@ func (p *Publisher) primeBackfillLocked(info tailInfo, number uint64) {
 	}
 
 	p.pendingFrom, p.pendingTo = from, to
-
-	if dangling {
-		p.danglingDebt = exact
-	}
 }
 
 // backfillStart returns the lowest height a behind read shows the store owed,
@@ -370,9 +366,11 @@ func backfillStart(info tailInfo, number uint64) (from uint64, dangling bool) {
 		return info.lastSealHeight, false
 	case info.tipOpen && info.tipOpenHeight < number:
 		// A window below us with no seal in view: its producer died before
-		// sealing it, or its seal is late (settleDanglingDebtLocked). The
-		// canonical parent supersedes it.
-		return info.tipOpenHeight, true
+		// sealing it, or its seal is late. The canonical parent supersedes
+		// it. The read began at that open, so it can't vouch for the height
+		// below either (it may have been reopened out of view): that is owed
+		// too.
+		return max(info.tipOpenHeight, 2) - 1, true
 	}
 
 	return 0, false

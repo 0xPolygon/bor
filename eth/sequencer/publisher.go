@@ -120,9 +120,6 @@ type Publisher struct {
 	pendingTo      uint64
 	pendingEntries int // exact entry count of the collapsed range
 	storeSealedTip uint64
-	// danglingDebt is the height of an unsealed store window primed as debt
-	// on the read's word alone; see settleDanglingDebtLocked.
-	danglingDebt uint64
 
 	hold hold // the send loop's send ceiling; see the hold type
 

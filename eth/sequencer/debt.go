@@ -47,50 +47,6 @@ func (p *Publisher) restoreAbandonedDebtLocked(suffix []journalItem) {
 		"from", lo, "to", hi)
 }
 
-// settleDanglingDebtLocked drops a dangling window's debt once a read decodes
-// the canonical seal at that very height and the drain has reached it. An
-// open window only showed that its seal had not landed yet: on an honest
-// handover it is merely late, and rebuilding the height then reopens it as a
-// redundant generation. Only that exact height is settled; a seal elsewhere
-// proves nothing about it, and neither does one whose height was reopened
-// after it. With lower debt still owed the drain rebuilds the height anyway:
-// a redundant generation is cheaper than a hole if the store goes back before
-// the batch lands.
-func (p *Publisher) settleDanglingDebtLocked(info tailInfo) {
-	h := p.danglingDebt
-	if p.pendingFrom == 0 || p.pendingFrom > h {
-		// Drained or dropped since it was primed: the marker no longer names
-		// owed debt. Clearing on every read keeps it off every debt writer.
-		p.danglingDebt = 0
-
-		return
-	}
-
-	if p.pendingFrom == h && p.sealsDanglingLocked(info, h) {
-		p.settleDanglingLocked(h)
-	}
-}
-
-// sealsDanglingLocked reports whether info decoded the canonical seal at h
-// and nothing reopened h since.
-func (p *Publisher) sealsDanglingLocked(info tailInfo, h uint64) bool {
-	return info.sealDecoded && info.lastSealHeight == h && info.reopenedAt == 0 &&
-		p.chain != nil && p.chain.GetCanonicalHash(h) == info.lastSealHash
-}
-
-// settleDanglingLocked drops the settled dangling height h, the lowest owed.
-func (p *Publisher) settleDanglingLocked(h uint64) {
-	p.danglingDebt = 0
-
-	if p.pendingTo == h {
-		p.pendingFrom, p.pendingTo, p.pendingEntries = 0, 0, 0
-	} else {
-		p.pendingFrom = h + 1
-	}
-
-	log.Debug("Sequencer dangling window sealed by its producer, backfill settled", "number", h)
-}
-
 // abandonedSealRangeLocked returns the height range of unconfirmed sealed
 // entries behind the kept suffix — the seals a refold abandons. A zero lo
 // means there are none.
@@ -249,6 +205,11 @@ func (p *Publisher) drainDebtLocked(fresh *journal, cur commitment.Head, lo, hi 
 		cur = next
 	}
 
+	// An owed height leaves the debt only by entering this batch: from here
+	// the journal owes it until the store acks it, and a refold or a store
+	// going back replays or restores it. Nothing else clears debt, not even
+	// a seal seen at that height: a redundant generation is acceptable, a
+	// hole never is.
 	if n > hi {
 		p.pendingFrom, p.pendingTo, p.pendingEntries = 0, 0, 0
 	} else {

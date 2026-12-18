@@ -2,6 +2,7 @@ package sequencer
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -331,9 +332,12 @@ func TestBuildStartBackfillsDanglingParentWindow(t *testing.T) {
 
 	parent := testHeader(2, sealed.Hash())
 	chain := &fakeChain{
-		canonical: map[uint64]common.Hash{2: parent.Hash()},
+		canonical: map[uint64]common.Hash{1: sealed.Hash(), 2: parent.Hash()},
 		current:   parent,
-		blocks:    map[uint64]*types.Block{2: blockFor(parent, []*types.Transaction{parentTx})},
+		blocks: map[uint64]*types.Block{
+			1: blockFor(sealed, []*types.Transaction{testTx(t, 0)}),
+			2: blockFor(parent, []*types.Transaction{parentTx}),
+		},
 	}
 
 	second := newTestPublisher(t, h, chain)
@@ -347,8 +351,8 @@ func TestBuildStartBackfillsDanglingParentWindow(t *testing.T) {
 	from, to, kind := second.pendingFrom, second.pendingTo, second.hold.kind
 	second.mu.Unlock()
 
-	if from != 2 || to != 2 || kind != holdBuild {
-		t.Fatalf("the dangling parent must be owed and the build held: debt %d..%d hold %d", from, to, kind)
+	if from != 1 || to != 2 || kind != holdBuild {
+		t.Fatalf("the dangling parent and the height below it must be owed and the build held: debt %d..%d hold %d", from, to, kind)
 	}
 
 	child := testHeader(3, parent.Hash())
@@ -378,66 +382,51 @@ func TestBuildStartBackfillsDanglingParentWindow(t *testing.T) {
 	}
 }
 
-// The same takeover on an honest handover: the predecessor's seal of the
-// parent lands after the build start read the window open. The parent is then
-// not owed anymore, and the store keeps a single generation of it.
-func TestBuildStartSkipsBackfillOfLateSealedParent(t *testing.T) {
+// A height reopened after its seal, followed by an open above it: the cold
+// build-start read is served from the live window and never sees the reopen,
+// so the height below that window is owed as well.
+func TestBuildStartOwesAReopenOutOfView(t *testing.T) {
 	h := startHarness(t)
 
 	first := newTestPublisher(t, h, nil)
-	sealed := publishBlock(t, first, 1, common.Hash{0xef}, 1)
-	waitHead(t, h, first, 5*time.Second)
+	chain := &fakeChain{canonical: map[uint64]common.Hash{}, blocks: map[uint64]*types.Block{}}
 
-	parentTx := testTx(t, 0)
-	parent := testHeader(2, sealed.Hash())
-	first.OpenBlock(2, parent.Time, parent.ParentHash, parent.GasLimit, parent.BaseFee)
-	first.PublishTx(parentTx)
-	waitHead(t, h, first, 5*time.Second)
+	parent := common.Hash{0xef}
 
-	chain := &fakeChain{
-		canonical: map[uint64]common.Hash{2: parent.Hash()},
-		current:   parent,
-		blocks:    map[uint64]*types.Block{2: blockFor(parent, []*types.Transaction{parentTx})},
+	var headers []*types.Header
+
+	for n := uint64(1); n <= 4; n++ {
+		header := publishBlock(t, first, n, parent, 1)
+		waitHead(t, h, first, 5*time.Second)
+		chain.canonical[n] = header.Hash()
+		chain.blocks[n] = blockFor(header, []*types.Transaction{testTx(t, 0)})
+		headers = append(headers, header)
+		parent = header.Hash()
 	}
+
+	first.Close()
+
+	appendForeignOpen(t, h, 4, headers[2].Hash())
+	appendForeignOpen(t, h, 5, headers[3].Hash())
+
+	top := testHeader(5, headers[3].Hash())
+	chain.canonical[5] = top.Hash()
+	chain.blocks[5] = blockFor(top, nil)
+	chain.current = top
 
 	second := newTestPublisher(t, h, chain)
 	waitFor(t, 5*time.Second, second.isAnchored)
 
-	if w := second.AdoptWindow(3, parent.Hash()); w != nil {
-		t.Fatal("an unsealed parent window must not adopt")
+	if w := second.AdoptWindow(6, top.Hash()); w != nil {
+		t.Fatal("a dangling parent window must not adopt")
 	}
 
-	first.SealBlock(blockFor(parent, []*types.Transaction{parentTx}))
-	waitHead(t, h, first, 5*time.Second)
+	second.mu.Lock()
+	from, to := second.pendingFrom, second.pendingTo
+	drained := drainedHeights(second.journal)
+	second.mu.Unlock()
 
-	child := testHeader(3, parent.Hash())
-	childTx := testTx(t, 1)
-	second.OpenBlock(3, child.Time, child.ParentHash, child.GasLimit, child.BaseFee)
-	second.PublishTx(childTx)
-
-	if !second.AwaitSequenced(5*time.Second, 3, []*types.Transaction{childTx}) {
-		t.Fatal("the child was not sequenced on the late parent seal")
-	}
-
-	second.SealBlock(blockFor(child, []*types.Transaction{childTx}))
-
-	var gens []generation
-
-	waitFor(t, 10*time.Second, func() bool {
-		gens = readAllGenerations(t, h)
-
-		return len(gens) > 0 && gens[len(gens)-1].height == 3 && gens[len(gens)-1].sealed
-	})
-
-	parents := 0
-
-	for _, g := range gens {
-		if g.height == 2 {
-			parents++
-		}
-	}
-
-	if parents != 1 {
-		t.Fatalf("the late-sealed parent must keep a single generation, got %d", parents)
+	if to != 5 || (from > 4 && !slices.Contains(drained, uint64(4))) {
+		t.Fatalf("the reopened height must be owed: debt %d..%d, drained %v", from, to, drained)
 	}
 }
