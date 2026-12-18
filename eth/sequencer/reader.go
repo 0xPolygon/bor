@@ -99,9 +99,10 @@ type tailInfo struct {
 	// and recording it as sealed told every backfill the height was owed
 	// nothing — pinning an outage's partial delivery as a permanent hole.
 	sealDecoded bool
-	// unsealedFrom is the lowest height below the build whose newest
-	// generation is not sealed, set by a behind build-start read; zero when
-	// not scanned or none.
+	// scanBelow marks a behind build-start read that can't vouch for the
+	// store's history; unsealedFrom is then the lowest height below the build
+	// whose newest generation is not sealed, zero when not scanned or none.
+	scanBelow    bool
 	unsealedFrom uint64
 
 	// window collects the trailing open window's entries for adoption,

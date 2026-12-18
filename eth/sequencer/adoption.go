@@ -176,6 +176,8 @@ func (p *Publisher) AdoptWindow(number uint64, parent common.Hash) *miner.Adopte
 		return w
 	}
 
+	info = p.scanBehind(ctx, info, state, number, parent)
+
 	p.mu.Lock()
 	defer p.mu.Unlock()
 

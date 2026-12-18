@@ -80,7 +80,7 @@ func (p *Publisher) buildStartRead(ctx context.Context, number uint64) (tailInfo
 
 	if h < number-1 {
 		// A generation at h proves no seal at or under it.
-		return tailInfo{unsealedFrom: min(h, p.lowestUnsealed(ctx, number))}, buildBehind
+		return tailInfo{haveSeal: true, lastSealHeight: h, scanBelow: true}, buildBehind
 	}
 
 	// h is our height or our parent's. Walk from its boundary: a live
@@ -103,7 +103,7 @@ func (p *Publisher) buildStartRead(ctx context.Context, number uint64) (tailInfo
 		// died before the seal flushed. The store is owed the canonical
 		// parent — the backfill supersedes the dangling window with it, and
 		// any unsealed window under it, out of view of a walk from its open.
-		info.unsealedFrom = p.lowestUnsealed(ctx, number)
+		info.scanBelow = true
 		return info, buildBehind
 
 	case h == number || info.tipOpen ||
@@ -130,6 +130,37 @@ func (p *Publisher) buildStartRead(ctx context.Context, number uint64) (tailInfo
 	}
 
 	return info, boundaryOrHold(info)
+}
+
+// scanBehind owes, for a behind read that can't vouch for the store's
+// history, everything from the lowest height whose newest generation isn't
+// sealed. It runs outside the lock and skips a read that only trails our own
+// acked parent seal, which owes nothing: a lagging replica must not cost
+// every build start a scan.
+func (p *Publisher) scanBehind(ctx context.Context, info tailInfo, state buildStartState,
+	number uint64, parent common.Hash,
+) tailInfo {
+	if state != buildBehind || !info.scanBelow {
+		return info
+	}
+
+	p.mu.Lock()
+	trails := p.pendingFrom == 0 && p.readTrailsOurSealLocked(info, parent)
+	p.mu.Unlock()
+
+	if trails {
+		return info
+	}
+
+	info.unsealedFrom = p.lowestUnsealed(ctx, number)
+	if info.haveSeal && !info.sealDecoded {
+		// The probed height stays owed: the probe can't tell a seal from a
+		// partial delivery. Heights above it hold no generation, so the scan
+		// owes something.
+		info.unsealedFrom = min(info.unsealedFrom, info.lastSealHeight)
+	}
+
+	return info
 }
 
 // lowestUnsealed returns the lowest height in [floor, number) whose newest

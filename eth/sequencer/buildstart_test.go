@@ -601,3 +601,47 @@ func TestLowestUnsealed(t *testing.T) {
 		t.Fatalf("an unreadable store owes from %d, want the floor", got)
 	}
 }
+
+// The behind scan runs only for a behind read that asked for it and doesn't
+// merely trail our own acked parent seal; a probed height stays owed.
+func TestScanBehind(t *testing.T) {
+	ctx := context.Background()
+
+	bare := barePublisher()
+	sealed := publishBlock(t, bare, 1, common.Hash{0xef}, 1)
+	items, _ := bare.journal.after(0)
+	bare.ackedSeq, bare.anchor = items[2].seq, items[2].post
+
+	trailing := tailInfo{s: items[1].post, tipOpen: true, tipOpenHeight: 1, scanBelow: true}
+	if got := bare.scanBehind(ctx, trailing, buildBehind, 2, sealed.Hash()); got.unsealedFrom != 0 || got.tipOpenHeight != 1 {
+		t.Fatalf("a read trailing our acked seal must pass through unscanned: %+v", got)
+	}
+
+	h := startHarness(t)
+	first := newTestPublisher(t, h, nil)
+	one := publishBlock(t, first, 1, common.Hash{0xef}, 1)
+	waitHead(t, h, first, 5*time.Second)
+	first.Close()
+	appendForeignOpen(t, h, 2, one.Hash())
+
+	p := newTestPublisher(t, h, nil)
+	waitFor(t, 5*time.Second, p.isAnchored)
+
+	for name, tc := range map[string]struct {
+		info  tailInfo
+		state buildStartState
+		want  uint64
+	}{
+		"dangling window":   {tailInfo{tipOpen: true, tipOpenHeight: 2, scanBelow: true}, buildBehind, 2},
+		"probed below":      {tailInfo{haveSeal: true, lastSealHeight: 1, scanBelow: true}, buildBehind, 1},
+		"decoded seal kept": {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 1, scanBelow: true}, buildBehind, 2},
+		"not asked":         {tailInfo{tipOpen: true, tipOpenHeight: 2}, buildBehind, 0},
+		"not behind":        {tailInfo{tipOpen: true, tipOpenHeight: 2, scanBelow: true}, buildAtBoundary, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := p.scanBehind(ctx, tc.info, tc.state, 3, common.Hash{0x03}); got.unsealedFrom != tc.want {
+				t.Fatalf("unsealedFrom = %d, want %d", got.unsealedFrom, tc.want)
+			}
+		})
+	}
+}
