@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"math/big"
 	"sync"
 	"testing"
@@ -289,6 +290,59 @@ func testPipelinedImportSRCRootMismatchRollback(t *testing.T, scheme string) {
 	require.Equal(t, blocks[len(blocks)-1].NumberU64(), chain.CurrentBlock().Number.Uint64())
 }
 
+// TestPipelinedImportSRC_SideBlockSurvivesFailedFlush imports a sibling of a
+// pending pipelined block whose root SRC disproves. Flushing the pending block
+// rolls it back, but the sibling doesn't build on it and must still import
+// instead of failing with the pending block's error.
+func TestPipelinedImportSRC_SideBlockSurvivesFailedFlush(t *testing.T) {
+	var (
+		key, _    = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+		addr      = crypto.PubkeyToAddress(key.PublicKey)
+		recipient = common.HexToAddress("0x00000000000000000000000000000000deadbeef")
+		funds     = new(big.Int).Mul(big.NewInt(1000), big.NewInt(params.Ether))
+		gspec     = &Genesis{
+			Config:  params.AllEthashProtocolChanges,
+			Alloc:   types.GenesisAlloc{addr: {Balance: funds}},
+			BaseFee: big.NewInt(params.InitialBaseFee),
+		}
+		signer = types.LatestSigner(gspec.Config)
+		engine = ethash.NewFaker()
+	)
+
+	_, blocks, _ := GenerateChainWithGenesis(gspec, engine, 2, func(i int, gen *BlockGen) {
+		tx, _ := types.SignTx(
+			types.NewTransaction(gen.TxNonce(addr), recipient, big.NewInt(10000), params.TxGas, gen.header.BaseFee, nil),
+			signer, key,
+		)
+		gen.AddTx(tx)
+	})
+	badHeader := types.CopyHeader(blocks[0].Header())
+	badHeader.Root = common.HexToHash("0xdeadbeef")
+	bad := types.NewBlockWithHeader(badHeader).WithBody(*blocks[0].Body())
+
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), gspec, engine, pipelinedConfig(rawdb.PathScheme))
+	require.NoError(t, err)
+	defer chain.Stop()
+
+	_, err = chain.InsertChain(types.Blocks{bad}, false)
+	require.NoError(t, err)
+	require.Equal(t, bad.Hash(), chain.CurrentBlock().Hash())
+
+	_, err = chain.InsertChain(blocks[:1], false)
+	require.NoError(t, err, "a side block must not fail with the pending block's error")
+	require.Equal(t, blocks[0].Hash(), chain.CurrentBlock().Hash(), "the rejected block must be rolled back")
+	require.Equal(t, blocks[0].Hash(), chain.GetCanonicalHash(bad.NumberU64()))
+	chain.pendingImportSRCMu.Lock()
+	pending := chain.pendingImportSRC
+	chain.pendingImportSRCMu.Unlock()
+	require.Nil(t, pending, "the side block must collect the pending block first")
+	require.Nil(t, chain.GetLastFlatDiff(), "the rejected block's overlay must be dropped")
+
+	_, err = chain.InsertChain(blocks[1:], false)
+	require.NoError(t, err)
+	require.Equal(t, blocks[1].Hash(), chain.CurrentBlock().Hash())
+}
+
 // TestPipelinedImportSRC_PipelineActuallyRuns is the positive control for the
 // rest of the pipelined suite: every other test asserts an outcome the serial
 // path produces identically, so all of them would still pass if the pipeline
@@ -341,4 +395,34 @@ func TestPipelinedImportSRC_PipelineActuallyRuns(t *testing.T) {
 
 	serial := insert(DefaultConfig().WithStateScheme(rawdb.PathScheme))
 	require.Zero(t, serial, "default config must not run the pipeline")
+}
+
+func TestFlushBeforeSerialImport(t *testing.T) {
+	for name, tc := range map[string]struct {
+		pipelined, witnessFed, extendsHead bool
+		flushed, fails                     bool
+	}{
+		"head extension":      {pipelined: true, extendsHead: true},
+		"serial config":       {pipelined: false},
+		"side block":          {pipelined: true, flushed: true},
+		"witness-fed":         {pipelined: true, witnessFed: true, extendsHead: true, flushed: true, fails: true},
+		"witness-fed, serial": {pipelined: false, witnessFed: true, flushed: true, fails: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			chain, _, blocks := newPipelineHelperChain(t)
+			chain.cfg.EnablePipelinedImportSRC = tc.pipelined
+			collected := make(chan struct{})
+			close(collected)
+			pending := &pendingImportSRCState{block: blocks[0], collectedCh: collected, collectedErr: errors.New("collect failed")}
+			chain.pendingImportSRC = pending
+
+			err := chain.flushBeforeSerialImport(tc.witnessFed, tc.extendsHead)
+			if tc.fails {
+				require.EqualError(t, err, "collect failed")
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.flushed, chain.pendingImportSRC == nil)
+		})
+	}
 }

@@ -3350,6 +3350,23 @@ func (bc *BlockChain) capSelectedBranch(root common.Hash) {
 	}
 }
 
+// flushBeforeSerialImport collects the pending pipelined block before a block
+// that takes the serial path. Nothing is in flight for that block yet, so
+// there's no prefetch to interrupt. A failed flush rolls the pending block
+// back; it aborts a witness-fed insert, while a side block doesn't build on
+// the pending block and still imports.
+func (bc *BlockChain) flushBeforeSerialImport(witnessFed, extendsHead bool) error {
+	if !witnessFed && (!bc.cfg.EnablePipelinedImportSRC || extendsHead) {
+		return nil
+	}
+	err := bc.flushPendingImportSRC(true)
+	if err != nil && !witnessFed {
+		log.Error("Pipelined import: flush failed before side block", "err", err)
+		return nil
+	}
+	return err
+}
+
 // InsertChain attempts to insert the given batch of blocks in to the canonical
 // chain or, otherwise, create a fork. If an error is returned it will return
 // the index number of the failing block as well an error describing what went
@@ -4056,13 +4073,8 @@ func (bc *BlockChain) insertChainWithWitnesses(chain types.Blocks, setHead bool,
 		var pipeOpts *PipelineImportOpts
 		if pipelineActive {
 			pipeOpts = bc.buildPipelineImportOpts(block, parent)
-		} else if witnessFed || (bc.cfg.EnablePipelinedImportSRC && !extendsHead) {
-			// Nothing is in flight for this block yet, so no prefetch to
-			// interrupt — a failed flush rolls back the rejected pipelined
-			// block and aborts the insert.
-			if err := bc.flushPendingImportSRC(true); err != nil {
-				return nil, it.index, err
-			}
+		} else if err := bc.flushBeforeSerialImport(witnessFed, extendsHead); err != nil {
+			return nil, it.index, err
 		}
 
 		// Note: ProcessBlock opens its own statedbs internally. The statedb
@@ -5870,9 +5882,6 @@ func (bc *BlockChain) flushPendingImportSRC(rollback bool) error {
 	if pending.collectedErr != nil && rollback {
 		bc.recoverFailedPipelinedImport(pending)
 	}
-	if pending.collectedErr == nil && rollback {
-		bc.capCanonicalState(bc.CurrentBlock().Root)
-	}
 	return pending.collectedErr
 }
 
@@ -5901,7 +5910,6 @@ func (bc *BlockChain) collectPendingImportSRC() (common.Hash, error) {
 		bc.recoverFailedPipelinedImport(pending)
 		return common.Hash{}, pending.collectedErr
 	}
-	bc.capCanonicalState(bc.CurrentBlock().Root)
 	return pending.collectedRoot, nil
 }
 
@@ -5936,8 +5944,11 @@ func (bc *BlockChain) clearPendingImportHeadState(block *types.Block) {
 // SRC has committed the state. Replicates writeBlockWithState's GC logic.
 func (bc *BlockChain) handleImportTrieGC(root common.Hash, blockNum uint64, procTime time.Duration) {
 	bc.gcproc += procTime
-	// Path-scheme capping runs in the chainmu holder that collects this SRC.
+	// The pipelined block is the head until its SRC is collected: anything
+	// that moves the head first flushes it under chainmu. Capping here keeps
+	// the flatten off the import thread.
 	if bc.triedb.Scheme() == rawdb.PathScheme {
+		bc.capCanonicalState(root)
 		return
 	}
 	if bc.cfg.ArchiveMode {
