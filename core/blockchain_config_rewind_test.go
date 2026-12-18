@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -204,6 +205,28 @@ func TestBorConfigRefusalCountsHeaders(t *testing.T) {
 	}
 }
 
+// A refused restart leaves the persisted heads alone, also when the head
+// state is missing and startup would otherwise repair the head first.
+func TestBorConfigRefusalBeforeStateRepair(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	stored := borGenesis(map[string]uint64{"0": 16})
+	blocks := insertBorChain(t, db, stored, 30)
+	head := blocks[len(blocks)-1]
+	if err := db.Delete(head.Root().Bytes()); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := DefaultConfig()
+	cfg.TriesInMemory = 10
+	_, err := NewBlockChain(db, borGenesis(map[string]uint64{"0": 16, "5": 32}), ethash.NewFaker(), cfg)
+	if err == nil || !strings.Contains(err.Error(), "refusing to rewind") {
+		t.Fatalf("got %v, want a refusal", err)
+	}
+	if got := rawdb.ReadHeadBlockHash(db); got != head.Hash() {
+		t.Fatalf("head block moved to %x", got)
+	}
+}
+
 func TestStoredHeadNumber(t *testing.T) {
 	db := rawdb.NewMemoryDatabase()
 	if n := storedHeadNumber(db); n != 0 {
@@ -214,5 +237,14 @@ func TestStoredHeadNumber(t *testing.T) {
 	rawdb.WriteHeadHeaderHash(db, header.Hash())
 	if n := storedHeadNumber(db); n != 42 {
 		t.Fatalf("got %d, want 42", n)
+	}
+	for _, write := range []func(ethdb.KeyValueWriter, common.Hash){rawdb.WriteHeadBlockHash, rawdb.WriteHeadFastBlockHash} {
+		higher := &types.Header{Number: big.NewInt(50)}
+		rawdb.WriteHeader(db, higher)
+		write(db, higher.Hash())
+		if n := storedHeadNumber(db); n != 50 {
+			t.Fatalf("got %d, want 50", n)
+		}
+		write(db, header.Hash())
 	}
 }

@@ -3,6 +3,7 @@ package params
 import (
 	"encoding/json"
 	"maps"
+	"math"
 	"math/big"
 	"slices"
 	"strconv"
@@ -69,22 +70,25 @@ func (c *BorConfig) checkForkBlocks(newcfg *BorConfig, headNumber *big.Int) *Con
 	return nil
 }
 
-// checkRules compares each schedule from the block its consumer starts reading
-// it: the state-sync delay from Indore, the burnt contract from London and the
-// coinbase from Rio. The fork blocks themselves already agree up to the head.
+// checkRules compares each schedule where its consumer reads it: the producer
+// delay at sprint starts before Rio, the backup multiplier before Rio, the
+// state-sync delay at sprint starts from Indore, the burnt contract from London
+// and the coinbase from Rio. The fork blocks and the sprint schedule already
+// agree up to the head, so the new config's ones stand for both.
 func (c *BorConfig) checkRules(newcfg *BorConfig, london, headNumber *big.Int) *ConfigCompatError {
-	genesis := new(big.Int)
+	always := readWindow{from: new(big.Int)}
+	sprintStarts := sprintStartReader(newcfg.Sprint)
 	for _, r := range []struct {
 		name  string
 		block *big.Int
 	}{
-		{"period schedule", scheduleChange(c.Period, newcfg.Period, genesis)},
-		{"producer delay schedule", scheduleChange(c.ProducerDelay, newcfg.ProducerDelay, genesis)},
-		{"sprint schedule", scheduleChange(c.Sprint, newcfg.Sprint, genesis)},
-		{"backup multiplier schedule", scheduleChange(c.BackupMultiplier, newcfg.BackupMultiplier, genesis)},
-		{"state-sync confirmation delay schedule", scheduleChange(c.StateSyncConfirmationDelay, newcfg.StateSyncConfirmationDelay, newcfg.IndoreBlock)},
-		{"burnt contract schedule", scheduleChange(addressSchedule(c.BurntContract), addressSchedule(newcfg.BurntContract), london)},
-		{"coinbase schedule", scheduleChange(addressSchedule(c.Coinbase), addressSchedule(newcfg.Coinbase), newcfg.RioBlock)},
+		{"period schedule", scheduleChange(c.Period, newcfg.Period, always)},
+		{"producer delay schedule", scheduleChange(c.ProducerDelay, newcfg.ProducerDelay, readWindow{from: new(big.Int), until: newcfg.RioBlock, first: sprintStarts})},
+		{"sprint schedule", scheduleChange(c.Sprint, newcfg.Sprint, always)},
+		{"backup multiplier schedule", scheduleChange(c.BackupMultiplier, newcfg.BackupMultiplier, readWindow{from: new(big.Int), until: newcfg.RioBlock})},
+		{"state-sync confirmation delay schedule", scheduleChange(c.StateSyncConfirmationDelay, newcfg.StateSyncConfirmationDelay, readWindow{from: newcfg.IndoreBlock, first: sprintStarts})},
+		{"burnt contract schedule", scheduleChange(addressSchedule(c.BurntContract), addressSchedule(newcfg.BurntContract), readWindow{from: london})},
+		{"coinbase schedule", scheduleChange(addressSchedule(c.Coinbase), addressSchedule(newcfg.Coinbase), readWindow{from: newcfg.RioBlock})},
 		{"validator contract", addressChange(c.ValidatorContract, newcfg.ValidatorContract)},
 		{"state receiver contract", addressChange(c.StateReceiverContract, newcfg.StateReceiverContract)},
 	} {
@@ -144,27 +148,101 @@ func (l *lowest) add(n uint64) {
 	l.block.SetUint64(min(l.block.Uint64(), n))
 }
 
-// scheduleChange returns the first block from `from` on at which a
-// block-keyed schedule reads differently in a and b, or nil, also when from is
-// nil (the schedule is never read). The value read at a block can only change
-// at a key, so it compares from and every key above it.
-func scheduleChange[T comparable](a, b map[string]T, from *big.Int) *big.Int {
-	if from == nil {
+// readWindow is where a schedule is read: from `from` (nil: never) up to
+// `until` (nil: no end), at the first block first picks in a range (nil: every
+// block).
+type readWindow struct {
+	from, until *big.Int
+	first       func(lo, hi uint64) (uint64, bool)
+}
+
+// scheduleChange returns the first block in w at which a block-keyed schedule
+// reads differently in a and b, or nil. The value read can only change at a
+// key, so between two keys both schedules read one value each.
+func scheduleChange[T comparable](a, b map[string]T, w readWindow) *big.Int {
+	if w.from == nil {
 		return nil
 	}
 
 	na, nb := scheduleByBlock(a), scheduleByBlock(b)
-	start := from.Uint64()
+	end := uint64(math.MaxUint64)
+	if w.until != nil {
+		end = w.until.Uint64()
+	}
 
-	var l lowest
-
-	for _, n := range slices.Concat([]uint64{start}, slices.Collect(maps.Keys(na)), slices.Collect(maps.Keys(nb))) {
-		if n >= start && scheduleValue(na, n) != scheduleValue(nb, n) {
-			l.add(n)
+	points := schedulePoints(na, nb, w.from.Uint64(), end)
+	for i, lo := range points {
+		hi := end
+		if i+1 < len(points) {
+			hi = points[i+1]
+		}
+		if lo >= hi || scheduleValue(na, lo) == scheduleValue(nb, lo) {
+			continue
+		}
+		if n, ok := w.read(lo, hi); ok {
+			return new(big.Int).SetUint64(n)
 		}
 	}
 
-	return l.block
+	return nil
+}
+
+func (w readWindow) read(lo, hi uint64) (uint64, bool) {
+	if w.first == nil {
+		return lo, true
+	}
+
+	return w.first(lo, hi)
+}
+
+// schedulePoints returns start and the keys of a and b in (start, end), in
+// order: the blocks where a read in the window can change. A key in both shows
+// up twice, which only adds an empty interval.
+func schedulePoints[T any](a, b map[uint64]T, start, end uint64) []uint64 {
+	keys := slices.Concat(slices.Collect(maps.Keys(a)), slices.Collect(maps.Keys(b)))
+	slices.Sort(keys)
+
+	points := []uint64{start}
+	for _, n := range keys {
+		if n > start && n < end {
+			points = append(points, n)
+		}
+	}
+
+	return points
+}
+
+// sprintStartReader returns the first sprint start in [lo, hi) under a sprint
+// schedule, the blocks IsSprintStart picks. A zero sprint counts every block,
+// so a change there isn't missed.
+func sprintStartReader(sprint map[string]uint64) func(lo, hi uint64) (uint64, bool) {
+	ns := scheduleByBlock(sprint)
+	keys := slices.Sorted(maps.Keys(ns))
+
+	return func(lo, hi uint64) (uint64, bool) {
+		for n := lo; n < hi; {
+			s := scheduleValue(ns, n)
+			if s == 0 || n%s == 0 {
+				return n, true
+			}
+			next := nextKey(keys, n, hi)
+			if rem := s - n%s; next-n > rem {
+				return n + rem, true
+			}
+			n = next
+		}
+
+		return 0, false
+	}
+}
+
+// nextKey returns the first key above n, capped at limit.
+func nextKey(keys []uint64, n, limit uint64) uint64 {
+	if i, _ := slices.BinarySearch(keys, n+1); i < len(keys) {
+		return min(limit, keys[i])
+	}
+
+	return limit
 }
 
 // addressSchedule reads an address schedule the way its consumers do, through

@@ -1532,7 +1532,7 @@ func TestCheckCompatibleBorRules(t *testing.T) {
 			c.OverrideStateSyncRecordsInRange = nil
 			c.OverrideValidatorSetInRange = nil
 		}, 150, none},
-		{"schedule read below its first key", func(c *BorConfig) { c.ProducerDelay = map[string]uint64{"5": 3, "8": 5} }, 150, 0},
+		{"schedule read below its first key", func(c *BorConfig) { c.Period = map[string]uint64{"5": 2, "100": 3} }, 150, 0},
 		{"lowest change wins", func(c *BorConfig) { c.Period["100"] = 3; c.Sprint["40"] = 32 }, 150, 39},
 		{"lowest schedule key wins", func(c *BorConfig) { c.Period["100"] = 3; c.Period["40"] = 5; c.Period["45"] = 2 }, 150, 39},
 	}
@@ -1576,6 +1576,7 @@ func TestBorOverrideChanges(t *testing.T) {
 		{"unchanged", func(*BorConfig) {}, 1000, nil},
 		{"skipped byte check added", func(c *BorConfig) { c.SkipValidatorByteCheck = append(c.SkipValidatorByteCheck, 35) }, 150, []BorOverrideChange{{"skipped validator byte checks", 35}}},
 		{"skipped byte check dropped", func(c *BorConfig) { c.SkipValidatorByteCheck = c.SkipValidatorByteCheck[:1] }, 150, []BorOverrideChange{{"skipped validator byte checks", 66}}},
+		{"lowest added skipped byte check reported", func(c *BorConfig) { c.SkipValidatorByteCheck = append(c.SkipValidatorByteCheck, 40, 30) }, 150, []BorOverrideChange{{"skipped validator byte checks", 30}}},
 		{"skipped byte checks reordered", func(c *BorConfig) { slices.Reverse(c.SkipValidatorByteCheck) }, 150, nil},
 		{"code swap changed", func(c *BorConfig) { c.BlockAlloc["50"] = map[string]interface{}{} }, 150, []BorOverrideChange{{"block alloc", 50}}},
 		{"code swap above head", func(c *BorConfig) { c.BlockAlloc["200"] = map[string]interface{}{} }, 150, nil},
@@ -1659,6 +1660,66 @@ func TestCheckCompatibleBorScheduleActivation(t *testing.T) {
 	}
 }
 
+// The producer delay and backup multiplier stop being read at Rio, and the
+// producer delay and state-sync delay are only read at sprint starts.
+func TestCheckCompatibleBorReadWindows(t *testing.T) {
+	t.Parallel()
+
+	const none = -1
+	tests := []struct {
+		name   string
+		rio    *big.Int
+		sprint map[string]uint64
+		set    func(c *BorConfig, v uint64)
+		want   int64
+	}{
+		{"backup multiplier before rio", big.NewInt(100), nil, backupFrom("99"), 98},
+		{"backup multiplier at rio", big.NewInt(100), nil, backupFrom("100"), none},
+		{"backup multiplier after rio", big.NewInt(100), nil, backupFrom("101"), none},
+		{"backup multiplier without rio", nil, nil, backupFrom("101"), 100},
+		{"backup multiplier with rio at genesis", new(big.Int), nil, func(c *BorConfig, v uint64) { c.BackupMultiplier = map[string]uint64{"0": 1 + v} }, none},
+		{"producer delay at a sprint start before rio", big.NewInt(100), map[string]uint64{"0": 4}, producerDelayFrom("96"), 95},
+		{"producer delay up to rio between sprint starts", big.NewInt(100), map[string]uint64{"0": 4}, producerDelayFrom("97"), none},
+		{"producer delay read at the next sprint start", nil, map[string]uint64{"0": 4}, producerDelayFrom("97"), 99},
+		{"producer delay with an empty sprint schedule", nil, nil, producerDelayFrom("97"), 96},
+		{"state-sync delay across a sprint change", nil, map[string]uint64{"0": 4, "20": 16}, stateSyncDelayFrom("18"), 31},
+		{"state-sync delay at a sprint change", nil, map[string]uint64{"0": 4, "20": 16}, stateSyncDelayFrom("32"), 31},
+		{"state-sync delay before a sprint change", nil, map[string]uint64{"0": 4, "20": 16}, stateSyncDelayFrom("13"), 15},
+		{"state-sync delay between sprint starts", nil, map[string]uint64{"0": 16}, func(c *BorConfig, v uint64) {
+			c.StateSyncConfirmationDelay = map[string]uint64{"0": 1, "17": 1 + v, "20": 1}
+		}, none},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := func(v uint64) *ChainConfig {
+				b := &BorConfig{IndoreBlock: new(big.Int), RioBlock: tt.rio, Sprint: tt.sprint}
+				tt.set(b, v)
+				return &ChainConfig{Bor: b}
+			}
+			err := cfg(0).CheckCompatible(cfg(1), 1000, 0)
+			switch {
+			case tt.want == none && err != nil:
+				t.Fatalf("got %v, want none", err)
+			case tt.want != none && (err == nil || int64(err.RewindToBlock) != tt.want):
+				t.Fatalf("got %v, want a rewind to block %d", err, tt.want)
+			}
+		})
+	}
+}
+
+func backupFrom(key string) func(*BorConfig, uint64) {
+	return func(c *BorConfig, v uint64) { c.BackupMultiplier = map[string]uint64{"0": 1, key: 1 + v} }
+}
+
+func producerDelayFrom(key string) func(*BorConfig, uint64) {
+	return func(c *BorConfig, v uint64) { c.ProducerDelay = map[string]uint64{"0": 1, key: 1 + v} }
+}
+
+func stateSyncDelayFrom(key string) func(*BorConfig, uint64) {
+	return func(c *BorConfig, v uint64) { c.StateSyncConfirmationDelay = map[string]uint64{"0": 1, key: 1 + v} }
+}
+
 // Every persisted BorConfig field must be checked, so a new one can't be left
 // out. Only the listed runtime knobs, which a stored config never has, are
 // exempt.
@@ -1714,13 +1775,14 @@ func TestCheckCompatibleCoversEveryBorField(t *testing.T) {
 			continue
 		}
 
-		// Activate the fork-gated schedules from genesis on both sides.
-		stored := &BorConfig{IndoreBlock: new(big.Int), RioBlock: new(big.Int)}
+		// Activate the fork-gated schedules from genesis on both sides. Rio
+		// starts the coinbase and ends the producer delay and backup multiplier.
+		stored := &BorConfig{IndoreBlock: new(big.Int)}
 		if newer.IndoreBlock == nil {
 			newer.IndoreBlock = new(big.Int)
 		}
-		if newer.RioBlock == nil {
-			newer.RioBlock = new(big.Int)
+		if field.Name == "Coinbase" {
+			stored.RioBlock, newer.RioBlock = new(big.Int), new(big.Int)
 		}
 		london := new(big.Int)
 		err := (&ChainConfig{LondonBlock: london, Bor: stored}).CheckCompatible(&ChainConfig{LondonBlock: london, Bor: newer}, 30, 0)
