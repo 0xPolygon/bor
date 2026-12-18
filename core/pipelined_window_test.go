@@ -14,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/stateless"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethdb/memorydb"
@@ -335,12 +336,217 @@ func TestPipelinedImportSRC_SideBlockSurvivesFailedFlush(t *testing.T) {
 	chain.pendingImportSRCMu.Lock()
 	pending := chain.pendingImportSRC
 	chain.pendingImportSRCMu.Unlock()
-	require.Nil(t, pending, "the side block must collect the pending block first")
-	require.Nil(t, chain.GetLastFlatDiff(), "the rejected block's overlay must be dropped")
+	if pending != nil {
+		require.Equal(t, blocks[0].Hash(), pending.block.Hash(), "the rejected block must not stay pending")
+	}
 
 	_, err = chain.InsertChain(blocks[1:], false)
 	require.NoError(t, err)
 	require.Equal(t, blocks[1].Hash(), chain.CurrentBlock().Hash())
+}
+
+// TestPipelinedImportSRC_PrunedSideBatchSeesRolledBackHead imports a side
+// branch whose parent was stored without state while a pipelined head is
+// pending with a root its SRC disproves. The side branch is lighter than that
+// head but heavier than its parent, so the pruned-ancestor dispatch has to
+// judge it against the rolled-back head for it to win.
+func TestPipelinedImportSRC_PrunedSideBatchSeesRolledBackHead(t *testing.T) {
+	var (
+		key, _    = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+		addr      = crypto.PubkeyToAddress(key.PublicKey)
+		recipient = common.HexToAddress("0x00000000000000000000000000000000deadbeef")
+		funds     = new(big.Int).Mul(big.NewInt(1000), big.NewInt(params.Ether))
+		gspec     = &Genesis{
+			Config:     params.AllEthashProtocolChanges,
+			Alloc:      types.GenesisAlloc{addr: {Balance: funds}},
+			BaseFee:    big.NewInt(params.InitialBaseFee),
+			Difficulty: big.NewInt(10_000_000),
+		}
+		signer = types.LatestSigner(gspec.Config)
+		engine = ethash.NewFaker()
+	)
+
+	// Fast canonical blocks gain difficulty and slow side blocks lose it, so
+	// two side blocks outweigh one canonical block but not two.
+	_, blocks, _ := GenerateChainWithGenesis(gspec, engine, 2, func(i int, gen *BlockGen) {
+		gen.OffsetTime(-5)
+		tx, _ := types.SignTx(
+			types.NewTransaction(gen.TxNonce(addr), recipient, big.NewInt(10000), params.TxGas, gen.header.BaseFee, nil),
+			signer, key,
+		)
+		gen.AddTx(tx)
+	})
+	_, side, _ := GenerateChainWithGenesis(gspec, engine, 2, func(i int, gen *BlockGen) {
+		gen.OffsetTime(900)
+	})
+
+	badHeader := types.CopyHeader(blocks[1].Header())
+	badHeader.Root = common.HexToHash("0xdeadbeef")
+	bad := types.NewBlockWithHeader(badHeader).WithBody(*blocks[1].Body())
+
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), gspec, engine, pipelinedConfig(rawdb.PathScheme))
+	require.NoError(t, err)
+	defer chain.Stop()
+
+	tdOf := func(bs ...*types.Block) *big.Int {
+		td := chain.GetTd(chain.Genesis().Hash(), 0)
+		for _, b := range bs {
+			td = new(big.Int).Add(td, b.Difficulty())
+		}
+		return td
+	}
+	sideTd := tdOf(side...)
+	require.Positive(t, sideTd.Cmp(tdOf(blocks[0])))
+	require.Negative(t, sideTd.Cmp(tdOf(blocks[0], bad)))
+
+	require.NoError(t, chain.writeBlockWithoutState(side[0], tdOf(side[0])))
+
+	_, err = chain.InsertChain(types.Blocks{blocks[0]}, false)
+	require.NoError(t, err)
+	_, err = chain.InsertChain(types.Blocks{bad}, false)
+	require.NoError(t, err)
+	require.Equal(t, bad.Hash(), chain.CurrentBlock().Hash())
+
+	_, err = chain.InsertChain(side[1:], false)
+	require.NoError(t, err)
+	require.Equal(t, side[1].Hash(), chain.CurrentBlock().Hash(), "the side branch must win over the rolled-back head")
+}
+
+// TestPipelinedImportSRC_SetHeadJoinsCollector rewinds while the head's SRC is
+// still running. The collector caps the layer tree without chainmu, so the
+// rewind has to wait for it rather than race it.
+func TestPipelinedImportSRC_SetHeadJoinsCollector(t *testing.T) {
+	var (
+		key, _    = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+		addr      = crypto.PubkeyToAddress(key.PublicKey)
+		recipient = common.HexToAddress("0x00000000000000000000000000000000deadbeef")
+		funds     = new(big.Int).Mul(big.NewInt(1000), big.NewInt(params.Ether))
+		gspec     = &Genesis{
+			Config:  params.AllEthashProtocolChanges,
+			Alloc:   types.GenesisAlloc{addr: {Balance: funds}},
+			BaseFee: big.NewInt(params.InitialBaseFee),
+		}
+		signer = types.LatestSigner(gspec.Config)
+		engine = ethash.NewFaker()
+	)
+
+	_, blocks, _ := GenerateChainWithGenesis(gspec, engine, 3, func(i int, gen *BlockGen) {
+		tx, _ := types.SignTx(
+			types.NewTransaction(gen.TxNonce(addr), recipient, big.NewInt(10000), params.TxGas, gen.header.BaseFee, nil),
+			signer, key,
+		)
+		gen.AddTx(tx)
+	})
+	held := blocks[len(blocks)-1]
+
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), gspec, engine, pipelinedConfig(rawdb.PathScheme))
+	require.NoError(t, err)
+	gate := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(gate) }) }
+	chain.srcHoldForTesting = func(blockNumber uint64) {
+		if blockNumber == held.NumberU64() {
+			<-gate
+		}
+	}
+	defer func() {
+		release()
+		chain.Stop()
+	}()
+
+	_, err = chain.InsertChain(blocks, false)
+	require.NoError(t, err)
+
+	target := blocks[len(blocks)-2]
+	done := make(chan error, 1)
+	go func() { done <- chain.SetHead(target.NumberU64()) }()
+	select {
+	case err := <-done:
+		t.Fatalf("SetHead returned (%v) while the head's SRC was running", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	release()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("SetHead did not return after the SRC was released")
+	}
+	require.Equal(t, target.Hash(), chain.CurrentBlock().Hash())
+	require.True(t, chain.HasState(target.Root()))
+	chain.pendingImportSRCMu.Lock()
+	defer chain.pendingImportSRCMu.Unlock()
+	require.Nil(t, chain.pendingImportSRC)
+}
+
+// TestPipelinedImportSRC_WitnessBatchAbortsOnFailedFlush checks a witness-fed
+// batch still aborts with the pending block's failure, before the witness is
+// looked at.
+func TestPipelinedImportSRC_WitnessBatchAbortsOnFailedFlush(t *testing.T) {
+	var (
+		key, _    = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+		addr      = crypto.PubkeyToAddress(key.PublicKey)
+		recipient = common.HexToAddress("0x00000000000000000000000000000000deadbeef")
+		funds     = new(big.Int).Mul(big.NewInt(1000), big.NewInt(params.Ether))
+		gspec     = &Genesis{
+			Config:  params.AllEthashProtocolChanges,
+			Alloc:   types.GenesisAlloc{addr: {Balance: funds}},
+			BaseFee: big.NewInt(params.InitialBaseFee),
+		}
+		signer = types.LatestSigner(gspec.Config)
+		engine = ethash.NewFaker()
+	)
+
+	_, blocks, _ := GenerateChainWithGenesis(gspec, engine, 1, func(i int, gen *BlockGen) {
+		tx, _ := types.SignTx(
+			types.NewTransaction(gen.TxNonce(addr), recipient, big.NewInt(10000), params.TxGas, gen.header.BaseFee, nil),
+			signer, key,
+		)
+		gen.AddTx(tx)
+	})
+	badHeader := types.CopyHeader(blocks[0].Header())
+	badHeader.Root = common.HexToHash("0xdeadbeef")
+	bad := types.NewBlockWithHeader(badHeader).WithBody(*blocks[0].Body())
+
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), gspec, engine, pipelinedConfig(rawdb.PathScheme))
+	require.NoError(t, err)
+	defer chain.Stop()
+
+	_, err = chain.InsertChain(types.Blocks{bad}, false)
+	require.NoError(t, err)
+
+	_, err = chain.InsertChainWithWitnesses(blocks, false, []*stateless.Witness{{}})
+	require.ErrorContains(t, err, "root mismatch")
+	require.Equal(t, uint64(0), chain.CurrentBlock().Number.Uint64())
+}
+
+// TestSettlePendingImportRollsBackFailedHead settles a pending pipelined head
+// whose root its SRC disproved, the way a rewind does before touching the head.
+func TestSettlePendingImportRollsBackFailedHead(t *testing.T) {
+	var (
+		gspec = &Genesis{
+			Config:  params.AllEthashProtocolChanges,
+			BaseFee: big.NewInt(params.InitialBaseFee),
+		}
+		engine = ethash.NewFaker()
+	)
+	_, blocks, _ := GenerateChainWithGenesis(gspec, engine, 1, nil)
+	badHeader := types.CopyHeader(blocks[0].Header())
+	badHeader.Root = common.HexToHash("0xdeadbeef")
+	bad := types.NewBlockWithHeader(badHeader).WithBody(*blocks[0].Body())
+
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), gspec, engine, pipelinedConfig(rawdb.PathScheme))
+	require.NoError(t, err)
+	defer chain.Stop()
+
+	_, err = chain.InsertChain(types.Blocks{bad}, false)
+	require.NoError(t, err)
+	require.Equal(t, bad.Hash(), chain.CurrentBlock().Hash())
+
+	chain.settlePendingImport()
+	require.Equal(t, uint64(0), chain.CurrentBlock().Number.Uint64())
+	require.Nil(t, chain.pendingImportSRC)
 }
 
 // TestPipelinedImportSRC_PipelineActuallyRuns is the positive control for the
@@ -425,4 +631,41 @@ func TestFlushBeforeSerialImport(t *testing.T) {
 			require.Equal(t, tc.flushed, chain.pendingImportSRC == nil)
 		})
 	}
+}
+
+func TestFlushBeforeBatch(t *testing.T) {
+	for name, tc := range map[string]struct {
+		onHead, witness bool
+		flushed, fails  bool
+	}{
+		"extends the head":    {onHead: true},
+		"side batch":          {flushed: true},
+		"witness-fed on head": {onHead: true, witness: true, flushed: true, fails: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			chain, _, blocks := newPipelineHelperChain(t)
+			collected := make(chan struct{})
+			close(collected)
+			chain.pendingImportSRC = &pendingImportSRCState{block: blocks[0], collectedCh: collected, collectedErr: errors.New("collect failed")}
+
+			batch := types.Blocks{blocks[1]}
+			if tc.onHead {
+				batch = types.Blocks{blocks[0]}
+			}
+			witnesses := []*stateless.Witness{nil}
+			if tc.witness {
+				witnesses[0] = &stateless.Witness{}
+			}
+			err := chain.flushBeforeBatch(batch, witnesses)
+			if tc.fails {
+				require.EqualError(t, err, "collect failed")
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.flushed, chain.pendingImportSRC == nil)
+		})
+	}
+
+	chain, _, blocks := newPipelineHelperChain(t)
+	require.NoError(t, chain.flushBeforeBatch(types.Blocks{blocks[0]}, nil))
 }

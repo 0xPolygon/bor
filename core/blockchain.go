@@ -2182,6 +2182,10 @@ func (bc *BlockChain) setHeadBeyondRoot(head uint64, time uint64, root common.Ha
 	}
 	defer bc.chainmu.Unlock()
 
+	// The pending pipelined block's collector caps the layer tree without
+	// chainmu, so join it before deciding anything about the head.
+	bc.settlePendingImport()
+
 	// Each guard rechecks, under the mutex, a decision its caller reached
 	// without it; see rewindIf.
 	for _, guard := range guards {
@@ -3095,10 +3099,15 @@ func (bc *BlockChain) writeKnownBlock(block *types.Block) error {
 		}
 	}
 
-	bc.writeHeadBlock(block)
-	bc.capCanonicalState(block.Root())
-
+	bc.writeSerialHead(block)
 	return nil
+}
+
+// writeSerialHead sets a block whose state is already committed as the head.
+func (bc *BlockChain) writeSerialHead(block *types.Block) {
+	bc.writeHeadBlock(block)
+	bc.dropForeignFlatDiff(block.Header())
+	bc.capCanonicalState(block.Root())
 }
 
 // writeBlockWithState writes block, metadata and corresponding state data to the
@@ -3298,6 +3307,9 @@ func (bc *BlockChain) writeBlockAndSetHead(block *types.Block, receipts []*types
 	if err != nil {
 		return NonStatTy, err
 	}
+	if status == CanonStatTy {
+		bc.dropForeignFlatDiff(block.Header())
+	}
 	bc.emitPostWriteEvents(block, receipts, logs, stateSyncLogs, status, emitHeadEvent)
 	// Stateless blocks commit into a throwaway database, not bc.triedb.
 	if status == CanonStatTy && !stateless {
@@ -3356,15 +3368,30 @@ func (bc *BlockChain) capSelectedBranch(root common.Hash) {
 // back; it aborts a witness-fed insert, while a side block doesn't build on
 // the pending block and still imports.
 func (bc *BlockChain) flushBeforeSerialImport(witnessFed, extendsHead bool) error {
-	if !witnessFed && (!bc.cfg.EnablePipelinedImportSRC || extendsHead) {
-		return nil
+	if witnessFed {
+		return bc.flushPendingImportSRC(true)
 	}
-	err := bc.flushPendingImportSRC(true)
-	if err != nil && !witnessFed {
-		log.Error("Pipelined import: flush failed before side block", "err", err)
-		return nil
+	if bc.cfg.EnablePipelinedImportSRC && !extendsHead {
+		bc.settlePendingImport()
 	}
-	return err
+	return nil
+}
+
+// settlePendingImport collects a pending pipelined block and rolls it back if
+// its SRC failed. The caller goes on either way.
+func (bc *BlockChain) settlePendingImport() {
+	if err := bc.flushPendingImportSRC(true); err != nil {
+		log.Error("Pipelined import: rolled back a failed pending block", "err", err)
+	}
+}
+
+// flushBeforeBatch settles a pending pipelined block before a batch that
+// doesn't extend it: fork choice, reorg validation and the pruned-ancestor
+// dispatch all compare the batch against the current head, which must not be
+// a block whose root check has failed.
+func (bc *BlockChain) flushBeforeBatch(chain types.Blocks, witnesses []*stateless.Witness) error {
+	witnessFed := len(witnesses) > 0 && witnesses[0] != nil
+	return bc.flushBeforeSerialImport(witnessFed, chain[0].ParentHash() == bc.CurrentBlock().Hash())
 }
 
 // InsertChain attempts to insert the given batch of blocks in to the canonical
@@ -3854,6 +3881,10 @@ func (bc *BlockChain) insertChainWithWitnesses(chain types.Blocks, setHead bool,
 	// quite low).
 	blockImportTimer.Mark(int64(len(headers)))
 
+	if err := bc.flushBeforeBatch(chain, witnesses); err != nil {
+		return nil, it.index, err
+	}
+
 	// Check the validity of incoming chain
 	isValid, err1 := bc.forker.ValidateReorg(bc.CurrentBlock(), headers)
 	if err1 != nil {
@@ -4073,8 +4104,6 @@ func (bc *BlockChain) insertChainWithWitnesses(chain types.Blocks, setHead bool,
 		var pipeOpts *PipelineImportOpts
 		if pipelineActive {
 			pipeOpts = bc.buildPipelineImportOpts(block, parent)
-		} else if err := bc.flushBeforeSerialImport(witnessFed, extendsHead); err != nil {
-			return nil, it.index, err
 		}
 
 		// Note: ProcessBlock opens its own statedbs internally. The statedb
@@ -4999,13 +5028,8 @@ func (bc *BlockChain) SetCanonical(head *types.Block) (common.Hash, error) {
 	if err := bc.flushPendingImportSRC(true); err != nil {
 		return common.Hash{}, err
 	}
-	// Re-execute the reorged chain in case the head state is missing.
-	if !bc.HasState(head.Root()) {
-		if latestValidHash, err := bc.recoverAncestors(head, false); err != nil {
-			return latestValidHash, err
-		}
-
-		log.Info("Recovered head state", "number", head.Number(), "hash", head.Hash())
+	if latestValidHash, err := bc.recoverHeadState(head); err != nil {
+		return latestValidHash, err
 	}
 	// Run the reorg if necessary and set the given block as new head.
 	start := time.Now()
@@ -5016,8 +5040,7 @@ func (bc *BlockChain) SetCanonical(head *types.Block) (common.Hash, error) {
 		}
 	}
 
-	bc.writeHeadBlock(head)
-	bc.capCanonicalState(head.Root())
+	bc.writeSerialHead(head)
 
 	// Emit events
 	receipts, logs := bc.collectReceiptsAndLogs(head, false)
@@ -5046,6 +5069,18 @@ func (bc *BlockChain) SetCanonical(head *types.Block) (common.Hash, error) {
 	log.Info("Chain head was updated", context...)
 
 	return head.Hash(), nil
+}
+
+// recoverHeadState re-executes the reorged chain in case the head state is missing.
+func (bc *BlockChain) recoverHeadState(head *types.Block) (common.Hash, error) {
+	if bc.HasState(head.Root()) {
+		return common.Hash{}, nil
+	}
+	if latestValidHash, err := bc.recoverAncestors(head, false); err != nil {
+		return latestValidHash, err
+	}
+	log.Info("Recovered head state", "number", head.Number(), "hash", head.Hash())
+	return common.Hash{}, nil
 }
 
 // skipBlock returns 'true', if the block being imported can be skipped over, meaning
@@ -6599,6 +6634,22 @@ func (bc *BlockChain) GetLastFlatDiff() *state.FlatDiff {
 	bc.lastFlatDiffMu.RLock()
 	defer bc.lastFlatDiffMu.RUnlock()
 	return bc.lastFlatDiff
+}
+
+// dropForeignFlatDiff clears the last FlatDiff when a serially written head
+// isn't the block it was recorded for. PostExecState matches a zero recorded
+// root (the miner's) by number alone, so a same-height block from a reorg would
+// otherwise be served the orphaned block's state.
+func (bc *BlockChain) dropForeignFlatDiff(head *types.Header) {
+	bc.lastFlatDiffMu.Lock()
+	defer bc.lastFlatDiffMu.Unlock()
+	if bc.lastFlatDiffBlockNum == head.Number.Uint64() && bc.lastFlatDiffBlockRoot == head.Root && head.Root != (common.Hash{}) {
+		return
+	}
+	bc.lastFlatDiff = nil
+	bc.lastFlatDiffBlockNum = 0
+	bc.lastFlatDiffParentRoot = common.Hash{}
+	bc.lastFlatDiffBlockRoot = common.Hash{}
 }
 
 // SetLastFlatDiff stores the FlatDiff and the block number it belongs to.
