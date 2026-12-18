@@ -254,13 +254,21 @@ func (ks *KeyStore) Delete(a accounts.Account, passphrase string) error {
 	// The order is crucial here. The key is dropped from the
 	// cache after the file is gone so that a reload happening in
 	// between won't insert it into the cache again.
-	err = os.Remove(a.URL.Path)
-	if err == nil {
-		ks.cache.delete(a)
-		ks.refreshWallets()
+	if err := os.Remove(a.URL.Path); err != nil {
+		return err
 	}
 
-	return err
+	ks.cache.delete(a)
+
+	// Drop the unlocked key unless a duplicate key file still holds it. Done
+	// before refreshWallets, which can block on wallet event subscribers.
+	if !ks.keyFileRemains(a.Address) {
+		ks.lock(a.Address)
+	}
+
+	ks.refreshWallets()
+
+	return nil
 }
 
 // SignHash calculates a ECDSA signature for the given hash. The produced
@@ -329,14 +337,18 @@ func (ks *KeyStore) Unlock(a accounts.Account, passphrase string) error {
 
 // Lock removes the private key with the given address from memory.
 func (ks *KeyStore) Lock(addr common.Address) error {
+	ks.lock(addr)
+
+	return nil
+}
+
+func (ks *KeyStore) lock(addr common.Address) {
 	ks.mu.Lock()
 	unl, found := ks.unlocked[addr]
 	ks.mu.Unlock()
 	if found {
 		ks.expire(addr, unl, time.Duration(0)*time.Nanosecond)
 	}
-
-	return nil
 }
 
 // TimedUnlock unlocks the given account with the passphrase. The account
@@ -352,31 +364,7 @@ func (ks *KeyStore) TimedUnlock(a accounts.Account, passphrase string, timeout t
 		return err
 	}
 
-	ks.mu.Lock()
-	defer ks.mu.Unlock()
-
-	u, found := ks.unlocked[a.Address]
-	if found {
-		if u.abort == nil {
-			// The address was unlocked indefinitely, so unlocking
-			// it with a timeout would be confusing.
-			zeroKey(key.PrivateKey)
-			return nil
-		}
-		// Terminate the expire goroutine and replace it below.
-		close(u.abort)
-	}
-
-	if timeout > 0 {
-		u = &unlocked{Key: key, abort: make(chan struct{})}
-		go ks.expire(a.Address, u, timeout)
-	} else {
-		u = &unlocked{Key: key}
-	}
-
-	ks.unlocked[a.Address] = u
-
-	return nil
+	return ks.publishUnlocked(a, key, timeout)
 }
 
 // Find resolves the given account into a unique entry in the keystore.
