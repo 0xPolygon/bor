@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethdb"
 )
 
@@ -29,7 +30,7 @@ func (d *checkpointReadGate) Get(key []byte) ([]byte, error) {
 	return d.Database.Get(key)
 }
 
-func TestCheckForkCorrectnessRevalidatesAfterMilestoneAdvance(t *testing.T) {
+func TestIsValidChainRevalidatesAfterMilestoneAdvance(t *testing.T) {
 	db := &checkpointReadGate{
 		Database: rawdb.NewMemoryDatabase(),
 		entered:  make(chan struct{}),
@@ -54,7 +55,10 @@ func TestCheckForkCorrectnessRevalidatesAfterMilestoneAdvance(t *testing.T) {
 
 	db.armed.Store(true)
 	result := make(chan bool, 1)
-	go func() { result <- s.checkForkCorrectness(branch) }()
+	go func() {
+		valid, _ := s.IsValidChain(canonical[9], branch)
+		result <- valid
+	}()
 
 	select {
 	case <-db.entered:
@@ -64,15 +68,68 @@ func TestCheckForkCorrectnessRevalidatesAfterMilestoneAdvance(t *testing.T) {
 	s.ProcessMilestone(newMilestone.Number.Uint64(), newMilestone.Hash())
 	close(db.release)
 
-	// The branch now starts below the new milestone, which the milestone
-	// service rejects on its own; what matters here is that the validation
-	// proven against the old milestone leaves no trace in the cache.
-	<-result
+	// The milestone check passed against the old milestone; the rerun must
+	// catch the branch's conflicting block 7 and leave no trace in the cache.
+	require.False(t, <-result, "branch conflicting with the new milestone must be rejected")
 	require.Empty(t, s.forkValidationCache)
 	require.Zero(t, s.lastValidForkBlock.Load())
 
 	suffix := createMockChain(10, 10, branch[len(branch)-1].Hash())
-	require.False(t, s.checkForkCorrectness(suffix), "suffix of the rejected branch must be rejected")
+	require.False(t, checkFork(s, suffix), "suffix of the rejected branch must be rejected")
+}
+
+// checkFork runs the fork correctness check at the current generation.
+func checkFork(s *Service, chain []*types.Header) bool {
+	valid, _ := s.checkForkCorrectness(chain, s.finalityGeneration.Load())
+	return valid
+}
+
+// countingDB counts database reads.
+type countingDB struct {
+	ethdb.Database
+	reads atomic.Int64
+}
+
+func (d *countingDB) Get(key []byte) ([]byte, error) {
+	d.reads.Add(1)
+	return d.Database.Get(key)
+}
+
+// A cache clear keeps lastValidForkBlock, so the distance check passes for a
+// block far above the whitelisted entry; the walk itself must stop at the limit.
+func TestCheckForkCorrectnessBoundsTheWalk(t *testing.T) {
+	db := &countingDB{Database: rawdb.NewMemoryDatabase()}
+	s := NewMockService(db)
+	s.maxForkCorrectnessLimit = 16
+
+	canonical := createMockChain(0, 100, [32]byte{})
+	for _, h := range canonical {
+		rawdb.WriteHeader(db, h)
+	}
+	// A whitelisted hash the local chain doesn't have: a full walk rejects.
+	s.ProcessMilestone(7, [32]byte{7})
+	s.lastValidForkBlock.Store(99)
+
+	require.False(t, checkFork(s, canonical[23:24]), "a walk within the limit reaches the entry")
+	require.True(t, checkFork(s, canonical[24:25]), "a walk past the limit is cut short")
+	require.Empty(t, s.forkValidationCache)
+
+	// At exactly the limit the segment is still walked.
+	s.lastValidForkBlock.Store(0)
+	require.False(t, checkFork(s, canonical[23:24]))
+
+	// The distance check still skips the walk for a segment too far ahead:
+	// it reads no more than a segment at the whitelisted height.
+	db.reads.Store(0)
+	require.True(t, checkFork(s, canonical[7:8]))
+	noWalk := db.reads.Load()
+	db.reads.Store(0)
+	require.True(t, checkFork(s, canonical[100:]))
+	require.Equal(t, noWalk, db.reads.Load())
+
+	valid, current := s.checkForkCorrectness(nil, s.finalityGeneration.Load()+1)
+	require.True(t, valid)
+	require.True(t, current, "an empty chain doesn't depend on the finality")
 }
 
 func TestPurgeMilestonesAfterInvalidatesForkValidation(t *testing.T) {
@@ -115,7 +172,7 @@ func TestCheckForkCorrectnessWhitelistedEntrySelection(t *testing.T) {
 
 	t.Run("no whitelisted entry", func(t *testing.T) {
 		s := newService()
-		require.True(t, s.checkForkCorrectness(next))
+		require.True(t, checkFork(s, next))
 		require.Empty(t, s.forkValidationCache)
 	})
 
@@ -123,7 +180,7 @@ func TestCheckForkCorrectnessWhitelistedEntrySelection(t *testing.T) {
 		s := newService()
 		s.ProcessMilestone(2, canonical[2].Hash())
 		s.ProcessCheckpoint(2, [32]byte{2})
-		require.True(t, s.checkForkCorrectness(next))
+		require.True(t, checkFork(s, next))
 	})
 
 	t.Run("stale milestone number is ignored when it does not exist", func(t *testing.T) {
@@ -131,7 +188,7 @@ func TestCheckForkCorrectnessWhitelistedEntrySelection(t *testing.T) {
 		s.ProcessCheckpoint(2, canonical[2].Hash())
 		ms := s.milestoneService.(*milestone)
 		ms.Number, ms.Hash = 7, canonical[7].Hash()
-		require.True(t, s.checkForkCorrectness(next))
+		require.True(t, checkFork(s, next))
 		require.True(t, s.forkValidationCache[next[0].Hash()])
 	})
 
@@ -139,7 +196,7 @@ func TestCheckForkCorrectnessWhitelistedEntrySelection(t *testing.T) {
 		s := newService()
 		s.ProcessMilestone(7, canonical[7].Hash())
 		s.forkValidationCache[canonical[6].Hash()] = true
-		require.True(t, s.checkForkCorrectness(canonical[7:8]))
+		require.True(t, checkFork(s, canonical[7:8]))
 		require.Zero(t, s.lastValidForkBlock.Load())
 	})
 }
