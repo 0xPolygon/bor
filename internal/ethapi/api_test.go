@@ -6002,14 +6002,24 @@ func TestRPCGetBlockReceiptsWithoutBorTxLookup(t *testing.T) {
 	api, _, _ := setupBlocksToApiTest(t)
 
 	head := api.b.CurrentBlock()
-	withLookup, err := api.GetBlockReceipts(t.Context(), rpc.BlockNumberOrHashWithHash(head.Hash(), true))
+	block := rpc.BlockNumberOrHashWithHash(head.Hash(), true)
+
+	// Drop the lookup before the first call, so the bor receipt is read from
+	// storage without it rather than served from a cache.
+	rawdb.DeleteBorTxLookupEntry(api.b.ChainDb(), head.Hash(), head.Number.Uint64())
+
+	withoutLookup, err := api.GetBlockReceipts(t.Context(), block)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	rawdb.DeleteBorTxLookupEntry(api.b.ChainDb(), head.Hash(), head.Number.Uint64())
+	if txs := rawdb.ReadBody(api.b.ChainDb(), head.Hash(), head.Number.Uint64()).Transactions; len(withoutLookup) != len(txs)+1 {
+		t.Fatalf("got %d receipts, want %d with the bor receipt", len(withoutLookup), len(txs)+1)
+	}
 
-	withoutLookup, err := api.GetBlockReceipts(t.Context(), rpc.BlockNumberOrHashWithHash(head.Hash(), true))
+	rawdb.WriteBorTxLookupEntry(api.b.ChainDb(), head.Hash(), head.Number.Uint64())
+
+	withLookup, err := api.GetBlockReceipts(t.Context(), block)
 	if err != nil {
 		t.Fatal(err)
 	}
