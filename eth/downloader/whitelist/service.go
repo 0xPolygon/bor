@@ -227,20 +227,21 @@ func (s *Service) GetWhitelistedMilestone() (bool, uint64, common.Hash) {
 func (s *Service) ProcessMilestone(endBlockNum uint64, endBlockHash common.Hash) {
 	s.forkValidationCacheMu.Lock()
 	defer s.forkValidationCacheMu.Unlock()
-	s.processFinalityLocked(s.milestoneService.Get, s.milestoneService.Process, endBlockNum, endBlockHash)
+	s.processFinalityLocked(s.milestoneService, endBlockNum, endBlockHash)
 }
 
 func (s *Service) ProcessCheckpoint(endBlockNum uint64, endBlockHash common.Hash) {
 	s.forkValidationCacheMu.Lock()
 	defer s.forkValidationCacheMu.Unlock()
-	s.processFinalityLocked(s.checkpointService.Get, s.checkpointService.Process, endBlockNum, endBlockHash)
+	s.processFinalityLocked(s.checkpointService, endBlockNum, endBlockHash)
 }
 
 // processFinalityLocked publishes an entry and invalidates the cache only if the
-// entry changed: every Heimdall poll re-processes the latest one. Hold forkValidationCacheMu.
-func (s *Service) processFinalityLocked(get func() (bool, uint64, common.Hash), process func(uint64, common.Hash), number uint64, hash common.Hash) {
-	exists, oldNumber, oldHash := get()
-	process(number, hash)
+// active entry changed: every Heimdall poll re-processes the latest one. A purged
+// entry is inactive, so re-processing it invalidates too. Hold forkValidationCacheMu.
+func (s *Service) processFinalityLocked(f finalityService, number uint64, hash common.Hash) {
+	exists, oldNumber, oldHash := f.active()
+	f.Process(number, hash)
 	if !exists || oldNumber != number || oldHash != hash {
 		s.invalidateForkValidationLocked()
 	}

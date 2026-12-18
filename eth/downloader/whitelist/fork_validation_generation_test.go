@@ -164,6 +164,47 @@ func TestProcessUnchangedEntryKeepsForkValidation(t *testing.T) {
 	}
 }
 
+// A purge leaves the entry on disk, where Get still finds it: re-processing the
+// same entry afterwards reactivates it and must invalidate what was validated
+// while it was purged.
+func TestReprocessAfterPurgeInvalidatesForkValidation(t *testing.T) {
+	kinds := map[string]struct {
+		process func(*Service, uint64, common.Hash)
+		purge   func(*Service)
+	}{
+		"milestone":  {(*Service).ProcessMilestone, (*Service).PurgeWhitelistedMilestone},
+		"checkpoint": {(*Service).ProcessCheckpoint, (*Service).PurgeWhitelistedCheckpoint},
+	}
+
+	for name, kind := range kinds {
+		t.Run(name, func(t *testing.T) {
+			db := rawdb.NewMemoryDatabase()
+			s := NewMockService(db)
+			canonical := createMockChain(0, 20, [32]byte{})
+			for _, h := range canonical {
+				rawdb.WriteHeader(db, h)
+			}
+			entry := canonical[7]
+
+			kind.process(s, 7, entry.Hash())
+			kind.purge(s)
+			purged := s.finalityGeneration.Load()
+			s.forkValidationCache[common.Hash{1}] = true // validated while purged
+
+			kind.process(s, 7, entry.Hash())
+			require.Equal(t, purged+1, s.finalityGeneration.Load())
+			require.Empty(t, s.forkValidationCache)
+			_, current := s.checkForkCorrectness(canonical[10:11], purged)
+			require.False(t, current, "a validation from the purged window is discarded")
+
+			branch := createMockChain(5, 9, canonical[4].Hash())
+			valid, err := s.IsValidChain(canonical[20], branch)
+			require.NoError(t, err)
+			require.False(t, valid, "a segment conflicting with the re-processed entry is rejected")
+		})
+	}
+}
+
 // headerReadGate blocks the first header read once armed.
 type headerReadGate struct {
 	ethdb.Database
