@@ -1,5 +1,11 @@
 **/*_test.go
 
 build/_workspace
-build/_bin
+build/bin
 tests/testdata
+.env*
+**/*.pem
+**/*.key
+data/
+dist/
+cover.out

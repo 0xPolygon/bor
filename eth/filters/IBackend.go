@@ -15,6 +15,8 @@ import (
 	reflect "reflect"
 	time "time"
 
+	gomock "go.uber.org/mock/gomock"
+
 	ethereum "github.com/ethereum/go-ethereum"
 	accounts "github.com/ethereum/go-ethereum/accounts"
 	common "github.com/ethereum/go-ethereum/common"
@@ -31,7 +33,6 @@ import (
 	event "github.com/ethereum/go-ethereum/event"
 	params "github.com/ethereum/go-ethereum/params"
 	rpc "github.com/ethereum/go-ethereum/rpc"
-	gomock "go.uber.org/mock/gomock"
 )
 
 // MockBackend is a mock of Backend interface.
@@ -1363,6 +1364,20 @@ func (m *MockBackend) UnprotectedAllowed() bool {
 func (mr *MockBackendMockRecorder) UnprotectedAllowed() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UnprotectedAllowed", reflect.TypeOf((*MockBackend)(nil).UnprotectedAllowed))
+}
+
+// WaitForStateCommit mocks base method.
+func (m *MockBackend) WaitForStateCommit(ctx context.Context, root common.Hash) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "WaitForStateCommit", ctx, root)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// WaitForStateCommit indicates an expected call of WaitForStateCommit.
+func (mr *MockBackendMockRecorder) WaitForStateCommit(ctx, root any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "WaitForStateCommit", reflect.TypeOf((*MockBackend)(nil).WaitForStateCommit), ctx, root)
 }
 
 // WitnessByHash mocks base method.

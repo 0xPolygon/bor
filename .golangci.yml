@@ -3,20 +3,19 @@ version: '2'
 run:
   go: '1.26.12'
   tests: true
+  timeout: 10m
 linters:
   default: none
   enable:
     - bidichk
-    - durationcheck
     - copyloopvar # replacement to exportloopref after go 1.22+
-    - whitespace
-    - revive # only certain checks enabled
     - durationcheck
     - gocheckcompilerdirectives
     - govet
     - ineffassign
     - mirror
     - misspell
+    - noctx # Polygon-specific packages only, see exclusions
     - reassign
     - revive # only certain checks enabled
     - staticcheck
@@ -60,6 +59,9 @@ linters:
       - legacy
       - std-error-handling
     rules:
+      - linters:
+          - noctx
+        path-except: ^(consensus/bor/|eth/ethconfig/)
       - linters:
           - staticcheck
         path: crypto/bn256/cloudflare/optate.go
