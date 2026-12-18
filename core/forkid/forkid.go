@@ -25,6 +25,7 @@ import (
 	"math/big"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/core"
@@ -284,6 +285,7 @@ func gatherForks(config *params.ChainConfig, genesis uint64) ([]uint64, []uint64
 		}
 	}
 	forksByBlock = append(forksByBlock, borForkIDForks(config.Bor)...)
+	forksByBlock = append(forksByBlock, borBlockAllocForks(config)...)
 	slices.Sort(forksByBlock)
 	slices.Sort(forksByTime)
 
@@ -366,10 +368,52 @@ func borForkIDForks(bor *params.BorConfig) []uint64 {
 	return forks
 }
 
+// preForkIDBlockAllocs are the BlockAlloc heights, per chain ID, from before
+// BlockAlloc entries entered the fork ID. Released binaries leave them out, so
+// counting them would split upgraded nodes from older ones, as with
+// preForkIDBorForks. Only the chains listed here count BlockAlloc heights at
+// all. Never add a height to these sets.
+var preForkIDBlockAllocs = map[uint64]map[uint64]bool{
+	137:   {22156660: true, 50523000: true, 62278656: true, 96787900: true}, // mainnet
+	80002: {11865856: true, 12121856: true, 51978200: true},                 // amoy
+}
+
+// borBlockAllocForks returns the BlockAlloc heights that enter the fork ID, so
+// a peer that missed a contract code swap fails the eth handshake. Only mainnet
+// and Amoy count them: any other chain, such as a devnet whose genesis adds
+// BlockAlloc entries, may already be past one, and counting it would split
+// upgraded nodes from older ones there. Keys that aren't canonical decimal
+// never apply, so they don't count either.
+func borBlockAllocForks(config *params.ChainConfig) []uint64 {
+	if config.Bor == nil || config.ChainID == nil || !config.ChainID.IsUint64() {
+		return nil
+	}
+
+	frozen, ok := preForkIDBlockAllocs[config.ChainID.Uint64()]
+	if !ok {
+		return nil
+	}
+
+	var forks []uint64
+
+	for key := range config.Bor.BlockAlloc {
+		n, err := strconv.ParseUint(key, 10, 64)
+		if err != nil || strconv.FormatUint(n, 10) != key || frozen[n] {
+			continue
+		}
+
+		forks = append(forks, n)
+	}
+
+	return forks
+}
+
 // GatherForks gathers all the known forks and creates a sorted list out of them.
 // Returns heightForks (block number forks) and timeForks (timestamp forks, which are not supported in bor).
 // Returns nil for empty fork lists.
-// This extends the internal gatherForks with Bor-specific fork handling.
+// This extends the internal gatherForks with Bor-specific fork handling: it
+// reports the full schedule, including the frozen Bor forks the fork ID leaves
+// out, so it is not the fork ID's input set.
 func GatherForks(config *params.ChainConfig, genesisTime uint64) (heightForks []uint64, timeForks []uint64) {
 	// Use the existing internal fork gathering logic
 	heightForks, timeForks = gatherForks(config, genesisTime)
