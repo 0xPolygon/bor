@@ -121,8 +121,8 @@ type Publisher struct {
 	pendingEntries int // exact entry count of the collapsed range
 	storeSealedTip uint64
 	// danglingDebt is the height of an unsealed store window primed as debt
-	// on the read's word alone; danglingSeal is the block hash of a seal a
-	// read decoded at that height. See settleDanglingDebtLocked.
+	// on the read's word alone; danglingSeal is the block hash of a seal the
+	// current read decoded at that height. See settleDanglingDebtLocked.
 	danglingDebt uint64
 	danglingSeal common.Hash
 

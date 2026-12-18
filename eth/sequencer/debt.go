@@ -52,7 +52,7 @@ func (p *Publisher) restoreAbandonedDebtLocked(suffix []journalItem) {
 // seal had not landed yet: on an honest handover it is merely late, and
 // rebuilding the height then reopens it as a redundant generation. Only that
 // exact height is settled; a seal elsewhere proves nothing about it. With
-// lower debt still owed, the proof is kept and the drain skips the height.
+// lower debt still owed, the read's drain skips the height instead.
 func (p *Publisher) settleDanglingDebtLocked(info tailInfo) {
 	h := p.danglingDebt
 	if p.pendingFrom == 0 || p.pendingFrom > h {
@@ -63,15 +63,12 @@ func (p *Publisher) settleDanglingDebtLocked(info tailInfo) {
 		return
 	}
 
-	if info.tipOpen && info.tipOpenHeight == h {
-		// A newer window reopened the height after its seal: that generation
-		// is the one dangling now, and the seal proves nothing about it.
-		p.danglingSeal = common.Hash{}
-
-		return
-	}
-
-	if info.sealDecoded && info.lastSealHeight == h {
+	// The proof lives for this read only: the drain runs on the same read,
+	// and a later read may show a store that went back and lost the seal.
+	// A newer window reopened at h is the generation dangling now, and the
+	// seal proves nothing about it.
+	p.danglingSeal = common.Hash{}
+	if info.sealDecoded && info.lastSealHeight == h && (!info.tipOpen || info.tipOpenHeight != h) {
 		p.danglingSeal = info.lastSealHash
 	}
 
