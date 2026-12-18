@@ -46,3 +46,11 @@ func (c *prefetchedTries) get(p *triePrefetcher, id string, load func() Trie) Tr
 
 	return tr
 }
+
+// reset drops every copy and the prefetcher they came from.
+func (c *prefetchedTries) reset() {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
+	c.from, c.tries = nil, make(map[string]Trie)
+}

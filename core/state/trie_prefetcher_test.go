@@ -858,3 +858,40 @@ func TestPrefetchedTriesSkipCachingForAReplacedPrefetcher(t *testing.T) {
 		t.Fatal("the old prefetcher's trie replaced the new one's")
 	}
 }
+
+func TestRemovingThePrefetcherDropsItsCopies(t *testing.T) {
+	addr := common.HexToAddress("0xaffeaffeaffeaffeaffeaffeaffeaffeaffeaffe")
+	db := NewDatabaseForTesting()
+
+	base, _ := New(types.EmptyRootHash, db)
+	base.SetState(addr, common.HexToHash("0x01"), common.HexToHash("0x01"))
+	root, err := base.Commit(0, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, remove := range map[string]func(*StateDB){
+		"IntermediateRoot": func(s *StateDB) { s.IntermediateRoot(true) },
+		"StopPrefetcher":   func(s *StateDB) { s.StopPrefetcher() },
+		"DetachPrefetcher": func(s *StateDB) { s.DetachPrefetcher().Stop() },
+		"ResetPrefetcher":  func(s *StateDB) { s.ResetPrefetcher() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			state, _ := New(root, db)
+			state.StartPrefetcher("test", nil, nil)
+			defer state.StopPrefetcher()
+			state.SetState(addr, common.HexToHash("0x02"), common.HexToHash("0x02"))
+
+			p := state.prefetcher
+			p.terminate(false)
+			if state.prefetcher.trie(state, common.Hash{}, root) == nil {
+				t.Fatal("no prefetched account trie")
+			}
+			remove(state)
+
+			if state.prefetched.from != nil || len(state.prefetched.tries) != 0 {
+				t.Fatalf("state still holds the removed prefetcher's tries: from %p, %d tries", state.prefetched.from, len(state.prefetched.tries))
+			}
+		})
+	}
+}
