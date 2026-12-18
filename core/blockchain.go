@@ -984,7 +984,8 @@ func (bc *BlockChain) IsParallelStatelessImportEnabled() bool {
 func configRewindPreflight(db ethdb.Database, genesis *Genesis, cfg *BlockChainConfig) error {
 	ghash := rawdb.ReadCanonicalHash(db, 0)
 	stored := rawdb.ReadChainConfig(db, ghash)
-	if stored == nil {
+	// Genesis setup reports a genesis without a config.
+	if stored == nil || (genesis != nil && genesis.Config == nil) {
 		return nil
 	}
 	newCfg, _, compatErr, err := storedConfigCompat(db, ghash, stored, genesis.copy(), cfg.Overrides)

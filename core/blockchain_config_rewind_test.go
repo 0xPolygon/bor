@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"maps"
 	"math/big"
 	"path/filepath"
@@ -279,6 +280,16 @@ func TestBorConfigRefusalPathScheme(t *testing.T) {
 	defer bc.Stop()
 	if head := bc.CurrentBlock().Hash(); head != blocks[len(blocks)-1].Hash() {
 		t.Fatalf("head moved to %d", bc.CurrentBlock().Number)
+	}
+}
+
+// A genesis without a config is left to genesis setup to report, on an
+// initialized database too.
+func TestConfigRewindPreflightGenesisWithoutConfig(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	insertBorChain(t, db, borGenesis(map[string]uint64{"0": 16}), 3)
+	if _, err := NewBlockChain(db, &Genesis{}, ethash.NewFaker(), DefaultConfig()); !errors.Is(err, errGenesisNoConfig) {
+		t.Fatalf("got %v, want %v", err, errGenesisNoConfig)
 	}
 }
 

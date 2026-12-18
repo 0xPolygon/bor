@@ -1677,6 +1677,21 @@ func TestCheckCompatibleBorReadWindows(t *testing.T) {
 		{"backup multiplier at rio", big.NewInt(100), nil, backupFrom("100"), none},
 		{"backup multiplier after rio", big.NewInt(100), nil, backupFrom("101"), none},
 		{"backup multiplier without rio", nil, nil, backupFrom("101"), 100},
+		{"backup multiplier dropped", nil, nil, func(c *BorConfig, v uint64) {
+			if v == 0 {
+				c.BackupMultiplier = map[string]uint64{"0": 0}
+			}
+		}, 0},
+		{"backup multiplier dropped after rio", new(big.Int), nil, func(c *BorConfig, v uint64) {
+			if v == 0 {
+				c.BackupMultiplier = map[string]uint64{"0": 0}
+			}
+		}, none},
+		{"producer delay dropped, read at the first sprint start", nil, map[string]uint64{"0": 4}, func(c *BorConfig, v uint64) {
+			if v == 0 {
+				c.ProducerDelay = map[string]uint64{"0": 0}
+			}
+		}, 0},
 		{"backup multiplier with rio at genesis", new(big.Int), nil, func(c *BorConfig, v uint64) { c.BackupMultiplier = map[string]uint64{"0": 1 + v} }, none},
 		{"producer delay at a sprint start before rio", big.NewInt(100), map[string]uint64{"0": 4}, producerDelayFrom("96"), 95},
 		{"producer delay up to rio between sprint starts", big.NewInt(100), map[string]uint64{"0": 4}, producerDelayFrom("97"), none},
@@ -1757,7 +1772,7 @@ func TestCheckCompatibleCoversEveryBorField(t *testing.T) {
 			}
 			continue
 		}
-		newer := &BorConfig{}
+		newer := withSchedules(&BorConfig{})
 		switch mutate, ok := mutations[field.Name]; {
 		case ok:
 			mutate(newer)
@@ -1777,7 +1792,7 @@ func TestCheckCompatibleCoversEveryBorField(t *testing.T) {
 
 		// Activate the fork-gated schedules from genesis on both sides. Rio
 		// starts the coinbase and ends the producer delay and backup multiplier.
-		stored := &BorConfig{IndoreBlock: new(big.Int)}
+		stored := withSchedules(&BorConfig{IndoreBlock: new(big.Int)})
 		if newer.IndoreBlock == nil {
 			newer.IndoreBlock = new(big.Int)
 		}
@@ -1791,6 +1806,17 @@ func TestCheckCompatibleCoversEveryBorField(t *testing.T) {
 			t.Errorf("%s: got %v, want a compatibility error", field.Name, err)
 		}
 	}
+}
+
+// withSchedules gives c the schedules a Bor config can't run without, all
+// zero from genesis.
+func withSchedules(c *BorConfig) *BorConfig {
+	for _, m := range []*map[string]uint64{&c.Period, &c.ProducerDelay, &c.Sprint, &c.BackupMultiplier, &c.StateSyncConfirmationDelay} {
+		*m = map[string]uint64{"0": 0}
+	}
+	c.BurntContract = map[string]string{"0": ""}
+
+	return c
 }
 
 // A stored config is a JSON round trip of the one that wrote it.

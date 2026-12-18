@@ -88,7 +88,7 @@ func (c *BorConfig) checkRules(newcfg *BorConfig, london, headNumber *big.Int) *
 		{"backup multiplier schedule", scheduleChange(c.BackupMultiplier, newcfg.BackupMultiplier, readWindow{from: new(big.Int), until: newcfg.RioBlock})},
 		{"state-sync confirmation delay schedule", scheduleChange(c.StateSyncConfirmationDelay, newcfg.StateSyncConfirmationDelay, readWindow{from: newcfg.IndoreBlock, first: sprintStarts})},
 		{"burnt contract schedule", scheduleChange(addressSchedule(c.BurntContract), addressSchedule(newcfg.BurntContract), readWindow{from: london})},
-		{"coinbase schedule", scheduleChange(addressSchedule(c.Coinbase), addressSchedule(newcfg.Coinbase), readWindow{from: newcfg.RioBlock})},
+		{"coinbase schedule", scheduleChange(coinbaseSchedule(c.Coinbase), coinbaseSchedule(newcfg.Coinbase), readWindow{from: newcfg.RioBlock})},
 		{"validator contract", addressChange(c.ValidatorContract, newcfg.ValidatorContract)},
 		{"state receiver contract", addressChange(c.StateReceiverContract, newcfg.StateReceiverContract)},
 	} {
@@ -170,29 +170,43 @@ func scheduleChange[T comparable](a, b map[string]T, w readWindow) *big.Int {
 		end = w.until.Uint64()
 	}
 
+	// Reading an empty schedule panics, so one only on one side differs at
+	// every block in the window.
+	if (len(na) == 0) != (len(nb) == 0) {
+		return w.readIn(w.from.Uint64(), end)
+	}
+
 	points := schedulePoints(na, nb, w.from.Uint64(), end)
 	for i, lo := range points {
 		hi := end
 		if i+1 < len(points) {
 			hi = points[i+1]
 		}
-		if lo >= hi || scheduleValue(na, lo) == scheduleValue(nb, lo) {
+		if scheduleValue(na, lo) == scheduleValue(nb, lo) {
 			continue
 		}
-		if n, ok := w.read(lo, hi); ok {
-			return new(big.Int).SetUint64(n)
+		if n := w.readIn(lo, hi); n != nil {
+			return n
 		}
 	}
 
 	return nil
 }
 
-func (w readWindow) read(lo, hi uint64) (uint64, bool) {
-	if w.first == nil {
-		return lo, true
+// readIn returns the first block read in [lo, hi), or nil.
+func (w readWindow) readIn(lo, hi uint64) *big.Int {
+	if lo >= hi {
+		return nil
+	}
+	n, ok := lo, true
+	if w.first != nil {
+		n, ok = w.first(lo, hi)
+	}
+	if !ok {
+		return nil
 	}
 
-	return w.first(lo, hi)
+	return new(big.Int).SetUint64(n)
 }
 
 // schedulePoints returns start and the keys of a and b in (start, end), in
@@ -245,9 +259,18 @@ func nextKey(keys []uint64, n, limit uint64) uint64 {
 	return limit
 }
 
+// coinbaseSchedule is the coinbase schedule as read: without one, the coinbase
+// is the zero address.
+func coinbaseSchedule(m map[string]string) map[string]common.Address {
+	if len(m) == 0 {
+		return map[string]common.Address{"0": {}}
+	}
+
+	return addressSchedule(m)
+}
+
 // addressSchedule reads an address schedule the way its consumers do, through
-// common.HexToAddress, so case and padding don't count as a change and a nil
-// schedule reads as the zero address.
+// common.HexToAddress, so case and padding don't count as a change.
 func addressSchedule(m map[string]string) map[string]common.Address {
 	out := make(map[string]common.Address, len(m))
 	for k, v := range m {
