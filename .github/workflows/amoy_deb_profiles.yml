@@ -31,9 +31,15 @@ jobs:
           echo "GIT_TAG=$REF_NAME" >> "$GITHUB_ENV"
       - name: adding version
         run: |
-          # Debian sorts "~" before the bare version, so pre-release tags stay below the final release.
+          # Debian sorts "~" before the bare version and "+" after it. Hotfix candidates (-hotfix,
+          # -hotfixN) are cut on top of the stable tag they are named after; any other suffix is
+          # treated as a pre-release.
           version=${GIT_TAG#v}
-          case $version in *-*) version="${version%%-*}~${version#*-}" ;; esac
+          if [[ $version == *-* ]]; then
+            base=${version%%-*}
+            suffix=${version#*-}
+            if [[ $suffix =~ ^hotfix[0-9]*$ ]]; then version="$base+$suffix"; else version="$base~$suffix"; fi
+          fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
 
       - name: Making directory structure for yaml
