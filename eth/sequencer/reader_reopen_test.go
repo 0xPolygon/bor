@@ -25,13 +25,14 @@ func TestTrackTipRemembersAReopenedSeal(t *testing.T) {
 
 	for name, tc := range map[string]struct {
 		entries  []*pb.Entry
-		reopened bool
+		reopened uint64
 	}{
-		"seal, reopen, next open": {[]*pb.Entry{seal, open(4), open(5)}, true},
-		"seal, reopen":            {[]*pb.Entry{seal, open(4)}, true},
-		"seal, next open":         {[]*pb.Entry{seal, open(5)}, false},
-		"reopen sealed again":     {[]*pb.Entry{seal, open(4), seal}, false},
-		"open before any seal":    {[]*pb.Entry{open(3), seal}, false},
+		"seal, reopen, next open": {[]*pb.Entry{seal, open(4), open(5)}, 4},
+		"seal, reopen":            {[]*pb.Entry{seal, open(4)}, 4},
+		"lowest reopen kept":      {[]*pb.Entry{seal, open(4), open(3), open(4)}, 3},
+		"seal, next open":         {[]*pb.Entry{seal, open(5)}, 0},
+		"reopen sealed again":     {[]*pb.Entry{seal, open(4), seal}, 0},
+		"open before any seal":    {[]*pb.Entry{open(3), seal}, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var info tailInfo
@@ -39,8 +40,8 @@ func TestTrackTipRemembersAReopenedSeal(t *testing.T) {
 				trackTip(&info, e)
 			}
 
-			if info.sealReopened != tc.reopened {
-				t.Fatalf("sealReopened = %v, want %v", info.sealReopened, tc.reopened)
+			if info.reopenedAt != tc.reopened {
+				t.Fatalf("reopenedAt = %d, want %d", info.reopenedAt, tc.reopened)
 			}
 		})
 	}

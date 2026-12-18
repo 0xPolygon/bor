@@ -74,7 +74,7 @@ func (p *Publisher) settleDanglingDebtLocked(info tailInfo) {
 // sealsDanglingLocked reports whether info decoded the canonical seal at h
 // and nothing reopened h since.
 func (p *Publisher) sealsDanglingLocked(info tailInfo, h uint64) bool {
-	return info.sealDecoded && info.lastSealHeight == h && !info.sealReopened &&
+	return info.sealDecoded && info.lastSealHeight == h && info.reopenedAt == 0 &&
 		p.chain != nil && p.chain.GetCanonicalHash(h) == info.lastSealHash
 }
 

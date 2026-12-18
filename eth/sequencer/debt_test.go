@@ -260,7 +260,7 @@ func TestSettleDanglingDebt(t *testing.T) {
 		{name: "inferred seal", info: tailInfo{haveSeal: true, lastSealHeight: 4, lastSealHash: canonical}, dangling: 4, pendingFrom: 4, pendingTo: 4, wantFrom: 4, wantTo: 4},
 		{name: "seal at another height", info: tailInfo{sealDecoded: true, haveSeal: true, lastSealHeight: 5, lastSealHash: canonical}, dangling: 4, pendingFrom: 4, pendingTo: 4, wantFrom: 4, wantTo: 4},
 		{name: "non-canonical seal", info: tailInfo{sealDecoded: true, haveSeal: true, lastSealHeight: 4, lastSealHash: common.Hash{0x99}}, dangling: 4, pendingFrom: 4, pendingTo: 4, wantFrom: 4, wantTo: 4},
-		{name: "height reopened after its seal", info: tailInfo{sealDecoded: true, haveSeal: true, lastSealHeight: 4, lastSealHash: canonical, sealReopened: true, tipOpen: true, tipOpenHeight: 5}, dangling: 4, pendingFrom: 4, pendingTo: 4, wantFrom: 4, wantTo: 4},
+		{name: "height reopened after its seal", info: tailInfo{sealDecoded: true, haveSeal: true, lastSealHeight: 4, lastSealHash: canonical, reopenedAt: 4, tipOpen: true, tipOpenHeight: 5}, dangling: 4, pendingFrom: 4, pendingTo: 4, wantFrom: 4, wantTo: 4},
 	}
 
 	for _, tc := range cases {
@@ -374,7 +374,7 @@ func TestDanglingSettlesOnlyOnACurrentSeal(t *testing.T) {
 		"seal in view":                {sealAt4, 5},
 		"store emptied":               {tailInfo{}, 4},
 		"store back to a prefix":      {tailInfo{sealDecoded: true, haveSeal: true, lastSealHeight: 2, lastSealHash: common.Hash{0x02}}, 4},
-		"reopened after a later open": {tailInfo{sealDecoded: true, haveSeal: true, lastSealHeight: 4, lastSealHash: canonical, sealReopened: true, tipOpen: true, tipOpenHeight: 5}, 4},
+		"reopened after a later open": {tailInfo{sealDecoded: true, haveSeal: true, lastSealHeight: 4, lastSealHash: canonical, reopenedAt: 4, tipOpen: true, tipOpenHeight: 5}, 4},
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := barePublisher()
@@ -428,14 +428,16 @@ func TestBackfillStart(t *testing.T) {
 		from     uint64
 		dangling bool
 	}{
-		"decoded seal":                   {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 7}, 8, false},
-		"inferred seal":                  {tailInfo{haveSeal: true, lastSealHeight: 7}, 7, false},
-		"open window below":              {tailInfo{tipOpen: true, tipOpenHeight: 9}, 9, true},
-		"open window at number":          {tailInfo{tipOpen: true, tipOpenHeight: 10}, 0, false},
-		"nothing in view":                {tailInfo{}, 0, false},
-		"parent reopened after its seal": {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 9, tipOpen: true, tipOpenHeight: 9}, 9, true},
-		"reopened at our height":         {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 10, tipOpen: true, tipOpenHeight: 10}, 11, false},
-		"next window after the seal":     {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 8, tipOpen: true, tipOpenHeight: 9}, 9, false},
+		"decoded seal":                        {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 7}, 8, false},
+		"inferred seal":                       {tailInfo{haveSeal: true, lastSealHeight: 7}, 7, false},
+		"open window below":                   {tailInfo{tipOpen: true, tipOpenHeight: 9}, 9, true},
+		"open window at number":               {tailInfo{tipOpen: true, tipOpenHeight: 10}, 0, false},
+		"nothing in view":                     {tailInfo{}, 0, false},
+		"parent reopened after its seal":      {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 9, tipOpen: true, tipOpenHeight: 9}, 9, true},
+		"reopened at our height":              {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 10, reopenedAt: 10, tipOpen: true, tipOpenHeight: 10}, 11, false},
+		"reopened parent behind a later open": {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 4, reopenedAt: 4, tipOpen: true, tipOpenHeight: 5}, 4, true},
+		"reopened below the seal":             {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 4, reopenedAt: 3, tipOpen: true, tipOpenHeight: 5}, 3, true},
+		"next window after the seal":          {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 8, tipOpen: true, tipOpenHeight: 9}, 9, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			from, dangling := backfillStart(tc.info, 10)

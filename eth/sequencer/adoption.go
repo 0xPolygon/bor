@@ -357,11 +357,13 @@ func (p *Publisher) primeBackfillLocked(info tailInfo, number uint64) {
 // boundary (probe inference) includes the boundary height itself — it may be
 // a partial delivery, and a duplicate generation is cheaper than a hole.
 func backfillStart(info tailInfo, number uint64) (from uint64, dangling bool) {
-	switch {
-	case reopenedBelow(info, number):
+	if h := reopenedBelow(info, number); h != 0 {
 		// A window reopened at or below the last seal: the newest generation
 		// there is unsealed, so the older seal says nothing about it.
-		return info.tipOpenHeight, true
+		return h, true
+	}
+
+	switch {
 	case info.sealDecoded:
 		return info.lastSealHeight + 1, false
 	case info.haveSeal:
@@ -376,11 +378,19 @@ func backfillStart(info tailInfo, number uint64) (from uint64, dangling bool) {
 	return 0, false
 }
 
-// reopenedBelow reports a trailing open window below number that sits at or
-// below the read's last seal, i.e. a height reopened after it was sealed.
-func reopenedBelow(info tailInfo, number uint64) bool {
-	return info.tipOpen && info.haveSeal && info.tipOpenHeight < number &&
-		info.tipOpenHeight <= info.lastSealHeight
+// reopenedBelow returns the lowest height below number reopened at or below
+// the read's last seal, zero for none. A decoded seal's reopen is tracked even
+// after a later open moved the tip on; an inferred seal only has the tip.
+func reopenedBelow(info tailInfo, number uint64) uint64 {
+	if info.reopenedAt != 0 && info.reopenedAt < number {
+		return info.reopenedAt
+	}
+
+	if info.tipOpen && info.haveSeal && info.tipOpenHeight < number && info.tipOpenHeight <= info.lastSealHeight {
+		return info.tipOpenHeight
+	}
+
+	return 0
 }
 
 // holdNewLocked gates entries appended from here on while letting
