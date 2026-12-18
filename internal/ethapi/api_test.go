@@ -6014,7 +6014,7 @@ func TestRPCGetBlockReceiptsWithoutBorTxLookup(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if len(withoutLookup) != len(withLookup)-1 {
-		t.Fatalf("got %d receipts, want %d", len(withoutLookup), len(withLookup)-1)
+	if !reflect.DeepEqual(withoutLookup, withLookup) {
+		t.Fatalf("receipts changed without the bor tx lookup:\nhave %v\nwant %v", withoutLookup, withLookup)
 	}
 }
