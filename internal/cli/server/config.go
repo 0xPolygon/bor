@@ -504,6 +504,23 @@ type SealerConfig struct {
 	// PrefetchGasLimitPercent is the gas limit percentage for prefetching (e.g., 100 = 100%, 110 = 110%)
 	PrefetchGasLimitPercent uint64 `hcl:"prefetch-gaslimit-percent,optional" toml:"prefetch-gaslimit-percent,optional"`
 
+	// HeavyWarm executes heavy pool transactions once on arrival so their state is
+	// cached before a build applies them, and lets the builder skip a heavy
+	// transaction for a pass while its warm is running.
+	HeavyWarm bool `hcl:"heavywarm,optional" toml:"heavywarm,optional"`
+
+	// HeavyWarmGas is the minimum gas limit of a heavy transaction
+	HeavyWarmGas uint64 `hcl:"heavywarm-gas,optional" toml:"heavywarm-gas,optional"`
+
+	// HeavyWarmWorkers is the number of concurrent warm runs
+	HeavyWarmWorkers int `hcl:"heavywarm-workers,optional" toml:"heavywarm-workers,optional"`
+
+	// HeavyWarmQueue is the maximum number of queued warms
+	HeavyWarmQueue int `hcl:"heavywarm-queue,optional" toml:"heavywarm-queue,optional"`
+
+	// HeavyWarmPerSender is the maximum number of queued and running warms per sender
+	HeavyWarmPerSender int `hcl:"heavywarm-persender,optional" toml:"heavywarm-persender,optional"`
+
 	// DisablePendingBlock disables the pending block creation loop on non block producer nodes. When
 	// set, 'pending' block will be unavailable for RPC queries. This won't apply for block producer
 	// nodes.
@@ -1059,6 +1076,11 @@ func DefaultConfig() *Config {
 			BlockTime:                0,
 			EnablePrefetch:           false, // Disabled by default, requires explicit opt-in
 			PrefetchGasLimitPercent:  100,
+			HeavyWarm:                false, // Disabled by default, requires explicit opt-in
+			HeavyWarmGas:             5_000_000,
+			HeavyWarmWorkers:         4,
+			HeavyWarmQueue:           256,
+			HeavyWarmPerSender:       4,
 			TargetGasPercentage:      0, // Initialize to 0, will be set from CLI or remain 0 (meaning use default)
 			BaseFeeChangeDenominator: 0, // Initialize to 0, will be set from CLI or remain 0 (meaning use default)
 			DisablePendingBlock:      false,
@@ -1528,6 +1550,11 @@ func (c *Config) buildEth(stack *node.Node, accountManager *accounts.Manager) (*
 		n.Miner.BlockTime = c.Sealer.BlockTime
 		n.Miner.EnablePrefetch = c.Sealer.EnablePrefetch
 		n.Miner.PrefetchGasLimitPercent = c.Sealer.PrefetchGasLimitPercent
+		n.Miner.HeavyWarm = c.Sealer.HeavyWarm
+		n.Miner.HeavyWarmGas = c.Sealer.HeavyWarmGas
+		n.Miner.HeavyWarmWorkers = c.Sealer.HeavyWarmWorkers
+		n.Miner.HeavyWarmQueue = c.Sealer.HeavyWarmQueue
+		n.Miner.HeavyWarmPerSender = c.Sealer.HeavyWarmPerSender
 		n.Miner.DisablePendingBlock = c.Sealer.DisablePendingBlock
 
 		// Validate prefetch gas limit percentage
