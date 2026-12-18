@@ -767,12 +767,12 @@ func mutateHexString(in string) string {
 
 // recordRearms replaces rearmFinality for one test. Not parallel: it swaps a
 // package variable.
-func recordRearms(t *testing.T, observe func(m *miner.Miner)) {
+func recordRearms(t *testing.T, observe func(m *miner.Miner, floor uint64)) {
 	t.Helper()
 	restore := rearmFinality
-	rearmFinality = func(m *miner.Miner) {
-		observe(m)
-		restore(m)
+	rearmFinality = func(m *miner.Miner, floor uint64) {
+		observe(m, floor)
+		restore(m, floor)
 	}
 	t.Cleanup(func() { rearmFinality = restore })
 }
@@ -789,9 +789,10 @@ func TestRewindPausedRearmsAfterPurgeBeforeRestart(t *testing.T) {
 	require.Eventually(t, ethBackend.Miner().Mining, 10*time.Second, 50*time.Millisecond)
 
 	var steps []string
-	recordRearms(t, func(m *miner.Miner) {
+	recordRearms(t, func(m *miner.Miner, floor uint64) {
 		steps = append(steps, "rearm")
 		require.False(t, m.Mining(), "miner restarted before the re-arm")
+		require.Equal(t, head-5, floor, "re-armed with a floor other than the rewind target")
 	})
 
 	rewindPaused(ethBackend, head, head-5, func() {
@@ -822,8 +823,9 @@ func TestMilestoneMismatchRearmsAfterPurge(t *testing.T) {
 	dl.ProcessFutureMilestone(staleFutureBlock, common.HexToHash(mutateHexString(staleLocalHash.Hex()[2:])))
 
 	rearms := 0
-	recordRearms(t, func(*miner.Miner) {
+	recordRearms(t, func(_ *miner.Miner, floor uint64) {
 		rearms++
+		require.Equal(t, anchor, floor, "re-armed with a floor other than the anchor")
 		order, _, err := rawdb.ReadFutureMilestoneList(ethBackend.ChainDb())
 		require.NoError(t, err)
 		require.NotContains(t, order, staleFutureBlock, "re-armed before the stale milestone was purged")

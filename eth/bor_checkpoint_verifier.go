@@ -230,7 +230,7 @@ func borVerify(ctx context.Context, eth *Ethereum, handler *ethHandler, start ui
 }
 
 // rearmFinality re-arms the producer's finality gate. Var for tests.
-var rearmFinality = func(m *miner.Miner) { m.RearmFinalityGrace() }
+var rearmFinality = func(m *miner.Miner, floor uint64) { m.RearmFinalityGrace(floor) }
 
 // rewindPaused rewinds head to rewindTo and, if that succeeded, runs then
 // (canonical insert, whitelist purge) with the miner paused throughout. The
@@ -246,7 +246,7 @@ func rewindPaused(eth *Ethereum, head uint64, rewindTo uint64, then func()) {
 	then()
 
 	if eth.Miner() != nil {
-		rearmFinality(eth.Miner())
+		rearmFinality(eth.Miner(), rewindTo)
 	}
 }
 

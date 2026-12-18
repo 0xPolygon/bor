@@ -564,7 +564,12 @@ type worker struct {
 	// re-arm can't latch after it.
 	finalityEpoch     atomic.Uint64
 	finalityLatchedAt atomic.Uint64
-	eligibleSince     atomic.Int64
+	// finalityFloor is one above the height a finality-mismatch rewind went
+	// back to, zero before any rewind. The milestone there survives the
+	// rewind and already matches the rewound chain, so only a milestone
+	// above it confirms.
+	finalityFloor atomic.Uint64
+	eligibleSince atomic.Int64
 
 	// newpayloadTimeout is the maximum timeout allowance for creating payload.
 	// The default value is 2 seconds but node operator can set it to arbitrary
@@ -2906,7 +2911,8 @@ const sealGateTimeout = 500 * time.Millisecond
 //
 //	no milestone yet     -> wait out the startup grace, then proceed
 //	                        (a Heimdall outage costs a pause, not the chain)
-//	milestone on chain   -> confirmed, latch open
+//	milestone on chain   -> confirmed, latch open; after a rewind only
+//	                        above the rewind target, else as no milestone
 //	milestone conflicts  -> refuse while the conflict holds: the local
 //	                        chain is provably a fork finality rejected
 func (w *worker) finalityConfirmed() bool {
@@ -2918,17 +2924,18 @@ func (w *worker) finalityConfirmed() bool {
 	}
 
 	exists, number, hash := w.eth.WhitelistedMilestone()
-	if !exists {
-		return time.Since(time.Unix(0, w.eligibleSince.Load())) > finalityGrace
+	if exists && w.chain.GetCanonicalHash(number) != hash {
+		return false
 	}
 
-	if w.chain.GetCanonicalHash(number) == hash {
+	if exists && number >= w.finalityFloor.Load() {
 		w.finalityLatchedAt.Store(epoch + 1)
 
 		return w.finalityEpoch.Load() == epoch
 	}
 
-	return false
+	return time.Since(time.Unix(0, w.eligibleSince.Load())) > finalityGrace &&
+		w.finalityEpoch.Load() == epoch
 }
 
 // rearmFinalityGrace restarts the finality grace clock and drops the latch:
@@ -2936,8 +2943,17 @@ func (w *worker) finalityConfirmed() bool {
 // eligible to build, and the point the restart-fork window opens — and after
 // a finality-mismatch rewind, since the chain the latch confirmed is gone.
 func (w *worker) rearmFinalityGrace() {
-	w.finalityEpoch.Add(1)
+	// Publish the new clock before the epoch, so a check that sees the new
+	// epoch never pairs it with the old, expired grace.
 	w.eligibleSince.Store(time.Now().UnixNano())
+	w.finalityEpoch.Add(1)
+}
+
+// rearmFinalityGraceAbove re-arms after a rewind to floor: milestones at or
+// below it no longer confirm the chain.
+func (w *worker) rearmFinalityGraceAbove(floor uint64) {
+	w.finalityFloor.Store(floor + 1)
+	w.rearmFinalityGrace()
 }
 
 // applyAdoption rewrites the prepared header with the adopted window's open

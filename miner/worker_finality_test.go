@@ -1,12 +1,16 @@
 package miner
 
 import (
+	"math/big"
 	"testing"
 	"time"
 
-	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/params"
 )
 
 // These share the package-level finalityGrace, so they must not run in
@@ -175,7 +179,7 @@ func TestFinalityGateRelatchesAfterRewind(t *testing.T) {
 	t.Cleanup(func() { finalityGrace = restore })
 
 	// The rewind path (eth's borVerify) re-arms through the Miner.
-	(&Miner{worker: w}).RearmFinalityGrace()
+	(&Miner{worker: w}).RearmFinalityGrace(0)
 	b.setMilestone(head.Number.Uint64(), common.Hash{0xbe, 0xef})
 
 	if w.finalityConfirmed() {
@@ -205,5 +209,61 @@ func TestFinalityGateIgnoresConfirmationRacingARearm(t *testing.T) {
 	if w.finalityConfirmed() {
 		t.Fatal("a confirmation that started before the re-arm latched the gate " +
 			"open on a chain the current milestone contradicts")
+	}
+}
+
+// The grace path is subject to the same epoch check: a grace that expired
+// before a re-arm must not open the gate after it. A negative grace makes the
+// clock read pass whatever it reads, as it does when the read lands before
+// the re-arm, so only the epoch check can refuse.
+func TestFinalityGateIgnoresGraceRacingARearm(t *testing.T) {
+	w, b, _ := newSequencerTestWorker(t)
+
+	restore := finalityGrace
+	finalityGrace = -time.Hour
+	t.Cleanup(func() { finalityGrace = restore })
+
+	b.onNextMilestoneRead(w.rearmFinalityGrace)
+
+	if w.finalityConfirmed() {
+		t.Fatal("a grace check that raced a re-arm reported the gate open")
+	}
+}
+
+// After a rewind to the whitelisted milestone, that milestone still matches
+// the rewound chain. It must not re-latch the gate: only a milestone above
+// the rewind target confirms the chain again.
+func TestFinalityGateNeedsAMilestoneAboveTheRewindFloor(t *testing.T) {
+	chainConfig := localWriteChainConfig()
+	engine, ctrl := getFakeBorFromConfig(t, chainConfig)
+	defer engine.Close()
+	defer ctrl.Finish()
+
+	now := uint64(time.Now().Unix())
+	genesis := &core.Genesis{
+		Config:    chainConfig,
+		Timestamp: now,
+		GasLimit:  params.GenesisGasLimit,
+		BaseFee:   big.NewInt(params.InitialBaseFee),
+	}
+	block := newSignedLocalWriteBlock(t, chainConfig, genesis.ToBlock(), now+1, []byte{0})
+
+	chain, _ := newLocalWriteChain(t, genesis, engine)
+	defer chain.Stop()
+	_, err := chain.InsertChain(types.Blocks{block}, false)
+	require.NoError(t, err)
+
+	b := &testWorkerBackend{}
+	w := &worker{chain: chain, eth: b}
+	b.setMilestone(1, block.Hash())
+
+	w.rearmFinalityGraceAbove(1)
+	if w.finalityConfirmed() {
+		t.Fatal("the milestone at the rewind target re-latched the gate")
+	}
+
+	w.rearmFinalityGraceAbove(0)
+	if !w.finalityConfirmed() {
+		t.Fatal("a canonical milestone above the rewind target did not confirm the chain")
 	}
 }
