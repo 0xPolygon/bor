@@ -464,13 +464,7 @@ func trackTip(info *tailInfo, entry *pb.Entry) {
 	case *pb.Entry_BlockOpen:
 		info.tipOpen = true
 		info.tipOpenHeight = k.BlockOpen.GetBlockNumber()
-		if n := info.tipOpenHeight; info.sealDecoded && n <= info.lastSealHeight {
-			if info.reopenedAt == 0 {
-				info.reopenedAt = n
-			} else {
-				info.reopenedAt = min(info.reopenedAt, n)
-			}
-		}
+		noteReopen(info, info.tipOpenHeight)
 		info.tipOpenParent = common.BytesToHash(k.BlockOpen.GetParentHash())
 		info.window = info.window[:0]
 		info.windowBytes = 0
@@ -488,12 +482,32 @@ func trackTip(info *tailInfo, entry *pb.Entry) {
 		info.tipOpen = false
 		info.haveSeal = true
 		info.sealDecoded = true
-		info.reopenedAt = 0
 		info.lastSealHeight = header.Number.Uint64()
+
+		// A seal closes only its own height's window: a reopen below it stays
+		// unsealed.
+		if info.reopenedAt >= info.lastSealHeight {
+			info.reopenedAt = 0
+		}
+
 		info.lastSealHash = header.Hash()
 		info.lastSealHeader = header
 		info.window = nil
 		info.windowBytes = 0
+	}
+}
+
+// noteReopen records an open at n at or below the last decoded seal, keeping
+// the lowest such height.
+func noteReopen(info *tailInfo, n uint64) {
+	if !info.sealDecoded || n > info.lastSealHeight {
+		return
+	}
+
+	if info.reopenedAt == 0 {
+		info.reopenedAt = n
+	} else {
+		info.reopenedAt = min(info.reopenedAt, n)
 	}
 }
 
