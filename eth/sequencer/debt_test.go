@@ -319,6 +319,7 @@ func TestBackfillStart(t *testing.T) {
 	}{
 		"decoded seal":                        {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 7}, 8, false},
 		"inferred seal":                       {tailInfo{haveSeal: true, lastSealHeight: 7}, 7, false},
+		"inferred seal over an unsealed run":  {tailInfo{haveSeal: true, lastSealHeight: 7, unsealedFrom: 5}, 5, true},
 		"open window below":                   {tailInfo{tipOpen: true, tipOpenHeight: 9}, 8, true},
 		"scanned unsealed run below":          {tailInfo{tipOpen: true, tipOpenHeight: 9, unsealedFrom: 6}, 6, true},
 		"open window at number":               {tailInfo{tipOpen: true, tipOpenHeight: 10}, 0, false},

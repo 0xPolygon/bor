@@ -441,6 +441,66 @@ func TestBuildStartOwesAReopenOutOfView(t *testing.T) {
 	}
 }
 
+// The probe lands below the parent on a window over a reopened seal: the
+// generation it finds proves nothing about the heights under it, so the
+// unsealed run reaching down from it is owed.
+func TestBuildStartOwesTheRunUnderAProbedWindow(t *testing.T) {
+	h := startHarness(t)
+
+	first := newTestPublisher(t, h, nil)
+	chain := &fakeChain{canonical: map[uint64]common.Hash{}, blocks: map[uint64]*types.Block{}}
+
+	parent := common.Hash{0xef}
+
+	var headers []*types.Header
+
+	for n := uint64(1); n <= 3; n++ {
+		header := publishBlock(t, first, n, parent, 1)
+		waitHead(t, h, first, 5*time.Second)
+		headers = append(headers, header)
+		parent = header.Hash()
+	}
+
+	first.Close()
+
+	appendForeignOpen(t, h, 3, headers[1].Hash())
+	appendForeignOpen(t, h, 4, headers[2].Hash())
+
+	for n := uint64(1); n <= 6; n++ {
+		var header *types.Header
+		if n <= 3 {
+			header = headers[n-1]
+		} else {
+			header = testHeader(n, parent)
+		}
+
+		chain.canonical[n] = header.Hash()
+		chain.blocks[n] = blockFor(header, nil)
+		chain.current = header
+		parent = header.Hash()
+	}
+
+	second := newTestPublisher(t, h, chain)
+	waitFor(t, 5*time.Second, second.isAnchored)
+
+	if w := second.AdoptWindow(7, parent); w != nil {
+		t.Fatal("a store behind the parent must not adopt")
+	}
+
+	second.mu.Lock()
+	from, to := second.pendingFrom, second.pendingTo
+	drained := drainedHeights(second.journal)
+	second.mu.Unlock()
+
+	if to != 6 || (from > 3 && !slices.Contains(drained, uint64(3))) {
+		t.Fatalf("the reopened height under the probed window must be owed: debt %d..%d, drained %v", from, to, drained)
+	}
+
+	if from != 0 && from < 3 {
+		t.Fatalf("the sealed height under the run must not be owed: debt %d..%d", from, to)
+	}
+}
+
 // The scan under a dangling window stops at the floor, and owes the height it
 // could not read.
 func TestUnsealedRunStart(t *testing.T) {

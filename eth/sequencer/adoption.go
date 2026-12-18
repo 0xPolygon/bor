@@ -353,6 +353,12 @@ func (p *Publisher) primeBackfillLocked(info tailInfo, number uint64) {
 // boundary (probe inference) includes the boundary height itself — it may be
 // a partial delivery, and a duplicate generation is cheaper than a hole.
 func backfillStart(info tailInfo, number uint64) (from uint64, dangling bool) {
+	if info.unsealedFrom != 0 {
+		// The build-start read scanned the newest generations under what it
+		// saw; everything from the lowest unsealed one is owed.
+		return info.unsealedFrom, true
+	}
+
 	if h := reopenedBelow(info, number); h != 0 {
 		// A window reopened at or below the last seal: the newest generation
 		// there is unsealed, so the older seal says nothing about it.
@@ -368,12 +374,8 @@ func backfillStart(info tailInfo, number uint64) (from uint64, dangling bool) {
 		// A window below us with no seal in view: its producer died before
 		// sealing it, or its seal is late. The canonical parent supersedes
 		// it. The read began at that open, so it can't vouch for the heights
-		// below: owe the scanned unsealed run under it, or without a scan the
-		// height below as well.
-		if info.unsealedFrom != 0 {
-			return info.unsealedFrom, true
-		}
-
+		// below: without a scan of the run under it, owe the height below as
+		// well.
 		return max(info.tipOpenHeight, 2) - 1, true
 	}
 

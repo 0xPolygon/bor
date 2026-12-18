@@ -79,7 +79,8 @@ func (p *Publisher) buildStartRead(ctx context.Context, number uint64) (tailInfo
 	}
 
 	if h < number-1 {
-		return tailInfo{haveSeal: true, lastSealHeight: h}, buildBehind
+		// A generation at h proves no seal at or under it.
+		return tailInfo{unsealedFrom: p.unsealedRunStart(ctx, h)}, buildBehind
 	}
 
 	// h is our height or our parent's. Walk from its boundary: a live
@@ -100,10 +101,9 @@ func (p *Publisher) buildStartRead(ctx context.Context, number uint64) (tailInfo
 	case info.tipOpen && info.tipOpenHeight < number:
 		// A dangling unsealed window at our parent's height: its producer
 		// died before the seal flushed. The store is owed the canonical
-		// parent — the backfill supersedes the dangling window with it. The
-		// walk began at that open, so the windows under it are out of view.
+		// parent — the backfill supersedes the dangling window with it, and
+		// the unsealed run under it, out of view of a walk from its open.
 		info.unsealedFrom = p.unsealedRunStart(ctx, info.tipOpenHeight)
-
 		return info, buildBehind
 
 	case h == number || info.tipOpen ||
