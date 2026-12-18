@@ -51,23 +51,44 @@ func (p *Publisher) restoreAbandonedDebtLocked(suffix []journalItem) {
 // the canonical seal at that very height. An open window only showed that its
 // seal had not landed yet: on an honest handover it is merely late, and
 // rebuilding the height then reopens it as a redundant generation. Only that
-// exact height is settled; a seal elsewhere proves nothing about it.
+// exact height is settled; a seal elsewhere proves nothing about it. With
+// lower debt still owed, the proof is kept and the drain skips the height.
 func (p *Publisher) settleDanglingDebtLocked(info tailInfo) {
 	h := p.danglingDebt
-	if h != 0 && (p.pendingFrom == 0 || p.pendingFrom > h) {
+	if p.pendingFrom == 0 || p.pendingFrom > h {
 		// Drained or dropped since it was primed: the marker no longer names
 		// owed debt. Clearing on every read keeps it off every debt writer.
-		p.danglingDebt = 0
+		p.danglingDebt, p.danglingSealed = 0, false
 
 		return
 	}
 
-	if h == 0 || p.pendingFrom != h || !info.sealDecoded || info.lastSealHeight != h ||
-		p.chain == nil || p.chain.GetCanonicalHash(h) != info.lastSealHash {
+	if info.tipOpen && info.tipOpenHeight == h {
+		// A newer window reopened the height after its seal: that generation
+		// is the one dangling now, and the seal proves nothing about it.
+		p.danglingSealed = false
+
 		return
 	}
 
-	p.danglingDebt = 0
+	if p.sealsDanglingLocked(info, h) {
+		p.danglingSealed = true
+	}
+
+	if p.danglingSealed && p.pendingFrom == h {
+		p.settleDanglingLocked(h)
+	}
+}
+
+// sealsDanglingLocked reports whether info decoded the canonical seal at h.
+func (p *Publisher) sealsDanglingLocked(info tailInfo, h uint64) bool {
+	return info.sealDecoded && info.lastSealHeight == h &&
+		p.chain != nil && p.chain.GetCanonicalHash(h) == info.lastSealHash
+}
+
+// settleDanglingLocked drops the settled dangling height h, the lowest owed.
+func (p *Publisher) settleDanglingLocked(h uint64) {
+	p.danglingDebt, p.danglingSealed = 0, false
 
 	if p.pendingTo == h {
 		p.pendingFrom, p.pendingTo, p.pendingEntries = 0, 0, 0
@@ -212,6 +233,10 @@ func (p *Publisher) drainDebtLocked(fresh *journal, cur commitment.Head, lo, hi 
 	)
 
 	for ; n <= hi; n++ {
+		if n == p.danglingDebt && p.danglingSealed {
+			continue // its producer sealed it: rebuilding only adds a generation
+		}
+
 		block := p.chain.GetBlockByNumber(n)
 		if block == nil {
 			jumped = true // pruned: unfillable

@@ -346,7 +346,7 @@ func (p *Publisher) primeBackfillLocked(info tailInfo, number uint64) {
 	p.pendingFrom, p.pendingTo = from, to
 
 	if dangling {
-		p.danglingDebt = exact
+		p.danglingDebt, p.danglingSealed = exact, false
 	}
 }
 

@@ -1,6 +1,8 @@
 package sequencer
 
 import (
+	"math/big"
+	"slices"
 	"testing"
 
 	"github.com/0xPolygon/sequence-store-proto/commitment"
@@ -258,6 +260,7 @@ func TestSettleDanglingDebt(t *testing.T) {
 		{name: "inferred seal", info: tailInfo{haveSeal: true, lastSealHeight: 4, lastSealHash: canonical}, dangling: 4, pendingFrom: 4, pendingTo: 4, wantFrom: 4, wantTo: 4},
 		{name: "seal at another height", info: tailInfo{sealDecoded: true, haveSeal: true, lastSealHeight: 5, lastSealHash: canonical}, dangling: 4, pendingFrom: 4, pendingTo: 4, wantFrom: 4, wantTo: 4},
 		{name: "non-canonical seal", info: tailInfo{sealDecoded: true, haveSeal: true, lastSealHeight: 4, lastSealHash: common.Hash{0x99}}, dangling: 4, pendingFrom: 4, pendingTo: 4, wantFrom: 4, wantTo: 4},
+		{name: "height reopened after its seal", info: tailInfo{sealDecoded: true, haveSeal: true, lastSealHeight: 4, lastSealHash: canonical, tipOpen: true, tipOpenHeight: 4}, dangling: 4, pendingFrom: 4, pendingTo: 4, wantFrom: 4, wantTo: 4},
 	}
 
 	for _, tc := range cases {
@@ -279,14 +282,19 @@ func TestSettleDanglingDebt(t *testing.T) {
 }
 
 // Merged into lower standing debt, a dangling window keeps its exact height:
-// it settles once the drain reaches it, and the marker clears once the debt
-// moves past it.
+// a decoded canonical seal there is remembered, and the drain delivers the
+// lower debt while skipping the sealed height.
 func TestDanglingDebtSurvivesMerge(t *testing.T) {
 	canonical := common.Hash{0x04}
 	sealAt4 := tailInfo{sealDecoded: true, haveSeal: true, lastSealHeight: 4, lastSealHash: canonical}
 
+	chain := &fakeChain{canonical: map[uint64]common.Hash{4: canonical}, blocks: map[uint64]*types.Block{}}
+	for n := uint64(3); n <= 6; n++ {
+		chain.blocks[n] = types.NewBlockWithHeader(&types.Header{Number: new(big.Int).SetUint64(n)})
+	}
+
 	p := barePublisher()
-	p.chain = &fakeChain{canonical: map[uint64]common.Hash{4: canonical}}
+	p.chain = chain
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -298,18 +306,67 @@ func TestDanglingDebtSurvivesMerge(t *testing.T) {
 		t.Fatalf("pending [%d,%d] dangling %d, want [3,6] dangling 4", p.pendingFrom, p.pendingTo, p.danglingDebt)
 	}
 
-	// Height 3 is still owed first: the seal at 4 cannot settle yet.
+	// Height 3 is still owed first: the seal at 4 is kept, not applied yet.
 	p.settleDanglingDebtLocked(sealAt4)
 
-	if p.pendingFrom != 3 || p.danglingDebt != 4 {
-		t.Fatalf("pending from %d dangling %d, want 3 and 4 before the drain reaches it", p.pendingFrom, p.danglingDebt)
+	if p.pendingFrom != 3 || p.danglingDebt != 4 || !p.danglingSealed {
+		t.Fatalf("pending from %d dangling %d sealed %v, want 3, 4 and the seal kept", p.pendingFrom, p.danglingDebt, p.danglingSealed)
 	}
 
-	p.pendingFrom = 4 // the drain delivered 3
-	p.settleDanglingDebtLocked(sealAt4)
+	fresh := newJournal()
+	p.drainDebtLocked(fresh, p.head, p.pendingFrom, p.pendingTo)
 
-	if p.pendingFrom != 5 || p.pendingTo != 6 || p.danglingDebt != 0 {
-		t.Fatalf("pending [%d,%d] dangling %d, want [5,6] settled", p.pendingFrom, p.pendingTo, p.danglingDebt)
+	var heights []uint64
+	for _, it := range fresh.items {
+		if it.kind == entryOpen {
+			heights = append(heights, it.height)
+		}
+	}
+
+	if !slices.Equal(heights, []uint64{3, 5, 6}) || p.pendingFrom != 0 {
+		t.Fatalf("drained %v pending from %d, want [3 5 6] and the debt cleared", heights, p.pendingFrom)
+	}
+}
+
+// A seal read with lower debt owed is applied once the drain stops right at
+// the dangling height, unless a newer window reopened the height meanwhile.
+func TestDanglingSealProofAppliesAtItsHeight(t *testing.T) {
+	canonical := common.Hash{0x04}
+	sealAt4 := tailInfo{sealDecoded: true, haveSeal: true, lastSealHeight: 4, lastSealHash: canonical}
+	reopened := tailInfo{tipOpen: true, tipOpenHeight: 4}
+
+	for name, tc := range map[string]struct {
+		later    tailInfo
+		wantFrom uint64
+	}{
+		"applied":                 {tailInfo{}, 5},
+		"reopened after the seal": {reopened, 4},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := barePublisher()
+			p.chain = &fakeChain{canonical: map[uint64]common.Hash{4: canonical}}
+			p.danglingDebt, p.pendingFrom, p.pendingTo = 4, 3, 6
+
+			p.mu.Lock()
+			defer p.mu.Unlock()
+
+			p.settleDanglingDebtLocked(sealAt4)
+			p.settleDanglingDebtLocked(tc.later)
+			p.pendingFrom = 4 // a drain batch ended below the dangling height
+			p.settleDanglingDebtLocked(tailInfo{})
+
+			if p.pendingFrom != tc.wantFrom || p.danglingSealed {
+				t.Fatalf("pending from %d sealed %v, want %d and no proof left", p.pendingFrom, p.danglingSealed, tc.wantFrom)
+			}
+
+			// A fresh dangling window starts without a proof.
+			p.danglingSealed = true
+			p.primeBackfillLocked(reopened, 5)
+
+			if p.danglingSealed {
+				t.Fatal("priming a dangling window kept a stale seal proof")
+			}
+		})
 	}
 }
 
@@ -326,14 +383,14 @@ func TestDanglingDebtMarkerClearsPastTheDebt(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p := barePublisher()
 			p.chain = &fakeChain{}
-			p.danglingDebt, p.pendingFrom, p.pendingTo = 4, tc.pendingFrom, tc.pendingTo
+			p.danglingDebt, p.danglingSealed, p.pendingFrom, p.pendingTo = 4, true, tc.pendingFrom, tc.pendingTo
 
 			p.mu.Lock()
 			p.settleDanglingDebtLocked(tailInfo{})
-			marked, from := p.danglingDebt, p.pendingFrom
+			marked, sealed, from := p.danglingDebt, p.danglingSealed, p.pendingFrom
 			p.mu.Unlock()
 
-			if marked != 0 || from != tc.pendingFrom {
+			if marked != 0 || sealed || from != tc.pendingFrom {
 				t.Fatalf("dangling %d pending from %d, want the marker cleared and the debt untouched", marked, from)
 			}
 		})
