@@ -3273,6 +3273,9 @@ func (bc *BlockChain) WriteBlockAndSetHead(block *types.Block, receipts []*types
 	}
 	defer bc.chainmu.Unlock()
 
+	// A pending imported block's collector caps from that block without
+	// chainmu, so join it before this write moves the head.
+	bc.settlePendingImport()
 	if err := bc.ValidateLocalBlock(block); err != nil {
 		return NonStatTy, err
 	}
@@ -4104,6 +4107,8 @@ func (bc *BlockChain) insertChainWithWitnesses(chain types.Blocks, setHead bool,
 		var pipeOpts *PipelineImportOpts
 		if pipelineActive {
 			pipeOpts = bc.buildPipelineImportOpts(block, parent)
+		} else if err := bc.flushBeforeSerialImport(witnessFed, extendsHead); err != nil {
+			return nil, it.index, err
 		}
 
 		// Note: ProcessBlock opens its own statedbs internally. The statedb
@@ -5288,6 +5293,9 @@ func (bc *BlockChain) WriteBlockAndSetHeadPipelined(block *types.Block, receipts
 	}
 	defer bc.chainmu.Unlock()
 
+	// A pending imported block's collector caps from that block without
+	// chainmu, so join it before this write moves the head.
+	bc.settlePendingImport()
 	if err := bc.ValidateLocalBlock(block); err != nil {
 		return NonStatTy, err
 	}

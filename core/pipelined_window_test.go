@@ -521,6 +521,137 @@ func TestPipelinedImportSRC_WitnessBatchAbortsOnFailedFlush(t *testing.T) {
 	require.Equal(t, uint64(0), chain.CurrentBlock().Number.Uint64())
 }
 
+// TestPipelinedImportSRC_MixedWitnessBatchFlushesBeforeWitnessBlock feeds a
+// batch whose first block pipelines and whose second carries a witness: the
+// witness block settles the first block's SRC before swapping the read backend.
+func TestPipelinedImportSRC_MixedWitnessBatchFlushesBeforeWitnessBlock(t *testing.T) {
+	var (
+		key, _    = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+		addr      = crypto.PubkeyToAddress(key.PublicKey)
+		recipient = common.HexToAddress("0x00000000000000000000000000000000deadbeef")
+		funds     = new(big.Int).Mul(big.NewInt(1000), big.NewInt(params.Ether))
+		gspec     = &Genesis{
+			Config:  params.AllEthashProtocolChanges,
+			Alloc:   types.GenesisAlloc{addr: {Balance: funds}},
+			BaseFee: big.NewInt(params.InitialBaseFee),
+		}
+		signer = types.LatestSigner(gspec.Config)
+		engine = ethash.NewFaker()
+	)
+
+	_, blocks, _ := GenerateChainWithGenesis(gspec, engine, 2, func(i int, gen *BlockGen) {
+		tx, _ := types.SignTx(
+			types.NewTransaction(gen.TxNonce(addr), recipient, big.NewInt(10000), params.TxGas, gen.header.BaseFee, nil),
+			signer, key,
+		)
+		gen.AddTx(tx)
+	})
+	badHeader := types.CopyHeader(blocks[0].Header())
+	badHeader.Root = common.HexToHash("0xdeadbeef")
+	bad := types.NewBlockWithHeader(badHeader).WithBody(*blocks[0].Body())
+	childHeader := types.CopyHeader(blocks[1].Header())
+	childHeader.ParentHash = bad.Hash()
+	child := types.NewBlockWithHeader(childHeader).WithBody(*blocks[1].Body())
+
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), gspec, engine, pipelinedConfig(rawdb.PathScheme))
+	require.NoError(t, err)
+	defer chain.Stop()
+
+	_, err = chain.InsertChainWithWitnesses(types.Blocks{bad, child}, false, []*stateless.Witness{nil, {}})
+	require.ErrorContains(t, err, "root mismatch")
+	require.Equal(t, uint64(0), chain.CurrentBlock().Number.Uint64())
+}
+
+// TestPipelinedImportSRC_LocalWriteJoinsCollector writes a locally sealed
+// sibling of a pipelined head whose SRC is still running: the write waits for
+// the collector instead of racing its cap.
+func TestPipelinedImportSRC_LocalWriteJoinsCollector(t *testing.T) {
+	writers := map[string]func(*BlockChain, *types.Block, *state.StateDB) (WriteStatus, error){
+		"standard": func(bc *BlockChain, block *types.Block, statedb *state.StateDB) (WriteStatus, error) {
+			return bc.WriteBlockAndSetHead(block, nil, nil, statedb, false)
+		},
+		"pipelined": func(bc *BlockChain, block *types.Block, statedb *state.StateDB) (WriteStatus, error) {
+			return bc.WriteBlockAndSetHeadPipelined(block, nil, nil, statedb, false, nil)
+		},
+	}
+	var (
+		key, _    = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+		addr      = crypto.PubkeyToAddress(key.PublicKey)
+		recipient = common.HexToAddress("0x00000000000000000000000000000000deadbeef")
+		funds     = new(big.Int).Mul(big.NewInt(1000), big.NewInt(params.Ether))
+		gspec     = &Genesis{
+			Config:  params.AllEthashProtocolChanges,
+			Alloc:   types.GenesisAlloc{addr: {Balance: funds}},
+			BaseFee: big.NewInt(params.InitialBaseFee),
+		}
+		signer = types.LatestSigner(gspec.Config)
+		engine = ethash.NewFaker()
+	)
+	gen := func(coinbase common.Address) []*types.Block {
+		_, blocks, _ := GenerateChainWithGenesis(gspec, engine, 2, func(i int, gen *BlockGen) {
+			if i == 1 {
+				gen.SetCoinbase(coinbase)
+			}
+			tx, _ := types.SignTx(
+				types.NewTransaction(gen.TxNonce(addr), recipient, big.NewInt(10000), params.TxGas, gen.header.BaseFee, nil),
+				signer, key,
+			)
+			gen.AddTx(tx)
+		})
+		return blocks
+	}
+	blocks := gen(common.HexToAddress("0xaa"))
+	local := gen(common.HexToAddress("0xbb"))[1]
+	held := blocks[1]
+
+	for name, write := range writers {
+		t.Run(name, func(t *testing.T) {
+			chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), gspec, engine, pipelinedConfig(rawdb.PathScheme))
+			require.NoError(t, err)
+			gate := make(chan struct{})
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(gate) }) }
+			chain.srcHoldForTesting = func(blockNumber uint64) {
+				if blockNumber == held.NumberU64() {
+					<-gate
+				}
+			}
+			defer func() {
+				release()
+				chain.Stop()
+			}()
+
+			_, err = chain.InsertChain(blocks, false)
+			require.NoError(t, err)
+			statedb, err := chain.StateAt(blocks[0].Root())
+			require.NoError(t, err)
+
+			done := make(chan error, 1)
+			go func() {
+				_, err := write(chain, local, statedb)
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				t.Fatalf("local write returned (%v) while the head's SRC was running", err)
+			case <-time.After(100 * time.Millisecond):
+			}
+
+			release()
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(30 * time.Second):
+				t.Fatal("local write did not return after the SRC was released")
+			}
+			require.True(t, chain.HasState(held.Root()))
+			chain.pendingImportSRCMu.Lock()
+			defer chain.pendingImportSRCMu.Unlock()
+			require.Nil(t, chain.pendingImportSRC)
+		})
+	}
+}
+
 // TestSettlePendingImportRollsBackFailedHead settles a pending pipelined head
 // whose root its SRC disproved, the way a rewind does before touching the head.
 func TestSettlePendingImportRollsBackFailedHead(t *testing.T) {
