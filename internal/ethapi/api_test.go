@@ -6070,3 +6070,53 @@ func TestCheckAccountAtIndex(t *testing.T) {
 		})
 	}
 }
+
+func TestAccountAtLegacyStateSyncIndex(t *testing.T) {
+	t.Parallel()
+
+	genesis := &core.Genesis{Config: params.TestChainConfig, Alloc: types.GenesisAlloc{}}
+	backend := newTestBackend(t, 2, genesis, ethash.NewFaker(), nil)
+
+	block, err := backend.BlockByNumber(context.Background(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	end := uint64(len(block.Transactions()))
+	for _, tc := range []struct {
+		name    string
+		receipt *types.Receipt
+		index   uint64
+		wantErr bool
+	}{
+		{"bor receipt, at state-sync index", &types.Receipt{}, end, true},
+		{"bor receipt, past state-sync index", &types.Receipt{}, end + 5, true},
+		{"no bor receipt", nil, end, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := NewDebugAPI(&testBackendWithBorReceipt{testBackend: backend, borReceipt: tc.receipt})
+
+			_, err := api.AccountAt(context.Background(), block.Hash(), tc.index, common.Address{1})
+			if gotErr := err != nil && strings.Contains(err.Error(), "state-sync"); gotErr != tc.wantErr {
+				t.Fatalf("got error %v, want state-sync error %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestAccountAtPostMadhugiriIgnoresBorReceipt(t *testing.T) {
+	t.Parallel()
+
+	genesis := &core.Genesis{Config: params.TestChainConfig, Alloc: types.GenesisAlloc{}}
+	backend := newTestBackend(t, 2, genesis, ethash.NewFaker(), nil)
+
+	block, err := backend.BlockByNumber(context.Background(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	api := NewDebugAPI(&testBackendWithPostMadhugiriBorReceipt{testBackend: backend, borReceipt: &types.Receipt{}})
+	if _, err := api.AccountAt(context.Background(), block.Hash(), uint64(len(block.Transactions())), common.Address{1}); err != nil {
+		t.Fatalf("post-Madhugiri block: got error %v, want none", err)
+	}
+}

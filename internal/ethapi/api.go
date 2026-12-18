@@ -2923,6 +2923,10 @@ func (api *DebugAPI) AccountAt(ctx context.Context, blockHash common.Hash, txInd
 		return nil, err
 	}
 
+	if txIndex >= uint64(len(block.Transactions())) && api.hasLegacyStateSync(ctx, block) {
+		return nil, fmt.Errorf("state at tx index %d requires the state-sync transaction at index %d, which is not replayed", txIndex, len(block.Transactions()))
+	}
+
 	// Create EVM
 	signer := types.MakeSigner(api.b.ChainConfig(), block.Number(), block.Time())
 	evm := api.b.GetEVM(ctx, stateDb, block.Header(), &vm.Config{}, nil)
@@ -2978,6 +2982,18 @@ func checkAccountAtIndex(txs types.Transactions, txIndex uint64) error {
 	}
 
 	return nil
+}
+
+// hasLegacyStateSync reports whether block carries a state-sync transaction
+// outside its body, as blocks before Madhugiri do.
+func (api *DebugAPI) hasLegacyStateSync(ctx context.Context, block *types.Block) bool {
+	if config := api.b.ChainConfig(); config.Bor != nil && config.Bor.IsMadhugiri(block.Number()) {
+		return false
+	}
+
+	receipt, err := api.b.GetBorBlockReceipt(ctx, block.Hash())
+
+	return err == nil && receipt != nil
 }
 
 // NetAPI offers network related RPC methods
