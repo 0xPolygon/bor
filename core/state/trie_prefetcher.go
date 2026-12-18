@@ -68,11 +68,6 @@ type triePrefetcher struct {
 	accountFetchTimer *metrics.ResettingTimer
 	storageFetchTimer *metrics.ResettingTimer
 
-	// handed holds each consuming StateDB's own copy per trie: StateDB.Copy
-	// shares the prefetcher, and Verkle resolves every lookup to one trie whose
-	// updates must stick, so a consumer gets the same copy each time.
-	handed map[*StateDB]map[string]Trie
-
 	lock sync.RWMutex // Use RWMutex for better read/write locking
 }
 
@@ -286,7 +281,6 @@ func (p *triePrefetcher) trie(consumer *StateDB, owner common.Hash, root common.
 
 	p.lock.RLock()
 	fetcher := p.fetchers[id]
-	tr := p.handed[consumer][id]
 	p.lock.RUnlock()
 
 	// Bail if no trie was prefetched for this root
@@ -295,24 +289,53 @@ func (p *triePrefetcher) trie(consumer *StateDB, owner common.Hash, root common.
 		p.deliveryMissMeter.Mark(1)
 		return nil
 	}
+	if consumer == nil {
+		return fetcher.peek()
+	}
+	return consumer.prefetched.get(p, id, fetcher.peek)
+}
+
+// prefetchedTries holds a StateDB's own copies of the prefetcher's tries.
+// StateDB.Copy shares the prefetcher, and Verkle resolves every lookup to one
+// trie whose updates must stick, so a consumer gets the same copy each time.
+// Living on the consumer, the copies go away with it.
+type prefetchedTries struct {
+	lock  sync.Mutex
+	from  *triePrefetcher
+	tries map[string]Trie
+}
+
+func newPrefetchedTries() *prefetchedTries {
+	return &prefetchedTries{tries: make(map[string]Trie)}
+}
+
+// get returns the copy of trie id from p, loading it on first use. Copies from
+// a previous prefetcher are dropped.
+func (c *prefetchedTries) get(p *triePrefetcher, id string, load func() Trie) Trie {
+	c.lock.Lock()
+	if c.from != p {
+		c.from, c.tries = p, make(map[string]Trie)
+	}
+	tr := c.tries[id]
+	c.lock.Unlock()
+
 	if tr != nil {
 		return tr
 	}
-	// Copy outside the lock. One consumer never looks the same trie up
-	// concurrently: MPT storage workers each own a trie, and Verkle updates
-	// run on a single worker.
-	tr = fetcher.peek()
+	// Load outside the lock: it blocks until the fetcher terminates, and the
+	// consumer's storage workers look up different tries concurrently.
+	tr = load()
 
-	p.lock.Lock()
-	defer p.lock.Unlock()
+	c.lock.Lock()
+	defer c.lock.Unlock()
 
-	if p.handed == nil {
-		p.handed = make(map[*StateDB]map[string]Trie)
+	if c.from != p {
+		return tr
 	}
-	if p.handed[consumer] == nil {
-		p.handed[consumer] = make(map[string]Trie)
+	if cached := c.tries[id]; cached != nil {
+		return cached
 	}
-	p.handed[consumer][id] = tr
+	c.tries[id] = tr
 
 	return tr
 }

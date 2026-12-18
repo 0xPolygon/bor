@@ -18,9 +18,11 @@ package state
 
 import (
 	"math/big"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/holiman/uint256"
 
@@ -760,5 +762,59 @@ func TestTrieMissReturnsNil(t *testing.T) {
 
 	if tr := prefetcher.trie(db, common.Hash{}, db.originalRoot); tr != nil {
 		t.Fatalf("got %v for a trie that was never prefetched", tr)
+	}
+}
+
+// The source keeps its prefetcher across many Copy/IntermediateRoot rounds, so
+// the prefetcher must not keep a finished copy, or its state, alive.
+func TestPrefetcherDoesNotRetainCopies(t *testing.T) {
+	addr := common.HexToAddress("0xaffeaffeaffeaffeaffeaffeaffeaffeaffeaffe")
+	db := NewDatabaseForTesting()
+
+	base, _ := New(types.EmptyRootHash, db)
+	base.SetState(addr, common.HexToHash("0x01"), common.HexToHash("0x01"))
+	root, err := base.Commit(0, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	state, _ := New(root, db)
+	state.StartPrefetcher("test", nil, nil)
+	defer state.StopPrefetcher()
+	state.SetState(addr, common.HexToHash("0x02"), common.HexToHash("0x02"))
+
+	ref := func() weak.Pointer[StateDB] {
+		cpy := state.Copy()
+		cpy.SetState(addr, common.HexToHash("0x03"), common.HexToHash("0x03"))
+		cpy.IntermediateRoot(true)
+		return weak.Make(cpy)
+	}()
+	for i := 0; i < 10 && ref.Value() != nil; i++ {
+		runtime.GC()
+	}
+	if ref.Value() != nil {
+		t.Fatal("the prefetcher keeps a finished copy alive")
+	}
+}
+
+func TestPrefetchedTriesDropAnotherPrefetchersCopies(t *testing.T) {
+	var (
+		c      = newPrefetchedTries()
+		p1, p2 = new(triePrefetcher), new(triePrefetcher)
+		first  = &blockingPrefetchTrie{}
+		second = &blockingPrefetchTrie{}
+		loads  int
+	)
+	load := func(tr Trie) func() Trie {
+		return func() Trie { loads++; return tr }
+	}
+	if got := c.get(p1, "id", load(first)); got != first {
+		t.Fatal("first lookup didn't return the loaded trie")
+	}
+	if got := c.get(p1, "id", load(second)); got != first || loads != 1 {
+		t.Fatalf("same prefetcher reloaded the trie (loads %d)", loads)
+	}
+	if got := c.get(p2, "id", load(second)); got != second || loads != 2 {
+		t.Fatalf("new prefetcher served the old copy (loads %d)", loads)
 	}
 }

@@ -82,6 +82,7 @@ func (m *mutation) isDelete() bool {
 type StateDB struct {
 	db         Database
 	prefetcher *triePrefetcher
+	prefetched *prefetchedTries
 	reader     Reader
 	trie       Trie // it's resolved on first access
 
@@ -264,6 +265,7 @@ func NewWithReader(root common.Hash, db Database, reader Reader) (*StateDB, erro
 		journal:               newJournal(),
 		accessList:            newAccessList(),
 		transientStorage:      newTransientStorage(),
+		prefetched:            newPrefetchedTries(),
 	}
 	if db.TrieDB().IsVerkle() {
 		sdb.accessEvents = NewAccessEvents(db.PointCache())
@@ -1673,6 +1675,7 @@ func (s *StateDB) copy(copyLogHistory bool) *StateDB {
 func (s *StateDB) newCopyState() *StateDB {
 	return &StateDB{
 		db:                    s.db,
+		prefetched:            newPrefetchedTries(),
 		reader:                s.reader,
 		originalRoot:          s.originalRoot,
 		stateObjects:          make(map[common.Address]*stateObject, len(s.stateObjects)),
