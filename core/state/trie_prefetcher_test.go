@@ -818,3 +818,43 @@ func TestPrefetchedTriesDropAnotherPrefetchersCopies(t *testing.T) {
 		t.Fatalf("new prefetcher served the old copy (loads %d)", loads)
 	}
 }
+
+func TestPrefetchedTriesKeepTheFirstStoredCopy(t *testing.T) {
+	var (
+		c      = newPrefetchedTries()
+		p      = new(triePrefetcher)
+		first  = &blockingPrefetchTrie{}
+		second = &blockingPrefetchTrie{}
+	)
+	// Another lookup of the same trie finishes while this one loads.
+	got := c.get(p, "id", func() Trie {
+		c.get(p, "id", func() Trie { return first })
+		return second
+	})
+	if got != first {
+		t.Fatal("concurrent lookups of one trie returned different copies")
+	}
+	if again := c.get(p, "id", func() Trie { return second }); again != first {
+		t.Fatal("the cache kept the copy that lost the race")
+	}
+}
+
+func TestPrefetchedTriesSkipCachingForAReplacedPrefetcher(t *testing.T) {
+	var (
+		c      = newPrefetchedTries()
+		p1, p2 = new(triePrefetcher), new(triePrefetcher)
+		old    = &blockingPrefetchTrie{}
+		cur    = &blockingPrefetchTrie{}
+	)
+	// The consumer moves to a new prefetcher while the old one's trie loads.
+	got := c.get(p1, "id", func() Trie {
+		c.get(p2, "id", func() Trie { return cur })
+		return old
+	})
+	if got != old {
+		t.Fatal("the loading lookup didn't get its own trie")
+	}
+	if again := c.get(p2, "id", func() Trie { return old }); again != cur {
+		t.Fatal("the old prefetcher's trie replaced the new one's")
+	}
+}
