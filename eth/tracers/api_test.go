@@ -49,11 +49,15 @@ import (
 	"github.com/ethereum/go-ethereum/internal/ethapi/override"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/holiman/uint256"
 )
 
 var (
 	errStateNotFound = errors.New("state not found")
 	errBlockNotFound = errors.New("block not found")
+	// errTestRead is the sentinel read error injected by the failing test
+	// readers below. Tests assert on it with errors.Is.
+	errTestRead = errors.New("test state read error")
 )
 
 type testBackend struct {
@@ -64,6 +68,11 @@ type testBackend struct {
 
 	refHook func() // Hook is invoked when the requested state is referenced
 	relHook func() // Hook is invoked when the requested state is released
+	// stateAtBlockOverride, when non-nil, replaces the StateAtBlock lookup.
+	// Test-only hook so tracer tests can inject a StateDB built on a failing
+	// reader (via state.NewWithReader) and pin Error()-precedence behaviour
+	// in the StateAtTransaction mock and in IntermediateRoots.
+	stateAtBlockOverride func(ctx context.Context, block *types.Block) (*state.StateDB, StateReleaseFunc, error)
 }
 
 // newTestBackend creates a new test backend. OBS: After test is done, teardown must be
@@ -163,6 +172,11 @@ func (b *testBackend) teardown() {
 }
 
 func (b *testBackend) StateAtBlock(ctx context.Context, block *types.Block, reexec uint64, base *state.StateDB, readOnly bool, preferDisk bool) (*state.StateDB, StateReleaseFunc, error) {
+	// Test-only injection point (see stateAtBlockOverride). When set, the
+	// caller-supplied StateDB is returned verbatim.
+	if b.stateAtBlockOverride != nil {
+		return b.stateAtBlockOverride(ctx, block)
+	}
 	statedb, err := b.chain.StateAt(block.Root())
 	if err != nil {
 		return nil, nil, errStateNotFound
@@ -210,6 +224,13 @@ func (b *testBackend) StateAtTransaction(ctx context.Context, block *types.Block
 			return tx, blockContext, statedb, release, nil
 		}
 		if _, err := core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(tx.Gas())); err != nil {
+			// A recorded state-read failure outranks the transaction error:
+			// with a failing reader every nonce/balance check mis-reports
+			// (e.g. "nonce too high"), hiding the real database failure.
+			// Mirrors the Error()-precedence in traceTx/IntermediateRoots.
+			if dbErr := statedb.Error(); dbErr != nil {
+				return nil, vm.BlockContext{}, nil, nil, dbErr
+			}
 			return nil, vm.BlockContext{}, nil, nil, fmt.Errorf("transaction %#x failed: %v", tx.Hash(), err)
 		}
 
@@ -1095,6 +1116,338 @@ func TestTraceTransaction(t *testing.T) {
 	_, err = api.TraceTransaction(t.Context(), common.Hash{42}, nil)
 	if !errors.Is(err, errTxNotFound) {
 		t.Fatalf("want %v, have %v", errTxNotFound, err)
+	}
+}
+
+// errFailingReader is a state.Reader that fails every read with err. It lets
+// tracer tests pin Error()-precedence behaviour without a real corrupt
+// database. state.NewWithReader binds it to a StateDB; the first account or
+// storage touch records the error via setError (core/state/statedb.go:1450,
+// core/state/state_object.go:276-279) while reads keep
+// returning zero values, so execution mis-reports a tx error instead.
+type errFailingReader struct{ err error }
+
+func (r *errFailingReader) Account(common.Address) (*types.StateAccount, error) {
+	return nil, r.err
+}
+
+func (r *errFailingReader) Storage(common.Address, common.Hash) (common.Hash, error) {
+	return common.Hash{}, r.err
+}
+
+func (r *errFailingReader) Code(common.Address, common.Hash) ([]byte, error) {
+	return nil, r.err
+}
+
+func (r *errFailingReader) CodeSize(common.Address, common.Hash) (int, error) {
+	return 0, r.err
+}
+
+// storageFailingReader serves accounts and code from fixed maps but fails
+// every storage read with err. A contract CALL that SLOADs therefore records
+// the error (via stateObject.GetCommittedState) while ApplyTransactionWithEVM
+// still returns nil: the post-success precedence case.
+type storageFailingReader struct {
+	accounts map[common.Address]*types.StateAccount
+	code     map[common.Hash][]byte
+	err      error
+}
+
+func (r *storageFailingReader) Account(addr common.Address) (*types.StateAccount, error) {
+	if acct, ok := r.accounts[addr]; ok {
+		cp := *acct
+		return &cp, nil
+	}
+	return nil, nil
+}
+
+func (r *storageFailingReader) Storage(common.Address, common.Hash) (common.Hash, error) {
+	return common.Hash{}, r.err
+}
+
+func (r *storageFailingReader) Code(_ common.Address, hash common.Hash) ([]byte, error) {
+	return r.code[hash], nil
+}
+
+func (r *storageFailingReader) CodeSize(_ common.Address, hash common.Hash) (int, error) {
+	return len(r.code[hash]), nil
+}
+
+// failingStateBackend wraps testBackend and overrides StateAtBlock to return
+// a caller-supplied StateDB. It lets IntermediateRoots tests run against a
+// StateDB built on a failing (or mutated) reader.
+type failingStateBackend struct {
+	*testBackend
+	statedb *state.StateDB
+}
+
+func (b *failingStateBackend) StateAtBlock(_ context.Context, _ *types.Block, _ uint64, _ *state.StateDB, _ bool, _ bool) (*state.StateDB, StateReleaseFunc, error) {
+	return b.statedb, func() {}, nil
+}
+
+func TestTraceTxStateReadErrorPrecedence(t *testing.T) {
+	t.Parallel()
+
+	// Initialize test accounts
+	accounts := newAccounts(2)
+	genesis := &core.Genesis{
+		Config: params.TestChainConfig,
+		Alloc: types.GenesisAlloc{
+			accounts[0].addr: {Balance: big.NewInt(params.Ether)},
+			accounts[1].addr: {Balance: big.NewInt(params.Ether)},
+		},
+	}
+	backend := newTestBackend(t, 1, genesis, func(i int, b *core.BlockGen) {
+		signer := types.HomesteadSigner{}
+		tx, _ := types.SignTx(types.NewTx(&types.LegacyTx{
+			Nonce:    uint64(i),
+			To:       &accounts[1].addr,
+			Value:    big.NewInt(1000),
+			Gas:      params.TxGas,
+			GasPrice: b.BaseFee(),
+			Data:     nil,
+		}), signer, accounts[0].key)
+		b.AddTx(tx)
+	})
+	defer backend.teardown()
+	api := NewAPI(backend)
+
+	block := backend.chain.GetBlockByNumber(1)
+	parent := backend.chain.GetBlockByNumber(0)
+
+	// StateDB whose every read fails. GetNonce then returns 0, so the
+	// pre-check reports "nonce too high" for a tx with nonce 1
+	// (core/state_transition.go preCheck, core/error.go:87) while the real
+	// failure is recorded in statedb.Error().
+	statedb, err := state.NewWithReader(parent.Root(), state.NewDatabaseForTesting(), &errFailingReader{err: errTestRead})
+	if err != nil {
+		t.Fatalf("failed to create failing-reader state: %v", err)
+	}
+	signer := types.MakeSigner(backend.chainConfig, block.Number(), block.Time())
+	tx, _ := types.SignTx(types.NewTx(&types.LegacyTx{
+		Nonce:    1, // state nonce reads as 0 through the failing reader
+		To:       &accounts[1].addr,
+		Value:    big.NewInt(1000),
+		Gas:      params.TxGas,
+		GasPrice: block.BaseFee(),
+		Data:     nil,
+	}), signer, accounts[0].key)
+	msg, _ := core.TransactionToMessage(tx, signer, block.BaseFee())
+	txctx := &Context{
+		BlockHash:   block.Hash(),
+		BlockNumber: block.Number(),
+		TxIndex:     0,
+		TxHash:      tx.Hash(),
+	}
+	vmctx := core.NewEVMBlockContext(block.Header(), api.chainContext(t.Context()), nil)
+
+	// Control: the same tx against a healthy state must fail with the
+	// genuine "nonce too high" — proving the tx itself, not the reader,
+	// is what the un-fixed path blames.
+	healthy, _, err := backend.StateAtBlock(t.Context(), parent, 0, nil, true, false)
+	if err != nil {
+		t.Fatalf("failed to load healthy parent state: %v", err)
+	}
+	if _, _, err := api.traceTx(t.Context(), tx, msg, txctx, vmctx, healthy, nil, nil); err == nil || !strings.Contains(err.Error(), "nonce too high") {
+		t.Fatalf("control: want genuine \"nonce too high\", got %v", err)
+	}
+	// The recorded read error must win over the "nonce too high" mask.
+	if _, _, err := api.traceTx(t.Context(), tx, msg, txctx, vmctx, statedb, nil, nil); !errors.Is(err, errTestRead) {
+		t.Fatalf("want injected read error, got %v (statedb.Error=%v)", err, statedb.Error())
+	}
+}
+
+func TestTraceTxPostSuccessStateReadError(t *testing.T) {
+	t.Parallel()
+
+	// Runtime code that SLOADs slot 0 and returns the 32-byte value:
+	// PUSH1 0x00, SLOAD, PUSH1 0x00, MSTORE, PUSH1 0x20, PUSH1 0x00, RETURN.
+	runtimeCode := common.FromHex("60005460005260206000f3")
+	accounts := newAccounts(2)
+	genesis := &core.Genesis{
+		Config: params.TestChainConfig,
+		Alloc: types.GenesisAlloc{
+			accounts[0].addr: {Balance: big.NewInt(params.Ether)},
+			accounts[1].addr: {Balance: big.NewInt(params.Ether), Code: runtimeCode, Nonce: 1},
+		},
+	}
+	backend := newTestBackend(t, 1, genesis, func(i int, b *core.BlockGen) {
+		signer := types.HomesteadSigner{}
+		tx, _ := types.SignTx(types.NewTx(&types.LegacyTx{
+			Nonce:    uint64(i),
+			To:       &accounts[1].addr,
+			Value:    big.NewInt(1000),
+			Gas:      params.TxGas,
+			GasPrice: b.BaseFee(),
+			Data:     nil,
+		}), signer, accounts[0].key)
+		b.AddTx(tx)
+	})
+	defer backend.teardown()
+	api := NewAPI(backend)
+
+	block := backend.chain.GetBlockByNumber(1)
+	parent := backend.chain.GetBlockByNumber(0)
+	codeHash := crypto.Keccak256Hash(runtimeCode)
+	reader := &storageFailingReader{
+		accounts: map[common.Address]*types.StateAccount{
+			accounts[0].addr: {Nonce: 0, Balance: uint256.MustFromBig(big.NewInt(params.Ether)), Root: types.EmptyRootHash, CodeHash: types.EmptyCodeHash.Bytes()},
+			accounts[1].addr: {Nonce: 1, Balance: uint256.MustFromBig(big.NewInt(params.Ether)), Root: types.EmptyRootHash, CodeHash: codeHash.Bytes()},
+		},
+		code: map[common.Hash][]byte{codeHash: runtimeCode},
+		err:  errTestRead,
+	}
+	statedb, err := state.NewWithReader(parent.Root(), state.NewDatabaseForTesting(), reader)
+	if err != nil {
+		t.Fatalf("failed to create storage-failing state: %v", err)
+	}
+	signer := types.MakeSigner(backend.chainConfig, block.Number(), block.Time())
+	tx, _ := types.SignTx(types.NewTx(&types.LegacyTx{
+		Nonce:    0,
+		To:       &accounts[1].addr,
+		Value:    big.NewInt(0),
+		Gas:      100000,
+		GasPrice: block.BaseFee(),
+		Data:     nil,
+	}), signer, accounts[0].key)
+	msg, _ := core.TransactionToMessage(tx, signer, block.BaseFee())
+	txctx := &Context{
+		BlockHash:   block.Hash(),
+		BlockNumber: block.Number(),
+		TxIndex:     0,
+		TxHash:      tx.Hash(),
+	}
+	vmctx := core.NewEVMBlockContext(block.Header(), api.chainContext(t.Context()), nil)
+
+	// Control: the same CALL against a healthy state succeeds, proving the
+	// tx itself is valid and only the storage read fails.
+	healthy, _, err := backend.StateAtBlock(t.Context(), parent, 0, nil, true, false)
+	if err != nil {
+		t.Fatalf("failed to load healthy parent state: %v", err)
+	}
+	if _, _, err := api.traceTx(t.Context(), tx, msg, txctx, vmctx, healthy, nil, nil); err != nil {
+		t.Fatalf("control: want no error on healthy state, got %v", err)
+	}
+	// The SLOAD records the injected error while ApplyTransactionWithEVM
+	// still returns nil, so only Error()-precedence can surface it.
+	if _, _, err := api.traceTx(t.Context(), tx, msg, txctx, vmctx, statedb, nil, nil); !errors.Is(err, errTestRead) {
+		t.Fatalf("want injected read error, got %v (statedb.Error=%v)", err, statedb.Error())
+	}
+}
+
+func TestIntermediateRootsStateReadError(t *testing.T) {
+	t.Parallel()
+
+	accounts := newAccounts(2)
+	genesis := &core.Genesis{
+		Config: params.TestChainConfig,
+		Alloc: types.GenesisAlloc{
+			accounts[0].addr: {Balance: big.NewInt(params.Ether)},
+			accounts[1].addr: {Balance: big.NewInt(params.Ether)},
+		},
+	}
+	signer := types.HomesteadSigner{}
+	backend := newTestBackend(t, 1, genesis, func(i int, b *core.BlockGen) {
+		for _, nonce := range []uint64{0, 1} {
+			tx, _ := types.SignTx(types.NewTx(&types.LegacyTx{
+				Nonce:    nonce,
+				To:       &accounts[1].addr,
+				Value:    big.NewInt(1000),
+				Gas:      params.TxGas,
+				GasPrice: b.BaseFee(),
+				Data:     nil,
+			}), signer, accounts[0].key)
+			b.AddTx(tx)
+		}
+	})
+	defer backend.teardown()
+
+	block := backend.chain.GetBlockByNumber(1)
+	parent := backend.chain.GetBlockByNumber(0)
+
+	// Case 1: the parent state fails every read. ApplyMessage errors, and
+	// the recorded read error must win over that error; no partial roots.
+	failing, err := state.NewWithReader(parent.Root(), state.NewDatabaseForTesting(), &errFailingReader{err: errTestRead})
+	if err != nil {
+		t.Fatalf("failed to create failing-reader state: %v", err)
+	}
+	api := NewAPI(&failingStateBackend{testBackend: backend, statedb: failing})
+	roots, err := api.IntermediateRoots(t.Context(), block.Hash(), nil)
+	if !errors.Is(err, errTestRead) {
+		t.Fatalf("want injected read error, got %v", err)
+	}
+	if roots != nil {
+		t.Fatalf("want nil roots on recorded read error, got %v", roots)
+	}
+
+	// Case 2 (regression pin): a genuine tx failure still returns the
+	// partial roots and a nil error. The parent state is a copy with the
+	// sender drained to exactly tx 0's cost, so tx 0 succeeds and tx 1
+	// fails with insufficient funds — no read error is recorded.
+	live, release, err := backend.StateAtBlock(t.Context(), parent, 0, nil, true, false)
+	if err != nil {
+		t.Fatalf("failed to load healthy parent state: %v", err)
+	}
+	defer release()
+	gasCost := new(big.Int).Mul(new(big.Int).SetUint64(params.TxGas), block.BaseFee())
+	target := new(big.Int).Add(gasCost, big.NewInt(1000))
+	drained := live.Copy()
+	drained.SetBalance(accounts[0].addr, uint256.MustFromBig(target), tracing.BalanceChangeUnspecified)
+	api = NewAPI(&failingStateBackend{testBackend: backend, statedb: drained})
+	roots, err = api.IntermediateRoots(t.Context(), block.Hash(), nil)
+	if err != nil {
+		t.Fatalf("want nil error on genuine tx failure, got %v", err)
+	}
+	if len(roots) != 1 {
+		t.Fatalf("want 1 partial root, got %d", len(roots))
+	}
+}
+
+func TestStateAtTransactionMockStateReadError(t *testing.T) {
+	t.Parallel()
+
+	accounts := newAccounts(2)
+	genesis := &core.Genesis{
+		Config: params.TestChainConfig,
+		Alloc: types.GenesisAlloc{
+			accounts[0].addr: {Balance: big.NewInt(params.Ether)},
+			accounts[1].addr: {Balance: big.NewInt(params.Ether)},
+		},
+	}
+	signer := types.HomesteadSigner{}
+	backend := newTestBackend(t, 1, genesis, func(i int, b *core.BlockGen) {
+		for _, nonce := range []uint64{0, 1} {
+			tx, _ := types.SignTx(types.NewTx(&types.LegacyTx{
+				Nonce:    nonce,
+				To:       &accounts[1].addr,
+				Value:    big.NewInt(1000),
+				Gas:      params.TxGas,
+				GasPrice: b.BaseFee(),
+				Data:     nil,
+			}), signer, accounts[0].key)
+			b.AddTx(tx)
+		}
+	})
+	defer backend.teardown()
+
+	block := backend.chain.GetBlockByNumber(1)
+	parent := backend.chain.GetBlockByNumber(0)
+	failing, err := state.NewWithReader(parent.Root(), state.NewDatabaseForTesting(), &errFailingReader{err: errTestRead})
+	if err != nil {
+		t.Fatalf("failed to create failing-reader state: %v", err)
+	}
+	// Inject the failing-reader state into the mock's StateAtBlock lookup.
+	backend.stateAtBlockOverride = func(context.Context, *types.Block) (*state.StateDB, StateReleaseFunc, error) {
+		return failing, func() {}, nil
+	}
+	// Recomputing tx 0 fails; the mock must surface the recorded read
+	// error, not its "transaction %#x failed" wrapper.
+	_, _, _, _, err = backend.StateAtTransaction(t.Context(), block, 1, 0)
+	if !errors.Is(err, errTestRead) {
+		t.Fatalf("want injected read error, got %v", err)
+	}
+	if strings.Contains(err.Error(), "transaction ") || strings.Contains(err.Error(), "nonce too high") {
+		t.Fatalf("mock must not mask the read error, got %v", err)
 	}
 }
 
