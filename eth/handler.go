@@ -132,6 +132,7 @@ type handlerConfig struct {
 	EthAPI                  *ethapi.BlockChainAPI  // EthAPI to interact
 	enableBlockTracking     bool                   // Whether to log information collected while tracking block lifecycle
 	txAnnouncementOnly      bool                   // Whether to only announce txs to peers
+	txArrivalWait           *time.Duration         // Time allowance for an announced tx to arrive before explicitly requesting it, nil keeps the fetcher default
 	disableTxPropagation    bool                   // Whether to disable broadcasting and announcement of txs to peers
 	witnessProtocol         bool                   // Whether to enable witness protocol
 	syncWithWitnesses       bool                   // Whether to sync blocks with witnesses
@@ -413,6 +414,9 @@ func newHandler(config *handlerConfig) (*handler, error) {
 		return h.txpool.Add(txs, false)
 	}
 	h.txFetcher = fetcher.NewTxFetcher(h.txpool.Has, addTxs, fetchTx, h.dropFetcherPeer)
+	if config.txArrivalWait != nil {
+		h.txFetcher.SetTxArrivalWait(*config.txArrivalWait)
+	}
 	h.chainSync = newChainSyncer(h)
 	h.initPeerPolicy(config.peerReputation, config.peerReputationMetrics)
 
