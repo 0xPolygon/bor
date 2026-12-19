@@ -189,6 +189,8 @@ func newChainAndBorForTestWithConfig(t *testing.T, sp Spanner, cfg *params.Chain
 		ttlcache.WithCapacity[common.Hash, *Snapshot](inmemorySnapshots),
 		ttlcache.WithDisableTouchOnHit[common.Hash, *Snapshot](),
 	)
+	b.authorizationResults = newAuthorizationResults()
+	b.authorizationQueued = make(map[common.Hash]struct{})
 	sig, _ := lru.NewARC(inmemorySignatures)
 	b.signatures = sig
 	b.recentVerifiedHeaders = ttlcache.New[common.Hash, *types.Header](

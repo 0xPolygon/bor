@@ -53,11 +53,12 @@ import (
 )
 
 const (
-	zerothSpanEnd      = 255             // End block of 0th span
-	checkpointInterval = 1024            // Number of blocks after which to save the vote snapshot to the database
-	inmemorySnapshots  = 128             // Number of recent vote snapshots to keep in memory
-	inmemorySignatures = 4096            // Number of recent block signatures to keep in memory
-	veblopBlockTimeout = time.Second * 8 // Timeout for new span check. DO NOT CHANGE THIS VALUE.
+	zerothSpanEnd            = 255             // End block of 0th span
+	checkpointInterval       = 1024            // Number of blocks after which to save the vote snapshot to the database
+	inmemorySnapshots        = 128             // Number of recent vote snapshots to keep in memory
+	inmemorySignatures       = 4096            // Number of recent block signatures to keep in memory
+	authorizationResultLimit = 256             // Exact-header results retained across a stalled-tail verification window
+	veblopBlockTimeout       = time.Second * 8 // Timeout for new span check. DO NOT CHANGE THIS VALUE.
 	// minBlockBuildTime is the minimum remaining time before Prepare() extends
 	// the block deadline to avoid producing empty blocks. If time.Until(target)
 	// is less than this value, the target timestamp is pushed forward by one
@@ -288,6 +289,11 @@ type Bor struct {
 
 	spanStore            *SpanStore // Store to save previous span data from heimdall
 	latestMilestoneBlock atomic.Uint64
+	authorizationRefresh atomic.Bool
+	authorizationResults *ttlcache.Cache[common.Hash, *authorizationRefreshResult]
+	authorizationQueueMu sync.Mutex
+	authorizationQueue   []authorizationRefreshRequest
+	authorizationQueued  map[common.Hash]struct{}
 
 	// The fields below are for testing only
 	fakeDiff      bool // Skip difficulty verifications
@@ -350,6 +356,7 @@ func New(
 		ttlcache.WithCapacity[common.Hash, *types.Header](inmemorySignatures),
 		ttlcache.WithDisableTouchOnHit[common.Hash, *types.Header](),
 	)
+	authorizationResults := newAuthorizationResults()
 
 	var rioBlock *big.Int
 	if borConfig != nil {
@@ -368,6 +375,8 @@ func New(
 		ethAPI:                 ethAPI,
 		recents:                recents,
 		recentVerifiedHeaders:  recentVerifiedHeaders,
+		authorizationResults:   authorizationResults,
+		authorizationQueued:    make(map[common.Hash]struct{}),
 		signatures:             signatures,
 		spanner:                spanner,
 		GenesisContractsClient: genesisContracts,
@@ -847,20 +856,23 @@ func (c *Bor) snapshot(chain consensus.ChainHeaderReader, targetHeader *types.He
 }
 
 func (c *Bor) getVeBlopSnapshot(chain consensus.ChainHeaderReader, targetHeader *types.Header, parents []*types.Header, checkNewSpan bool) (*Snapshot, error) {
-	number := targetHeader.Number.Uint64()
-
 	if checkNewSpan {
 		err := c.performSpanCheck(chain, targetHeader, parents)
 		if err != nil {
 			return nil, err
 		}
 	}
+	return c.getVeBlopSnapshotFromCache(c.ctx, targetHeader)
+}
 
-	span, settled, err := c.spanStore.settledSpanByBlockNumber(c.ctx, number)
+func (c *Bor) getVeBlopSnapshotFromCache(ctx context.Context, targetHeader *types.Header) (*Snapshot, error) {
+	number := targetHeader.Number.Uint64()
+	spanGeneration := c.spanStore.latestSpanGen.Load()
+
+	span, settled, err := c.spanStore.settledSpanByBlockNumber(ctx, number)
 	if err != nil {
 		return nil, err
 	}
-
 	producers := make([]*valset.Validator, len(span.SelectedProducers))
 	for i, validator := range span.SelectedProducers {
 		producers[i] = &valset.Validator{
@@ -874,6 +886,7 @@ func (c *Bor) getVeBlopSnapshot(chain consensus.ChainHeaderReader, targetHeader 
 
 	snap := newSnapshot(c.chainConfig, c.signatures, number, targetHeader.Hash(), sortedProducers)
 	snap.spanUnsettled = !settled
+	snap.spanGeneration = spanGeneration
 
 	c.recents.Set(snap.Hash, snap, ttlcache.DefaultTTL)
 	return snap, nil
@@ -978,9 +991,9 @@ func (c *Bor) verifySeal(chain consensus.ChainHeaderReader, header *types.Header
 		return err
 	}
 
-	if !snap.ValidatorSet.HasAddress(signer) && !snap.isAllowedByValidatorSetOverride(signer, header.Number.Uint64()) {
-		// Check the UnauthorizedSignerError.Error() msg to see why we pass number-1
-		return &UnauthorizedSignerError{Number: number, Signer: signer.Bytes(), AllowedSigners: snap.ValidatorSet.Validators, spanUnsettled: snap.spanUnsettled}
+	snap, err = c.authorizedSnapshot(header, snap, signer)
+	if err != nil {
+		return err
 	}
 
 	succession, err := snap.GetSignerSuccessionNumber(signer)
@@ -2284,20 +2297,6 @@ func (c *Bor) SetHeimdallClient(h IHeimdallClient) {
 	c.HeimdallClient = h
 	// Update the heimdall client in span store
 	c.spanStore.setHeimdallClient(h)
-}
-
-// authorizationRefreshTimeout bounds the latest-span fetch behind
-// RefreshAuthorization.
-const authorizationRefreshTimeout = 5 * time.Second
-
-// RefreshAuthorization fetches the latest span now, so the next verification
-// judges signers against what Heimdall holds rather than the poll loop's last
-// view, which can predate a span committed since.
-func (c *Bor) RefreshAuthorization() error {
-	ctx, cancel := context.WithTimeout(c.ctx, authorizationRefreshTimeout)
-	defer cancel()
-
-	return c.spanStore.updateLatestSpan(ctx)
 }
 
 // PurgeCache clears all cached snapshots and span data. This is useful in tests

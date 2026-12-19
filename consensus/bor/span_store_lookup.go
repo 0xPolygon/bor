@@ -19,6 +19,10 @@ var spanWarmupRetry = 5 * time.Second
 
 var errSpanNotFound = errors.New("span not found")
 
+// errStaleLatestSpan reports a latest span older than the cached one, from a lagging Heimdall
+// endpoint. It confirms nothing about the current span, so callers treat it as inconclusive.
+var errStaleLatestSpan = errors.New("latest span older than the cached one")
+
 type spanRange struct {
 	start, end uint64
 }
@@ -64,7 +68,8 @@ func (s *SpanStore) spanIdContainingRefreshed(ctx context.Context, blockNumber u
 		return id, err
 	}
 
-	if updateErr := s.updateLatestSpan(ctx); updateErr != nil {
+	// A stale answer is no progress: keep errSpanNotFound so rotation waits retry.
+	if updateErr := s.updateLatestSpan(ctx); updateErr != nil && !errors.Is(updateErr, errStaleLatestSpan) {
 		return 0, updateErr
 	}
 	fresh := s.latestSpanCache.Load()

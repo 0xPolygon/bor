@@ -26,7 +26,8 @@ type Snapshot struct {
 	ValidatorSet *valset.ValidatorSet      `json:"validatorSet"` // Validator set at this moment
 	Recents      map[uint64]common.Address `json:"recents"`      // Set of recent signers for spam protections
 
-	spanUnsettled bool // ValidatorSet may come from an older span standing in for a newer one
+	spanUnsettled  bool   // ValidatorSet may come from an older span standing in for a newer one
+	spanGeneration uint64 // Latest-span fetch generation observed before this snapshot read
 }
 
 // newSnapshot creates a new snapshot with the specified startup parameters. This

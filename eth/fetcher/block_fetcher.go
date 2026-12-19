@@ -26,7 +26,6 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/prque"
-	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/stateless"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -53,6 +52,12 @@ const (
 
 	// blockLimit is increased for bor to allow storing more unique blocks near chain tip
 	blockLimit = 64 * 3 // Maximum number of unique blocks a peer may have delivered
+
+	maxPendingAuthorizations     = 8 // Covers one five-second refresh at the minimum block cadence, including header and block delivery
+	maxPendingAuthorizationPeers = 256
+	pendingAuthorizationWindow   = 10 * time.Second
+	authorizationRetryInterval   = time.Duration(200_000_000)
+	maxAuthorizationRetries      = 25
 )
 
 var (
@@ -174,6 +179,8 @@ type blockOrHeaderInject struct {
 	witnessQuarantined    bool               // The block's signed size was quarantined when it was handed to import.
 	witnessImportFailures int                // Import attempts of this block that already failed with a diverged witness.
 	fetchWitness          witnessRequesterFn // Fetch closure to re-request the witness after an import failure.
+	authorizationRetries  uint8
+	authorizationPending  bool
 }
 
 // number returns the block number of the injected object.
@@ -217,6 +224,19 @@ type enqueueRequest struct {
 	op *blockOrHeaderInject
 }
 
+type pendingAuthorizationState struct {
+	count uint8
+	last  time.Time
+}
+
+type propagatedVerification uint8
+
+const (
+	propagatedRejected propagatedVerification = iota + 1
+	propagatedReady
+	propagatedPending
+)
+
 // BlockFetcher is responsible for accumulating block announcements from various peers
 // and scheduling them for retrieval.
 type BlockFetcher struct {
@@ -235,7 +255,9 @@ type BlockFetcher struct {
 	quit         chan struct{}
 
 	// Protect concurrent map access from goroutines
-	mu sync.RWMutex
+	mu                   sync.RWMutex
+	authorizationMu      sync.Mutex
+	pendingAuthorization map[string]pendingAuthorizationState
 
 	// Announce states
 	announces  map[string]int                   // Per peer blockAnnounce counts to prevent memory exhaustion
@@ -1214,41 +1236,6 @@ func (f *BlockFetcher) enqueueOp(op *blockOrHeaderInject) {
 	f.wm.forget(hash)
 }
 
-// importHeaders spawns a new goroutine to run a header insertion into the chain.
-// If the header's number is at the same height as the current import phase, it
-// updates the phase states accordingly.
-func (f *BlockFetcher) importHeaders(peer string, header *types.Header) {
-	hash := header.Hash()
-	log.Debug("Importing propagated header", "peer", peer, "number", header.Number, "hash", hash)
-
-	go func() {
-		defer func() { f.done <- hash }()
-		// If the parent's unknown, abort insertion
-		parent := f.getHeader(header.ParentHash)
-		if parent == nil {
-			log.Debug("Unknown parent of propagated header", "peer", peer, "number", header.Number, "hash", hash, "parent", header.ParentHash)
-			return
-		}
-		// Validate the header and if something went wrong, drop the peer
-		if err := f.verifyHeader(header); err != nil && err != consensus.ErrFutureBlock {
-			log.Debug("Propagated header verification failed", "peer", peer, "number", header.Number, "hash", hash, "err", err)
-			f.observeInvalidHeader(peer, err)
-			f.dropPeer(peer)
-
-			return
-		}
-		// Run the actual import and log any issues
-		if _, err := f.insertHeaders([]*types.Header{header}); err != nil {
-			log.Debug("Propagated header import failed", "peer", peer, "number", header.Number, "hash", hash, "err", err)
-			return
-		}
-		// Invoke the testing hook if needed
-		if f.importedHook != nil {
-			f.importedHook(header, nil)
-		}
-	}()
-}
-
 // importBlocks spawns a new goroutine to run a block insertion into the chain. If the
 // block's number is at the same height as the current import phase, it updates
 // the phase states accordingly.
@@ -1266,26 +1253,8 @@ func (f *BlockFetcher) importHeaders(peer string, header *types.Header) {
 // handled as before: logged and forgotten.
 func (f *BlockFetcher) importBlocks(op *blockOrHeaderInject) {
 	block := op.block
-	hash := block.Hash()
-
-	// Run the import on a new thread
-	log.Debug("Importing propagated block", "peer", op.origin, "number", block.Number(), "hash", hash)
-
-	go func() {
-		if f.runBlockImport(op) {
-			// Hand the block back to the fetcher loop for a witness re-fetch
-			// (the witnessRetry case) instead of marking it done.
-			select {
-			case f.witnessRetry <- op:
-			case <-f.quit:
-			}
-			return
-		}
-		select {
-		case f.done <- hash:
-		case <-f.quit:
-		}
-	}()
+	log.Debug("Importing propagated block", "peer", op.origin, "number", block.Number(), "hash", block.Hash())
+	go f.importBlockAttempts(op)
 }
 
 // runBlockImport performs one propagated-block import: parent check, header
@@ -1297,29 +1266,18 @@ func (f *BlockFetcher) importBlocks(op *blockOrHeaderInject) {
 func (f *BlockFetcher) runBlockImport(op *blockOrHeaderInject) (retryWitness bool) {
 	peer, block, witness := op.origin, op.block, op.witness
 	hash := block.Hash()
+	op.authorizationPending = false
 
 	// If the parent's unknown, abort insertion
 	if f.getBlock(block.ParentHash()) == nil {
 		log.Debug("Unknown parent of propagated block", "peer", peer, "number", block.Number(), "hash", hash, "parent", block.ParentHash())
 		return false
 	}
-	// Quickly validate the header and propagate the block if it passes
-	switch err := f.verifyHeader(block.Header()); err {
-	case nil:
-		// All ok, quickly propagate to our peers
-		blockBroadcastOutTimer.UpdateSince(block.ReceivedAt)
-
-		go f.broadcastBlock(block, witness, true)
-
-	case consensus.ErrFutureBlock:
-		// Weird future block, don't fail, but neither propagate
-
-	default:
-		// Something went very wrong, drop the peer
-		log.Debug("Propagated block verification failed", "peer", peer, "number", block.Number(), "hash", hash, "err", err)
-		f.observeInvalidHeader(peer, err)
-		f.dropPeer(peer)
-
+	switch f.verifyPropagatedBlock(peer, block, witness) {
+	case propagatedRejected:
+		return false
+	case propagatedPending:
+		op.authorizationPending = f.retryPendingAuthorization(peer, block.NumberU64(), hash, op.authorizationRetries)
 		return false
 	}
 	// Run the actual import and log any issues

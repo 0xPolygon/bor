@@ -612,7 +612,7 @@ func TestSpanStore_LatestSpanNeverGoesBack(t *testing.T) {
 
 	// A failover endpoint one span behind reports span 3 as the latest.
 	client.setSpans(client.spans, client.spans[3])
-	require.NoError(t, store.updateLatestSpan(t.Context()))
+	require.ErrorIs(t, store.updateLatestSpan(t.Context()), errStaleLatestSpan)
 	require.Equal(t, uint64(4), store.latestSpanCache.Load().Id)
 
 	span, err = store.spanByBlockNumber(t.Context(), lookupBlock)
