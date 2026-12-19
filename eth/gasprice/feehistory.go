@@ -100,10 +100,10 @@ func (oracle *Oracle) processBlock(bf *blockFees, percentiles []float64) {
 	}
 	// Fill in blob base fee and next blob base fee. A genesis with Cancun at block 0 has
 	// ExcessBlobGas set even without a blob config for the fork (devnets); CalcBlobFee panics there.
-	if excessBlobGas := bf.header.ExcessBlobGas; excessBlobGas != nil && eip4844.MaxBlobsPerBlock(config, bf.header.Time) > 0 {
+	if excessBlobGas := bf.header.ExcessBlobGas; excessBlobGas != nil && eip4844.MaxBlobsPerBlock(config, bf.header.Number.Uint64()) > 0 {
 		bf.results.blobBaseFee = eip4844.CalcBlobFee(config, bf.header)
 		excess := eip4844.CalcExcessBlobGas(config, bf.header, bf.header.Time)
-		next := &types.Header{Number: bf.header.Number, Time: bf.header.Time, ExcessBlobGas: &excess}
+		next := &types.Header{Number: new(big.Int).Add(bf.header.Number, common.Big1), Time: bf.header.Time, ExcessBlobGas: &excess}
 		bf.results.nextBlobBaseFee = eip4844.CalcBlobFee(config, next)
 	} else {
 		bf.results.blobBaseFee = new(big.Int)
@@ -112,7 +112,7 @@ func (oracle *Oracle) processBlock(bf *blockFees, percentiles []float64) {
 	// Compute gas used ratio for normal and blob gas.
 	bf.results.gasUsedRatio = float64(bf.header.GasUsed) / float64(bf.header.GasLimit)
 	if blobGasUsed := bf.header.BlobGasUsed; blobGasUsed != nil {
-		maxBlobGas := eip4844.MaxBlobGasPerBlock(config, bf.header.Time)
+		maxBlobGas := eip4844.MaxBlobGasPerBlock(config, bf.header.Number.Uint64())
 		if maxBlobGas != 0 {
 			bf.results.blobGasUsedRatio = float64(*blobGasUsed) / float64(maxBlobGas)
 		}
