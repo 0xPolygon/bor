@@ -222,6 +222,56 @@ func TestServerBatchResponseSizeLimit(t *testing.T) {
 	}
 }
 
+type responseMarshalerService struct {
+	value responseMarshaler
+}
+
+func (s responseMarshalerService) Value() responseMarshaler {
+	return s.value
+}
+
+func TestServerBatchResponseSizeLimitUsesWireSize(t *testing.T) {
+	t.Parallel()
+
+	for _, value := range []responseMarshaler{
+		"{\n  \"value\": \"encoded\"\n}",
+		`{"value":"<"}`,
+		responseMarshaler("\"\u2028\u2029\""),
+	} {
+		t.Run(string(value), func(t *testing.T) {
+			server := newTestServer()
+			defer server.Stop()
+			if err := server.RegisterName("marshaler", responseMarshalerService{value: value}); err != nil {
+				t.Fatal(err)
+			}
+			wire := new(jsonrpcMessage).response(value).Result
+			limit := len(wire)
+			if len(value) < len(wire) {
+				limit = len(value) + len(wire)
+			}
+			server.SetBatchLimits(100, limit)
+			client := DialInProc(server)
+			defer client.Close()
+			batch := make([]BatchElem, 3)
+			for i := range batch {
+				batch[i] = BatchElem{Method: "marshaler_value", Result: new(json.RawMessage)}
+			}
+
+			if err := client.BatchCall(batch); err != nil {
+				t.Fatal(err)
+			}
+			for i := range batch {
+				if i < 2 && batch[i].Error != nil {
+					t.Fatalf("batch elem %d has unexpected error: %v", i, batch[i].Error)
+				}
+				if i == 2 && batch[i].Error == nil {
+					t.Fatalf("third batch element exceeded the wire-size limit: wire=%d result=%s", len(wire), *batch[i].Result.(*json.RawMessage))
+				}
+			}
+		})
+	}
+}
+
 func TestServerWebsocketReadLimit(t *testing.T) {
 	t.Parallel()
 
