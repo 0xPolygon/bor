@@ -356,6 +356,7 @@ func New(
 		rioBlock = borConfig.RioBlock
 	}
 	spanStore := NewSpanStore(heimdallClient, spanner, chainConfig.ChainID.String(), rioBlock)
+	spanStore.setSpanRangeDatabase(db)
 	spanStore.startRangeWarmup()
 
 	ctx, ctxCancel := context.WithCancel(context.Background())
