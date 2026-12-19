@@ -102,6 +102,7 @@ func (db *Database) loadJournal(diskRoot common.Hash) (layer, error) {
 	// Load all the diff layers from the journal
 	head, err := db.loadDiffLayer(base, r)
 	if err != nil {
+		base.discard()
 		return nil, err
 	}
 	log.Debug("Loaded layer journal", "diskroot", diskRoot, "diffhead", head.rootHash())
@@ -182,7 +183,7 @@ func (db *Database) loadLayers() layer {
 
 // loadDiskLayer reads the binary blob from the layer journal, reconstructing
 // a new disk layer on it.
-func (db *Database) loadDiskLayer(r *rlp.Stream) (layer, error) {
+func (db *Database) loadDiskLayer(r *rlp.Stream) (*diskLayer, error) {
 	// Resolve disk layer root
 	var root common.Hash
 	if err := r.Decode(&root); err != nil {
