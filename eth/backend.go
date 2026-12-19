@@ -238,6 +238,9 @@ func configureMinerForSequencer(config *ethconfig.Config, chainConfig *params.Ch
 // whose lifecycle will be managed by the provided node.
 func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	// Ensure configuration values are compatible and sane
+	if err := config.ValidateSequencer(); err != nil {
+		return nil, err
+	}
 	if !config.SyncMode.IsValid() {
 		return nil, fmt.Errorf("invalid sync mode %d", config.SyncMode)
 	}
