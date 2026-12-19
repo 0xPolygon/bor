@@ -2,6 +2,7 @@ package sequencer
 
 import (
 	"math/big"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -96,6 +97,57 @@ func TestPendingStoreClaimLifecycle(t *testing.T) {
 	if session.consumer.pendingStore().publish(block, receipts, statedb, reusable, session.env.generation) {
 		t.Fatal("late worker publication was accepted")
 	}
+}
+
+// claimCountingConsumer counts the full claims canonical import takes and the
+// ones it hands back through RejectClaimedPreconf, which core does when the
+// claimed execution fails ValidateState and the block has to be re-executed.
+type claimCountingConsumer struct {
+	*Consumer
+	claimed  atomic.Int32
+	rejected atomic.Int32
+}
+
+func (c *claimCountingConsumer) ClaimPreconf(block *types.Block) (*core.PreconfExecution, bool) {
+	execution, ok := c.Consumer.ClaimPreconf(block)
+	if ok {
+		c.claimed.Add(1)
+	}
+	return execution, ok
+}
+
+func (c *claimCountingConsumer) RejectClaimedPreconf(block *types.Block) {
+	c.rejected.Add(1)
+	c.Consumer.RejectClaimedPreconf(block)
+}
+
+// Canonical import of a sealed preconf must reuse the sealed execution instead
+// of rejecting the claim and re-executing the block. On the path scheme, the
+// node default, the reused state must be committed right on top of the parent.
+func TestCanonicalImportReusesSealedPreconf(t *testing.T) {
+	h := pathSchemeExecHarness(t, 0)
+	s := h.session()
+	cur := handleOK(t, s, openOn(h.chain.CurrentBlock(), h.config, commitment.Head{0x42}))
+	cur = handleOK(t, s, recordEntry(h.rawTransfer(t, 0), cur))
+	sealed := sealedFromEnv(t, s)
+	handleOK(t, s, sealEntry(encodeHeader(t, sealed), cur))
+	block := s.consumer.PendingBlock()
+	if block == nil || block.Hash() != sealed.Hash() {
+		t.Fatalf("pending block = %v, want sealed %s", block, sealed.Hash())
+	}
+
+	provider := &claimCountingConsumer{Consumer: s.consumer}
+	h.chain.SetPreconfProvider(provider)
+	if _, err := h.chain.InsertChain(types.Blocks{block}, false); err != nil {
+		t.Fatalf("insert sealed block: %v", err)
+	}
+	if head := h.chain.CurrentBlock(); head.Hash() != block.Hash() {
+		t.Fatalf("head = %s, want %s", head.Hash(), block.Hash())
+	}
+	if claimed, rejected := provider.claimed.Load(), provider.rejected.Load(); claimed != 1 || rejected != 0 {
+		t.Fatalf("sealed preconf claimed %d times and rejected %d times, want one claim reused without re-execution", claimed, rejected)
+	}
+	requireConsecutiveStateIDs(t, h.chain, h.chain.GetBlockByHash(block.ParentHash()), block)
 }
 
 func TestCanonicalImportHandoffLifecycleWithoutClaim(t *testing.T) {

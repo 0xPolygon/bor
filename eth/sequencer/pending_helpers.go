@@ -103,9 +103,15 @@ func cloneProcessResult(result *core.ProcessResult) *core.ProcessResult {
 	if result == nil {
 		return nil
 	}
-	requests := make([][]byte, len(result.Requests))
-	for index := range result.Requests {
-		requests[index] = append([]byte(nil), result.Requests[index]...)
+	// Keep nil Requests nil: ValidateState rejects any non-nil Requests, even
+	// an empty slice, on a header without RequestsHash, and Bor headers never
+	// carry one.
+	var requests [][]byte
+	if result.Requests != nil {
+		requests = make([][]byte, len(result.Requests))
+		for index := range result.Requests {
+			requests[index] = append([]byte(nil), result.Requests[index]...)
+		}
 	}
 	logs := make([]*types.Log, len(result.Logs))
 	for index, entry := range result.Logs {
