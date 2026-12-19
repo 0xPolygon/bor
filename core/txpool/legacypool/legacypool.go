@@ -1248,6 +1248,8 @@ func (pool *LegacyPool) Add(txs []*types.Transaction, sync bool) []error {
 			invalidTxMeter.Mark(1)
 			continue
 		}
+		// Recover authorization signatures before taking the pool lock.
+		tx.SetCodeAuthorities()
 		// Accumulate all unknown transactions for deeper processing
 		news = append(news, tx)
 	}
