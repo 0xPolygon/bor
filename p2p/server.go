@@ -244,35 +244,85 @@ func (srv *Server) Peers() []*Peer {
 	return ps
 }
 
-// This function retrieves the peers that are not trusted-peers
-func (srv *Server) getNonTrustedPeers() []*Peer {
-	allPeers := srv.Peers()
-
-	nontrustedPeers := []*Peer{}
-
-	for _, peer := range allPeers {
-		if !peer.Info().Network.Trusted {
-			nontrustedPeers = append(nontrustedPeers, peer)
-		}
-	}
-
-	return nontrustedPeers
-}
-
-// SetMaxPeers sets the maximum number of peers that can be connected
+// SetMaxPeers sets the maximum number of peers that can be connected. Excess
+// non-trusted peers are disconnected. Negative values are ignored.
 func (srv *Server) SetMaxPeers(maxPeers int) {
-	currentPeers := srv.getNonTrustedPeers()
-	if len(currentPeers) > maxPeers {
-		peersToDrop := currentPeers[maxPeers:]
-		for _, peer := range peersToDrop {
-			log.Warn("CurrentPeers more than MaxPeers", "removing", peer.ID())
-			srv.RemovePeer(peer.Node())
-		}
+	if maxPeers < 0 {
+		log.Warn("Ignoring negative MaxPeers", "maxpeers", maxPeers)
+		return
 	}
-
+	// Lower the limit before trimming, so that freed slots are not refilled
+	// under the old one.
 	srv.limitsMu.Lock()
 	srv.MaxPeers = maxPeers
 	srv.limitsMu.Unlock()
+
+	srv.dropExcessPeers(enode.ID{})
+}
+
+// dropExcessPeers disconnects the non-trusted peers above MaxPeers, in the
+// order set by trimRank, and waits until they are gone. Unlike RemovePeer, it
+// keeps static membership, so a static peer that had to go is redialed once a
+// slot frees up.
+func (srv *Server) dropExcessPeers(prefer enode.ID) {
+	var (
+		ch      = make(chan *PeerEvent, 1)
+		sub     event.Subscription
+		pending = make(map[enode.ID]bool)
+	)
+	srv.doPeerOp(func(peers map[enode.ID]*Peer) {
+		for _, peer := range excessPeers(peers, srv.GetMaxPeers(), prefer) {
+			srv.log.Warn("CurrentPeers more than MaxPeers", "removing", peer.ID(), "static", peer.Static())
+			pending[peer.ID()] = true
+			peer.Disconnect(DiscTooManyPeers)
+		}
+		if len(pending) > 0 {
+			sub = srv.peerFeed.Subscribe(ch)
+		}
+	})
+	if sub == nil {
+		return
+	}
+	defer sub.Unsubscribe()
+
+	for len(pending) > 0 {
+		if ev := <-ch; ev.Type == PeerEventTypeDrop {
+			delete(pending, ev.Peer)
+		}
+	}
+}
+
+// excessPeers returns the non-trusted peers above maxPeers, in the order they
+// should be disconnected.
+func excessPeers(peers map[enode.ID]*Peer, maxPeers int, prefer enode.ID) []*Peer {
+	var candidates []*Peer
+	for _, peer := range peers {
+		if !peer.Trusted() {
+			candidates = append(candidates, peer)
+		}
+	}
+	if len(candidates) <= maxPeers {
+		return nil
+	}
+	slices.SortFunc(candidates, func(a, b *Peer) int {
+		return cmp.Compare(trimRank(a, prefer), trimRank(b, prefer))
+	})
+
+	return candidates[:len(candidates)-maxPeers]
+}
+
+// trimRank orders peers for disconnection, lowest first. Static peers rank
+// after all others, and prefer ranks first among peers of its kind.
+func trimRank(p *Peer, prefer enode.ID) int {
+	rank := 0
+	if p.Static() {
+		rank += 2
+	}
+	if p.ID() != prefer {
+		rank++
+	}
+
+	return rank
 }
 
 // PeerCount returns the number of connected peers.
@@ -379,8 +429,9 @@ func (srv *Server) RemoveTrustedPeer(node *enode.Node) {
 	case srv.removetrusted <- node:
 	case <-srv.quit:
 	}
-	// Disconnect the peer if maxPeers is breached.
-	srv.SetMaxPeers(srv.GetMaxPeers())
+	// The node may have been admitted above MaxPeers while it was trusted, so
+	// it is preferred for disconnection if the limit is breached now.
+	srv.dropExcessPeers(node.ID())
 }
 
 // SubscribeEvents subscribes the given channel to peer events
