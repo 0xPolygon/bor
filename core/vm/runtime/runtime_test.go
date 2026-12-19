@@ -18,6 +18,7 @@ package runtime
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"math/big"
 	"os"
@@ -1064,5 +1065,81 @@ func TestDelegatedAccountAccessCost(t *testing.T) {
 		if want := tc.want; have != want {
 			t.Fatalf("testcase %d, gas report wrong, step %d, have %d want %d", i, tc.step, have, want)
 		}
+	}
+}
+
+// tracedMemorySizes executes code and returns, for each opcode run in the
+// outermost call frame, the memory size seen by the OnOpcode hook.
+func tracedMemorySizes(t *testing.T, code []byte) map[vm.OpCode]int {
+	t.Helper()
+
+	sizes := make(map[vm.OpCode]int)
+	hooks := &tracing.Hooks{
+		OnOpcode: func(pc uint64, op byte, gas, cost uint64, scope tracing.OpContext, rData []byte, depth int, err error) {
+			if depth == 1 {
+				sizes[vm.OpCode(op)] = len(scope.MemoryData())
+			}
+		},
+	}
+	if _, _, err := Execute(code, nil, &Config{EVMConfig: vm.Config{Tracer: hooks}}, nil); err != nil {
+		t.Fatalf("execution failed: %v", err)
+	}
+	return sizes
+}
+
+// TestOpcodeHookSeesMemoryBeforeExpansion checks that OnOpcode gets the memory
+// as it was before the opcode ran, and that the following step sees it expanded.
+func TestOpcodeHookSeesMemoryBeforeExpansion(t *testing.T) {
+	for _, tc := range []struct {
+		op   vm.OpCode
+		code *program.Program
+	}{
+		{vm.MSTORE, program.New().Push(0xff).Push(0).Op(vm.MSTORE)},
+		{vm.MSTORE8, program.New().Push(0xff).Push(0).Op(vm.MSTORE8)},
+		{vm.MLOAD, program.New().Push(0).Op(vm.MLOAD)},
+		{vm.KECCAK256, program.New().Push(32).Push(0).Op(vm.KECCAK256)},
+		{vm.CALLDATACOPY, program.New().Push(32).Push(0).Push(0).Op(vm.CALLDATACOPY)},
+		{vm.CODECOPY, program.New().Push(32).Push(0).Push(0).Op(vm.CODECOPY)},
+		{vm.EXTCODECOPY, program.New().ExtcodeCopy(0xff, 0, 0, 32)},
+		{vm.MCOPY, program.New().Push(32).Push(0).Push(0).Op(vm.MCOPY)},
+		{vm.LOG0, program.New().Push(32).Push(0).Op(vm.LOG0)},
+		{vm.STATICCALL, program.New().StaticCall(nil, 0xff, 0, 0, 0, 32)},
+		{vm.CREATE, program.New().Push(32).Push(0).Push(0).Op(vm.CREATE)},
+	} {
+		t.Run(tc.op.String(), func(t *testing.T) {
+			sizes := tracedMemorySizes(t, tc.code.Op(vm.STOP).Bytes())
+			if have, ok := sizes[tc.op]; !ok || have != 0 {
+				t.Errorf("memory size at %v: have %d (traced: %t), want 0", tc.op, have, ok)
+			}
+			if have := sizes[vm.STOP]; have != 32 {
+				t.Errorf("memory size at STOP: have %d, want 32", have)
+			}
+		})
+	}
+}
+
+// TestStructLogMemoryBeforeExpansion checks the memory captured by the struct
+// logger behind debug_traceTransaction: each entry holds the memory as it was
+// before the opcode ran.
+func TestStructLogMemoryBeforeExpansion(t *testing.T) {
+	tracer := logger.NewStructLogger(&logger.Config{EnableMemory: true})
+	code := program.New().Push(0xff).Push(0).Op(vm.MSTORE, vm.STOP).Bytes()
+	if _, _, err := Execute(code, nil, &Config{EVMConfig: vm.Config{Tracer: tracer.Hooks()}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var steps []string
+	for _, raw := range tracer.StructLogs() {
+		var entry struct {
+			Op     string   `json:"op"`
+			Memory []string `json:"memory"`
+		}
+		if err := json.Unmarshal(raw, &entry); err != nil {
+			t.Fatal(err)
+		}
+		steps = append(steps, fmt.Sprintf("%s%v", entry.Op, entry.Memory))
+	}
+	want := fmt.Sprintf("[PUSH1[] PUSH1[] MSTORE[] STOP[%064x]]", 0xff)
+	if have := fmt.Sprint(steps); have != want {
+		t.Errorf("struct log memory mismatch:\nhave %s\nwant %s", have, want)
 	}
 }
