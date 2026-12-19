@@ -499,10 +499,10 @@ func TestPrecompiledP256VerifyAlwaysAvailableInHFs(t *testing.T) {
 //     You should also pay attention for any params changes like in &bigModExp{eip2565: true, eip7823: true, eip7883: true}
 //     Make sure all changes reflects the Ethereum's new proposals while reflecting the changes we did internally. Currently just PIP-27
 //
-//  3. Check if Erigon reflects the exact same configuration for the PreCompiles, including also the same params for precompiles
+//  3. Update the precompile continuity tests in contracts_continuity_test.go and call out in the PR any change third-party clients must follow
 //
 //  4. Runs a e2e test which includes all the preCompiles in a single transaction. If a new preCompile were introduced, please reflect the new one on the tests
-//     The test must run on a multiclient network, including both Erigon and Bor. The test is available in our e2e repository.
+//     The test is available in our e2e repository.
 //
 //  5. After all checks done, you can increase insert the NewHF on the expected list to make the test pass
 func TestReinforceMultiClientPreCompilesTest(t *testing.T) {
