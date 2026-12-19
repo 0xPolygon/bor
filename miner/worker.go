@@ -816,7 +816,11 @@ func (w *worker) pending() (*types.Block, types.Receipts, *state.StateDB) {
 		return nil, nil, nil
 	}
 
-	return w.snapshotBlock, w.snapshotReceipts, w.snapshotState.Copy()
+	statedb := w.snapshotState.Copy()
+	if !w.snapshotExtendsHead() {
+		return nil, nil, nil
+	}
+	return w.snapshotBlock, w.snapshotReceipts, statedb
 }
 
 // pendingBlock returns pending block. The returned block can be nil in case the
@@ -825,6 +829,9 @@ func (w *worker) pendingBlock() *types.Block {
 	w.snapshotMu.RLock()
 	defer w.snapshotMu.RUnlock()
 
+	if !w.snapshotExtendsHead() {
+		return nil
+	}
 	return w.snapshotBlock
 }
 
