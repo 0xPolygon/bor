@@ -29,6 +29,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/prque"
+	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/stateless"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
@@ -1043,6 +1044,17 @@ func (q *queue) DeliverReceipts(id string, receiptList []rlp.RawValue, getReceip
 		receiptListHash := getReceiptListHash(index, header.Number)
 		if receiptListHash != header.ReceiptHash {
 			return errInvalidReceipt
+		}
+		// Checked here rather than at import so the peer that served the list
+		// is the one charged for it.
+		if err := core.CheckReceiptsAgainstHeader(header, receiptList[index], q.borConfig); err != nil {
+			// Once the receipt root covers every receipt (from Madhugiri on), a
+			// list that matches it but not the header means the header itself
+			// is inconsistent, and no other peer can deliver a better list.
+			if q.borConfig == nil || q.borConfig.IsMadhugiri(header.Number) {
+				return fmt.Errorf("%w: %v", errInvalidChain, err)
+			}
+			return fmt.Errorf("%w: %v", errInvalidReceipt, err)
 		}
 
 		return nil

@@ -299,3 +299,25 @@ func TestExtractReceiptFields(t *testing.T) {
 		}
 	}
 }
+
+func TestReadCanonicalRawReceiptDecreasingCumulativeGas(t *testing.T) {
+	db := NewMemoryDatabase()
+	hash, number := common.Hash{0x01}, uint64(1)
+	receipts := types.Receipts{
+		{Status: types.ReceiptStatusSuccessful, CumulativeGasUsed: 42000},
+		{Status: types.ReceiptStatusSuccessful, CumulativeGasUsed: 21000},
+		{Status: types.ReceiptStatusSuccessful, CumulativeGasUsed: 63000},
+	}
+	WriteCanonicalHash(db, hash, number)
+	WriteReceipts(db, hash, number, receipts)
+
+	for i, want := range []uint64{42000, 0, 42000} {
+		_, ctx, err := ReadCanonicalRawReceipt(db, hash, number, uint64(i))
+		if err != nil {
+			t.Fatalf("receipt %d: %v", i, err)
+		}
+		if ctx.GasUsed != want {
+			t.Fatalf("receipt %d gas used = %d, want %d", i, ctx.GasUsed, want)
+		}
+	}
+}

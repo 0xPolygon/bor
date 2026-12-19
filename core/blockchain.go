@@ -2332,6 +2332,9 @@ func (bc *BlockChain) SnapSyncCommitHead(hash common.Hash) error {
 	if block == nil {
 		return fmt.Errorf("non existent block [%x..]", hash[:4])
 	}
+	if bc.GetCanonicalHash(block.NumberU64()) != hash {
+		return fmt.Errorf("%w: #%d [%x..]", errNonCanonicalBlock, block.NumberU64(), hash[:4])
+	}
 	// Reset the trie database with the fresh snap synced state.
 	root := block.Root()
 	if bc.triedb.Scheme() == rawdb.PathScheme {
@@ -2345,6 +2348,12 @@ func (bc *BlockChain) SnapSyncCommitHead(hash common.Hash) error {
 	// If all checks out, manually set the head block.
 	if !bc.chainmu.TryLock() {
 		return errChainStopped
+	}
+	// Header insertion holds chainmu, so recheck here: the header chain may
+	// have reorged the pivot away since the check above.
+	if bc.GetCanonicalHash(block.NumberU64()) != hash {
+		bc.chainmu.Unlock()
+		return fmt.Errorf("%w: #%d [%x..]", errNonCanonicalBlock, block.NumberU64(), hash[:4])
 	}
 
 	bc.currentBlock.Store(block.Header())
@@ -2786,6 +2795,11 @@ func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain [
 		}
 		defer bc.chainmu.Unlock()
 
+		// ReorgNeeded compares against the snap head, which lags the header
+		// chain during sync, so it can't tell a side block from a canonical one.
+		if bc.GetCanonicalHash(head.NumberU64()) != head.Hash() {
+			return false
+		}
 		// Rewind may have occurred, skip in that case.
 		if bc.CurrentHeader().Number.Cmp(head.Number()) >= 0 {
 			reorg, err := bc.forker.ReorgNeeded(bc.CurrentSnapBlock(), head.Header())
@@ -2982,8 +2996,8 @@ func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain [
 			var borReceiptRaw rlp.RawValue
 			receiptChain[i], borReceiptRaw = splitReceiptsAndDeriveFields(receiptChain[i], block.NumberU64(), block.Hash(), bc.chainConfig.Bor)
 
-			// Write all the data out into the database
-			rawdb.WriteCanonicalHash(batch, block.Hash(), block.NumberU64())
+			// Write all the data out into the database. The canonical hash is
+			// left to the header chain, which ran fork choice on these headers.
 			rawdb.WriteBlock(batch, block)
 			rawdb.WriteRawReceipts(batch, block.Hash(), block.NumberU64(), receiptChain[i])
 
