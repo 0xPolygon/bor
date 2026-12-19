@@ -34,6 +34,9 @@ func NewMinerAPI(e *Ethereum) *MinerAPI {
 
 // SetExtra sets the extra data string that is included when this miner mines a block.
 func (api *MinerAPI) SetExtra(extra string) (bool, error) {
+	if api.e.Miner() == nil {
+		return false, errMinerDisabled
+	}
 	if err := api.e.Miner().SetExtra([]byte(extra)); err != nil {
 		return false, err
 	}
@@ -42,6 +45,9 @@ func (api *MinerAPI) SetExtra(extra string) (bool, error) {
 
 // SetGasPrice sets the minimum accepted gas price for the miner.
 func (api *MinerAPI) SetGasPrice(gasPrice hexutil.Big) bool {
+	if api.e.Miner() == nil {
+		return false
+	}
 	api.e.lock.Lock()
 	api.e.gasPrice = (*big.Int)(&gasPrice)
 	api.e.lock.Unlock()
@@ -53,6 +59,9 @@ func (api *MinerAPI) SetGasPrice(gasPrice hexutil.Big) bool {
 
 // SetGasLimit sets the gaslimit to target towards during mining.
 func (api *MinerAPI) SetGasLimit(gasLimit hexutil.Uint64) bool {
+	if api.e.Miner() == nil {
+		return false
+	}
 	api.e.Miner().SetGasCeil(uint64(gasLimit))
 	return true
 }
