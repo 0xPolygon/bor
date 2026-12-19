@@ -9,6 +9,8 @@ import (
 
 	"github.com/0xPolygon/heimdall-v2/x/bor/types"
 	ctypes "github.com/cometbft/cometbft/rpc/core/types"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/ethereum/go-ethereum/consensus/bor/clerk"
 	"github.com/ethereum/go-ethereum/consensus/bor/heimdall/checkpoint"
@@ -300,6 +302,12 @@ func isFailoverError(err error, callerCtx context.Context) bool {
 
 	// Sub-context deadline exceeded (the caller's context is still alive at this point)
 	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+
+	// gRPC returns its own deadline as a status error, which errors.Is does not match
+	// against context.DeadlineExceeded (caller ctx is still alive)
+	if status.Code(err) == codes.DeadlineExceeded {
 		return true
 	}
 
