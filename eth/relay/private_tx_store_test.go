@@ -194,8 +194,14 @@ func TestPrivateTxStoreCleanup(t *testing.T) {
 	// Give the cleanup goroutine time to process
 	time.Sleep(100 * time.Millisecond)
 
-	// Confirm that tx2 is removed from the store
-	require.Equal(t, false, store.IsTxPrivate(tx2.Hash()), "expected tx2 to be removed from store")
+	// tx2 stays private until its inclusion settles
+	require.Equal(t, true, store.IsTxPrivate(tx2.Hash()), "expected tx2 to stay private after inclusion")
+	store.mu.RLock()
+	_, live := store.txs[tx2.Hash()]
+	_, included := store.included[tx2.Hash()]
+	store.mu.RUnlock()
+	require.False(t, live, "expected tx2 to leave the live set")
+	require.True(t, included, "expected tx2 in the included set")
 
 	// Confirm that tx1 and tx3 are still present
 	require.Equal(t, true, store.IsTxPrivate(tx1.Hash()), "expected tx1 to still be in store")
@@ -203,6 +209,57 @@ func TestPrivateTxStoreCleanup(t *testing.T) {
 
 	// Ensure metrics are correctly reported
 	require.Equal(t, uint64(1), store.txsDeleted.Load(), "expected txsDeleted metric to be 1")
+	require.Equal(t, 3, store.size(), "expected two live and one included tx")
+}
+
+func TestPrivateTxStoreSweepIncluded(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		age     time.Duration
+		private bool
+	}{
+		{name: "fresh", age: time.Minute, private: true},
+		// Past the grace period and out of the pool: the block may still be
+		// rolled back on the next import, so the tx stays private.
+		{name: "past grace period", age: privateTxGracePeriod + time.Minute, private: true},
+		{name: "past TTL", age: privateTxTTL + time.Minute, private: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := NewPrivateTxStore()
+			defer store.Close()
+
+			hash := common.HexToHash("0x1")
+			store.mu.Lock()
+			store.included[hash] = time.Now().Add(-tt.age)
+			store.mu.Unlock()
+			store.SetTxPoolChecker(func(common.Hash) bool { return false })
+
+			store.sweepOnce()
+
+			require.Equal(t, tt.private, store.IsTxPrivate(hash))
+		})
+	}
+}
+
+func TestPrivateTxStoreFailedResubmitKeepsInclusion(t *testing.T) {
+	t.Parallel()
+
+	store := NewPrivateTxStore()
+	defer store.Close()
+
+	// An included tx is resubmitted and the submission fails: Add then Purge.
+	hash := common.HexToHash("0x1")
+	store.mu.Lock()
+	store.included[hash] = time.Now()
+	store.mu.Unlock()
+
+	store.Add(hash)
+	store.Purge(hash)
+
+	require.True(t, store.IsTxPrivate(hash))
 }
 
 // TestPrivateTxStoreSweepTxPoolCheck tests that the sweep removes entries
