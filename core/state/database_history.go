@@ -18,6 +18,8 @@ package state
 
 import (
 	"errors"
+	"fmt"
+	"sync"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/lru"
@@ -95,6 +97,88 @@ func (r *historicReader) Storage(addr common.Address, key common.Hash) (common.H
 	}
 	var slot common.Hash
 	slot.SetBytes(content)
+	return slot, nil
+}
+
+// historyFallbackReader serves a path-scheme state from the indexed state
+// history once the live layer tree no longer holds it.
+//
+// A state opened from the live layer tree can be flattened past by a concurrent
+// block import (layer cap) while it is still being read, e.g. by a long-running
+// trace. The live readers then fail with stale-layer errors, while the state
+// history for the same root has already been written and indexed. It is meant
+// to be the last reader of a multiStateReader, so it is only consulted after
+// every live reader failed.
+//
+// The history reader is opened lazily: it cannot be opened while the state is
+// still live (no history exists for it yet), and a failed open is retried on
+// the next read.
+//
+// historyFallbackReader is safe for concurrent use. The lock also covers the
+// read itself because the underlying pathdb history reader is not thread-safe
+// (its cached index readers are refreshed in place); the lock is only taken on
+// the fallback path, i.e. after the live readers failed.
+type historyFallbackReader struct {
+	triedb *triedb.Database
+	root   common.Hash
+
+	lock   sync.Mutex
+	reader *historicReader // nil until opened successfully
+}
+
+// newHistoryFallbackReader constructs a lazily-opened history reader of the
+// state with the given root.
+func newHistoryFallbackReader(db *triedb.Database, root common.Hash) *historyFallbackReader {
+	return &historyFallbackReader{triedb: db, root: root}
+}
+
+// openLocked returns the history reader, opening it on first use. The caller
+// must hold r.lock.
+func (r *historyFallbackReader) openLocked() (*historicReader, error) {
+	if r.reader != nil {
+		return r.reader, nil
+	}
+	hr, err := r.triedb.HistoricReader(r.root)
+	if err != nil {
+		return nil, fmt.Errorf("open state history %x: %w", r.root, err)
+	}
+	r.reader = newHistoricReader(hr)
+	return r.reader, nil
+}
+
+// Account implements StateReader, retrieving the account specified by the
+// address from the state history.
+func (r *historyFallbackReader) Account(addr common.Address) (*types.StateAccount, error) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+
+	hr, err := r.openLocked()
+	if err != nil {
+		return nil, err
+	}
+	acct, err := hr.Account(addr)
+	if err != nil {
+		r.reader = nil // reopen (and re-check canonicality) on the next read
+		return nil, fmt.Errorf("read historic account %x at state %x: %w", addr, r.root, err)
+	}
+	return acct, nil
+}
+
+// Storage implements StateReader, retrieving the storage slot specified by the
+// address and slot key from the state history.
+func (r *historyFallbackReader) Storage(addr common.Address, key common.Hash) (common.Hash, error) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+
+	hr, err := r.openLocked()
+	if err != nil {
+		return common.Hash{}, err
+	}
+	slot, err := hr.Storage(addr, key)
+	if err != nil {
+		r.reader = nil // reopen (and re-check canonicality) on the next read
+		return common.Hash{}, fmt.Errorf("read historic storage %x/%x at state %x: %w", addr, key, r.root, err)
+	}
 	return slot, nil
 }
 

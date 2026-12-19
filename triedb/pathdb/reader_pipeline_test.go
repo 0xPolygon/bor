@@ -124,20 +124,33 @@ func TestReaderStaleFallbackHelpers(t *testing.T) {
 	}
 	r := &reader{db: db, layer: stale, noHashCheck: true}
 
+	// The reader's state is not the base disk layer and not a descendant of
+	// it, so the base cannot stand in for it: its data belongs to another
+	// state (for flat data there is no hash to catch the substitution, for
+	// trie nodes the hash check would only fail with a spurious "unexpected
+	// node" error). All fallbacks must report staleness rather than serve it.
 	blob, err := r.nodeWalk(common.Hash{}, []byte{1}, common.Hash{})
-	require.NoError(t, err)
+	require.ErrorIs(t, err, errSnapshotStale)
 	require.Nil(t, blob)
 
-	// The reader's state is not the base disk layer and not a descendant of
-	// it, so the base cannot stand in for it: its flat data belongs to another
-	// state and there is no hash to catch the substitution. Both fallbacks must
-	// report staleness rather than serve it.
 	blob, err = r.accountFallback(common.HexToHash("0x1"))
 	require.ErrorIs(t, err, errSnapshotStale)
 	require.Nil(t, blob)
 
 	blob, err = r.storageFallback(common.HexToHash("0x1"), common.HexToHash("0x2"))
 	require.ErrorIs(t, err, errSnapshotStale)
+	require.Nil(t, blob)
+
+	blob, _, loc, err := r.nodeFallback(common.Hash{}, []byte{1})
+	require.ErrorIs(t, err, errSnapshotStale)
+	require.Nil(t, blob)
+	require.Nil(t, loc)
+
+	// Once the reader's state is the base disk layer itself, the base is a
+	// sound substitute and the node fallback serves from it.
+	r.state = db.tree.bottom().rootHash()
+	blob, err = r.nodeWalk(common.Hash{}, []byte{1}, common.Hash{})
+	require.NoError(t, err)
 	require.Nil(t, blob)
 
 	blob, got, loc, err := r.nodeFallback(common.Hash{}, []byte{1})
