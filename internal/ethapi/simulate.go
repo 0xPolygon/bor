@@ -229,6 +229,7 @@ type simulator struct {
 	base           *types.Header
 	chainConfig    *params.ChainConfig
 	budget         *gasBudget
+	logBudget      simulationLogBudget
 	traceTransfers bool
 	validate       bool
 	fullTx         bool
@@ -332,6 +333,8 @@ func (sim *simulator) processBlock(ctx context.Context, block *simBlock, header,
 		tracingStateDB = state.NewHookedState(sim.state, hooks)
 	}
 	evm := vm.NewEVM(blockContext, tracingStateDB, sim.chainConfig, *vmConfig)
+	tracer.logBudget = &sim.logBudget
+	tracer.stop = evm.Cancel
 	// It is possible to override precompiles with EVM bytecode, or
 	// move them to another address.
 	if precompiles != nil {
@@ -364,6 +367,9 @@ func (sim *simulator) processBlock(ctx context.Context, block *simBlock, header,
 		// EoA check is always skipped, even in validation mode.
 		msg := call.ToMessage(header.BaseFee, !sim.validate)
 		result, err := applyMessageWithEVM(ctx, evm, msg, timeout, gp)
+		if sim.logBudget.err != nil {
+			return nil, nil, nil, sim.logBudget.err
+		}
 		if err != nil {
 			txErr := txValidationError(err)
 			return nil, nil, nil, txErr
