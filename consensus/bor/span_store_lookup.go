@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/log"
 
 	borTypes "github.com/0xPolygon/heimdall-v2/x/bor/types"
@@ -314,4 +315,63 @@ func (s *SpanStore) stopRangeWarmup() {
 	s.warmCancel()
 	s.warmWg.Wait()
 	s.warmCancel = nil
+}
+
+// IsCachedSpanProducer reports whether signer is a selected producer of the span governing
+// blockNumber, judged only from spans this node already holds. It never calls Heimdall, so it can
+// serve paths where blockNumber comes from a peer. The cache can lag Heimdall, so the answer is a
+// ranking hint for peer data, not a binding: false covers both "not a producer" and "not known
+// locally".
+func (c *Bor) IsCachedSpanProducer(blockNumber uint64, signer common.Address) bool {
+	if c.spanStore == nil {
+		return false
+	}
+	return c.spanStore.cachedSpanProducer(blockNumber, signer)
+}
+
+// cachedSpanProducer is IsCachedSpanProducer on the store. A block the latest span contains is
+// governed by it, since no known span has a higher id. Otherwise the cached ranges just below it are
+// walked down as highestSpanIdContaining does, stopping at the first range or span that isn't
+// cached.
+func (s *SpanStore) cachedSpanProducer(blockNumber uint64, signer common.Address) bool {
+	latest := s.latestSpanCache.Load()
+	if latest == nil || s.beforeRio(blockNumber) {
+		return false
+	}
+	span := latest
+	if blockNumber < latest.StartBlock || blockNumber > latest.EndBlock {
+		span = s.cachedSpanBelow(latest.Id, blockNumber)
+	}
+	if span == nil {
+		return false
+	}
+	for _, p := range span.SelectedProducers {
+		if common.HexToAddress(p.Signer) == signer {
+			return true
+		}
+	}
+	return false
+}
+
+// cachedProducerSpanDepth bounds how many span ids below the latest cachedSpanBelow checks. The
+// caller's block number comes from a peer, and the warmed ranges cover every post-Rio span, so an
+// unbounded walk would let a peer hold spanRangesMu across thousands of ids per message. Honest
+// announcements race the tip, which the latest span or one just below it governs.
+const cachedProducerSpanDepth = 8
+
+// cachedSpanBelow returns the highest-id cached span below latestId, at most
+// cachedProducerSpanDepth ids down, that contains blockNumber. It returns nil when the cached
+// ranges can't settle it within that depth.
+func (s *SpanStore) cachedSpanBelow(latestId uint64, blockNumber uint64) *borTypes.Span {
+	for depth := uint64(1); depth <= cachedProducerSpanDepth && depth <= latestId; depth++ {
+		id := latestId - depth
+		r, ok := s.cachedSpanRange(id)
+		if !ok {
+			return nil
+		}
+		if r.start <= blockNumber && blockNumber <= r.end {
+			return s.cachedSpan(id)
+		}
+	}
+	return nil
 }
