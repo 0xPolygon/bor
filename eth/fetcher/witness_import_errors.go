@@ -108,7 +108,10 @@ type WitnessProvenance uint8
 const (
 	// WitnessFromProducer: byte-identical to the verified BP-signed commitment,
 	// or no WIT2 commitment lookup is configured. A failure is the producer's
-	// fault; the serving peer is not charged.
+	// fault; the serving peer is not charged and the block is not re-fetched.
+	// Verifying the commitment needs the block's header to be local, so bytes
+	// pushed or fetched for a block pending import at the tip are
+	// WitnessUnproven even when they are the producer's.
 	WitnessFromProducer WitnessProvenance = iota
 	// WitnessUnproven: not bound to the producer. Its commitment is only
 	// deferred (the block's header is not local yet, the normal case at the
@@ -127,7 +130,7 @@ const (
 func (p WitnessProvenance) diverged() bool { return p != WitnessFromProducer }
 
 // maxWitnessImportRetries bounds how many times a block whose import failed with
-// a witness accepted on the WIT2 size oracle alone is re-fetched from another
+// a witness not proven to be the BP's is re-fetched from another
 // source before the fetcher gives it up as it would any other failed import. A
 // small bound keeps a genuinely invalid block (every honest witness fails) from
 // cycling through the peer set, while still recovering from a single server
