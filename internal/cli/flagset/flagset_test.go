@@ -249,3 +249,26 @@ func TestFlagsetMapString(t *testing.T) {
 	// Parse --flag: should fail due to no args
 	require.Error(t, f.Parse([]string{"--flag"}))
 }
+
+func TestFlagsetGetAllFlags(t *testing.T) {
+	t.Parallel()
+
+	f := NewFlagSet("")
+	require.Empty(t, f.GetAllFlags())
+
+	var (
+		boolValue   bool
+		stringValue string
+	)
+
+	f.BoolFlag(&BoolFlag{
+		Name:  "bool-flag",
+		Value: &boolValue,
+	})
+	f.StringFlag(&StringFlag{
+		Name:  "string-flag",
+		Value: &stringValue,
+	})
+
+	require.ElementsMatch(t, []string{"bool-flag", "string-flag"}, f.GetAllFlags())
+}
