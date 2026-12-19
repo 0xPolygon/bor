@@ -6649,8 +6649,12 @@ func (bc *BlockChain) startHeaderVerificationLoop() {
 }
 
 // verifyPendingHeaders fetches the latest milestone from Heimdall and verifies
-// all headers between that milestone's end block and the current chain head. If an invalid
-// header is found, the chain is rewound to the last valid block.
+// all headers between that milestone's end block and the current chain head.
+// Only a signer its span does not authorize, a verdict that survives a fresh
+// span fetch, proves a header invalid and rewinds the chain to its parent. Any
+// other failure (Heimdall unreachable, the clock stepped back, a parent a
+// reorg replaced while the headers were read) says nothing about the header,
+// and rewinding on it would drop valid blocks.
 func (bc *BlockChain) verifyPendingHeaders() {
 	currentHead := bc.CurrentBlock()
 
@@ -6674,51 +6678,39 @@ func (bc *BlockChain) verifyPendingHeaders() {
 		return
 	}
 
-	startBlock := milestoneEndBlock + 1
-
-	// Collect headers from startBlock to current head.
-	headers := make([]*types.Header, 0, headNumber-startBlock+1)
-	for i := startBlock; i <= headNumber; i++ {
-		header := bc.GetHeaderByNumber(i)
-		if header == nil {
-			log.Debug("Missing header during verification", "number", i)
-			return
-		}
-		headers = append(headers, header)
-	}
-
+	headers := bc.pendingHeaders(milestoneEndBlock+1, headNumber)
 	if len(headers) == 0 {
-		log.Debug("No headers to verify")
 		return
 	}
 
 	log.Debug("Verifying pending headers",
 		"from", headers[0].Number.Uint64(), "to", headers[len(headers)-1].Number.Uint64(), "count", len(headers))
 
-	abort, results := bc.engine.VerifyHeaders(bc, headers)
-	defer close(abort)
-
-	// Check results and find the last valid header.
-	lastValidNumber := milestoneEndBlock
-	for _, header := range headers {
-		select {
-		case <-bc.quit:
-			return
-		case err := <-results:
-			if err != nil {
-				log.Warn("Invalid header detected during background verification",
-					"number", header.Number.Uint64(), "hash", header.Hash(), "err", err)
-
-				log.Warn("Rewinding chain due to an invalid header",
-					"from", headNumber, "to", lastValidNumber, "drop", int64(headNumber-lastValidNumber))
-
-				bc.rewindOff(header)
-
-				return
-			}
-			lastValidNumber = header.Number.Uint64()
-		}
+	header, err := bc.firstUnauthorizedHeader(headers)
+	if header == nil || !bc.confirmUnauthorized(header) {
+		return
 	}
+
+	log.Warn("Rewinding chain due to an invalid header",
+		"from", headNumber, "to", header.Number.Uint64()-1, "number", header.Number.Uint64(), "hash", header.Hash(), "err", err)
+
+	bc.rewindOff(header)
+}
+
+// pendingHeaders returns the canonical headers from start to headNumber, or nil
+// when one is missing.
+func (bc *BlockChain) pendingHeaders(start, headNumber uint64) []*types.Header {
+	headers := make([]*types.Header, 0, headNumber-start+1)
+	for i := start; i <= headNumber; i++ {
+		header := bc.GetHeaderByNumber(i)
+		if header == nil {
+			log.Debug("Missing header during verification", "number", i)
+			return nil
+		}
+		headers = append(headers, header)
+	}
+
+	return headers
 }
 
 // stalledTailMax bounds how many trailing headers verifyStalledTail checks per
@@ -6768,7 +6760,7 @@ func (bc *BlockChain) confirmUnauthorized(header *types.Header) bool {
 	}
 
 	if err := refresher.RefreshAuthorization(); err != nil {
-		log.Debug("Stalled tail check inconclusive", "number", header.Number.Uint64(), "err", err)
+		log.Debug("Background header verification inconclusive", "number", header.Number.Uint64(), "err", err)
 
 		return false
 	}
@@ -6932,7 +6924,7 @@ func (bc *BlockChain) firstUnauthorizedHeader(headers []*types.Header) (*types.H
 		case errors.Is(err, consensus.ErrUnauthorizedSigner):
 			return header, err
 		default:
-			log.Debug("Stalled tail check inconclusive", "number", header.Number.Uint64(), "err", err)
+			log.Debug("Background header verification inconclusive", "number", header.Number.Uint64(), "err", err)
 
 			return nil, nil
 		}
