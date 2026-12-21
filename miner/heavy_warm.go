@@ -45,14 +45,26 @@ import (
 // Skipping a tx also skips its sender's later nonces for that pass, like any
 // other Pop.
 //
-// Warms only run while the worker is mining, and admission is re-checked
-// against the current base fee right before each run.
+// The queue serves the highest tip first, but an item that has waited longer
+// than heavyWarmMaxQueueWait goes first (oldest first). Because the builder
+// skips a tx while its warm is queued, a steady stream of higher-tip heavy txs
+// could otherwise keep a lower-tip tx out of blocks for as long as it lasts.
+//
+// Warms only run while the worker is mining: when it stops, the workers drop
+// the queue. Right before each run the fee cap and the effective tip are
+// re-checked against the current base fee and the miner tip, the same rule as
+// the builder's pending filter.
 
 const (
 	// heavyWarmMaxRun cancels a warm run that takes longer than this, so
 	// one slow transaction cannot hold a worker (or its own deferral)
 	// forever. The reads done before the cancel still warmed the caches.
 	heavyWarmMaxRun = 2 * time.Second
+
+	// heavyWarmMaxQueueWait is how long a queued warm can be passed over by
+	// higher tips. After it, the item is warmed before any newer one, so
+	// its deferral is bounded by this plus the older items ahead of it.
+	heavyWarmMaxQueueWait = 2 * time.Second
 
 	heavyWarmTxChanSize = 4096
 )
@@ -64,6 +76,8 @@ var (
 	heavyWarmDropSenderMeter = metrics.NewRegisteredMeter("worker/heavywarm/dropped/sender", nil)
 	heavyWarmDropFullMeter   = metrics.NewRegisteredMeter("worker/heavywarm/dropped/full", nil)
 	heavyWarmEvictedMeter    = metrics.NewRegisteredMeter("worker/heavywarm/dropped/evicted", nil)
+	heavyWarmDropIdleMeter   = metrics.NewRegisteredMeter("worker/heavywarm/dropped/idle", nil)
+	heavyWarmAgedMeter       = metrics.NewRegisteredMeter("worker/heavywarm/aged", nil)
 	heavyWarmGoneMeter       = metrics.NewRegisteredMeter("worker/heavywarm/skipped/gone", nil)
 	heavyWarmErrorMeter      = metrics.NewRegisteredMeter("worker/heavywarm/error", nil)
 	heavyWarmCancelledMeter  = metrics.NewRegisteredMeter("worker/heavywarm/cancelled", nil)
@@ -378,6 +392,40 @@ func (w *heavyWarmer) lowest() *warmItem {
 	return low
 }
 
+// popLocked removes and returns the next item to warm: the oldest item that
+// has waited longer than heavyWarmMaxQueueWait, else the highest tip. Linear
+// scan over a small bounded queue. Caller holds mu; the queue is not empty.
+func (w *heavyWarmer) popLocked() *warmItem {
+	var aged *warmItem
+	cutoff := time.Now().Add(-heavyWarmMaxQueueWait)
+	for _, it := range w.queue {
+		if it.queuedAt.Before(cutoff) && (aged == nil || it.seq < aged.seq) {
+			aged = it
+		}
+	}
+	if aged != nil {
+		heavyWarmAgedMeter.Mark(1)
+		return heap.Remove(&w.queue, aged.index).(*warmItem)
+	}
+	return heap.Pop(&w.queue).(*warmItem)
+}
+
+// dropQueueLocked empties the queue and releases its sender slots. Caller
+// holds mu.
+func (w *heavyWarmer) dropQueueLocked() {
+	if len(w.queue) == 0 {
+		return
+	}
+	heavyWarmDropIdleMeter.Mark(int64(len(w.queue)))
+	for _, it := range w.queue {
+		delete(w.queued, it.tx.Hash())
+		w.releaseSender(it.from)
+	}
+	clear(w.queue)
+	w.queue = w.queue[:0]
+	heavyWarmQueueGauge.Update(0)
+}
+
 // releaseSender drops one queued/running slot of from. Caller holds mu.
 func (w *heavyWarmer) releaseSender(from common.Address) {
 	if n := w.senders[from]; n <= 1 {
@@ -399,7 +447,15 @@ func (w *heavyWarmer) workLoop() {
 			w.mu.Unlock()
 			return
 		}
-		it := heap.Pop(&w.queue).(*warmItem)
+		// Mining stopped: drop the backlog instead of warming it. Dropped
+		// items no longer defer, and offerAll queues nothing until mining
+		// resumes.
+		if w.active != nil && !w.active() {
+			w.dropQueueLocked()
+			w.mu.Unlock()
+			continue
+		}
+		it := w.popLocked()
 		hash := it.tx.Hash()
 		delete(w.queued, hash)
 		w.running[hash] = time.Now()
@@ -441,7 +497,7 @@ func (w *heavyWarmer) warm(tx *types.Transaction) {
 
 	// The base fee may have risen since admission: a tx the next block
 	// cannot take is not worth the disk reads now.
-	if header.BaseFee != nil && tx.GasFeeCapIntCmp(header.BaseFee) < 0 {
+	if !w.includable(tx, header) {
 		heavyWarmDropFeeMeter.Mark(1)
 		return
 	}
@@ -478,6 +534,31 @@ func (w *heavyWarmer) warm(tx *types.Transaction) {
 		// reads done before it still warmed the caches.
 		heavyWarmErrorMeter.Mark(1)
 	}
+}
+
+// includable reports whether the block after the head could take tx: fee cap
+// at least the base fee and effective tip at least the miner tip (the
+// builder's pending filter).
+func (w *heavyWarmer) includable(tx *types.Transaction, header *types.Header) bool {
+	if header.BaseFee == nil {
+		return true
+	}
+	if tx.GasFeeCapIntCmp(header.BaseFee) < 0 {
+		return false
+	}
+	if w.minTip == nil {
+		return true
+	}
+	minTip := w.minTip()
+	if minTip == nil {
+		return true
+	}
+	tip, err := tx.EffectiveGasTip(header.BaseFee)
+	if err != nil {
+		return false
+	}
+	t, overflow := uint256.FromBig(tip)
+	return overflow || !t.Lt(minTip)
 }
 
 // pending reports whether hash has a warm queued or running now.

@@ -3,6 +3,7 @@ package miner
 import (
 	"crypto/ecdsa"
 	"math/big"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -309,4 +310,107 @@ func TestHeavyWarmIdleWhenNotMining(t *testing.T) {
 	w.offerAll([]*types.Transaction{warmTestTx(t, newKey(t), 0, testHeavyGas, 200, 20)})
 
 	require.Empty(t, queuedHashes(w), "no warms while the worker is not mining")
+}
+
+func TestHeavyWarmAgedItemRunsFirst(t *testing.T) {
+	t.Parallel()
+
+	w := newHeavyWarmer(testWarmConfig(), params.TestChainConfig, nil, nil, nil, nil)
+	low := warmTestTx(t, newKey(t), 0, testHeavyGas, 1000, 15)
+	high := warmTestTx(t, newKey(t), 0, testHeavyGas, 1000, 40)
+	offerTest(w, low)
+	offerTest(w, high)
+
+	pop := func() common.Hash {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.popLocked().tx.Hash()
+	}
+
+	// Nobody waited long: highest tip first.
+	w.mu.Lock()
+	require.Equal(t, high.Hash(), w.queue[0].tx.Hash())
+	w.mu.Unlock()
+
+	// The low-tip item has waited past the limit: it runs before the
+	// higher tip, so a stream of higher tips cannot hold it (and its
+	// deferral) in the queue forever.
+	w.mu.Lock()
+	w.queued[low.Hash()].queuedAt = time.Now().Add(-heavyWarmMaxQueueWait - time.Second)
+	w.mu.Unlock()
+	require.Equal(t, low.Hash(), pop(), "aged item first")
+	require.Equal(t, high.Hash(), pop())
+}
+
+func TestHeavyWarmAgedItemsRunOldestFirst(t *testing.T) {
+	t.Parallel()
+
+	w := newHeavyWarmer(testWarmConfig(), params.TestChainConfig, nil, nil, nil, nil)
+	a := warmTestTx(t, newKey(t), 0, testHeavyGas, 1000, 15)
+	b := warmTestTx(t, newKey(t), 0, testHeavyGas, 1000, 30)
+	fresh := warmTestTx(t, newKey(t), 0, testHeavyGas, 1000, 50)
+	offerTest(w, a)
+	offerTest(w, b)
+	offerTest(w, fresh)
+
+	w.mu.Lock()
+	w.queued[a.Hash()].queuedAt = time.Now().Add(-heavyWarmMaxQueueWait - 2*time.Second)
+	w.queued[b.Hash()].queuedAt = time.Now().Add(-heavyWarmMaxQueueWait - time.Second)
+	got := []common.Hash{w.popLocked().tx.Hash(), w.popLocked().tx.Hash(), w.popLocked().tx.Hash()}
+	w.mu.Unlock()
+
+	require.Equal(t, []common.Hash{a.Hash(), b.Hash(), fresh.Hash()}, got, "aged items oldest first, then by tip")
+}
+
+func TestHeavyWarmDropsQueueWhenNotMining(t *testing.T) {
+	t.Parallel()
+
+	var mining atomic.Bool
+	mining.Store(true)
+	w := newHeavyWarmer(testWarmConfig(), params.TestChainConfig, nil, nil, nil, mining.Load)
+	var warms atomic.Int64
+	w.onWarmed = func(common.Hash) { warms.Add(1) }
+
+	key := newKey(t)
+	offerTest(w, warmTestTx(t, key, 0, testHeavyGas, 200, 20))
+	offerTest(w, warmTestTx(t, key, 1, testHeavyGas, 200, 20))
+	require.Len(t, queuedHashes(w), 2)
+
+	// Mining stops with a backlog: the workers drop it instead of warming.
+	mining.Store(false)
+	w.wg.Add(1)
+	go w.workLoop()
+
+	require.Eventually(t, func() bool { return len(queuedHashes(w)) == 0 }, 5*time.Second, 10*time.Millisecond)
+	w.stop()
+	require.Zero(t, warms.Load(), "no warm runs after mining stopped")
+	require.Empty(t, w.senders, "dropped items release their sender slots")
+	require.False(t, w.pending(warmTestTx(t, key, 0, testHeavyGas, 200, 20).Hash()), "dropped item no longer defers")
+}
+
+func TestHeavyWarmIncludableRechecksTip(t *testing.T) {
+	t.Parallel()
+
+	minTip := uint256.NewInt(10)
+	w := newHeavyWarmer(testWarmConfig(), params.TestChainConfig, nil, nil, func() *uint256.Int { return minTip }, nil)
+	header := &types.Header{BaseFee: big.NewInt(100)}
+	key := newKey(t)
+
+	ok := warmTestTx(t, key, 0, testHeavyGas, 200, 20)    // tip 20 >= 10
+	lowCap := warmTestTx(t, key, 1, testHeavyGas, 90, 20) // fee cap below base fee
+	// Fee cap 115 at base fee 100: effective tip 15, still >= 10.
+	squeezed := warmTestTx(t, key, 2, testHeavyGas, 115, 20)
+
+	require.True(t, w.includable(ok, header))
+	require.False(t, w.includable(lowCap, header))
+	require.True(t, w.includable(squeezed, header))
+
+	// The base fee rises to 108: effective tip of squeezed drops to 7 < 10.
+	// The builder would not take it, so the warm is not worth running.
+	require.False(t, w.includable(squeezed, &types.Header{BaseFee: big.NewInt(108)}))
+	require.True(t, w.includable(ok, &types.Header{BaseFee: big.NewInt(108)}))
+
+	// No min tip configured: only the fee cap matters.
+	free := newHeavyWarmer(testWarmConfig(), params.TestChainConfig, nil, nil, nil, nil)
+	require.True(t, free.includable(squeezed, &types.Header{BaseFee: big.NewInt(108)}))
 }
