@@ -194,3 +194,17 @@ func TestBulkSmallFrameGrantLifecycle(t *testing.T) {
 	rw.buffers.total.Release(bulkPeerBufferLimit)
 	require.False(t, rw.offerSmallFrame())
 }
+
+func TestBulkSmallFrameGrantIdleClose(t *testing.T) {
+	budget := newBulkBufferBudget()
+	rw := &bulkStreamMsgRW{conn: new(quic.Conn), buffers: budget}
+	require.True(t, rw.offerSmallFrame())
+	require.False(t, budget.total.TryAcquire(bulkPeerBufferLimit))
+	rw.closeGrants()
+	rw.closeGrants()
+	require.Nil(t, rw.smallGrant)
+	require.True(t, budget.total.TryAcquire(bulkPeerBufferLimit))
+	budget.total.Release(bulkPeerBufferLimit)
+	require.True(t, budget.smallGlobal.TryAcquire(bulkNodeSmallFrameLimit))
+	budget.smallGlobal.Release(bulkNodeSmallFrameLimit)
+}

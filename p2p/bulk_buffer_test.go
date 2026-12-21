@@ -65,30 +65,39 @@ func TestBulkBufferBudget(t *testing.T) {
 	}
 }
 
-func TestBulkBufferGlobalWaitCancellation(t *testing.T) {
-	budget := testBulkBudget(4, 4)
-	require.True(t, budget.global.TryAcquire(4))
-	defer budget.global.Release(4)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- budget.acquire(ctx, 4) }()
-	require.Eventually(t, func() bool {
-		if budget.peer.TryAcquire(1) {
-			budget.peer.Release(1)
-			return false
-		}
-		return true
-	}, time.Second, time.Millisecond)
-	cancel()
-	select {
-	case err := <-done:
-		require.ErrorIs(t, err, context.Canceled)
-	case <-time.After(time.Second):
-		t.Fatal("global buffer wait did not stop")
+func TestBulkBufferWaitCancellation(t *testing.T) {
+	for _, scope := range []string{"node", "peer total"} {
+		t.Run(scope, func(t *testing.T) {
+			budget := testBulkBudget(4, 4)
+			occupied, size := budget.global, int64(4)
+			if scope == "peer total" {
+				occupied, size = budget.total, 8
+			}
+			require.True(t, occupied.TryAcquire(size))
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- budget.acquire(ctx, 4) }()
+			require.Eventually(t, func() bool {
+				if budget.peer.TryAcquire(1) {
+					budget.peer.Release(1)
+					return false
+				}
+				return true
+			}, time.Second, time.Millisecond)
+			cancel()
+			select {
+			case err := <-done:
+				require.ErrorIs(t, err, context.Canceled)
+			case <-time.After(time.Second):
+				t.Fatal("buffer wait did not stop")
+			}
+			occupied.Release(size)
+			require.True(t, budget.total.TryAcquire(8))
+			budget.total.Release(8)
+			assertBulkBudgetAvailable(t, budget, 4)
+		})
 	}
-	require.True(t, budget.peer.TryAcquire(4))
-	budget.peer.Release(4)
 }
 
 func TestBulkBufferProtocolSharing(t *testing.T) {
