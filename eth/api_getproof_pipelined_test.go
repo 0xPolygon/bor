@@ -44,25 +44,54 @@ func testGetProofPipelinedImport(t *testing.T, scheme string) {
 		withStorage  = common.Address{0xaa}
 		emptyStorage = common.Address{0xbb}
 		missing      = common.Address{0xcc}
-		keys         = []string{"0x0", "0x1", "0x2"}
+		// killable has storage before the first block and self-destructs when
+		// called in block 3: CALLER SELFDESTRUCT.
+		killable = common.Address{0xdd}
+		slot1    = common.HexToHash("0x1")
+		keys     = []string{"0x0", "0x1", "0x2"}
+		// created gets storage in its constructor in block 2: PUSH1 1 PUSH1 0 SSTORE STOP.
+		createCode = []byte{0x60, 0x01, 0x60, 0x00, 0x55, 0x00}
+		// destroyed writes storage and self-destructs in its constructor in
+		// block 3: PUSH1 1 PUSH1 0 SSTORE CALLER SELFDESTRUCT.
+		destroyCode = []byte{0x60, 0x01, 0x60, 0x00, 0x55, 0x33, 0xff}
+		created     common.Address
+		destroyed   common.Address
 	)
 	genesis := &core.Genesis{
 		Config:  params.AllEthashProtocolChanges,
 		BaseFee: big.NewInt(params.InitialBaseFee),
 		Alloc: types.GenesisAlloc{
 			sender:       {Balance: big.NewInt(params.Ether)},
-			withStorage:  {Code: code, Storage: map[common.Hash]common.Hash{{0x01}: {0x07}}},
+			withStorage:  {Code: code, Storage: map[common.Hash]common.Hash{slot1: {0x07}}},
 			emptyStorage: {Code: code},
+			killable:     {Code: []byte{0x33, 0xff}, Storage: map[common.Hash]common.Hash{slot1: {0x07}}},
 		},
 	}
-	_, blocks, _ := core.GenerateChainWithGenesis(genesis, ethash.NewFaker(), 4, func(_ int, gen *core.BlockGen) {
+	_, blocks, _ := core.GenerateChainWithGenesis(genesis, ethash.NewFaker(), 4, func(i int, gen *core.BlockGen) {
+		signer := types.LatestSigner(genesis.Config)
 		for _, to := range []common.Address{withStorage, emptyStorage} {
-			tx, err := types.SignTx(types.NewTransaction(gen.TxNonce(sender), to, common.Big0, 100000, gen.BaseFee(), nil),
-				types.LatestSigner(genesis.Config), key)
+			tx, err := types.SignTx(types.NewTransaction(gen.TxNonce(sender), to, common.Big0, 100000, gen.BaseFee(), nil), signer, key)
+			require.NoError(t, err)
+			gen.AddTx(tx)
+		}
+		deploy := func(initCode []byte) common.Address {
+			nonce := gen.TxNonce(sender)
+			tx, err := types.SignTx(types.NewContractCreation(nonce, common.Big0, 100000, gen.BaseFee(), initCode), signer, key)
+			require.NoError(t, err)
+			gen.AddTx(tx)
+			return crypto.CreateAddress(sender, nonce)
+		}
+		switch i {
+		case 1:
+			created = deploy(createCode)
+		case 2:
+			destroyed = deploy(destroyCode)
+			tx, err := types.SignTx(types.NewTransaction(gen.TxNonce(sender), killable, common.Big0, 100000, gen.BaseFee(), nil), signer, key)
 			require.NoError(t, err)
 			gen.AddTx(tx)
 		}
 	})
+	accounts := []common.Address{withStorage, emptyStorage, missing, created, destroyed, killable}
 
 	newAPI := func(cfg *core.BlockChainConfig) (*ethapi.BlockChainAPI, *core.BlockChain) {
 		chain, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), genesis, ethash.NewFaker(), cfg)
@@ -74,8 +103,21 @@ func testGetProofPipelinedImport(t *testing.T, scheme string) {
 	pipelinedCfg.EnablePipelinedImportSRC = true
 	refAPI, refChain := newAPI(core.DefaultConfig().WithStateScheme(scheme))
 	api, chain := newAPI(pipelinedCfg)
+	batchAPI, batchChain := newAPI(pipelinedCfg)
 
 	ctx := context.Background()
+	compare := func(api *ethapi.BlockChainAPI, block *types.Block, blockRef rpc.BlockNumberOrHash) {
+		t.Helper()
+		for _, addr := range accounts {
+			want, err := refAPI.GetProof(ctx, addr, keys, blockRef)
+			require.NoError(t, err)
+			got, err := api.GetProof(ctx, addr, keys, blockRef)
+			require.NoError(t, err)
+
+			require.Equalf(t, want, got, "block %d, account %x", block.NumberU64(), addr)
+			verifyAccountResult(t, block.Root(), got)
+		}
+	}
 	for _, block := range blocks {
 		_, err := refChain.InsertChain(types.Blocks{block}, false)
 		require.NoError(t, err)
@@ -86,17 +128,32 @@ func testGetProofPipelinedImport(t *testing.T, scheme string) {
 		for _, blockRef := range []rpc.BlockNumberOrHash{
 			rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber),
 			rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(block.NumberU64())),
+			rpc.BlockNumberOrHashWithHash(block.Hash(), true),
 		} {
-			for _, addr := range []common.Address{withStorage, emptyStorage, missing} {
-				want, err := refAPI.GetProof(ctx, addr, keys, blockRef)
-				require.NoError(t, err)
-				got, err := api.GetProof(ctx, addr, keys, blockRef)
-				require.NoError(t, err)
-
-				require.Equalf(t, want, got, "block %d, account %x", block.NumberU64(), addr)
-				verifyAccountResult(t, block.Root(), got)
-			}
+			compare(api, block, blockRef)
 		}
+	}
+
+	// Import all blocks in one batch: the head overlay is then built on top
+	// of the previous blocks' overlays.
+	_, err := batchChain.InsertChain(blocks, false)
+	require.NoError(t, err)
+	compare(batchAPI, blocks[len(blocks)-1], rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+
+	// Make sure the cases check what they claim at the head.
+	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	res, err := api.GetProof(ctx, withStorage, keys, latest)
+	require.NoError(t, err)
+	require.Equal(t, new(big.Int).SetBytes(common.Hash{0x07}.Bytes()), res.StorageProof[1].Value.ToInt(), "untouched slot 1 of withStorage")
+	res, err = api.GetProof(ctx, created, keys, latest)
+	require.NoError(t, err)
+	require.NotEqual(t, common.Hash{}, res.StorageHash, "created account must exist")
+	require.NotEqual(t, types.EmptyRootHash, res.StorageHash, "created account must have storage")
+	require.Equal(t, big.NewInt(1), res.StorageProof[0].Value.ToInt())
+	for _, gone := range []common.Address{destroyed, killable} {
+		res, err = api.GetProof(ctx, gone, keys, latest)
+		require.NoError(t, err)
+		require.Equal(t, common.Hash{}, res.StorageHash, "account %x must be gone", gone)
 	}
 }
 
