@@ -3,6 +3,7 @@ package whitelist
 import (
 	"math"
 	"math/big"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -99,6 +100,107 @@ func TestPurgeAfter_MemoryFalseDiskStale(t *testing.T) {
 	if exists, _, _ := m.Get(); exists {
 		t.Fatalf("Get() must not resurrect")
 	}
+}
+
+// futureMilestoneHash returns a distinct hash for the milestone ending at num.
+func futureMilestoneHash(num uint64) common.Hash {
+	return common.Hash{byte(num >> 8), byte(num)}
+}
+
+// checkFutureMilestones reports an error unless order is exactly want and list
+// holds the hash of every entry in want and nothing else.
+func checkFutureMilestones(t *testing.T, where string, order []uint64, list map[uint64]common.Hash, want []uint64) {
+	t.Helper()
+
+	if !slices.Equal(order, want) {
+		t.Errorf("%s: future milestone order = %v, want %v", where, order, want)
+	}
+	if len(list) != len(want) {
+		t.Errorf("%s: future milestone list has %d entries, want %d", where, len(list), len(want))
+	}
+	for _, num := range want {
+		if hash, ok := list[num]; !ok || hash != futureMilestoneHash(num) {
+			t.Errorf("%s: future milestone %d is missing or has the wrong hash", where, num)
+		}
+	}
+}
+
+// TestProcessDropsCoveredFutureMilestones checks that whitelisting a milestone
+// drops every queued future milestone at or below it, in memory and on disk,
+// and keeps every entry above it whatever order the entries were queued in.
+func TestProcessDropsCoveredFutureMilestones(t *testing.T) {
+	tests := []struct {
+		name    string
+		queued  []uint64
+		process uint64
+		want    []uint64
+	}{
+		{name: "all covered", queued: []uint64{10, 20, 30, 40}, process: 40, want: nil},
+		{name: "some covered", queued: []uint64{10, 20, 30, 40, 50, 60}, process: 35, want: []uint64{40, 50, 60}},
+		{name: "none covered", queued: []uint64{50, 60}, process: 40, want: []uint64{50, 60}},
+		{name: "queued out of order", queued: []uint64{120, 200, 150}, process: 160, want: []uint64{200}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db := rawdb.NewMemoryDatabase()
+			svc := NewService(db, false, 0)
+
+			m, ok := svc.milestoneService.(*milestone)
+			if !ok {
+				t.Fatalf("expected milestoneService to be *milestone, got %T", svc.milestoneService)
+			}
+
+			for _, num := range tt.queued {
+				svc.ProcessFutureMilestone(num, futureMilestoneHash(num))
+			}
+
+			svc.ProcessMilestone(tt.process, futureMilestoneHash(tt.process))
+
+			m.finality.RLock()
+			checkFutureMilestones(t, "in memory", m.FutureMilestoneOrder, m.FutureMilestoneList, tt.want)
+			m.finality.RUnlock()
+
+			order, list, err := rawdb.ReadFutureMilestoneList(db)
+			if err != nil {
+				t.Fatalf("failed to read future milestones from db: %v", err)
+			}
+			checkFutureMilestones(t, "in db", order, list, tt.want)
+		})
+	}
+}
+
+// TestProcessFreesFutureMilestoneCapacity checks that whitelisting a milestone
+// that covers a full future milestone list makes room for a full set of newer
+// future milestones, which are dropped silently while the list is full.
+func TestProcessFreesFutureMilestoneCapacity(t *testing.T) {
+	svc := NewService(rawdb.NewMemoryDatabase(), false, 0)
+
+	m, ok := svc.milestoneService.(*milestone)
+	if !ok {
+		t.Fatalf("expected milestoneService to be *milestone, got %T", svc.milestoneService)
+	}
+
+	var covered, newer []uint64
+	for i := 1; i <= m.MaxCapacity; i++ {
+		covered = append(covered, uint64(i*10))
+		newer = append(newer, uint64((m.MaxCapacity+i)*10))
+	}
+
+	for _, num := range covered {
+		svc.ProcessFutureMilestone(num, futureMilestoneHash(num))
+	}
+
+	last := covered[len(covered)-1]
+	svc.ProcessMilestone(last, futureMilestoneHash(last))
+
+	for _, num := range newer {
+		svc.ProcessFutureMilestone(num, futureMilestoneHash(num))
+	}
+
+	m.finality.RLock()
+	checkFutureMilestones(t, "in memory", m.FutureMilestoneOrder, m.FutureMilestoneList, newer)
+	m.finality.RUnlock()
 }
 
 func TestUnlockSprintThreshold(t *testing.T) {
