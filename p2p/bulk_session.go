@@ -22,7 +22,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/netip"
 	"slices"
 	"sync"
 
@@ -114,10 +113,13 @@ func (s *bulkSession) runConn(conn *quic.Conn) {
 
 func (s *bulkSession) handleChannel(conn *quic.Conn, stream *quic.Stream) {
 	if err := s.acceptChannel(conn, stream); err != nil {
-		if errors.Is(err, errBulkChannelTimeout) || errors.Is(err, errBulkChannelAbandoned) {
+		if errors.Is(err, errBulkChannelTimeout) || errors.Is(err, errBulkChannelAbandoned) ||
+			errors.Is(err, errBulkChannelDuplicate) || errors.Is(err, errBulkChannelLimit) {
 			return
 		}
-		_ = conn.CloseWithError(bulkSidecarProtocolError, err.Error())
+		if closeErr := conn.CloseWithError(bulkSidecarProtocolError, err.Error()); closeErr != nil {
+			s.sidecar.log.Debug("Bulk protocol close failed", "peer", s.remoteID, "err", closeErr)
+		}
 	}
 }
 
@@ -176,7 +178,7 @@ func (s *bulkSession) connectOnce(ctx context.Context) (*quic.Conn, error) {
 	primary := s.shouldDial(s.peer)
 	s.lock.Unlock()
 	if primary {
-		return s.startDial(ctx)
+		return s.dialWhenReady(ctx)
 	}
 	return s.acceptOrFallback(ctx)
 }
@@ -238,22 +240,9 @@ func (s *bulkSession) fallbackDial(ctx context.Context) (*quic.Conn, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		s.lock.Lock()
-		closed := s.closed
-		remote := s.remote
-		s.lock.Unlock()
-		if closed {
-			return nil, io.EOF
-		}
-		if _, ok := bulkRecordQUICEndpoint(s.sidecar.peerRecord(remote)); !ok {
-			return s.waitIncomingConn(ctx)
-		}
-		conn, err := s.startDial(ctx)
+		conn, err := s.dialWhenReady(ctx)
 		if err == nil {
 			return conn, nil
-		}
-		if errors.Is(err, errBulkSidecarNoQUIC) {
-			return s.waitIncomingConn(ctx)
 		}
 		if !errors.Is(err, errBulkAdmissionRefused) {
 			return nil, err
@@ -262,13 +251,6 @@ func (s *bulkSession) fallbackDial(ctx context.Context) (*quic.Conn, error) {
 			return nil, retryErr
 		}
 	}
-}
-
-func bulkRecordQUICEndpoint(remote *enode.Node) (netip.AddrPort, bool) {
-	if remote == nil {
-		return netip.AddrPort{}, false
-	}
-	return remote.QUICEndpoint()
 }
 
 // The RLPx dialer has the remote endpoint; the acceptor may know only its
@@ -501,6 +483,9 @@ func (s *bulkSession) acceptChannel(conn *quic.Conn, stream bulkFrameStream) (er
 	}()
 	var hello bulkChannelHello
 	if err := readBulkControl(stream, bulkChannelControlMaxSize, &hello); err != nil {
+		if abandonedChannelHello(err) {
+			return errors.Join(errBulkChannelAbandoned, err)
+		}
 		return err
 	}
 	if hello.Version != bulkSidecarVersion {
@@ -593,7 +578,7 @@ func (s *bulkSession) storeChannel(conn *quic.Conn, channel string, rw MsgReadWr
 	old, exists := s.channels[channel]
 	if exists && !replace {
 		s.lock.Unlock()
-		return errors.New("duplicate bulk channel")
+		return errBulkChannelDuplicate
 	}
 	if !exists && len(s.channels) >= maxBulkChannelsPerSession {
 		s.lock.Unlock()

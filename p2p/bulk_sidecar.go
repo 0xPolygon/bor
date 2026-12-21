@@ -116,6 +116,7 @@ type bulkSession struct {
 	conn       *quic.Conn
 	connClosed <-chan struct{}
 	connReady  chan struct{}
+	nextLookup time.Time
 	dialing    bool
 	// Refuse fallback commits while the preferred outgoing dial is in flight.
 	preferredDialing bool
@@ -487,7 +488,7 @@ func (rw *bulkStreamMsgRW) ReadMsg() (Msg, error) {
 	msg := Msg{
 		Code:       binary.BigEndian.Uint64(header[:8]),
 		Size:       size,
-		Payload:    io.LimitReader(&bulkPayloadReader{stream: rw.stream}, int64(size)),
+		Payload:    io.LimitReader(&bulkPayloadReader{stream: rw.stream, size: size}, int64(size)),
 		ReceivedAt: time.Now(),
 	}
 	if rw.stats != nil {
@@ -530,7 +531,8 @@ func (rw *bulkStreamMsgRW) writeFrame(msg Msg) error {
 	if n != len(header) {
 		return &bulkWriteError{err: io.ErrShortWrite, committed: n > 0}
 	}
-	written, err := io.Copy(rw.stream, io.LimitReader(msg.Payload, int64(msg.Size)))
+	writer := &bulkPayloadWriter{stream: rw.stream, size: msg.Size}
+	written, err := io.Copy(writer, io.LimitReader(msg.Payload, int64(msg.Size)))
 	if err != nil {
 		return &bulkWriteError{err: err, committed: true}
 	}

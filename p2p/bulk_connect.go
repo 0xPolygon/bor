@@ -10,6 +10,7 @@ import (
 )
 
 const (
+	bulkEndpointRefreshInterval  = time.Second
 	bulkConnectionAttempts       = 2
 	bulkConnectionAttemptTimeout = bulkDialTimeout + bulkAuthTimeout
 	bulkConnectionRetryDelay     = 100 * time.Millisecond
@@ -36,10 +37,6 @@ func (s *bulkSession) ensureConn(ctx context.Context) (*quic.Conn, error) {
 		if err == nil {
 			return conn, nil
 		}
-		// Only the remote can connect when its endpoint is missing locally.
-		if errors.Is(err, errBulkSidecarNoQUIC) {
-			return s.waitIncomingConn(ctx)
-		}
 		if attempt+1 < bulkConnectionAttempts {
 			if retryErr := s.waitConnectionRetry(ctx); retryErr != nil {
 				return nil, retryErr
@@ -48,6 +45,47 @@ func (s *bulkSession) ensureConn(ctx context.Context) (*quic.Conn, error) {
 	}
 	// Outgoing failures still leave the reverse direction available.
 	return s.waitIncomingConn(ctx)
+}
+
+// Discovery may learn the signed endpoint after RLPx connects. Waiting for it
+// neither spends a dial attempt nor prevents the other peer from dialing us.
+func (s *bulkSession) dialWhenReady(ctx context.Context) (*quic.Conn, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if s.endpointAvailable() {
+			conn, err := s.startDial(ctx)
+			if !errors.Is(err, errBulkSidecarNoQUIC) {
+				return conn, err
+			}
+		}
+		wait, cancel := context.WithTimeout(ctx, bulkEndpointRefreshInterval)
+		conn, err := s.waitIncomingConn(wait)
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			return conn, err
+		}
+	}
+}
+
+// Share the discovery lookup rate across all concurrently opening lanes.
+func (s *bulkSession) endpointAvailable() bool {
+	s.lock.Lock()
+	remote := s.remote
+	if remote == nil || s.closed {
+		s.lock.Unlock()
+		return false
+	}
+	_, known := remote.QUICEndpoint()
+	if known || time.Now().Before(s.nextLookup) {
+		s.lock.Unlock()
+		return known
+	}
+	s.nextLookup = time.Now().Add(bulkEndpointRefreshInterval)
+	s.lock.Unlock()
+	_, known = s.refreshRecord(s.sidecar.peerRecord(remote)).QUICEndpoint()
+	return known
 }
 
 // A zero grace must not turn refused dials into a busy loop.

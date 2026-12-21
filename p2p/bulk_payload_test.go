@@ -82,9 +82,9 @@ func TestBulkPayloadDeadlineError(t *testing.T) {
 	n, err := payload.Read(nil)
 	require.Zero(t, n)
 	require.NoError(t, err)
-	require.False(t, payload.started)
+	require.True(t, payload.deadline.limit.IsZero())
 	n, err = payload.Read(make([]byte, 1))
 	require.Zero(t, n)
 	require.ErrorIs(t, err, want)
-	require.False(t, payload.started)
+	require.True(t, payload.deadline.limit.IsZero())
 }

@@ -23,6 +23,22 @@ func (rw *routedMsgReadWriter) validateBulkMsgCode(lane *routedBulkLane, code ui
 	return newPeerError(errInvalidMsgCode, "code %d on bulk channel %q", code, lane.channel)
 }
 
+// Only complete frames handed to a handler count as received. Primary reads
+// already pass through Peer.handle and the optional message event feed.
+func (rw *routedMsgReadWriter) observeBulkRead(msg *Msg) {
+	primary := rw.primary
+	events, _ := primary.(*msgEventer)
+	if events != nil {
+		primary = events.MsgReadWriter
+	}
+	if proto, ok := primary.(*protoRW); ok && proto.owner != nil {
+		msg.ReceivedSequence = proto.owner.observeProtocol(proto, msg.Code)
+	}
+	if events != nil {
+		events.emit(PeerEventTypeMsgRecv, *msg)
+	}
+}
+
 func (rw *routedMsgReadWriter) failWrite(err error) {
 	rw.writeFail.Do(func() {
 		rw.closeWithError(err)

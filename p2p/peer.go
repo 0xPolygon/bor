@@ -105,12 +105,13 @@ type PeerEvent struct {
 
 // Peer represents a connected remote node.
 type Peer struct {
-	rw       *conn
-	running  map[string]*protoRW
-	log      log.Logger
-	created  mclock.AbsTime
-	clock    mclock.Clock
-	activity *peerpolicy.ConnectionActivity
+	rw         *conn
+	running    map[string]*protoRW
+	log        log.Logger
+	created    mclock.AbsTime
+	clock      mclock.Clock
+	activity   *peerpolicy.ConnectionActivity
+	activityMu sync.Mutex
 
 	wg       sync.WaitGroup
 	protoErr chan error
@@ -449,12 +450,7 @@ func (p *Peer) handle(msg Msg) error {
 		if err != nil {
 			return fmt.Errorf("msg code out of range: %v", msg.Code)
 		}
-		now := p.clock.Now()
-		if proto.canContribute(msg.Code) {
-			msg.ReceivedSequence = p.activity.ObserveData(now)
-		} else {
-			msg.ReceivedSequence = p.activity.Observe(now, proto.Name != "eth")
-		}
+		msg.ReceivedSequence = p.observeProtocol(proto, msg.Code-proto.offset)
 		if metrics.Enabled() {
 			m := fmt.Sprintf("%s/%s/%d/%#02x", ingressMeterName, proto.Name, proto.Version, msg.Code-proto.offset)
 			metrics.GetOrRegisterMeter(m, nil).Mark(int64(msg.meterSize))
@@ -539,6 +535,7 @@ func (p *Peer) startProtocols(writeStart <-chan struct{}, writeErr chan<- error)
 	p.wg.Add(len(p.running))
 	buffers := p.newBulkBudget()
 	for _, proto := range p.running {
+		proto.owner = p
 		proto.buffers = buffers
 		proto.closed = p.closed
 		proto.wstart = writeStart
@@ -575,6 +572,7 @@ func (p *Peer) getProto(code uint64) (*protoRW, error) {
 
 type protoRW struct {
 	Protocol
+	owner   *Peer
 	in      chan Msg        // receives read messages
 	closed  <-chan struct{} // receives when peer is shutting down
 	wstart  <-chan struct{} // receives when write may start
@@ -584,8 +582,16 @@ type protoRW struct {
 	buffers *bulkBufferBudget
 }
 
-func (rw *protoRW) canContribute(code uint64) bool {
-	return rw.Name == "eth" && rw.CanContribute != nil && rw.CanContribute(code-rw.offset)
+// RLPx and the independent protocol lanes share one activity sequence. Keep
+// timestamps and contribution markers ordered with their sequence numbers.
+func (p *Peer) observeProtocol(proto *protoRW, code uint64) uint64 {
+	p.activityMu.Lock()
+	defer p.activityMu.Unlock()
+	now := p.clock.Now()
+	if proto.Name == "eth" && proto.CanContribute != nil && proto.CanContribute(code) {
+		return p.activity.ObserveData(now)
+	}
+	return p.activity.Observe(now, proto.Name != "eth")
 }
 
 func (rw *protoRW) bulkBuffers() *bulkBufferBudget { return rw.buffers }

@@ -17,7 +17,15 @@ type bulkChannelReady struct {
 	err     error // Published by closing done.
 }
 
-var errBulkChannelAbandoned = errors.New("bulk channel acknowledgement abandoned")
+var (
+	errBulkChannelAbandoned = errors.New("bulk channel handshake abandoned")
+	errBulkChannelDuplicate = errors.New("duplicate bulk channel")
+)
+
+func abandonedChannelHello(err error) bool {
+	var reset *quic.StreamError
+	return errors.As(err, &reset) || isTimeoutError(err) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
 
 // A stored inbound stream is not ready for traffic until a local caller takes
 // ownership. The opener waits for this acknowledgement before exposing its lane.

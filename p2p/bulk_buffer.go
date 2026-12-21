@@ -3,7 +3,10 @@ package p2p
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"io"
 	"sync"
+	"time"
 
 	"golang.org/x/sync/semaphore"
 )
@@ -108,15 +111,59 @@ func (b *bulkBufferBudget) releaseWrite(size uint32) {
 }
 
 type bulkBufferedPayload struct {
-	mu     sync.Mutex
-	reader bytes.Reader
-	budget *bulkBufferBudget
-	size   uint32
+	mu      sync.Mutex
+	reader  bytes.Reader
+	pending [][]byte
+	budget  *bulkBufferBudget
+	size    uint32
+}
+
+// Reserve one chunk at a time so an idle sender holds only a small part of
+// the node budget. Deliver the frame only after the last chunk is complete.
+func (b *bulkBufferBudget) readPayload(ctx context.Context, msg Msg) (*bulkBufferedPayload, error) {
+	p := &bulkBufferedPayload{budget: b}
+	for p.size < msg.Size {
+		n := min(msg.Size-p.size, bulkPayloadChunkSize)
+		if err := b.acquireChunk(ctx, n, p.size != 0); err != nil {
+			p.release()
+			return nil, err
+		}
+		chunk := make([]byte, n)
+		p.size += n
+		if _, err := io.ReadFull(msg.Payload, chunk); err != nil {
+			p.release()
+			return nil, fmt.Errorf("buffer routed message payload: %w", err)
+		}
+		if p.size == n {
+			p.reader.Reset(chunk)
+		} else {
+			p.pending = append(p.pending, chunk)
+		}
+	}
+	return p, nil
+}
+
+func (b *bulkBufferBudget) acquireChunk(ctx context.Context, n uint32, partial bool) error {
+	if !partial {
+		return b.acquire(ctx, n)
+	}
+	if b.tryAcquire(n) {
+		return nil
+	}
+	// Partial frames can otherwise fill the pool and wait for each other forever.
+	wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return b.acquire(wait, n)
 }
 
 func (p *bulkBufferedPayload) Read(buf []byte) (int, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.reader.Len() == 0 && len(p.pending) != 0 {
+		p.reader.Reset(p.pending[0])
+		p.pending[0] = nil
+		p.pending = p.pending[1:]
+	}
 	return p.reader.Read(buf)
 }
 
@@ -127,6 +174,7 @@ func (p *bulkBufferedPayload) release() {
 		// A handler may retain its Msg after shutdown. Drop the backing array
 		// before returning its allowance, including when Read races with close.
 		p.reader.Reset(nil)
+		p.pending = nil
 		p.budget.release(p.size)
 		p.budget = nil
 	}

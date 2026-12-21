@@ -54,6 +54,49 @@ func TestBulkConnectionMissingEndpointWaitsForFallback(t *testing.T) {
 	})
 }
 
+func TestBulkConnectionDiscoversEndpointWhileWaiting(t *testing.T) {
+	for _, direction := range []string{"primary", "fallback"} {
+		t.Run(direction, func(t *testing.T) {
+			shortenBulkFallbackGrace(t)
+			local, remote, peer, _ := bulkFallbackServers(t, true)
+			if direction == "fallback" {
+				peer.rw.flags = inboundConn
+			}
+			session := local.bulk.peerSession(peer.Node(), peer)
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+			result := make(chan error, 1)
+			go func() {
+				_, err := session.ensureConn(ctx)
+				result <- err
+			}()
+			require.Eventually(t, func() bool {
+				session.lock.Lock()
+				defer session.lock.Unlock()
+				return session.connReady != nil && !session.nextLookup.IsZero()
+			}, time.Second, time.Millisecond)
+			remote.setQUICPort()
+			require.NoError(t, local.db.UpdateNode(remote.localnode.Node()))
+			require.NoError(t, <-result)
+			require.Equal(t, 1, local.bulk.Status().ActiveSessions)
+		})
+	}
+}
+
+func TestBulkConnectionSharesEndpointLookups(t *testing.T) {
+	local, remote, peer, _ := bulkFallbackServers(t, true)
+	session := local.bulk.peerSession(peer.Node(), peer)
+	require.False(t, session.endpointAvailable())
+	remote.setQUICPort()
+	require.NoError(t, local.db.UpdateNode(remote.localnode.Node()))
+	require.False(t, session.endpointAvailable(), "concurrent lane queried discovery again")
+	session.nextLookup = time.Time{}
+	require.True(t, session.endpointAvailable())
+	require.True(t, session.endpointAvailable(), "known endpoints remain available between refreshes")
+	session.close()
+	require.False(t, session.endpointAvailable())
+}
+
 func TestBulkConnectionSetupDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		session := newHelloTestSession()

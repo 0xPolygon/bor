@@ -42,6 +42,38 @@ func TestBulkChannelPendingAckDoesNotBlockNext(t *testing.T) {
 	require.NoError(t, conn.Context().Err())
 }
 
+func TestBulkChannelHandshakeIsolation(t *testing.T) {
+	for _, failure := range []string{"reset", "eof", "duplicate"} {
+		t.Run(failure, func(t *testing.T) {
+			left, right, lp, rp := channelReadyTestServers(t)
+			send, receive := openTestBulkChannel(t, left, right, lp, rp, "eth-control")
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			conn, err := left.bulk.peerSession(lp.Node(), lp).ensureConn(ctx)
+			require.NoError(t, err)
+			stream, err := conn.OpenStreamSync(ctx)
+			require.NoError(t, err)
+			switch failure {
+			case "reset":
+				_, err = stream.Write([]byte{0})
+				require.NoError(t, err)
+				stream.CancelWrite(1)
+			case "eof":
+				require.NoError(t, stream.Close())
+			case "duplicate":
+				require.NoError(t, writeBulkControl(stream, bulkChannelHello{Version: bulkSidecarVersion, Channel: "eth-control"}))
+			}
+			require.NoError(t, stream.SetReadDeadline(time.Now().Add(time.Second)))
+			_, err = stream.Read(make([]byte, 1))
+			require.Error(t, err)
+			require.False(t, isTimeoutError(err))
+			require.NoError(t, conn.Context().Err())
+			require.NoError(t, SendItems(send, 5, uint64(42)))
+			require.NoError(t, ExpectMsg(receive, 5, []uint64{42}))
+		})
+	}
+}
+
 func TestBulkChannelConcurrentRegistration(t *testing.T) {
 	session := newHelloTestSession()
 	var workers sync.WaitGroup

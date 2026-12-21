@@ -11,7 +11,7 @@ import (
 )
 
 func TestBulkPendingSourceIsolation(t *testing.T) {
-	for _, ip := range []string{"192.0.2.1", "2001:db8::1"} {
+	for _, ip := range []string{"192.0.2.1", "2001:db8::1", "10.0.0.1", "169.254.0.1", "fd00::1", "fe80::1"} {
 		t.Run(ip, func(t *testing.T) {
 			admission := newBulkPendingAdmission(3)
 			info := &quic.ClientInfo{RemoteAddr: &net.UDPAddr{IP: net.ParseIP(ip), Port: 1}}
@@ -57,7 +57,7 @@ func TestBulkPendingSourceAddressValidation(t *testing.T) {
 		_, err := admission.acquire(info)
 		require.ErrorIs(t, err, errBulkAdmissionLimit)
 	}
-	for _, ip := range []net.IP{net.IP{192, 0, 2, 1}, net.ParseIP("::ffff:192.0.2.1")} {
+	for _, ip := range []net.IP{{192, 0, 2, 1}, net.ParseIP("::ffff:192.0.2.1")} {
 		release, err := admission.acquire(&quic.ClientInfo{RemoteAddr: &net.UDPAddr{IP: ip}})
 		require.NoError(t, err)
 		t.Cleanup(release)

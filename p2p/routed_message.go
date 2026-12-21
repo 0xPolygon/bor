@@ -181,12 +181,22 @@ func (rw *routedMsgReadWriter) ReadMsg() (Msg, error) {
 				read.done <- io.EOF
 				continue
 			default:
-				return read.msg, rw.terminalError()
+				return rw.deliver(read)
 			}
 		case <-rw.closed:
 			return Msg{}, rw.readErr
 		}
 	}
+}
+
+func (rw *routedMsgReadWriter) deliver(read routedRead) (Msg, error) {
+	if err := rw.terminalError(); err != nil {
+		return Msg{}, err
+	}
+	if read.laneClosed != nil {
+		rw.observeBulkRead(&read.msg)
+	}
+	return read.msg, nil
 }
 
 func (rw *routedMsgReadWriter) WriteMsg(msg Msg) error {
@@ -214,6 +224,9 @@ func (rw *routedMsgReadWriter) WriteMsg(msg Msg) error {
 	bulkMsg.Payload = bytes.NewReader(payload)
 	err = lane.rw.WriteMsg(bulkMsg)
 	if err == nil {
+		if ev, ok := rw.primary.(*msgEventer); ok {
+			ev.emit(PeerEventTypeMsgSend, msg)
+		}
 		return nil
 	}
 	rw.clearBulk(lane.id)
@@ -409,16 +422,10 @@ func (rw *routedMsgReadWriter) forwardBulkMsg(ctx context.Context, lane *routedB
 		}
 		return err
 	}
-	if err := rw.buffers.acquire(ctx, msg.Size); err != nil {
-		return err
-	}
-	// Protocol handlers must never observe a partially received sidecar frame.
-	payload, err := readRoutedPayload(msg)
+	buffered, err := rw.buffers.readPayload(ctx, msg)
 	if err != nil {
-		rw.buffers.release(msg.Size)
 		return err
 	}
-	buffered := &bulkBufferedPayload{reader: *bytes.NewReader(payload), budget: rw.buffers, size: msg.Size}
 	defer buffered.release()
 	msg.Payload = buffered
 	return rw.forwardMsg(msg, lane.closed)

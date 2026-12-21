@@ -6,8 +6,6 @@ import (
 	"sync"
 
 	"github.com/quic-go/quic-go"
-
-	"github.com/ethereum/go-ethereum/p2p/netutil"
 )
 
 const bulkPendingPerSource = 2
@@ -37,7 +35,7 @@ func (a *bulkPendingAdmission) acquire(info *quic.ClientInfo) (func(), error) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.count >= a.limit || (!netutil.AddrIsLAN(ip) && a.sources[ip] >= bulkPendingPerSource) {
+	if a.count >= a.limit || (!ip.IsLoopback() && a.sources[ip] >= bulkPendingPerSource) {
 		return nil, errBulkAdmissionLimit
 	}
 	a.count++
