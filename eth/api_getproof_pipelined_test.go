@@ -12,6 +12,7 @@ import (
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethdb/memorydb"
@@ -148,4 +149,62 @@ func proofDB(t *testing.T, proof []string) *memorydb.Database {
 		require.NoError(t, db.Put(crypto.Keccak256(blob), blob))
 	}
 	return db
+}
+
+// zeroRootStateBackend serves the head state with a header whose Root is
+// zero, like the miner's pending block, which is assembled before its state
+// root is known.
+type zeroRootStateBackend struct {
+	*EthAPIBackend
+}
+
+func (b zeroRootStateBackend) StateAndHeaderByNumberOrHash(ctx context.Context, _ rpc.BlockNumberOrHash) (*state.StateDB, *types.Header, error) {
+	statedb, header, err := b.EthAPIBackend.StateAndHeaderByNumberOrHash(ctx, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	if err != nil {
+		return nil, nil, err
+	}
+	header = types.CopyHeader(header)
+	header.Root = common.Hash{}
+	return statedb, header, nil
+}
+
+// TestGetProofZeroHeaderRoot checks eth_getProof when the header has no state
+// root, as for the pending block. The account trie at header.Root is empty
+// there, so storageHash must still come from the statedb, and a storage query
+// must not silently return zero values.
+func TestGetProofZeroHeaderRoot(t *testing.T) {
+	var (
+		contract = common.Address{0xaa}
+		slot     = common.Hash{0x01}
+		genesis  = &core.Genesis{
+			Config:  params.AllEthashProtocolChanges,
+			BaseFee: big.NewInt(params.InitialBaseFee),
+			Alloc: types.GenesisAlloc{
+				contract: {Code: []byte{0x00}, Storage: map[common.Hash]common.Hash{slot: {0x07}}},
+			},
+		}
+	)
+	chain, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), genesis, ethash.NewFaker(), core.DefaultConfig().WithStateScheme(rawdb.HashScheme))
+	require.NoError(t, err)
+	defer chain.Stop()
+
+	var (
+		api   = ethapi.NewBlockChainAPI(zeroRootStateBackend{&EthAPIBackend{eth: &Ethereum{blockchain: chain}}})
+		ctx   = context.Background()
+		block = rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber)
+	)
+	statedb, err := chain.StateAt(chain.CurrentBlock().Root)
+	require.NoError(t, err)
+
+	res, err := api.GetProof(ctx, contract, nil, block)
+	require.NoError(t, err)
+	require.Equal(t, statedb.GetStorageRoot(contract), res.StorageHash)
+
+	// The storage trie cannot be opened under a zero state root, so an error
+	// is fine here. A zero value without an error is not.
+	res, err = api.GetProof(ctx, contract, []string{slot.Hex()}, block)
+	if err == nil {
+		require.Len(t, res.StorageProof, 1)
+		require.Equal(t, statedb.GetState(contract, slot).Big(), res.StorageProof[0].Value.ToInt())
+	}
 }
