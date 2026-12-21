@@ -460,7 +460,7 @@ func (c *Command) Flags(config *Config) *flagset.Flagset {
 	})
 	f.BoolFlag(&flagset.BoolFlag{
 		Name:    "miner.heavywarm",
-		Usage:   "Execute heavy pool transactions once on arrival to cache their state, and (with continuous building) skip a heavy transaction for a build pass while its warm runs",
+		Usage:   "Execute heavy pool transactions once on arrival to cache their state, and (with continuous building) skip a heavy transaction for a build pass while its warm is queued or running",
 		Value:   &c.cliConfig.Sealer.HeavyWarm,
 		Default: c.cliConfig.Sealer.HeavyWarm,
 		Group:   "Sealer",
