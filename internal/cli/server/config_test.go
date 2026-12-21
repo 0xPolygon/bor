@@ -213,6 +213,27 @@ func TestConfigBootnodesDefault(t *testing.T) {
 	})
 }
 
+func TestBulkPortHCL(t *testing.T) {
+	const base = "gpo {}\nminer {}\njsonrpc {\nhttp {}\nws {}\ntimeouts {}\n}\np2p {\nbulk-sidecar = true\n"
+	for _, tc := range []struct {
+		name, setting string
+		want          uint64
+	}{
+		{"default", "", 30304},
+		{"ephemeral", "bulk-port = 0", 0},
+		{"custom", "bulk-port = 30305", 30305},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.hcl")
+			require.NoError(t, os.WriteFile(path, []byte(base+tc.setting+"\n}\n"), 0o600))
+			config, err := readConfigFile(path)
+			require.NoError(t, err)
+			require.True(t, config.P2P.EnableBulkSidecar)
+			require.Equal(t, tc.want, config.P2P.BulkPort)
+		})
+	}
+}
+
 func TestConfigBuildNodeBulkSidecar(t *testing.T) {
 	config := DefaultConfig()
 	config.P2P.EnableBulkSidecar = true

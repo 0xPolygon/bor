@@ -207,7 +207,7 @@ func (s *stubSyncServer) GetSyncing(ctx context.Context, _ *cmtservice.GetSyncin
 
 func startStubHeimdallGRPC(t *testing.T, srv cmtservice.ServiceServer) string {
 	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	lis, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	s := grpc.NewServer()
 	cmtservice.RegisterServiceServer(s, srv)
@@ -389,7 +389,7 @@ func TestHeimdallGRPCClientClosePartial(t *testing.T) {
 
 func TestHeimdallGRPCClientClosePendingStatus(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
-	listener, err := net.ListenPacket("udp", "127.0.0.1:0")
+	listener, err := new(net.ListenConfig).ListenPacket(t.Context(), "udp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer listener.Close()
 	client, err := NewHeimdallGRPCClient("localhost:9090", "h3://"+listener.LocalAddr().String(), 5*time.Second)

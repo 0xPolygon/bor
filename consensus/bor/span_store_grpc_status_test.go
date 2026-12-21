@@ -25,7 +25,7 @@ func (s *stubSyncServer) GetSyncing(context.Context, *cmtservice.GetSyncingReque
 
 func startStubHeimdallGRPC(t *testing.T, syncing bool) string {
 	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	lis, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	s := grpc.NewServer()
 	cmtservice.RegisterServiceServer(s, &stubSyncServer{syncing: syncing})

@@ -45,6 +45,8 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 )
 
+const defaultBulkPort = 30304
+
 type Config struct {
 	chain *chains.Chain
 
@@ -1010,7 +1012,7 @@ func DefaultConfig() *Config {
 			Bind:                 "0.0.0.0",
 			Port:                 30303,
 			EnableBulkSidecar:    false,
-			BulkPort:             30304,
+			BulkPort:             defaultBulkPort,
 			NoDiscover:           false,
 			NAT:                  "any",
 			NetRestrict:          "",
@@ -1363,7 +1365,19 @@ func readConfigFile(path string) (*Config, error) {
 	}
 
 	config := &Config{
-		P2P:    &P2PConfig{PeerRequestBurst: peerpolicy.DefaultRequestBurst, PeerGossipBurst: peerpolicy.DefaultGossipBurst, PeerHashBurst: peerpolicy.DefaultHashBurst, PeerByteBurst: peerpolicy.DefaultByteBurst, PeerReputation: true, PeerIdleEviction: true, PeerIdleGracePeriod: peerpolicy.IdleTimeout, PeerIdleMaxRemovals: 1, PeerIdleReconnectCooldown: p2p.DefaultPeerIdleReconnectCooldown, PeerIdleOccupancyThreshold: p2p.DefaultPeerIdleOccupancyThreshold},
+		P2P: &P2PConfig{
+			BulkPort:                   defaultBulkPort,
+			PeerRequestBurst:           peerpolicy.DefaultRequestBurst,
+			PeerGossipBurst:            peerpolicy.DefaultGossipBurst,
+			PeerHashBurst:              peerpolicy.DefaultHashBurst,
+			PeerByteBurst:              peerpolicy.DefaultByteBurst,
+			PeerReputation:             true,
+			PeerIdleEviction:           true,
+			PeerIdleGracePeriod:        peerpolicy.IdleTimeout,
+			PeerIdleMaxRemovals:        1,
+			PeerIdleReconnectCooldown:  p2p.DefaultPeerIdleReconnectCooldown,
+			PeerIdleOccupancyThreshold: p2p.DefaultPeerIdleOccupancyThreshold,
+		},
 		Cache:  &CacheConfig{},
 		Sealer: &SealerConfig{},
 		// HCL configs don't start from DefaultConfig, so an omitted

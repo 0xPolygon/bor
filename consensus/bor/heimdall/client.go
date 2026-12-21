@@ -128,7 +128,6 @@ func newHeimdallHTTPClient(urlString string, timeout time.Duration, rootCAs *x50
 
 	tlsConf := &tls.Config{
 		MinVersion: tls.VersionTLS13,
-		ServerName: u.Hostname(),
 		RootCAs:    rootCAs,
 	}
 

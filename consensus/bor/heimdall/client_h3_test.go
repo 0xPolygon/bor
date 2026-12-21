@@ -1,6 +1,7 @@
 package heimdall
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	ctypes "github.com/cometbft/cometbft/rpc/core/types"
+	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/stretchr/testify/require"
 )
@@ -67,6 +69,56 @@ func TestNewHeimdallClientFetchStatusOverQUIC(t *testing.T) {
 	status, err := client.FetchStatus(t.Context())
 	require.NoError(t, err)
 	require.NotNil(t, status)
+}
+
+func TestHeimdallHTTP3Redirect(t *testing.T) {
+	tlsConf, roots, err := newTestQUICServerTLSConfig()
+	require.NoError(t, err)
+	conn, err := new(net.ListenConfig).ListenPacket(t.Context(), "udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, conn.Close()) })
+	server := &http3.Server{
+		TLSConfig: tlsConf,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/status" {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			http.Redirect(w, r, "https://"+r.URL.Path[1:]+"/status", http.StatusFound)
+		}),
+	}
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(conn) }()
+	t.Cleanup(func() {
+		require.NoError(t, server.Close())
+		require.ErrorIs(t, <-done, http.ErrServerClosed)
+	})
+	client, err := newHeimdallClientWithRootCAs("h3://"+conn.LocalAddr().String(), 5*time.Second, roots)
+	require.NoError(t, err)
+	t.Cleanup(client.Close)
+	// Route both names to the test listener, preserving the transport's TLS identity.
+	client.client.Transport.(*http3.Transport).Dial = func(ctx context.Context, _ string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
+		return quic.DialAddr(ctx, conn.LocalAddr().String(), tlsCfg, cfg)
+	}
+	for _, host := range []string{"backend.test", "other.test"} {
+		t.Run(host, func(t *testing.T) {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, client.urlString+"/"+host, nil)
+			require.NoError(t, err)
+			res, err := client.client.Do(req)
+			if err == nil {
+				require.NoError(t, res.Body.Close())
+			}
+			if host == "backend.test" {
+				require.NoError(t, err)
+				require.Equal(t, http.StatusOK, res.StatusCode)
+				require.Equal(t, host, res.Request.URL.Host)
+			} else {
+				var mismatch x509.HostnameError
+				require.ErrorAs(t, err, &mismatch)
+				require.Equal(t, host, mismatch.Host)
+			}
+		})
+	}
 }
 
 func TestNewHeimdallClientRejectsInvalidQUICEndpoint(t *testing.T) {
@@ -186,6 +238,7 @@ func newTestQUICServerTLSConfig() (*tls.Config, *x509.CertPool, error) {
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
+		DNSNames:              []string{"backend.test"},
 		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
 	}
 
