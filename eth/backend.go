@@ -237,6 +237,10 @@ func configureMinerForSequencer(config *ethconfig.Config, chainConfig *params.Ch
 // New creates a new Ethereum object (including the initialisation of the common Ethereum object),
 // whose lifecycle will be managed by the provided node.
 func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
+	config.PeerBurstLimits = config.PeerBurstLimits.WithDefaults()
+	if err := config.PeerBurstLimits.Validate(); err != nil {
+		return nil, err
+	}
 	// Ensure configuration values are compatible and sane
 	if !config.SyncMode.IsValid() {
 		return nil, fmt.Errorf("invalid sync mode %d", config.SyncMode)
@@ -556,6 +560,7 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 		txAnnouncementOnly:      eth.p2pServer.TxAnnouncementOnly,
 		disableTxPropagation:    eth.p2pServer.DisableTxPropagation,
 		peerReputation:          eth.config.PeerReputation,
+		peerBurstLimits:         eth.config.PeerBurstLimits,
 		peerReputationMetrics:   eth.config.PeerReputationPerPeerMetrics,
 		witnessProtocol:         eth.config.WitnessProtocol,
 		syncWithWitnesses:       eth.config.SyncWithWitnesses,
@@ -841,7 +846,7 @@ func (s *Ethereum) SetAuthorized(authorized bool) {
 // Protocols returns all the currently configured
 // network protocols to start.
 func (s *Ethereum) Protocols() []p2p.Protocol {
-	protos := eth.MakeProtocols((*ethHandler)(s.handler), s.networkID, s.discmix)
+	protos := eth.MakeProtocolsWithBurstLimits((*ethHandler)(s.handler), s.networkID, s.discmix, s.config.PeerBurstLimits)
 	// snap/1 is only registered when the snapshot cache is enabled and NoSnapServing is false.
 	// Setting NoSnapServing=true disables snap/1 entirely: the node will neither serve snap sync
 	// requests nor be able to sync state via snap/1 itself. The in-memory snapshot tree (used for
