@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"io"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -88,10 +87,62 @@ func TestRoutedCompletedWriteAcrossLaneLoss(t *testing.T) {
 	defer rw.Close()
 	require.NoError(t, rw.WriteMsg(Msg{Size: 1, Payload: bytes.NewReader([]byte{1})}))
 	lane.results <- scriptedResult{err: io.EOF}
-	require.Eventually(t, func() bool { return !rw.HasBulk() }, time.Second, time.Millisecond)
-	require.NoError(t, rw.WriteMsg(Msg{Size: 1, Payload: bytes.NewReader([]byte{2})}))
+	waitRoutedClosed(t, rw.Done())
+	require.ErrorIs(t, rw.WriteMsg(Msg{Size: 1, Payload: bytes.NewReader([]byte{2})}), io.EOF)
 	require.Equal(t, [][]byte{{1}}, lane.payloads)
-	require.Equal(t, [][]byte{{2}}, primary.payloads)
+	require.Empty(t, primary.payloads)
+}
+
+type routedWriteLane struct {
+	*countedRoutedRW
+	write func() error
+}
+
+func (lane *routedWriteLane) WriteMsg(Msg) error { return lane.write() }
+
+func TestRoutedLaneLossDuringWrite(t *testing.T) {
+	for _, name := range []string{"failed", "replaced"} {
+		t.Run(name, func(t *testing.T) {
+			primary := newCountedRoutedRW()
+			lane := &routedWriteLane{countedRoutedRW: newCountedRoutedRW()}
+			started := make(chan struct{})
+			lane.write = func() error {
+				close(started)
+				<-lane.closed
+				return nil
+			}
+			rw := NewRoutedMsgReadWriter(primary, lane, func(uint64) bool { return true }).(*routedMsgReadWriter)
+			defer rw.Close()
+			result := make(chan error, 1)
+			go func() { result <- SendItems(rw, 2, uint64(42)) }()
+			waitRoutedClosed(t, started)
+			if name == "replaced" {
+				rw.AttachBulk(newCountedRoutedRW())
+				require.NoError(t, <-result)
+				require.NoError(t, SendItems(rw, 2, uint64(43)))
+				require.True(t, rw.HasBulk())
+				return
+			}
+			lane.results <- scriptedResult{err: io.ErrUnexpectedEOF}
+			waitRoutedClosed(t, rw.Done())
+			require.ErrorIs(t, <-result, io.ErrUnexpectedEOF)
+		})
+	}
+}
+
+func TestRoutedFailedWriteAfterSuccess(t *testing.T) {
+	primary := &recordingPrimary{stressMsgRW: newStressMsgRW()}
+	defer primary.Close()
+	lane := &routedWriteLane{countedRoutedRW: newCountedRoutedRW()}
+	lane.write = func() error { return nil }
+	rw := NewRoutedMsgReadWriter(primary, lane, func(uint64) bool { return true }).(*routedMsgReadWriter)
+	defer rw.Close()
+	require.NoError(t, SendItems(rw, 2, uint64(42)))
+	// The second frame committed no bytes, but the first may still be buffered.
+	lane.write = func() error { return &bulkWriteError{err: io.ErrClosedPipe} }
+	require.ErrorIs(t, SendItems(rw, 2, uint64(43)), io.ErrClosedPipe)
+	waitRoutedClosed(t, rw.Done())
+	require.Empty(t, primary.payloads)
 }
 
 func TestRoutedPrimaryEventsAfterFallback(t *testing.T) {

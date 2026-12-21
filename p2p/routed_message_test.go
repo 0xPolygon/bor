@@ -813,11 +813,13 @@ func TestMultiChannelRoutedMsgReadWriterConcurrentAttachAndTraffic(t *testing.T)
 			currentControl = nextControl
 			currentBulk = nextBulk
 		}
+		// Replacing a lane is safe during traffic. Losing an active lane
+		// after a successful write is terminal, so finish the writes first.
+		writeWG.Wait()
 		currentControl.Close()
 		currentBulk.Close()
 	}()
 
-	writeWG.Wait()
 	attachWG.Wait()
 	primary.Close()
 	readWG.Wait()

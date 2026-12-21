@@ -147,6 +147,10 @@ type routedBulkLane struct {
 	cancel    context.CancelFunc
 	closeOnce sync.Once
 	closeErr  error
+
+	// Guarded by bulkMu. A successful stream write has no delivery receipt.
+	sent    bool
+	failure error
 }
 
 type routedRead struct {
@@ -224,17 +228,21 @@ func (rw *routedMsgReadWriter) WriteMsg(msg Msg) error {
 	bulkMsg.Payload = bytes.NewReader(payload)
 	err = lane.rw.WriteMsg(bulkMsg)
 	if err == nil {
+		if err := rw.recordBulkWrite(lane); err != nil {
+			rw.failWrite(err)
+			return err
+		}
 		if ev, ok := rw.primary.(*msgEventer); ok {
 			ev.emit(PeerEventTypeMsgSend, msg)
 		}
 		return nil
 	}
-	rw.clearBulk(lane.id)
+	deliveryUncertain := rw.retireBulk(lane, err)
 	lane.closeReader()
 	err = errors.Join(err, lane.closeErr)
 	// Only the transport can confirm that replay will not duplicate a frame.
 	var writeErr *bulkWriteError
-	if !errors.As(err, &writeErr) || writeErr.committed {
+	if deliveryUncertain || !errors.As(err, &writeErr) || writeErr.committed {
 		rw.failWrite(err)
 		return err
 	}
@@ -348,15 +356,27 @@ func (rw *routedMsgReadWriter) isCurrentBulk(id uint64) bool {
 	return rw.hasBulkLane(id)
 }
 
-func (rw *routedMsgReadWriter) clearBulk(id uint64) {
+// A read failure can race the return from WriteMsg. Whichever finishes
+// second must end the peer so its outstanding work can be reassigned.
+func (rw *routedMsgReadWriter) recordBulkWrite(lane *routedBulkLane) error {
 	rw.bulkMu.Lock()
 	defer rw.bulkMu.Unlock()
+	lane.sent = true
+	return lane.failure
+}
 
+// retireBulk reports whether a failed lane could have lost a buffered write.
+// A deliberate replacement has already removed the old lane from the map.
+func (rw *routedMsgReadWriter) retireBulk(lane *routedBulkLane, err error) bool {
+	rw.bulkMu.Lock()
+	defer rw.bulkMu.Unlock()
 	for name, candidate := range rw.bulks {
-		if candidate.id == id {
+		if candidate == lane {
+			lane.failure = err
 			delete(rw.bulks, name)
 		}
 	}
+	return lane.sent && lane.failure != nil
 }
 
 func (rw *routedMsgReadWriter) failBulkRead(lane *routedBulkLane, err error) {
@@ -371,7 +391,9 @@ func (rw *routedMsgReadWriter) failBulkRead(lane *routedBulkLane, err error) {
 			lane.stats.markChannelReadError(lane.channel)
 		}
 	}
-	rw.clearBulk(lane.id)
+	if rw.retireBulk(lane, err) {
+		rw.failWrite(err)
+	}
 }
 
 func (rw *routedMsgReadWriter) readPrimaryLoop() {

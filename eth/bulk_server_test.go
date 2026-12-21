@@ -2,9 +2,11 @@ package eth
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/eth/protocols/eth"
 	"github.com/ethereum/go-ethereum/eth/protocols/snap"
@@ -106,6 +108,41 @@ func TestHandlerBulkSidecarAttachment(t *testing.T) {
 	status, err := NewAdminAPI(&Ethereum{p2pServer: &p2p.Server{}}).BulkSidecarStatus()
 	require.NoError(t, err)
 	require.Equal(t, &p2p.BulkSidecarStatus{}, status)
+}
+
+func TestHandlerBulkSidecarLostRequest(t *testing.T) {
+	left, leftPeers := newBulkProtocolServer(t)
+	right, rightPeers := newBulkProtocolServer(t)
+	require.NoError(t, left.LocalNode().Database().UpdateNode(right.Self()))
+	require.NoError(t, right.LocalNode().Database().UpdateNode(left.Self()))
+	left.AddPeer(right.Self())
+	a, b := receiveBulkTestPeers(t, leftPeers), receiveBulkTestPeers(t, rightPeers)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var lanes sync.WaitGroup
+	lanes.Go(func() {
+		attachBulkChannel(ctx, left.BulkSidecar(), a.eth.Peer, "eth-control", a.eth.AttachBulkChannelRW)
+	})
+	lanes.Go(func() {
+		attachBulkChannel(ctx, right.BulkSidecar(), b.eth.Peer, "eth-control", b.eth.AttachBulkChannelRW)
+	})
+	lanes.Wait()
+	require.True(t, a.eth.HasBulkRW())
+	require.True(t, b.eth.HasBulkRW())
+
+	// The remote handler never consumes the request. Losing only the QUIC
+	// connection must retire the peer carrying this outstanding request.
+	req, err := a.eth.RequestOneHeader(common.Hash{1}, make(chan *eth.Response, 1))
+	require.NoError(t, err)
+	right.BulkSidecar().DropPeer(b.eth.Peer.ID())
+	select {
+	case <-a.eth.Peer.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("outstanding request survived loss of its QUIC lane")
+	}
+	require.Eventually(t, func() bool { return left.PeerCount() == 0 }, time.Second, time.Millisecond)
+	require.ErrorIs(t, req.Close(), eth.ErrDisconnected)
 }
 
 func TestHandlerBulkSidecarMissedLane(t *testing.T) {
