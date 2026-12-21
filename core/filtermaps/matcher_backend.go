@@ -121,9 +121,16 @@ func (fm *FilterMapsMatcherBackend) GetLogByLvIndex(ctx context.Context, lvIndex
 	if err := fm.f.indexLock.RLockCtx(ctx); err != nil {
 		return nil, err
 	}
-	defer fm.f.indexLock.RUnlock()
+	view := fm.f.indexedView
+	blockNumber, lvPointer, ok, err := fm.f.getLogBlock(lvIndex)
+	fm.f.indexLock.RUnlock()
 
-	return fm.f.getLogByLvIndex(lvIndex)
+	if !ok || err != nil {
+		return nil, err
+	}
+	// Retrieving the receipts is expensive and does not access the log index.
+	// Do it without holding the lock so that it does not delay the indexer.
+	return fm.f.getLogInBlock(view, blockNumber, lvPointer, lvIndex)
 }
 
 // synced signals to the matcher that has triggered a synchronisation that it

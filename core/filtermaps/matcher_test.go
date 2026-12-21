@@ -181,3 +181,140 @@ func TestMatcherDuringHeadMapRewrite(t *testing.T) {
 		t.Fatalf("search for block %d returned %d logs, expected log not found: %v", searchBlock, len(logs), *log)
 	}
 }
+
+// TestGetLogByLvIndexReadsReceiptsWithoutIndexLock checks that log lookups read
+// block receipts after releasing indexLock, so that eth_getLogs does not hold
+// back the map renderer while deriving receipt fields.
+func TestGetLogByLvIndexReadsReceiptsWithoutIndexLock(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+
+	ts.chain.addBlocks(10, 10, 10, 4, true)
+	ts.setHistory(0, false)
+	ts.fm.WaitIdle()
+
+	mb := ts.fm.NewMatcherBackend()
+	defer mb.Close()
+
+	var lockedReads int
+	ts.chain.lock.Lock()
+	ts.chain.receiptsHook = func() {
+		if !ts.fm.indexLock.sem.TryAcquire(maxIndexReaders) {
+			lockedReads++
+			return
+		}
+		ts.fm.indexLock.sem.Release(maxIndexReaders)
+	}
+	ts.chain.lock.Unlock()
+
+	var found bool
+	for number := range ts.chain.CurrentBlock().Number.Uint64() + 1 {
+		lvIndex, err := mb.GetBlockLvPointer(t.Context(), number)
+		if err != nil {
+			t.Fatalf("GetBlockLvPointer(%d) error: %v", number, err)
+		}
+		log, err := mb.GetLogByLvIndex(t.Context(), lvIndex)
+		if err != nil {
+			t.Fatalf("GetLogByLvIndex(%d) error: %v", lvIndex, err)
+		}
+		found = found || log != nil
+	}
+	if !found {
+		t.Fatal("no logs found")
+	}
+	if lockedReads != 0 {
+		t.Fatalf("%d receipt reads happened while indexLock was held", lockedReads)
+	}
+}
+
+// TestChainViewBlockHashAfterReorg checks that a chain view keeps resolving its
+// own blocks after the chain reorgs, so receipts read through a view captured
+// under indexLock belong to the blocks that were indexed.
+func TestChainViewBlockHashAfterReorg(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+
+	ts.chain.addBlocks(20, 2, 2, 2, true)
+	oldChain := ts.chain.getCanonicalChain()
+	view := NewChainView(ts.chain, 20, oldChain[20])
+
+	ts.chain.setHead(10)
+	ts.chain.addBlocks(15, 2, 2, 2, true)
+	if ts.chain.GetCanonicalHash(15) == oldChain[15] {
+		t.Fatal("reorg did not replace block 15")
+	}
+	for _, number := range []uint64{5, 10, 11, 15, 19} {
+		if got := view.BlockHash(number); got != oldChain[number] {
+			t.Errorf("block %d: got hash %x, want %x", number, got, oldChain[number])
+		}
+	}
+
+	// A view whose reorged-out headers are gone cannot resolve its blocks.
+	midChain := ts.chain.getCanonicalChain()
+	staleView := NewChainView(ts.chain, 25, midChain[25])
+	ts.chain.setHead(10)
+	ts.chain.addBlocks(15, 2, 2, 2, true)
+	ts.chain.lock.Lock()
+	for _, hash := range midChain[11:] {
+		delete(ts.chain.blocks, hash)
+	}
+	ts.chain.lock.Unlock()
+	if got := staleView.BlockHash(5); got != (common.Hash{}) {
+		t.Errorf("stale view block 5: got hash %x, want empty hash", got)
+	}
+}
+
+// TestGetLogByLvIndexOutsideIndexedRange checks that a log value index past the
+// indexed range returns no log and no error, without reading any receipts.
+func TestGetLogByLvIndexOutsideIndexedRange(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+
+	ts.chain.addBlocks(10, 10, 10, 4, true)
+	ts.setHistory(0, false)
+	ts.fm.WaitIdle()
+
+	mb := ts.fm.NewMatcherBackend()
+	defer mb.Close()
+
+	var reads int
+	ts.chain.lock.Lock()
+	ts.chain.receiptsHook = func() { reads++ }
+	ts.chain.lock.Unlock()
+
+	lvIndex := uint64(ts.fm.indexedRange.maps.AfterLast()) << ts.fm.logValuesPerMap
+	log, err := mb.GetLogByLvIndex(t.Context(), lvIndex)
+	if log != nil || err != nil {
+		t.Fatalf("GetLogByLvIndex(%d) = %v, %v; want nil, nil", lvIndex, log, err)
+	}
+	if reads != 0 {
+		t.Fatalf("%d receipt reads for an index outside the indexed range", reads)
+	}
+}
+
+// TestGetLogByLvIndexMissingReceipts checks that a lookup in a block whose
+// receipts are unavailable returns an error instead of no log.
+func TestGetLogByLvIndexMissingReceipts(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+
+	ts.chain.addBlocks(10, 10, 10, 4, true)
+	ts.setHistory(0, false)
+	ts.fm.WaitIdle()
+
+	mb := ts.fm.NewMatcherBackend()
+	defer mb.Close()
+
+	const number = 5
+	lvIndex, err := mb.GetBlockLvPointer(t.Context(), number)
+	if err != nil {
+		t.Fatalf("GetBlockLvPointer(%d) error: %v", number, err)
+	}
+	ts.chain.lock.Lock()
+	delete(ts.chain.receipts, ts.chain.canonical[number])
+	ts.chain.lock.Unlock()
+
+	if log, err := mb.GetLogByLvIndex(t.Context(), lvIndex); err == nil {
+		t.Fatalf("GetLogByLvIndex(%d) = %v, nil; want an error", lvIndex, log)
+	}
+}
