@@ -15,34 +15,35 @@ import (
 	"github.com/ethereum/go-ethereum/log"
 )
 
-func TestBulkStalledHeadersLeaveRoomForOtherPeers(t *testing.T) {
+func TestBulkStalledPayloadsReleaseAdmission(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pool := newBulkBufferPool()
 		var header [bulkFrameHeaderSize]byte
 		binary.BigEndian.PutUint32(header[8:], bulkMaxMessageSize)
-		for range bulkNodeBufferLimit / bulkPeerBufferLimit {
+		for range (bulkNodeBufferLimit / 2) / bulkMaxMessageSize {
 			budget := pool.newBudget()
-			for range bulkPeerBufferLimit / bulkMaxMessageSize {
-				sender, receiver := net.Pipe()
-				defer sender.Close()
-				rw := NewMultiChannelRoutedMsgReadWriter(newCountedRoutedRW(), func(uint64) string { return "bulk" }).(*routedMsgReadWriter)
-				defer rw.Close()
-				rw.buffers = budget
-				rw.AttachBulkChannel("bulk", &bulkStreamMsgRW{stream: receiver, log: log.New()})
-				_, err := sender.Write(header[:])
-				require.NoError(t, err)
-			}
+			sender, receiver := net.Pipe()
+			defer sender.Close()
+			rw := NewMultiChannelRoutedMsgReadWriter(newCountedRoutedRW(), func(uint64) string { return "bulk" }).(*routedMsgReadWriter)
+			defer rw.Close()
+			rw.buffers = budget
+			rw.AttachBulkChannel("bulk", &bulkStreamMsgRW{stream: receiver, log: log.New()})
+			_, err := sender.Write(header[:])
+			require.NoError(t, err)
 		}
 		synctest.Wait()
+		require.False(t, pool.global.TryAcquire(1))
 		other, lane := newBudgetRoutedRW(t, pool.newBudget())
 		defer other.Close()
 		lane.PushMsg(2)
-		msg := readRoutedTestMessage(t, other)
-		require.NoError(t, msg.Discard())
 		time.Sleep(bulkMessageReadTimeout)
 		synctest.Wait()
-		require.True(t, pool.global.TryAcquire(bulkNodeBufferLimit))
-		pool.global.Release(bulkNodeBufferLimit)
+		require.True(t, other.HasBulk())
+		msg := readRoutedTestMessage(t, other)
+		require.NoError(t, msg.Discard())
+		synctest.Wait()
+		require.True(t, pool.global.TryAcquire(bulkNodeBufferLimit/2))
+		pool.global.Release(bulkNodeBufferLimit / 2)
 	})
 }
 
@@ -97,15 +98,24 @@ func TestBulkStalledLargeWrite(t *testing.T) {
 	})
 }
 
-func TestBulkPayloadPartialAdmission(t *testing.T) {
+func TestBulkPayloadAdmissionCancellation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		budget := testBulkBudget(2*bulkPayloadChunkSize, bulkPayloadChunkSize)
 		page := bytes.Repeat([]byte{1}, bulkPayloadChunkSize+1)
-		msg := Msg{Size: uint32(len(page)), Payload: bytes.NewReader(page)}
-		start := time.Now()
-		_, err := budget.readPayload(t.Context(), msg)
-		require.ErrorIs(t, err, context.DeadlineExceeded)
-		require.Equal(t, 5*time.Second, time.Since(start))
+		reader := bytes.NewReader(page)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			_, err := budget.readPayload(ctx, Msg{Size: uint32(len(page)), Payload: reader})
+			done <- err
+		}()
+		synctest.Wait()
+		time.Sleep(6 * time.Second)
+		synctest.Wait()
+		require.Equal(t, len(page), reader.Len())
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
 		assertBulkBudgetAvailable(t, budget, bulkPayloadChunkSize)
 	})
 }

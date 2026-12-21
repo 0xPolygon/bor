@@ -123,11 +123,11 @@ func TestServerBulkBufferOwnership(t *testing.T) {
 
 			// Exhausting node A's aggregate read allowance through one peer
 			// blocks A's other peer but leaves node B free to reserve.
-			require.True(t, a0.global.TryAcquire(bulkNodeBufferLimit))
+			require.True(t, a0.global.TryAcquire(bulkNodeBufferLimit/2))
 			require.False(t, a1.tryAcquire(1), "second peer must share the drained node budget")
 			require.True(t, b0.tryAcquire(1), "a different node must keep its own allowance")
 			b0.release(1)
-			a0.global.Release(bulkNodeBufferLimit)
+			a0.global.Release(bulkNodeBufferLimit / 2)
 			assertBulkBudgetAvailable(t, a1, bulkMaxMessageSize)
 
 			// Exhausting A's aggregate write allowance blocks A's writers but

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"sync"
-	"time"
 
 	"golang.org/x/sync/semaphore"
 )
@@ -16,8 +15,8 @@ const (
 	bulkNodeBufferLimit = 128 * 1024 * 1024
 )
 
-// Each node shares one application-copy allowance across its peers, separately
-// from QUIC receive windows.
+// Split the application-copy allowance evenly between reads and writes so
+// remote write flow control cannot consume receive capacity.
 type bulkBufferPool struct {
 	global      *semaphore.Weighted
 	writeGlobal *semaphore.Weighted
@@ -25,14 +24,14 @@ type bulkBufferPool struct {
 
 func newBulkBufferPool() *bulkBufferPool {
 	return &bulkBufferPool{
-		global:      semaphore.NewWeighted(bulkNodeBufferLimit),
+		global:      semaphore.NewWeighted(bulkNodeBufferLimit / 2),
 		writeGlobal: semaphore.NewWeighted(bulkNodeBufferLimit / 2),
 	}
 }
 
 func (p *bulkBufferPool) newBudget() *bulkBufferBudget {
 	return &bulkBufferBudget{
-		peer:        semaphore.NewWeighted(bulkPeerBufferLimit),
+		peer:        semaphore.NewWeighted(bulkPeerBufferLimit / 2),
 		global:      p.global,
 		writePeer:   semaphore.NewWeighted(bulkPeerBufferLimit / 2),
 		writeGlobal: p.writeGlobal,
@@ -88,7 +87,6 @@ func (b *bulkBufferBudget) release(size uint32) {
 }
 
 func (b *bulkBufferBudget) tryAcquireWrite(size uint32) bool {
-	// Reserve receive capacity even when writes stall on remote flow control.
 	if !b.writePeer.TryAcquire(int64(size)) {
 		return false
 	}
@@ -96,16 +94,10 @@ func (b *bulkBufferBudget) tryAcquireWrite(size uint32) bool {
 		b.writePeer.Release(int64(size))
 		return false
 	}
-	if !b.tryAcquire(size) {
-		b.writeGlobal.Release(int64(size))
-		b.writePeer.Release(int64(size))
-		return false
-	}
 	return true
 }
 
 func (b *bulkBufferBudget) releaseWrite(size uint32) {
-	b.release(size)
 	b.writeGlobal.Release(int64(size))
 	b.writePeer.Release(int64(size))
 }
@@ -118,42 +110,31 @@ type bulkBufferedPayload struct {
 	size    uint32
 }
 
-// Reserve one chunk at a time so an idle sender holds only a small part of
-// the node budget. Deliver the frame only after the last chunk is complete.
+// Reserve the whole frame before reading so partial frames cannot exhaust the
+// allowance while waiting for one another. Allocate only as data arrives.
 func (b *bulkBufferBudget) readPayload(ctx context.Context, msg Msg) (*bulkBufferedPayload, error) {
-	p := &bulkBufferedPayload{budget: b}
-	for p.size < msg.Size {
-		n := min(msg.Size-p.size, bulkPayloadChunkSize)
-		if err := b.acquireChunk(ctx, n, p.size != 0); err != nil {
-			p.release()
-			return nil, err
-		}
+	if msg.Size == 0 {
+		return new(bulkBufferedPayload), nil
+	}
+	if err := b.acquire(ctx, msg.Size); err != nil {
+		return nil, err
+	}
+	p := &bulkBufferedPayload{budget: b, size: msg.Size}
+	for read := uint32(0); read < msg.Size; {
+		n := min(msg.Size-read, bulkPayloadChunkSize)
 		chunk := make([]byte, n)
-		p.size += n
 		if _, err := io.ReadFull(msg.Payload, chunk); err != nil {
 			p.release()
 			return nil, fmt.Errorf("buffer routed message payload: %w", err)
 		}
-		if p.size == n {
+		if read == 0 {
 			p.reader.Reset(chunk)
 		} else {
 			p.pending = append(p.pending, chunk)
 		}
+		read += n
 	}
 	return p, nil
-}
-
-func (b *bulkBufferBudget) acquireChunk(ctx context.Context, n uint32, partial bool) error {
-	if !partial {
-		return b.acquire(ctx, n)
-	}
-	if b.tryAcquire(n) {
-		return nil
-	}
-	// Partial frames can otherwise fill the pool and wait for each other forever.
-	wait, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	return b.acquire(wait, n)
 }
 
 func (p *bulkBufferedPayload) Read(buf []byte) (int, error) {

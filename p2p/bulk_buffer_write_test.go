@@ -18,8 +18,8 @@ func TestBulkBufferWriteHeadroom(t *testing.T) {
 			}
 			require.True(t, budget.tryAcquireWrite(2))
 			require.False(t, budget.tryAcquireWrite(1))
-			require.True(t, budget.tryAcquire(2), "writes must leave receive capacity")
-			budget.release(2)
+			require.True(t, budget.tryAcquire(4), "writes must leave the entire receive allowance available")
+			budget.release(4)
 			budget.releaseWrite(2)
 			assertBulkBudgetAvailable(t, budget, 2)
 			peerLimit, processLimit := int64(4), int64(4)
@@ -36,13 +36,35 @@ func TestBulkBufferWriteHeadroom(t *testing.T) {
 	}
 }
 
+func TestBulkBufferReadWriteIsolation(t *testing.T) {
+	budget := testBulkBudget(4, 4)
+	require.True(t, budget.tryAcquire(4))
+	require.True(t, budget.tryAcquireWrite(4), "read reservations must not block writes")
+	require.False(t, budget.tryAcquire(1))
+	require.False(t, budget.tryAcquireWrite(1))
+	budget.releaseWrite(4)
+	require.False(t, budget.tryAcquire(1), "releasing writes must not return receive allowance")
+	budget.release(4)
+	assertBulkBudgetAvailable(t, budget, 4)
+}
+
+func TestBulkBufferDefaultReadLimits(t *testing.T) {
+	budget := newBulkBufferBudget()
+	require.True(t, budget.peer.TryAcquire(bulkPeerBufferLimit/2))
+	require.False(t, budget.peer.TryAcquire(1))
+	budget.peer.Release(bulkPeerBufferLimit / 2)
+	require.True(t, budget.global.TryAcquire(bulkNodeBufferLimit/2))
+	require.False(t, budget.global.TryAcquire(1))
+	budget.global.Release(bulkNodeBufferLimit / 2)
+}
+
 func TestBulkBufferWriteAdmissionRollback(t *testing.T) {
 	for _, scope := range []string{"peer", "global"} {
 		t.Run(scope, func(t *testing.T) {
 			budget := testBulkBudget(4, 4)
-			occupied := budget.peer
+			occupied := budget.writePeer
 			if scope == "global" {
-				occupied = budget.global
+				occupied = budget.writeGlobal
 			}
 			require.True(t, occupied.TryAcquire(4))
 			require.False(t, budget.tryAcquireWrite(4))

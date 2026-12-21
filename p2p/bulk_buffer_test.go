@@ -229,9 +229,9 @@ func TestRoutedBufferWriteFallback(t *testing.T) {
 	for _, globalFull := range []bool{false, true} {
 		t.Run(map[bool]string{true: "global", false: "peer"}[globalFull], func(t *testing.T) {
 			budget := testBulkBudget(4, 4)
-			occupied := budget.peer
+			occupied := budget.writePeer
 			if globalFull {
-				occupied = budget.global
+				occupied = budget.writeGlobal
 			}
 			require.True(t, occupied.TryAcquire(4))
 			primary := &recordingPrimary{stressMsgRW: newStressMsgRW()}
