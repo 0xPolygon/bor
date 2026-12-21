@@ -74,6 +74,27 @@ func TestBulkChannelHandshakeIsolation(t *testing.T) {
 	}
 }
 
+func TestBulkChannelHandshakeInvalidVersion(t *testing.T) {
+	left, _, lp, _ := channelReadyTestServers(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	conn, err := left.bulk.peerSession(lp.Node(), lp).ensureConn(ctx)
+	require.NoError(t, err)
+	stream, err := conn.OpenStreamSync(ctx)
+	require.NoError(t, err)
+	// A protocol violation must still end the session, even though a reset
+	// during a valid hello only abandons its own lane.
+	require.NoError(t, writeBulkControl(stream, bulkChannelHello{Version: bulkSidecarVersion + 1, Channel: "eth-control"}))
+	select {
+	case <-conn.Context().Done():
+		var appErr *quic.ApplicationError
+		require.ErrorAs(t, context.Cause(conn.Context()), &appErr)
+		require.Equal(t, bulkSidecarProtocolError, appErr.ErrorCode)
+	case <-ctx.Done():
+		t.Fatal("invalid channel version left the session open")
+	}
+}
+
 func TestBulkChannelConcurrentRegistration(t *testing.T) {
 	session := newHelloTestSession()
 	var workers sync.WaitGroup

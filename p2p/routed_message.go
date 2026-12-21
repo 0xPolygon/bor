@@ -228,14 +228,7 @@ func (rw *routedMsgReadWriter) WriteMsg(msg Msg) error {
 	bulkMsg.Payload = bytes.NewReader(payload)
 	err = lane.rw.WriteMsg(bulkMsg)
 	if err == nil {
-		if err := rw.recordBulkWrite(lane); err != nil {
-			rw.failWrite(err)
-			return err
-		}
-		if ev, ok := rw.primary.(*msgEventer); ok {
-			ev.emit(PeerEventTypeMsgSend, msg)
-		}
-		return nil
+		return rw.completeBulkWrite(lane, msg)
 	}
 	deliveryUncertain := rw.retireBulk(lane, err)
 	lane.closeReader()
@@ -358,11 +351,19 @@ func (rw *routedMsgReadWriter) isCurrentBulk(id uint64) bool {
 
 // A read failure can race the return from WriteMsg. Whichever finishes
 // second must end the peer so its outstanding work can be reassigned.
-func (rw *routedMsgReadWriter) recordBulkWrite(lane *routedBulkLane) error {
+func (rw *routedMsgReadWriter) completeBulkWrite(lane *routedBulkLane, msg Msg) error {
 	rw.bulkMu.Lock()
-	defer rw.bulkMu.Unlock()
 	lane.sent = true
-	return lane.failure
+	err := lane.failure
+	rw.bulkMu.Unlock()
+	if err != nil {
+		rw.failWrite(err)
+		return err
+	}
+	if ev, ok := rw.primary.(*msgEventer); ok {
+		ev.emit(PeerEventTypeMsgSend, msg)
+	}
+	return nil
 }
 
 // retireBulk reports whether a failed lane could have lost a buffered write.

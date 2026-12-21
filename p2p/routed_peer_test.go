@@ -88,6 +88,9 @@ func TestRoutedCompletedWriteAcrossLaneLoss(t *testing.T) {
 	require.NoError(t, rw.WriteMsg(Msg{Size: 1, Payload: bytes.NewReader([]byte{1})}))
 	lane.results <- scriptedResult{err: io.EOF}
 	waitRoutedClosed(t, rw.Done())
+	// A concurrent read may have won the select just as the lane failed.
+	_, err := rw.deliver(routedRead{msg: Msg{Code: 1}, laneClosed: lane.closed})
+	require.ErrorIs(t, err, io.EOF)
 	require.ErrorIs(t, rw.WriteMsg(Msg{Size: 1, Payload: bytes.NewReader([]byte{2})}), io.EOF)
 	require.Equal(t, [][]byte{{1}}, lane.payloads)
 	require.Empty(t, primary.payloads)
