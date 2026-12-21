@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ecdsa"
 	"math/big"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -242,6 +243,8 @@ func TestCommitTransactionsDefersRunningHeavyWarm(t *testing.T) {
 
 	// commit builds a fresh block whose announce time is `ahead` from now
 	// and returns how many of txs were committed.
+	// prefetched is the block prefetcher's set of txs it ran in full (nil = none).
+	var prefetched *sync.Map
 	commit := func(ahead time.Duration) int {
 		parent := backend.chain.CurrentBlock()
 		statedb, _, prefetchReader, processReader, err := backend.chain.StateAtWithReaders(parent.Root)
@@ -256,6 +259,7 @@ func TestCommitTransactionsDefersRunningHeavyWarm(t *testing.T) {
 		}, false)
 		require.NoError(t, err)
 		work.header.ActualTime = time.Now().Add(ahead)
+		work.prefetchedTxHashes = prefetched
 
 		signer := types.MakeSigner(&chainConfig, work.header.Number, work.header.Time)
 		var lazy []*txpool.LazyTransaction
@@ -303,6 +307,16 @@ func TestCommitTransactionsDefersRunningHeavyWarm(t *testing.T) {
 	// Continuous building near the deadline: still skip (the tx moves to the
 	// next block warm instead of being killed by the deadline while cold).
 	require.Equal(t, 0, commit(sealMargin+50*time.Millisecond), "LLS near the deadline: still deferred")
+
+	// The block prefetcher already ran the tx in full: it is warm, so apply
+	// it even though its own warm is still running. Another prefetched tx
+	// does not lift the skip.
+	prefetched = &sync.Map{}
+	prefetched.Store(common.Hash{1}, struct{}{})
+	require.Equal(t, 0, commit(5*time.Second), "other tx prefetched: still deferred")
+	prefetched.Store(txs[0].Hash(), struct{}{})
+	require.Equal(t, 2, commit(5*time.Second), "prefetched in full: applied while its warm runs")
+	prefetched = nil
 
 	// Warm finished: apply.
 	setRunning(false)

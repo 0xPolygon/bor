@@ -887,6 +887,17 @@ func (w *worker) heavyDeferAllowed(env *environment) bool {
 	return w.sequencerPoll(env.header.Number) > 0
 }
 
+// prefetchedInFull reports whether the block prefetcher ran hash to the end
+// for this build, so its state is already warm.
+func prefetchedInFull(env *environment, hash common.Hash) bool {
+	if env.prefetchedTxHashes == nil {
+		return false
+	}
+	_, ok := env.prefetchedTxHashes.Load(hash)
+
+	return ok
+}
+
 // minerTip returns the current minimum miner tip.
 func (w *worker) minerTip() *uint256.Int {
 	w.mu.RLock()
@@ -1966,8 +1977,10 @@ mainloop:
 		// Pop) so a later pass applies it warm. A heavy tx is never applied
 		// cold while its own warm is pending: that cold apply is what runs
 		// into the deadline and empties the block. heavyDeferAllowed limits
-		// skipping to continuous building.
-		if w.heavyDeferAllowed(env) && w.heavyWarm.shouldDefer(tx) {
+		// skipping to continuous building. A tx the block prefetcher already
+		// ran in full is warm, so it is not skipped (an interrupted prefetch
+		// run is not recorded as a success).
+		if w.heavyDeferAllowed(env) && !prefetchedInFull(env, tx.Hash()) && w.heavyWarm.shouldDefer(tx) {
 			log.Trace("Deferring heavy transaction while its warm is pending", "hash", ltx.Hash)
 			txs.Pop()
 
