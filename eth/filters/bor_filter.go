@@ -120,13 +120,18 @@ func (f *BorBlockLogsFilter) Logs(ctx context.Context) ([]*types.Log, error) {
 		return nil, nil
 	}
 
-	// end on PIP-74, reduce to fit just on preHF blocks
+	// Gather all indexed logs, and finish with non indexed ones
+	return f.unindexedLogs(ctx, uint64(f.lastScanned(end)))
+}
+
+// lastScanned returns the last block up to end that can hold a bor receipt.
+// From PIP-74 on there are none, so the scan stops just before the fork.
+func (f *BorBlockLogsFilter) lastScanned(end int64) int64 {
 	if f.borConfig != nil && f.borConfig.IsMadhugiri(big.NewInt(end)) {
-		end = f.borConfig.MadhugiriBlock.Int64() - 1
+		return f.borConfig.MadhugiriBlock.Int64() - 1
 	}
 
-	// Gather all indexed logs, and finish with non indexed ones
-	return f.unindexedLogs(ctx, uint64(end))
+	return end
 }
 
 // resolveBlockNumber maps the negative rpc.BlockNumber sentinels onto concrete

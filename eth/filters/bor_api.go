@@ -3,6 +3,7 @@ package filters
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	ethereum "github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
@@ -13,6 +14,11 @@ import (
 )
 
 var errNoBorSprintConfig = errors.New("bor sprint config not set, bor block log ranges are unavailable")
+
+// defaultBorRangeLimit caps a bor log range query when no range limit is
+// configured. The scan has no index: it reads a header and a bor receipt for
+// every sprint end in the range, so an open range would walk the whole chain.
+const defaultBorRangeLimit = 100_000
 
 // SetChainConfig sets chain config
 func (api *FilterAPI) SetChainConfig(chainConfig *params.ChainConfig) {
@@ -120,8 +126,16 @@ func (api *FilterAPI) checkBorRange(ctx context.Context, filter *BorBlockLogsFil
 		return nil, &history.PrunedHistoryError{}
 	}
 
-	if err := checkBlockRangeLimit(filter.begin, filter.end, head, api.sys.cfg.RangeLimit); err != nil {
-		return nil, err
+	if limit := api.sys.cfg.RangeLimit; limit != 0 {
+		if err := checkBlockRangeLimit(filter.begin, filter.end, head, limit); err != nil {
+			return nil, err
+		}
+
+		return filter, nil
+	}
+
+	if filter.lastScanned(filter.end)-filter.begin > defaultBorRangeLimit {
+		return nil, fmt.Errorf("%w: bor log ranges are capped at %d blocks unless a range limit is set", errExceedBlockRangeLimit, defaultBorRangeLimit)
 	}
 
 	return filter, nil
