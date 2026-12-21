@@ -10,9 +10,12 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/rpc"
 )
 
@@ -84,4 +87,17 @@ func TestGetProofStorageRoot(t *testing.T) {
 	// Header root not in the database: the account trie cannot be opened.
 	_, err = NewBlockChainAPI(headerRootBackend{backend, common.Hash{0xde, 0xad}}).GetProof(ctx, contract, nil, latest)
 	require.Error(t, err)
+
+	// Account trie root present but its children missing: the account
+	// lookup fails and the error is returned.
+	var branch [17][]byte
+	for i := 0; i < 16; i++ {
+		branch[i] = common.Hash{0x01, byte(i)}.Bytes()
+	}
+	blob, err := rlp.EncodeToBytes(branch)
+	require.NoError(t, err)
+	brokenRoot := crypto.Keccak256Hash(blob)
+	rawdb.WriteLegacyTrieNode(backend.db, brokenRoot, blob)
+	_, err = NewBlockChainAPI(headerRootBackend{backend, brokenRoot}).GetProof(ctx, contract, nil, latest)
+	require.ErrorContains(t, err, "missing trie node")
 }
