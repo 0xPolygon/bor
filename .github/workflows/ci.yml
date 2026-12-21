@@ -113,12 +113,6 @@ jobs:
         os: [ubuntu-22.04] # List of OS: https://github.com/actions/virtual-environments
     runs-on: ${{ matrix.os }}
     steps:
-      - name: Free disk space for integration tests
-        run: |
-          df -h /
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
-          df -h /
-
       - uses: actions/checkout@v7
       - run: |
           git submodule update --init --recursive --force
