@@ -32,7 +32,7 @@ func (rw *bulkStreamMsgRW) requestFrame(msg Msg) error {
 			rw.log.Debug("Bulk admission stream close failed", "err", err)
 		}
 	}()
-	id := rw.stream.(*quic.Stream).StreamID()
+	id := rw.stream.(interface{ StreamID() quic.StreamID }).StreamID()
 	if id < 0 {
 		return errors.New("invalid bulk data stream ID")
 	}
@@ -77,16 +77,50 @@ func (s *bulkSession) acceptFrameRequest(conn *quic.Conn, stream bulkFrameStream
 }
 
 func (s *bulkSession) frameLane(conn *quic.Conn, channel string, streamID uint64) *bulkStreamMsgRW {
-	lane, _ := s.getChannel(channel)
-	rw, ok := lane.(*bulkStreamMsgRW)
-	if !ok || rw.conn != conn {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if s.closed || s.liveConnLocked() != conn {
 		return nil
 	}
-	id := rw.stream.(*quic.Stream).StreamID()
-	if id < 0 || uint64(id) != streamID {
-		return nil
+	if rw := s.opening[channel]; rw != nil && rw.matchesStream(streamID) {
+		return rw
 	}
-	return rw
+	if rw, ok := s.channels[channel].(*bulkStreamMsgRW); ok && rw.matchesStream(streamID) {
+		return rw
+	}
+	return nil
+}
+
+func (rw *bulkStreamMsgRW) matchesStream(streamID uint64) bool {
+	id := rw.stream.(interface{ StreamID() quic.StreamID }).StreamID()
+	return id >= 0 && uint64(id) == streamID
+}
+
+// The receiver can request admission as soon as its acknowledgement is sent.
+// Let it reserve against this stream before the opener reads that ack, while
+// keeping the lane hidden from protocol callers until the ack is validated.
+func (s *bulkSession) trackOpeningLane(rw *bulkStreamMsgRW) error {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if s.closed || s.liveConnLocked() != rw.conn {
+		return io.EOF
+	}
+	if s.opening[rw.channel] != nil {
+		return errBulkChannelDuplicate
+	}
+	if s.opening == nil {
+		s.opening = make(map[string]*bulkStreamMsgRW)
+	}
+	s.opening[rw.channel] = rw
+	return nil
+}
+
+func (s *bulkSession) untrackOpeningLane(rw *bulkStreamMsgRW) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if s.opening[rw.channel] == rw {
+		delete(s.opening, rw.channel)
+	}
 }
 
 func closeBulkAdmissionStream(stream bulkFrameStream) error {

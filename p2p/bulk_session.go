@@ -141,6 +141,10 @@ func (s *bulkSession) clearConnLocked() {
 		}
 	}
 	clear(s.channels)
+	for _, rw := range s.opening {
+		rw.closeGrants()
+	}
+	clear(s.opening)
 	for name, waiters := range s.waiters {
 		for _, waiter := range waiters {
 			waiter <- bulkChannelResult{err: io.EOF}
@@ -459,6 +463,12 @@ func (s *bulkSession) openChannelStream(ctx context.Context, conn *quic.Conn, st
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, errors.Join(err, rw.Close())
+	}
+	if conn != nil {
+		if err := s.trackOpeningLane(rw); err != nil {
+			return nil, errors.Join(err, rw.Close())
+		}
+		defer s.untrackOpeningLane(rw)
 	}
 	// Sending the hello may let the receiver claim ownership. From this point,
 	// its bounded ack-or-reset decides the outcome, even if the caller cancels.

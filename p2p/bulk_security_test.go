@@ -272,6 +272,7 @@ func TestBulkChannelRejectsStaleConnection(t *testing.T) {
 		} else {
 			_, err := session.openChannelStream(t.Context(), old, stream, "eth-bulk")
 			require.ErrorIs(t, err, io.EOF)
+			require.Zero(t, stream.Len(), "the stale connection must not send a hello")
 		}
 		assertHelloStreamClosed(t, stream)
 		require.Empty(t, session.channels)

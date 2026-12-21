@@ -124,6 +124,7 @@ type bulkSession struct {
 	dialCancel       context.CancelFunc
 	closed           bool
 	channels         map[string]MsgReadWriter
+	opening          map[string]*bulkStreamMsgRW
 	waiters          map[string][]chan bulkChannelResult
 }
 

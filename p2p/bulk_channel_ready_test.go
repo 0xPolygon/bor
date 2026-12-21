@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -49,6 +50,86 @@ func TestBulkChannelWaitsForReceiver(t *testing.T) {
 		require.NoError(t, ExpectMsg(pair[1], 5, []uint64{42}))
 		require.NoError(t, <-sent)
 	}
+}
+
+type heldBulkAckStream struct {
+	*quic.Stream
+	release <-chan struct{}
+}
+
+func (s *heldBulkAckStream) Read(p []byte) (int, error) {
+	<-s.release
+	return s.Stream.Read(p)
+}
+
+func TestBulkFrameAdmissionWhileOpenerReadsAcknowledgement(t *testing.T) {
+	left, right, lp, rp := channelReadyTestServers(t)
+	session := left.bulk.peerSession(lp.Node(), lp)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	conn, err := session.ensureConn(ctx)
+	require.NoError(t, err)
+	stream, err := conn.OpenStreamSync(ctx)
+	require.NoError(t, err)
+	hold := make(chan struct{})
+	release := sync.OnceFunc(func() { close(hold) })
+	t.Cleanup(release)
+	opened := make(chan bulkChannelResult, 1)
+	go func() {
+		rw, err := session.openChannelStream(ctx, conn, &heldBulkAckStream{stream, hold}, "eth-bulk")
+		opened <- bulkChannelResult{rw: rw, err: err}
+	}()
+
+	inbound, err := right.bulk.OpenChannelContext(ctx, rp, "eth-bulk")
+	require.NoError(t, err)
+	_, visible := session.getChannel("eth-bulk")
+	require.False(t, visible, "the pending lane must stay hidden from local callers")
+	require.NoError(t, SendItems(inbound, 5, uint64(42)))
+	release()
+
+	select {
+	case result := <-opened:
+		require.NoError(t, result.err)
+		require.NoError(t, ExpectMsg(result.rw, 5, []uint64{42}))
+		session.lock.Lock()
+		pending := len(session.opening)
+		session.lock.Unlock()
+		require.Zero(t, pending, "the acknowledged lane must leave the opening table")
+	case <-ctx.Done():
+		t.Fatal("the opener did not finish processing the acknowledgement")
+	}
+}
+
+type bulkOpeningTestStream struct {
+	helloTestStream
+	id quic.StreamID
+}
+
+func (s *bulkOpeningTestStream) StreamID() quic.StreamID { return s.id }
+
+func TestBulkFrameOpeningLaneLifecycle(t *testing.T) {
+	session := newHelloTestSession()
+	old, current := new(quic.Conn), new(quic.Conn)
+	session.conn = old
+	lane := &bulkStreamMsgRW{conn: old, channel: "eth-bulk", stream: &bulkOpeningTestStream{}, buffers: testBulkBudget(4, 4)}
+	require.NoError(t, session.trackOpeningLane(lane))
+	require.ErrorIs(t, session.trackOpeningLane(lane), errBulkChannelDuplicate)
+	require.Nil(t, session.frameLane(current, lane.channel, 0))
+	require.Nil(t, session.frameLane(old, lane.channel, 4))
+	require.Same(t, lane, session.frameLane(old, lane.channel, 0))
+	require.NotNil(t, lane.reserveFrame(bulkFrameRequest{Size: 4}))
+	session.clearConn(old)
+	require.Empty(t, session.opening)
+	assertBulkBudgetAvailable(t, lane.buffers, 4)
+
+	session.conn = current
+	require.ErrorIs(t, session.trackOpeningLane(lane), io.EOF)
+	replacement := &bulkStreamMsgRW{conn: current, channel: lane.channel, stream: &bulkOpeningTestStream{}}
+	require.NoError(t, session.trackOpeningLane(replacement))
+	session.untrackOpeningLane(lane)
+	require.Same(t, replacement, session.frameLane(current, lane.channel, 0))
+	session.untrackOpeningLane(replacement)
+	require.Nil(t, session.frameLane(current, lane.channel, 0))
 }
 
 func TestBulkChannelAfterReceiverTimeout(t *testing.T) {
