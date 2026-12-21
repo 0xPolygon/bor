@@ -21,6 +21,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/event"
 	"github.com/ethereum/go-ethereum/params"
 )
 
@@ -446,4 +447,165 @@ func TestHeavyWarmCancelStopsLoopFreeCode(t *testing.T) {
 
 	_, _, err = evm.Call(common.Address{}, contract, nil, 1_000_000, new(uint256.Int))
 	require.ErrorIs(t, err, vm.ErrInterrupt)
+}
+
+func TestHeavyWarmConfigDefaults(t *testing.T) {
+	t.Parallel()
+
+	want := heavyWarmConfig{
+		gas:       DefaultConfig.HeavyWarmGas,
+		workers:   DefaultConfig.HeavyWarmWorkers,
+		queue:     DefaultConfig.HeavyWarmQueue,
+		perSender: DefaultConfig.HeavyWarmPerSender,
+		maxRun:    heavyWarmMaxRun,
+	}
+	// Zero and negative values fall back to the defaults.
+	require.Equal(t, want, heavyWarmConfigFrom(&Config{}))
+	require.Equal(t, want, heavyWarmConfigFrom(&Config{HeavyWarmWorkers: -1, HeavyWarmQueue: -1, HeavyWarmPerSender: -1}))
+
+	// Set values are kept, including 1 (the smallest valid value).
+	got := heavyWarmConfigFrom(&Config{HeavyWarmGas: 7, HeavyWarmWorkers: 1, HeavyWarmQueue: 1, HeavyWarmPerSender: 1})
+	require.Equal(t, heavyWarmConfig{gas: 7, workers: 1, queue: 1, perSender: 1, maxRun: heavyWarmMaxRun}, got)
+}
+
+func TestHeavyWarmEqualTipsPopOldestFirst(t *testing.T) {
+	t.Parallel()
+
+	w := newHeavyWarmer(testWarmConfig(), params.TestChainConfig, nil, nil, nil, nil)
+	var want []common.Hash
+	for i := 0; i < 4; i++ {
+		tx := warmTestTx(t, newKey(t), 0, testHeavyGas, 200, 20) // same tip
+		offerTest(w, tx)
+		want = append(want, tx.Hash())
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for i, h := range want {
+		require.Equal(t, h, w.popLocked().tx.Hash(), "pop %d", i)
+	}
+}
+
+func TestHeavyWarmAdmissionFeeCapBoundary(t *testing.T) {
+	t.Parallel()
+
+	w := newHeavyWarmer(testWarmConfig(), params.TestChainConfig, nil, nil, nil, nil)
+	signer := types.LatestSigner(params.TestChainConfig)
+	atBase := warmTestTx(t, newKey(t), 0, testHeavyGas, 100, 5)
+	belowBase := warmTestTx(t, newKey(t), 0, testHeavyGas, 99, 5)
+
+	// No min tip: a fee cap equal to the base fee is includable, one below is not.
+	w.offer(atBase, big.NewInt(100), signer, nil)
+	w.offer(belowBase, big.NewInt(100), signer, nil)
+
+	q := queuedHashes(w)
+	require.True(t, q[atBase.Hash()])
+	require.False(t, q[belowBase.Hash()])
+}
+
+func TestHeavyWarmOfferAfterCloseQueuesNothing(t *testing.T) {
+	t.Parallel()
+
+	w := newHeavyWarmer(testWarmConfig(), params.TestChainConfig, nil, nil, nil, nil)
+	w.mu.Lock()
+	w.closed = true
+	w.mu.Unlock()
+
+	offerTest(w, warmTestTx(t, newKey(t), 0, testHeavyGas, 200, 20))
+	require.Empty(t, queuedHashes(w))
+}
+
+func TestHeavyWarmFullQueueKeepsEqualTip(t *testing.T) {
+	t.Parallel()
+
+	cfg := testWarmConfig()
+	cfg.queue = 1
+	w := newHeavyWarmer(cfg, params.TestChainConfig, nil, nil, nil, nil)
+
+	first := warmTestTx(t, newKey(t), 0, testHeavyGas, 200, 20)
+	same := warmTestTx(t, newKey(t), 0, testHeavyGas, 200, 20)
+	offerTest(w, first)
+	offerTest(w, same) // equal tip: not enough to evict
+
+	q := queuedHashes(w)
+	require.True(t, q[first.Hash()])
+	require.False(t, q[same.Hash()])
+}
+
+func TestHeavyWarmOfferSkipsRunning(t *testing.T) {
+	t.Parallel()
+
+	w := newHeavyWarmer(testWarmConfig(), params.TestChainConfig, nil, nil, nil, nil)
+	tx := warmTestTx(t, newKey(t), 0, testHeavyGas, 200, 20)
+
+	w.mu.Lock()
+	w.running[tx.Hash()] = time.Now()
+	w.mu.Unlock()
+
+	offerTest(w, tx)
+
+	require.Empty(t, queuedHashes(w))
+	w.mu.Lock()
+	require.Empty(t, w.senders)
+	w.mu.Unlock()
+}
+
+func TestHeavyWarmIncludableMinTipAndNoBaseFee(t *testing.T) {
+	t.Parallel()
+
+	key := newKey(t)
+	lowTip := warmTestTx(t, key, 0, testHeavyGas, 200, 5)
+	highTip := warmTestTx(t, key, 1, testHeavyGas, 200, 20)
+	header := &types.Header{BaseFee: big.NewInt(100)}
+
+	// A min tip func that returns nil means no min tip.
+	noMin := newHeavyWarmer(testWarmConfig(), params.TestChainConfig, nil, nil, func() *uint256.Int { return nil }, nil)
+	require.True(t, noMin.includable(lowTip, header))
+
+	// No base fee: the tip cap is the effective tip.
+	w := newHeavyWarmer(testWarmConfig(), params.TestChainConfig, nil, nil, func() *uint256.Int { return uint256.NewInt(10) }, nil)
+	require.False(t, w.includable(lowTip, &types.Header{}))
+	require.True(t, w.includable(highTip, &types.Header{}))
+}
+
+// hasAllPool reports every tx as still in the pool.
+type hasAllPool struct{}
+
+func (hasAllPool) Has(common.Hash) bool { return true }
+
+func (hasAllPool) SubscribeTransactions(chan<- core.NewTxsEvent, bool) event.Subscription {
+	return event.NewSubscription(func(quit <-chan struct{}) error { <-quit; return nil })
+}
+
+func TestHeavyWarmOutcomes(t *testing.T) {
+	t.Parallel()
+
+	backend := newTestWorkerBackend(t, ethashChainConfig, ethash.NewFaker(), rawdb.NewMemoryDatabase())
+	defer backend.chain.Stop()
+
+	zeroTip := func() *uint256.Int { return uint256.NewInt(0) }
+	w := newHeavyWarmer(testWarmConfig(), ethashChainConfig, backend.chain, backend.txPool, zeroTip, nil)
+
+	inPool := backend.newRandomTx(false)
+	require.NoError(t, backend.txPool.Add([]*types.Transaction{inPool}, true)[0])
+	require.Equal(t, warmDone, w.warm(inPool))
+
+	notInPool := backend.newRandomTxWithNonce(false, 5)
+	require.Equal(t, warmGone, w.warm(notInPool))
+
+	// The miner tip rose above what the tx pays.
+	highTip := newHeavyWarmer(testWarmConfig(), ethashChainConfig, backend.chain, backend.txPool,
+		func() *uint256.Int { return uint256.NewInt(1 << 62) }, nil)
+	require.Equal(t, warmDropFee, highTip.warm(inPool))
+
+	// Signed for another chain: no message can be built.
+	other := types.MustSignNewTx(newKey(t), types.LatestSignerForChainID(big.NewInt(999)), &types.DynamicFeeTx{
+		ChainID:   big.NewInt(999),
+		To:        &testUserAddress,
+		Gas:       params.TxGas,
+		GasFeeCap: big.NewInt(1 << 40),
+		GasTipCap: big.NewInt(1 << 30),
+	})
+	stub := newHeavyWarmer(testWarmConfig(), ethashChainConfig, backend.chain, hasAllPool{}, zeroTip, nil)
+	require.Equal(t, warmError, stub.warm(other))
 }

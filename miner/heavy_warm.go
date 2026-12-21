@@ -320,10 +320,7 @@ func (w *heavyWarmer) offer(tx *types.Transaction, baseFee *big.Int, signer type
 
 	// Admission: the next block could take the tx (same fee rule as the
 	// builder's pending filter). Anything else is not worth a warm now.
-	if baseFee != nil && tx.GasFeeCapIntCmp(baseFee) < 0 {
-		heavyWarmDropFeeMeter.Mark(1)
-		return
-	}
+	// EffectiveGasTip fails when the fee cap is below the base fee.
 	tipBig, err := tx.EffectiveGasTip(baseFee)
 	if err != nil {
 		heavyWarmDropFeeMeter.Mark(1)
@@ -414,9 +411,6 @@ func (w *heavyWarmer) popLocked() *warmItem {
 // dropQueueLocked empties the queue and releases its sender slots. Caller
 // holds mu.
 func (w *heavyWarmer) dropQueueLocked() {
-	if len(w.queue) == 0 {
-		return
-	}
 	heavyWarmDropIdleMeter.Mark(int64(len(w.queue)))
 	for _, it := range w.queue {
 		delete(w.queued, it.tx.Hash())
@@ -477,20 +471,32 @@ func (w *heavyWarmer) workLoop() {
 	}
 }
 
+// warmOutcome is how a warm run ended.
+type warmOutcome int
+
+const (
+	warmDone      warmOutcome = iota // ran to the end (a consensus error still warmed what it read)
+	warmGone                         // tx left the pool before its turn
+	warmDropFee                      // the next block could no longer take tx
+	warmError                        // no state, no message, or a panic
+	warmCancelled                    // stopped at maxRun
+)
+
 // warm executes tx once on a fresh StateDB at the head and discards the
 // result. Only the caches it fills matter.
-func (w *heavyWarmer) warm(tx *types.Transaction) {
+func (w *heavyWarmer) warm(tx *types.Transaction) (outcome warmOutcome) {
 	defer func() {
 		if r := recover(); r != nil {
 			heavyWarmErrorMeter.Mark(1)
 			log.Error("Heavy-tx warm panicked", "hash", tx.Hash(), "err", r)
+			outcome = warmError
 		}
 	}()
 
 	// Already included or evicted: nothing left to warm for.
 	if !w.pool.Has(tx.Hash()) {
 		heavyWarmGoneMeter.Mark(1)
-		return
+		return warmGone
 	}
 
 	start := time.Now()
@@ -500,19 +506,19 @@ func (w *heavyWarmer) warm(tx *types.Transaction) {
 	// cannot take is not worth the disk reads now.
 	if !w.includable(tx, header) {
 		heavyWarmDropFeeMeter.Mark(1)
-		return
+		return warmDropFee
 	}
 
 	st, err := w.chain.StateAt(head.Root)
 	if err != nil {
 		heavyWarmErrorMeter.Mark(1)
-		return
+		return warmError
 	}
 	signer := types.MakeSigner(w.chainConfig, header.Number, header.Time)
 	msg, err := core.TransactionToMessage(tx, signer, header.BaseFee)
 	if err != nil {
 		heavyWarmErrorMeter.Mark(1)
-		return
+		return warmError
 	}
 	// A warm must touch the state the tx reads, never fail on fee or nonce
 	// checks (the pool may hold earlier nonces of the same sender).
@@ -530,11 +536,13 @@ func (w *heavyWarmer) warm(tx *types.Transaction) {
 	switch {
 	case stopped.Load():
 		heavyWarmCancelledMeter.Mark(1)
+		return warmCancelled
 	case err != nil:
 		// Consensus-level failure (e.g. balance too low for the gas). The
 		// reads done before it still warmed the caches.
 		heavyWarmErrorMeter.Mark(1)
 	}
+	return warmDone
 }
 
 // cancelAfter stops any run of evm once d has passed. It sets the per-opcode
@@ -556,10 +564,9 @@ func cancelAfter(evm *vm.EVM, d time.Duration) (*time.Timer, *atomic.Bool) {
 // at least the base fee and effective tip at least the miner tip (the
 // builder's pending filter).
 func (w *heavyWarmer) includable(tx *types.Transaction, header *types.Header) bool {
-	if header.BaseFee == nil {
-		return true
-	}
-	if tx.GasFeeCapIntCmp(header.BaseFee) < 0 {
+	// Fails when the fee cap is below the base fee.
+	tip, err := tx.EffectiveGasTip(header.BaseFee)
+	if err != nil {
 		return false
 	}
 	if w.minTip == nil {
@@ -568,10 +575,6 @@ func (w *heavyWarmer) includable(tx *types.Transaction, header *types.Header) bo
 	minTip := w.minTip()
 	if minTip == nil {
 		return true
-	}
-	tip, err := tx.EffectiveGasTip(header.BaseFee)
-	if err != nil {
-		return false
 	}
 	t, overflow := uint256.FromBig(tip)
 	return overflow || !t.Lt(minTip)
