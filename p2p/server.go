@@ -84,8 +84,9 @@ type Server struct {
 	newPeerHook  func(*Peer)
 	listenFunc   func(network, addr string) (net.Listener, error)
 
-	lock    sync.Mutex // protects running
+	lock    sync.Mutex // protects running and stopped
 	running bool
+	stopped bool // Stop has begun. Failed starts may still be retried.
 
 	listener     net.Listener
 	bulk         *BulkSidecar
@@ -438,6 +439,8 @@ func (srv *Server) Stop() {
 	}
 
 	srv.running = false
+	srv.stopped = true
+	quit := srv.quit
 	if srv.listener != nil {
 		// this unblocks listener Accept
 		srv.listener.Close()
@@ -449,7 +452,7 @@ func (srv *Server) Stop() {
 	if bulk != nil {
 		bulk.Close()
 	}
-	close(srv.quit)
+	close(quit)
 	srv.loopWG.Wait()
 }
 
@@ -490,6 +493,9 @@ func (srv *Server) Start() (err error) {
 
 	if srv.running {
 		return errors.New("server already running")
+	}
+	if srv.stopped {
+		return errors.New("server already stopped")
 	}
 	listenAddr := srv.ListenAddr
 	defer func() {

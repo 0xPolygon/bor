@@ -55,6 +55,7 @@ func TestServerStopDrainsBulkWorkWithoutServerLock(t *testing.T) {
 	require.NoError(t, srv.Start())
 	t.Cleanup(srv.Stop)
 	bulk := srv.BulkSidecar()
+	quit := srv.quit
 	lookedUp, release := make(chan struct{}), make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
 	t.Cleanup(unblock)
@@ -78,11 +79,20 @@ func TestServerStopDrainsBulkWorkWithoutServerLock(t *testing.T) {
 		t.Fatal("server main loop stopped before bulk work finished")
 	default:
 	}
+	require.ErrorContains(t, srv.Start(), "stopped")
+	require.Equal(t, quit, srv.quit)
+	require.Same(t, bulk, srv.BulkSidecar())
 	unblock()
 	select {
 	case <-stopped:
 	case <-time.After(time.Second):
 		t.Fatal("server did not stop after bulk work finished")
+	}
+	require.ErrorContains(t, srv.Start(), "stopped")
+	select {
+	case <-quit:
+	default:
+		t.Fatal("original server loop still running")
 	}
 }
 
