@@ -1,6 +1,7 @@
 package miner
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"math/big"
 	"sync/atomic"
@@ -12,9 +13,13 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus/ethash"
+	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
 )
@@ -413,4 +418,32 @@ func TestHeavyWarmIncludableRechecksTip(t *testing.T) {
 	// No min tip configured: only the fee cap matters.
 	free := newHeavyWarmer(testWarmConfig(), params.TestChainConfig, nil, nil, nil, nil)
 	require.True(t, free.includable(squeezed, &types.Header{BaseFee: big.NewInt(108)}))
+}
+
+// A warm of code without JUMP/JUMPI must still stop at maxRun: evm.Cancel is
+// only checked at jumps, the interrupt flag at every opcode.
+func TestHeavyWarmCancelStopsLoopFreeCode(t *testing.T) {
+	t.Parallel()
+
+	st, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+	require.NoError(t, err)
+
+	contract := common.HexToAddress("0xc0de")
+	st.SetCode(contract, bytes.Repeat([]byte{byte(vm.PUSH1), 1, byte(vm.POP)}, 1000), tracing.CodeChangeUnspecified)
+
+	evm := vm.NewEVM(vm.BlockContext{
+		CanTransfer: core.CanTransfer,
+		Transfer:    core.Transfer,
+		GasLimit:    30_000_000,
+		BlockNumber: big.NewInt(1),
+		Difficulty:  big.NewInt(0),
+		BaseFee:     big.NewInt(0),
+	}, st, params.TestChainConfig, vm.Config{})
+
+	timer, stopped := cancelAfter(evm, 0)
+	defer timer.Stop()
+	require.Eventually(t, stopped.Load, time.Second, time.Millisecond)
+
+	_, _, err = evm.Call(common.Address{}, contract, nil, 1_000_000, new(uint256.Int))
+	require.ErrorIs(t, err, vm.ErrInterrupt)
 }

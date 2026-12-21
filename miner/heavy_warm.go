@@ -4,6 +4,7 @@ import (
 	"container/heap"
 	"math/big"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/holiman/uint256"
@@ -520,20 +521,35 @@ func (w *heavyWarmer) warm(tx *types.Transaction) {
 
 	st.SetTxContext(tx.Hash(), 0)
 	evm := vm.NewEVM(core.NewEVMBlockContext(header, w.chain, &header.Coinbase), st, w.chainConfig, vm.Config{NoBaseFee: true})
-	timer := time.AfterFunc(w.cfg.maxRun, evm.Cancel)
+	timer, stopped := cancelAfter(evm, w.cfg.maxRun)
 	defer timer.Stop()
 
 	_, err = core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(header.GasLimit))
 	heavyWarmRunTimer.UpdateSince(start)
 
 	switch {
-	case evm.Cancelled():
+	case stopped.Load():
 		heavyWarmCancelledMeter.Mark(1)
 	case err != nil:
 		// Consensus-level failure (e.g. balance too low for the gas). The
 		// reads done before it still warmed the caches.
 		heavyWarmErrorMeter.Mark(1)
 	}
+}
+
+// cancelAfter stops any run of evm once d has passed. It sets the per-opcode
+// interrupt flag (checked before every opcode at every call depth, so code
+// without loops stops too) and the abort flag (checked at JUMP/JUMPI). The
+// returned flag reports whether the timer fired.
+func cancelAfter(evm *vm.EVM, d time.Duration) (*time.Timer, *atomic.Bool) {
+	stopped := new(atomic.Bool)
+	evm.SetInterrupt(stopped)
+	timer := time.AfterFunc(d, func() {
+		stopped.Store(true)
+		evm.Cancel()
+	})
+
+	return timer, stopped
 }
 
 // includable reports whether the block after the head could take tx: fee cap
