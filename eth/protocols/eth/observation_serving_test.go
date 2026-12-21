@@ -106,7 +106,7 @@ func TestPeerPolicyBodyServingAdapter(t *testing.T) {
 func TestPeerPolicyQueueRefusals(t *testing.T) {
 	for _, kind := range []string{"reservation", "generic", "body", "closed"} {
 		t.Run(kind, func(t *testing.T) {
-			p := &Peer{Peer: p2p.NewPeer(enode.ID{1}, "", nil), term: make(chan struct{}), txReplies: newPeerReplies(), blockReplies: newPeerReplies()}
+			p := &Peer{Peer: p2p.NewPeer(enode.ID{1}, "", nil), term: make(chan struct{}), txReplies: newPeerReplies(peerpolicy.DefaultBurstLimits()), blockReplies: newPeerReplies(peerpolicy.DefaultBurstLimits())}
 			p.txReplies.bytes = peerByteBurst / 2
 			p.blockReplies.bytes = peerByteBurst / 2
 			calls := 0
@@ -201,7 +201,7 @@ func TestPeerPolicyNativeBodyByteAllowanceStaysNeutral(t *testing.T) {
 	tracker := peerpolicy.New(clock)
 	tracker.Connected("peer")
 	peer := &Peer{observer: func(e peerpolicy.Evidence) { tracker.Observe("peer", e) }}
-	replies := newPeerReplies()
+	replies := newPeerReplies(peerpolicy.DefaultBurstLimits())
 	start := time.Now()
 	const responseBytes = 8 << 20
 	completed := peer.replyObserver(peerpolicy.Evidence{Family: peerpolicy.BodyReplies, Items: 1, Bytes: responseBytes})

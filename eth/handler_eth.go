@@ -233,6 +233,10 @@ func (h *ethHandler) verifyPageCount(hash common.Hash, pageCount uint64, peer st
 // handleBlockBroadcast is invoked from a peer's message handler when it transmits a
 // block broadcast for the local node to process.
 func (h *ethHandler) handleBlockBroadcast(peer *eth.Peer, block *types.Block, td *big.Int) error {
+	trueTD, err := h.blockBroadcastParentTD(block, td)
+	if err != nil {
+		return err
+	}
 	// If stateless sync is enabled, use the dedicated injectNeedWitness channel.
 	// Otherwise, use the original Enqueue optimization.
 	if h.statelessSync.Load() || h.syncWithWitnesses {
@@ -255,10 +259,7 @@ func (h *ethHandler) handleBlockBroadcast(peer *eth.Peer, block *types.Block, td
 
 	// Assuming the block is importable by the peer, but possibly not yet done so,
 	// calculate the head hash and TD that the peer truly must have.
-	var (
-		trueHead = block.ParentHash()
-		trueTD   = new(big.Int).Sub(td, block.Difficulty())
-	)
+	trueHead := block.ParentHash()
 	// Update the peer's total difficulty if better than the previous
 	if _, td := peer.Head(); trueTD.Cmp(td) > 0 {
 		peer.SetHead(trueHead, trueTD)

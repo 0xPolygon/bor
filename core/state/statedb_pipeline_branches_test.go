@@ -9,6 +9,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/stateless"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 )
 
@@ -158,11 +159,21 @@ func TestPrefetchedObjectWitnessAndReadOnlyDestructSkip(t *testing.T) {
 	statedb.SetWitness(witness)
 
 	addr := common.HexToAddress("0x1234")
-	root := common.HexToHash("0x9876")
+	src, err := New(types.EmptyRootHash, db)
+	require.NoError(t, err)
+	src.SetNonce(addr, 1, tracing.NonceChangeUnspecified)
+	src.SetState(addr, common.HexToHash("0x01"), common.HexToHash("0x01"))
+	stateRoot, err := src.Commit(0, true, false)
+	require.NoError(t, err)
+	root := src.GetStorageRoot(addr)
+	tr, err := db.OpenStorageTrie(stateRoot, addr, root, nil)
+	require.NoError(t, err)
+	_, err = tr.GetStorage(addr, common.HexToHash("0x01").Bytes())
+	require.NoError(t, err)
+
 	statedb.CreateAccount(addr)
 	obj := statedb.getStateObject(addr)
 	obj.data.Root = root
-	tr := &blockingPrefetchTrie{witness: map[string][]byte{"node": {0xc0}}}
 	term := make(chan struct{})
 	close(term)
 	prefetcher := &triePrefetcher{
@@ -176,7 +187,10 @@ func TestPrefetchedObjectWitnessAndReadOnlyDestructSkip(t *testing.T) {
 	}
 	statedb.prefetcher = prefetcher
 
-	require.Same(t, tr, obj.getPrefetchedTrie())
+	prefetched := obj.getPrefetchedTrie()
+	require.NotSame(t, tr, prefetched)
+	require.NotEmpty(t, prefetched.Witness())
+	require.Equal(t, tr.Witness(), prefetched.Witness())
 	statedb.addObjectWitness(obj)
 	require.NotEmpty(t, witness.State)
 

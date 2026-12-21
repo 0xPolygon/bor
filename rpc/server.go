@@ -53,7 +53,9 @@ type Server struct {
 	codecs map[ServerCodec]struct{}
 	run    atomic.Bool
 
-	executionPool *SafePool
+	executionPool   *SafePool
+	responseBudget  *responseBudget
+	connWriteLimits connWriteLimits
 
 	batchItemLimit     int
 	batchResponseLimit int
@@ -69,11 +71,13 @@ func NewServer(service string, executionPoolSize uint64, executionPoolRequesttim
 	}
 
 	server := &Server{
-		idgen:         randomIDGenerator(),
-		codecs:        make(map[ServerCodec]struct{}),
-		executionPool: NewExecutionPool(int(executionPoolSize), executionPoolRequesttimeout, service, reportEpStats),
-		httpBodyLimit: defaultBodyLimit,
-		wsReadLimit:   wsDefaultReadLimit,
+		idgen:           randomIDGenerator(),
+		codecs:          make(map[ServerCodec]struct{}),
+		executionPool:   NewExecutionPool(int(executionPoolSize), executionPoolRequesttimeout, service, reportEpStats),
+		responseBudget:  newResponseBudget(DefaultUnwrittenResponseMaxSize),
+		connWriteLimits: connWriteLimits{DefaultConnPendingWriteLimit, DefaultConnPendingWriteMaxSize},
+		httpBodyLimit:   defaultBodyLimit,
+		wsReadLimit:     wsDefaultReadLimit,
 	}
 	server.run.Store(true)
 
@@ -110,6 +114,21 @@ func (s *Server) GetExecutionPoolSize() int {
 func (s *Server) SetBatchLimits(itemLimit, maxResponseSize int) {
 	s.batchItemLimit = itemLimit
 	s.batchResponseLimit = maxResponseSize
+}
+
+// SetResponseLimits sets the limits on responses waiting to be written.
+// 'unwrittenMaxSize' is the number of response bytes the server may be writing
+// after their calls handed back their execution slot; a response that doesn't
+// fit keeps its slot until it is written, and 0 keeps the slot through every
+// write. 'connWrites' and 'connMaxSize' are the answers, and their bytes, a
+// WebSocket or IPC connection may have waiting to be written before the server
+// stops reading from it; 0 means no limit.
+//
+// This method should be called before processing any requests via ServeCodec, ServeHTTP,
+// ServeListener etc.
+func (s *Server) SetResponseLimits(unwrittenMaxSize, connWrites, connMaxSize int) {
+	s.responseBudget = newResponseBudget(int64(unwrittenMaxSize))
+	s.connWriteLimits = connWriteLimits{writes: connWrites, bytes: connMaxSize}
 }
 
 // SetHTTPBodyLimit sets the size limit for HTTP requests.
@@ -151,6 +170,8 @@ func (s *Server) ServeCodec(codec ServerCodec, options CodecOption) {
 		idgen:              s.idgen,
 		batchItemLimit:     s.batchItemLimit,
 		batchResponseLimit: s.batchResponseLimit,
+		responseBudget:     s.responseBudget,
+		connWriteLimits:    s.connWriteLimits,
 	}
 	c := initClient(codec, &s.services, cfg)
 	<-codec.closed()
@@ -187,6 +208,8 @@ func (s *Server) serveSingleRequest(ctx context.Context, codec ServerCodec) {
 	}
 
 	h := newHandler(ctx, codec, s.idgen, &s.services, s.executionPool, s.batchItemLimit, s.batchResponseLimit)
+	// Each HTTP request is its own connection, so only the budget applies.
+	h.setResponseLimits(s.responseBudget, connWriteLimits{})
 
 	h.allowSubscribe = false
 	defer h.close(io.EOF, nil)

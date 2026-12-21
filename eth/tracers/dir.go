@@ -37,6 +37,8 @@ type Context struct {
 	// Bor specific fields used for state-sync transaction tracing
 	CumulativeGasUsed uint64 // Cumulative gas used by all prior txs in the block
 	LogIndex          int    // Number of logs emitted by all prior txs in the block
+
+	vmBudget *vmTraceBudget // retained-memory budget shared by the vmTrace tracers of a request
 }
 
 // Tracer represents the set of methods that must be exposed by a tracer
