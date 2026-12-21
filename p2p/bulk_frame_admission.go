@@ -60,7 +60,7 @@ func (s *bulkSession) acceptFrameRequest(conn *quic.Conn, stream bulkFrameStream
 			err = errors.Join(errBulkChannelAbandoned, err, closeErr)
 		}
 	}()
-	if conn == nil || hello.Frame.Size > bulkMaxMessageSize {
+	if conn == nil || hello.Small || hello.Frame.Size <= bulkSmallFrameSize || hello.Frame.Size > bulkMaxMessageSize {
 		return errors.New("invalid bulk frame admission request")
 	}
 	var grant *bulkFrameGrant
@@ -176,12 +176,16 @@ func (rw *bulkStreamMsgRW) closeGrants() {
 	if rw.grant != nil && !rw.grant.buffered {
 		rw.grant.releaseLocked()
 	}
+	if rw.smallGrant != nil && !rw.smallGrant.buffered {
+		rw.smallGrant.releaseLocked()
+	}
 }
 
 type bulkFrameGrant struct {
 	owner    *bulkStreamMsgRW
 	request  bulkFrameRequest
 	timer    *time.Timer
+	small    bool
 	claimed  bool // Guarded by owner.grantMu.
 	buffered bool // The buffered payload now owns release, even on shutdown.
 }
@@ -193,7 +197,9 @@ func (g *bulkFrameGrant) release() {
 }
 
 func (g *bulkFrameGrant) releaseLocked() {
-	if g.owner.grant == g {
+	if g.small {
+		g.releaseSmallLocked()
+	} else if g.owner.grant == g {
 		g.owner.buffers.release(g.request.Size)
 		g.owner.grant = nil
 		g.timer.Stop()
@@ -203,7 +209,11 @@ func (g *bulkFrameGrant) releaseLocked() {
 func (g *bulkFrameGrant) takeBuffer() error {
 	g.owner.grantMu.Lock()
 	defer g.owner.grantMu.Unlock()
-	if g.owner.grant != g {
+	current := g.owner.grant
+	if g.small {
+		current = g.owner.smallGrant
+	}
+	if current != g {
 		return io.EOF
 	}
 	g.buffered = true
@@ -226,6 +236,9 @@ func (p *bulkGrantedPayload) Read(buf []byte) (int, error) {
 }
 
 func (rw *bulkStreamMsgRW) admittedPayload(msg Msg) (io.Reader, error) {
+	if rw.conn != nil && msg.Size <= bulkSmallFrameSize {
+		return rw.smallFramePayload(msg)
+	}
 	grant, err := rw.claimFrame(msg)
 	if err != nil {
 		return nil, err

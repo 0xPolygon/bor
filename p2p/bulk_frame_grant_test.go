@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/quic-go/quic-go"
 	"github.com/stretchr/testify/require"
 )
 
@@ -163,4 +164,33 @@ func TestBulkFrameEmptyAdmission(t *testing.T) {
 	require.NoError(t, err)
 	require.Same(t, raw, got)
 	require.NotNil(t, rw.reserveFrame(bulkFrameRequest{Code: 1, Size: 4}))
+}
+
+func TestBulkSmallFrameGrantLifecycle(t *testing.T) {
+	rw := &bulkStreamMsgRW{buffers: newBulkBufferBudget()}
+	require.False(t, rw.offerSmallFrame())
+	msg := Msg{Code: 1, Size: 1, Payload: bytes.NewReader([]byte{1})}
+	_, err := rw.smallFramePayload(msg)
+	require.ErrorContains(t, err, "no small frame credit")
+
+	// Issuing a credit spends one reservation. A frame accepted on that credit
+	// must retain it through lane shutdown until its buffered copy releases it.
+	rw.conn = new(quic.Conn)
+	require.True(t, rw.offerSmallFrame())
+	require.False(t, rw.offerSmallFrame())
+	grant := rw.smallGrant
+	msg.Payload, err = rw.smallFramePayload(msg)
+	require.NoError(t, err)
+	_, err = rw.smallFramePayload(msg)
+	require.ErrorContains(t, err, "no small frame credit")
+	buffer, err := rw.buffers.readPayload(t.Context(), msg)
+	require.NoError(t, err)
+	rw.closeGrants()
+	require.Same(t, grant, rw.smallGrant)
+	require.False(t, rw.buffers.total.TryAcquire(bulkPeerBufferLimit))
+	buffer.release()
+	grant.release()
+	require.True(t, rw.buffers.total.TryAcquire(bulkPeerBufferLimit))
+	rw.buffers.total.Release(bulkPeerBufferLimit)
+	require.False(t, rw.offerSmallFrame())
 }

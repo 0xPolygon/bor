@@ -85,13 +85,13 @@ func (s *bulkSession) runConn(conn *quic.Conn) {
 	current := !s.closed && s.conn == conn
 	s.lock.Unlock()
 	if !current {
-		_ = conn.CloseWithError(bulkSidecarCloseErrorCode, "bulk session superseded")
+		s.sidecar.closeConnection(conn, bulkSidecarCloseErrorCode, "bulk session superseded")
 		return
 	}
 	defer s.clearConn(conn)
 	var workers sync.WaitGroup
 	defer workers.Wait()
-	slots := make(chan struct{}, 2*maxBulkChannelsPerSession)
+	slots := make(chan struct{}, 3*maxBulkChannelsPerSession)
 	for {
 		select {
 		case slots <- struct{}{}:
@@ -117,9 +117,7 @@ func (s *bulkSession) handleChannel(conn *quic.Conn, stream *quic.Stream) {
 			errors.Is(err, errBulkChannelDuplicate) || errors.Is(err, errBulkChannelLimit) {
 			return
 		}
-		if closeErr := conn.CloseWithError(bulkSidecarProtocolError, err.Error()); closeErr != nil {
-			s.sidecar.log.Debug("Bulk protocol close failed", "peer", s.remoteID, "err", closeErr)
-		}
+		s.sidecar.closeConnection(conn, bulkSidecarProtocolError, err.Error())
 	}
 }
 
@@ -165,7 +163,7 @@ func (s *bulkSession) close() {
 	s.clearConnLocked()
 	s.lock.Unlock()
 	if conn != nil {
-		_ = conn.CloseWithError(bulkSidecarCloseErrorCode, "bulk peer dropped")
+		s.sidecar.closeConnection(conn, bulkSidecarCloseErrorCode, "bulk peer dropped")
 	}
 }
 
@@ -387,7 +385,7 @@ func (s *bulkSession) dial(ctx context.Context, remote *enode.Node, wait chan st
 		s.sidecar.startWorker(func() { s.runConn(conn) })
 		return conn, nil
 	}
-	_ = conn.CloseWithError(bulkSidecarCloseErrorCode, "bulk connection superseded")
+	s.sidecar.closeConnection(conn, bulkSidecarCloseErrorCode, "bulk connection superseded")
 	if existing := s.liveConnLocked(); existing != nil {
 		return existing, nil
 	}
@@ -456,7 +454,7 @@ func (s *bulkSession) openChannelStream(ctx context.Context, conn *quic.Conn, st
 	rw := &bulkStreamMsgRW{
 		stream: stream, channel: channel, stats: &s.sidecar.stats,
 		log:  log.New("peer", s.remoteID, "channel", channel),
-		conn: conn,
+		conn: conn, sidecar: s.sidecar,
 	}
 	if s.peer != nil {
 		rw.buffers = s.peer.bulkBuffers()
@@ -472,16 +470,17 @@ func (s *bulkSession) openChannelStream(ctx context.Context, conn *quic.Conn, st
 	}
 	// Sending the hello may let the receiver claim ownership. From this point,
 	// its bounded ack-or-reset decides the outcome, even if the caller cancels.
-	if err := writeBulkControl(stream, bulkChannelHello{Version: bulkSidecarVersion, Channel: channel}); err != nil {
+	if err := writeBulkControl(stream, bulkChannelHello{Version: bulkSidecarVersion, Channel: channel, Small: rw.offerSmallFrame()}); err != nil {
 		return nil, errors.Join(err, rw.Close())
 	}
 	var ack bulkChannelHello
 	if err := readBulkControlWithTimeout(stream, bulkChannelControlMaxSize, &ack, bulkChannelAckTimeout); err != nil {
 		return nil, errors.Join(err, rw.Close())
 	}
-	if ack.Version != bulkSidecarVersion || ack.Channel != channel {
+	if ack.Version != bulkSidecarVersion || ack.Channel != channel || ack.Frame != nil || ack.Credit != nil {
 		return nil, errors.Join(errors.New("invalid bulk channel acknowledgement"), rw.Close())
 	}
+	rw.smallCredit.Store(ack.Small)
 	if err := s.storeChannel(conn, channel, rw, true); err != nil {
 		return nil, errors.Join(err, rw.Close())
 	}
@@ -518,7 +517,10 @@ func (s *bulkSession) acceptChannel(conn *quic.Conn, stream bulkFrameStream) (er
 	if s.peer == nil {
 		return errors.New("bulk channel on unauthenticated session")
 	}
-	if hello.Frame != nil {
+	switch {
+	case hello.Credit != nil:
+		return s.acceptSmallFrameCredit(conn, stream, hello)
+	case hello.Frame != nil:
 		return s.acceptFrameRequest(conn, stream, hello)
 	}
 	if bytes.Compare(s.sidecar.localID[:], s.remoteID[:]) <= 0 {
@@ -528,6 +530,8 @@ func (s *bulkSession) acceptChannel(conn *quic.Conn, stream bulkFrameStream) (er
 		return err
 	}
 	rw.channel = hello.Channel
+	rw.sidecar = s.sidecar
+	rw.smallCredit.Store(hello.Small)
 	rw.buffers = s.peer.bulkBuffers()
 	rw.log = log.New("peer", s.remoteID, "channel", hello.Channel)
 	rw.ready = &bulkChannelReady{claimed: make(chan struct{}), done: make(chan struct{})}

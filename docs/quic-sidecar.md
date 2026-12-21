@@ -1,31 +1,35 @@
 # QUIC sidecar frame admission
 
-The optional P2P sidecar uses `bor-bulk/5`. Both endpoints must support this
+The optional P2P sidecar uses `bor-bulk/6`. Both endpoints must support this
 version to use QUIC together. Peers with an older sidecar version continue to
 communicate over their existing RLPx connection.
 
-Before sending a data frame, the sender opens a short-lived control stream and
-requests admission for its lane, stream ID, message code, and payload size. The
-receiver reserves the full frame allowance without waiting, or refuses the
-request. A refused frame is sent once over RLPx before any QUIC data write, and
-the established sidecar lane stays available. Admission control errors can use
-this fallback because they occur before data transmission.
-Errors after data transmission begins retain the existing peer-failure behavior.
+Frames up to 64 KiB can use a credit offered during lane setup. A credit allows
+one frame and is returned asynchronously after the receiver consumes it. If
+the credit is unavailable or a write is already in progress on that lane,
+the sender uses RLPx immediately. This avoids an admission round trip for small
+block announcements, header requests, and other latency-sensitive messages.
 
-Each frame admission adds a control round trip. Using a separate stream keeps
-the exchange independent of payload flow control in either direction. Each peer
-has at most ten data lanes, with room for ten simultaneous admission streams and
-the authentication stream. Pending control reads and writes have bounded
-deadlines. Each lane retains one grant until the frame is consumed or discarded.
-Unused grants expire after 30 seconds. A grant is bound to the current data
-stream and the exact frame header. Frames without matching admission are rejected.
+Larger frames require explicit admission. The sender opens a short-lived
+control stream and requests admission for its lane, stream ID, message code,
+and payload size. The receiver reserves the full allowance without waiting or
+refuses the request. Refusal and admission control errors use RLPx before any
+data-frame bytes are written to QUIC. Errors after data transmission begins
+retain the existing peer-failure behavior.
 
-Application-copy limits remain 128 MiB per node and 32 MiB per peer, split evenly
-between reads and writes. Read reservations transfer to buffered payloads and
-are released when consumed, discarded, or canceled. Payload allocation still
-grows in 128 KiB chunks. Slow senders can hold their bounded reservations until
-the existing progress deadline expires. Other peers receive an admission
-refusal and use RLPx while the receive pool is full.
+The larger-frame exchange adds one control round trip. Its dedicated control
+stream keeps admission independent of payload flow control in either direction.
+Each peer has at most ten data lanes, with room for one admission exchange and
+one credit update per lane, plus the authentication stream. Idle credit
+reservations remain until lane shutdown. Unused explicit grants expire after
+30 seconds. The receiver rejects frames that arrive without their lane credit
+or matching grant.
+
+Application-copy limits are 128 MiB per node and 32 MiB per peer. The node
+splits its pool evenly between reads and writes. Small-frame credits count
+against the node's receive pool and the peer's total, with a separate 8 MiB cap
+on credits across the node. Payload allocation grows in 128 KiB chunks. Under receive pressure, larger transfers can fall back to RLPx
+while pre-credited small frames continue on QUIC.
 
 ## Heimdall HTTP/3 redirects
 

@@ -84,13 +84,14 @@ func TestBulkFrameAdmissionWhileOpenerReadsAcknowledgement(t *testing.T) {
 	require.NoError(t, err)
 	_, visible := session.getChannel("eth-bulk")
 	require.False(t, visible, "the pending lane must stay hidden from local callers")
-	require.NoError(t, SendItems(inbound, 5, uint64(42)))
+	payload := bytes.Repeat([]byte{42}, bulkSmallFrameSize+1)
+	require.NoError(t, Send(inbound, 5, payload))
 	release()
 
 	select {
 	case result := <-opened:
 		require.NoError(t, result.err)
-		require.NoError(t, ExpectMsg(result.rw, 5, []uint64{42}))
+		require.NoError(t, ExpectMsg(result.rw, 5, payload))
 		session.lock.Lock()
 		pending := len(session.opening)
 		session.lock.Unlock()
@@ -218,6 +219,8 @@ func TestBulkChannelAcknowledgementValidation(t *testing.T) {
 	for _, ack := range []bulkChannelHello{
 		{Version: bulkSidecarVersion + 1, Channel: "eth-bulk"},
 		{Version: bulkSidecarVersion, Channel: "snap-trie"},
+		{Version: bulkSidecarVersion, Channel: "eth-bulk", Frame: &bulkFrameRequest{Size: bulkSmallFrameSize + 1}},
+		{Version: bulkSidecarVersion, Channel: "eth-bulk", Credit: &bulkSmallFrameCredit{}},
 	} {
 		t.Run(ack.Channel, func(t *testing.T) {
 			session := newHelloTestSession()
@@ -231,6 +234,7 @@ func TestBulkChannelAcknowledgementValidation(t *testing.T) {
 			}()
 			var hello bulkChannelHello
 			require.NoError(t, readBulkControl(remote, bulkChannelControlMaxSize, &hello))
+			require.False(t, hello.Small)
 			require.NoError(t, writeBulkControl(remote, ack))
 			require.ErrorContains(t, <-result, "invalid bulk channel acknowledgement")
 			require.Empty(t, session.channels)

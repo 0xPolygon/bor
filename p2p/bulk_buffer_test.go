@@ -18,7 +18,8 @@ import (
 
 func testBulkBudget(peer, global int64) *bulkBufferBudget {
 	return &bulkBufferBudget{
-		peer: semaphore.NewWeighted(peer), global: semaphore.NewWeighted(global),
+		total: semaphore.NewWeighted(2 * peer),
+		peer:  semaphore.NewWeighted(peer), global: semaphore.NewWeighted(global),
 		writePeer: semaphore.NewWeighted(peer), writeGlobal: semaphore.NewWeighted(global),
 	}
 }

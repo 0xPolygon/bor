@@ -26,6 +26,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -38,8 +39,8 @@ import (
 )
 
 const (
-	bulkSidecarNextProto      = "bor-bulk/5"
-	bulkSidecarVersion        = uint64(5)
+	bulkSidecarNextProto      = "bor-bulk/6"
+	bulkSidecarVersion        = uint64(6)
 	bulkAuthControlMaxSize    = 1024
 	bulkChannelControlMaxSize = 256
 	bulkFrameHeaderSize       = 12
@@ -157,7 +158,9 @@ type bulkAuthResponse struct {
 type bulkChannelHello struct {
 	Version uint64
 	Channel string
-	Frame   *bulkFrameRequest `rlp:"nil,optional"`
+	Frame   *bulkFrameRequest     `rlp:"nil,optional"`
+	Small   bool                  `rlp:"optional"`
+	Credit  *bulkSmallFrameCredit `rlp:"nil,optional"`
 }
 
 type bulkFrameStream interface {
@@ -168,18 +171,21 @@ type bulkFrameStream interface {
 }
 
 type bulkStreamMsgRW struct {
-	ready    *bulkChannelReady
-	stream   bulkFrameStream
-	channel  string
-	log      log.Logger
-	write    sync.Mutex
-	writeErr error
-	stats    *bulkSidecarStatsBook
-	conn     *quic.Conn
-	buffers  *bulkBufferBudget
-	grantMu  sync.Mutex
-	grant    *bulkFrameGrant
-	closed   bool
+	sidecar     *BulkSidecar
+	ready       *bulkChannelReady
+	stream      bulkFrameStream
+	channel     string
+	log         log.Logger
+	write       sync.Mutex
+	writeErr    error
+	stats       *bulkSidecarStatsBook
+	conn        *quic.Conn
+	buffers     *bulkBufferBudget
+	grantMu     sync.Mutex
+	grant       *bulkFrameGrant
+	smallGrant  *bulkFrameGrant
+	smallCredit atomic.Bool
+	closed      bool
 }
 
 func newBulkSidecar(srv *Server, listenAddr string) (*BulkSidecar, error) {
@@ -207,8 +213,8 @@ func newBulkSidecar(srv *Server, listenAddr string) (*BulkSidecar, error) {
 		HandshakeIdleTimeout: bulkAuthTimeout,
 		MaxIdleTimeout:       60 * time.Second,
 		KeepAlivePeriod:      15 * time.Second,
-		// Each lane can have one data stream and one transient admission exchange.
-		MaxIncomingStreams:             int64(2*len(bulkChannels) + 1),
+		// Each lane allows a data stream, an admission request and a credit update.
+		MaxIncomingStreams:             int64(3*len(bulkChannels) + 1),
 		MaxIncomingUniStreams:          -1,
 		InitialStreamReceiveWindow:     bulkStreamReceiveWindow,
 		MaxStreamReceiveWindow:         bulkStreamReceiveWindowMax,
@@ -239,8 +245,7 @@ func newBulkSidecar(srv *Server, listenAddr string) (*BulkSidecar, error) {
 	}
 	listener, err := transport.Listen(tlsConf, quicConf)
 	if err != nil {
-		_ = udpConn.Close()
-		return nil, err
+		return nil, errors.Join(err, udpConn.Close())
 	}
 	b.listener, b.transport, b.config = listener, transport, quicConf
 	return b, nil
@@ -264,7 +269,9 @@ func (b *BulkSidecar) Close() {
 				b.log.Debug("Bulk socket close failed", "err", err)
 			}
 		} else if b.listener != nil {
-			_ = b.listener.Close()
+			if err := b.listener.Close(); err != nil {
+				b.log.Debug("Bulk listener close failed", "err", err)
+			}
 		}
 		b.lock.Lock()
 		sessions := make([]*bulkSession, 0, len(b.sessions))
@@ -384,13 +391,12 @@ func (b *BulkSidecar) handleIncomingConn(conn *quic.Conn) {
 
 	stream, err := conn.AcceptStream(ctx)
 	if err != nil {
-		_ = conn.CloseWithError(bulkSidecarProtocolError, "missing auth stream")
+		b.closeConnection(conn, bulkSidecarProtocolError, "missing auth stream")
 		return
 	}
 	remote, err := b.acceptAuth(conn, stream)
 	if err != nil {
-		_ = stream.Close()
-		_ = conn.CloseWithError(bulkSidecarProtocolError, err.Error())
+		b.closeConnection(conn, bulkSidecarProtocolError, err.Error())
 		return
 	}
 	// Arbitrate and commit under the session lock, then tell the dialer the
@@ -399,7 +405,9 @@ func (b *BulkSidecar) handleIncomingConn(conn *quic.Conn) {
 	session := b.adoptConn(remote, conn)
 	admitted := session != nil
 	writeErr := writeBulkControl(stream, bulkAdmissionResult{Admitted: admitted})
-	_ = stream.Close()
+	if err := stream.Close(); err != nil {
+		b.log.Debug("Bulk auth stream close failed", "peer", remote.ID(), "err", err)
+	}
 	if writeErr != nil {
 		// The dialer never learned it was admitted, so undo the commit to keep both
 		// ends consistent; the dialer times out and retries.
@@ -407,7 +415,7 @@ func (b *BulkSidecar) handleIncomingConn(conn *quic.Conn) {
 		if session != nil {
 			session.clearConn(conn)
 		}
-		_ = conn.CloseWithError(bulkSidecarCloseErrorCode, "bulk admission result not delivered")
+		b.closeConnection(conn, bulkSidecarCloseErrorCode, "bulk admission result not delivered")
 		return
 	}
 	if !admitted {
@@ -425,7 +433,13 @@ func (b *BulkSidecar) awaitRefusedClose(conn *quic.Conn) {
 	case <-b.closeCh:
 	case <-time.After(bulkAuthTimeout):
 	}
-	_ = conn.CloseWithError(bulkSidecarCloseErrorCode, "bulk connection not admitted")
+	b.closeConnection(conn, bulkSidecarCloseErrorCode, "bulk connection not admitted")
+}
+
+func (b *BulkSidecar) closeConnection(conn *quic.Conn, code quic.ApplicationErrorCode, reason string) {
+	if err := conn.CloseWithError(code, reason); err != nil {
+		b.log.Debug("Bulk connection close failed", "reason", reason, "err", err)
+	}
 }
 
 func (b *BulkSidecar) dialConn(ctx context.Context, remote *enode.Node) (*quic.Conn, error) {
@@ -460,8 +474,7 @@ func (b *BulkSidecar) dialConn(ctx context.Context, remote *enode.Node) (*quic.C
 	// waits for the preferred inbound instead of exposing a connection the
 	// receiver never committed.
 	if err := b.initiateAuth(conn, remote); err != nil {
-		_ = conn.CloseWithError(bulkSidecarProtocolError, err.Error())
-		return nil, err
+		return nil, errors.Join(err, conn.CloseWithError(bulkSidecarProtocolError, err.Error()))
 	}
 	return conn, nil
 }
@@ -513,12 +526,26 @@ func (rw *bulkStreamMsgRW) ReadMsg() (Msg, error) {
 }
 
 func (rw *bulkStreamMsgRW) WriteMsg(msg Msg) error {
-	rw.write.Lock()
+	small := rw.conn != nil && msg.Size <= bulkSmallFrameSize
+	// A small frame can use RLPx immediately if an earlier QUIC write owns the
+	// lane, including while a large frame waits for its admission response.
+	if small {
+		if !rw.write.TryLock() {
+			return errBulkFrameRefused
+		}
+	} else {
+		rw.write.Lock()
+	}
 	defer rw.write.Unlock()
 	if rw.writeErr != nil {
 		return rw.writeErr
 	}
-	if rw.conn != nil && msg.Size <= bulkMaxMessageSize {
+	switch {
+	case small:
+		if !rw.smallCredit.Swap(false) {
+			return errBulkFrameRefused
+		}
+	case rw.conn != nil && msg.Size <= bulkMaxMessageSize:
 		if err := rw.requestFrame(msg); err != nil {
 			return errors.Join(errBulkFrameRefused, err)
 		}

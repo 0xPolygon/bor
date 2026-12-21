@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/log"
@@ -274,6 +276,10 @@ func TestBulkSidecarCarriesEmbeddedRequestResponsePackets(t *testing.T) {
 	if err := <-sendErr; err != nil {
 		t.Fatalf("bulk lane send failed: %v", err)
 	}
+
+	// This test uses the bare QUIC lane, so wait for its returned credit
+	// before sending a second small packet.
+	require.Eventually(t, leftRW.(*bulkStreamMsgRW).smallCredit.Load, time.Second, time.Millisecond)
 
 	req := testGetPooledTransactionsPacket{
 		RequestId: 123,

@@ -42,6 +42,7 @@ func (s *bulkSession) acknowledgeChannel(conn *quic.Conn, rw *bulkStreamMsgRW, h
 	}
 	select {
 	case <-rw.ready.claimed:
+		hello.Small = rw.offerSmallFrame()
 		if err := writeBulkControl(rw.stream, hello); err != nil {
 			return errors.Join(errBulkChannelAbandoned, err)
 		}

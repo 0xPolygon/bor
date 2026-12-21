@@ -11,8 +11,9 @@ import (
 )
 
 const (
-	bulkPeerBufferLimit = 2 * bulkMaxMessageSize
-	bulkNodeBufferLimit = 128 * 1024 * 1024
+	bulkPeerBufferLimit     = 2 * bulkMaxMessageSize
+	bulkNodeBufferLimit     = 128 * 1024 * 1024
+	bulkNodeSmallFrameLimit = 8 * 1024 * 1024
 )
 
 // Split the application-copy allowance evenly between reads and writes so
@@ -20,29 +21,35 @@ const (
 type bulkBufferPool struct {
 	global      *semaphore.Weighted
 	writeGlobal *semaphore.Weighted
+	smallGlobal *semaphore.Weighted
 }
 
 func newBulkBufferPool() *bulkBufferPool {
 	return &bulkBufferPool{
 		global:      semaphore.NewWeighted(bulkNodeBufferLimit / 2),
 		writeGlobal: semaphore.NewWeighted(bulkNodeBufferLimit / 2),
+		smallGlobal: semaphore.NewWeighted(bulkNodeSmallFrameLimit),
 	}
 }
 
 func (p *bulkBufferPool) newBudget() *bulkBufferBudget {
 	return &bulkBufferBudget{
+		total:       semaphore.NewWeighted(bulkPeerBufferLimit),
 		peer:        semaphore.NewWeighted(bulkPeerBufferLimit / 2),
 		global:      p.global,
 		writePeer:   semaphore.NewWeighted(bulkPeerBufferLimit / 2),
 		writeGlobal: p.writeGlobal,
+		smallGlobal: p.smallGlobal,
 	}
 }
 
 type bulkBufferBudget struct {
+	total       *semaphore.Weighted
 	peer        *semaphore.Weighted
 	global      *semaphore.Weighted
 	writePeer   *semaphore.Weighted
 	writeGlobal *semaphore.Weighted
+	smallGlobal *semaphore.Weighted
 }
 
 // Standalone peers have no server pool and need a private allowance.
@@ -63,7 +70,12 @@ func (b *bulkBufferBudget) acquire(ctx context.Context, size uint32) error {
 	if err := b.peer.Acquire(ctx, int64(size)); err != nil {
 		return err
 	}
+	if err := b.total.Acquire(ctx, int64(size)); err != nil {
+		b.peer.Release(int64(size))
+		return err
+	}
 	if err := b.global.Acquire(ctx, int64(size)); err != nil {
+		b.total.Release(int64(size))
 		b.peer.Release(int64(size))
 		return err
 	}
@@ -71,35 +83,48 @@ func (b *bulkBufferBudget) acquire(ctx context.Context, size uint32) error {
 }
 
 func (b *bulkBufferBudget) tryAcquire(size uint32) bool {
-	if !b.peer.TryAcquire(int64(size)) {
-		return false
-	}
-	if !b.global.TryAcquire(int64(size)) {
-		b.peer.Release(int64(size))
-		return false
-	}
-	return true
+	return tryAcquireBulkBuffers(int64(size), b.peer, b.total, b.global)
 }
 
 func (b *bulkBufferBudget) release(size uint32) {
 	b.global.Release(int64(size))
+	b.total.Release(int64(size))
 	b.peer.Release(int64(size))
 }
 
+// Small credits count against the node's receive pool and the peer's total.
+// Leaving the explicit-frame allowance available lets a credited peer still
+// receive a maximum-size frame when its other buffers are idle.
+func (b *bulkBufferBudget) tryAcquireSmall() bool {
+	return tryAcquireBulkBuffers(bulkSmallFrameSize, b.smallGlobal, b.total, b.global)
+}
+
+func (b *bulkBufferBudget) releaseSmall() {
+	b.global.Release(bulkSmallFrameSize)
+	b.total.Release(bulkSmallFrameSize)
+	b.smallGlobal.Release(bulkSmallFrameSize)
+}
+
 func (b *bulkBufferBudget) tryAcquireWrite(size uint32) bool {
-	if !b.writePeer.TryAcquire(int64(size)) {
-		return false
-	}
-	if !b.writeGlobal.TryAcquire(int64(size)) {
-		b.writePeer.Release(int64(size))
-		return false
-	}
-	return true
+	return tryAcquireBulkBuffers(int64(size), b.writePeer, b.total, b.writeGlobal)
 }
 
 func (b *bulkBufferBudget) releaseWrite(size uint32) {
 	b.writeGlobal.Release(int64(size))
+	b.total.Release(int64(size))
 	b.writePeer.Release(int64(size))
+}
+
+func tryAcquireBulkBuffers(size int64, limits ...*semaphore.Weighted) bool {
+	for i, limit := range limits {
+		if !limit.TryAcquire(size) {
+			for _, acquired := range limits[:i] {
+				acquired.Release(size)
+			}
+			return false
+		}
+	}
+	return true
 }
 
 type bulkBufferedPayload struct {

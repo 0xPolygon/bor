@@ -559,6 +559,8 @@ func (h *HeimdallClient) Close() {
 	close(h.closeCh)
 	h.client.CloseIdleConnections()
 	if h.transportCloser != nil {
-		_ = h.transportCloser.Close()
+		if err := h.transportCloser.Close(); err != nil {
+			log.Debug("Heimdall HTTP/3 transport close failed", "err", err)
+		}
 	}
 }
