@@ -1,9 +1,9 @@
 # Bor Overview
-Bor is the official Golang implementation of the Polygon PoS blockchain. It is a fork of [geth](https://github.com/ethereum/go-ethereum) and is EVM compatible (upto London fork).
+Bor is the official Golang implementation of the Polygon PoS blockchain. It is a fork of [geth](https://github.com/ethereum/go-ethereum) and is EVM compatible.
 
 [![API Reference](https://pkg.go.dev/badge/github.com/0xPolygon/bor)](https://pkg.go.dev/github.com/0xPolygon/bor)
 [![Go Report Card](https://goreportcard.com/badge/github.com/0xPolygon/bor)](https://goreportcard.com/report/github.com/0xPolygon/bor)
-![MIT License](https://img.shields.io/github/license/0xPolygon/bor)
+![License](https://img.shields.io/github/license/0xPolygon/bor)
 [![Discord](https://img.shields.io/badge/discord-join%20chat-blue.svg)](https://discord.com/invite/0xpolygonrnd)
 [![Twitter Follow](https://img.shields.io/twitter/follow/0xPolygon.svg?style=social)](https://twitter.com/0xPolygon)
 
@@ -11,7 +11,9 @@ Bor is the official Golang implementation of the Polygon PoS blockchain. It is a
 
 The easiest way to get started with bor is to install the packages using the command below. Please take a look at the [releases](https://github.com/0xPolygon/bor/releases) section to find the latest stable version of bor.
     
-    curl -L https://raw.githubusercontent.com/0xPolygon/install/main/bor.sh | bash -s -- v2.0.0 <network> <node_type>
+    curl -fsSL https://raw.githubusercontent.com/0xPolygon/install/main/bor.sh -o bor-install.sh
+    # Review bor-install.sh before running it. This example installs a mainnet sentry.
+    bash bor-install.sh v2.13.0 mainnet sentry
 
 The network accepts `mainnet`, or `amoy` and the node type accepts `validator` or `sentry` or `archive`. The installation script does the following things:
 - Create a new user named `bor`.
@@ -23,10 +25,11 @@ The releases supports both the networks i.e. Polygon Mainnet, and Amoy (Testnet)
 
 ### Building from source
 
-- Install Go (version 1.19 or later) and a C compiler.
+- Install Go 1.26.12 or later (see `go.mod`), Make and a C compiler.
 - Clone the repository and build the binary using the following commands:
     ```shell
     make bor
+    ./build/bin/bor version
     ```
 - Start bor using the ideal config files for the validator and sentry provided in the `packaging` folder.
     ```shell
@@ -40,6 +43,8 @@ The releases supports both the networks i.e. Polygon Mainnet, and Amoy (Testnet)
     ```shell
     make test && make test-integration
     ```
+
+For a smaller test run, use `make test TESTALL=./consensus/bor/valset`. The integration target uses the `integration` build tag. Run `make lint` for the same checks as CI. Use `make generate-mocks protoc docs` to refresh generated files. The generators need curl, unzip and shasum.
 
 #### Using the new cli
 
@@ -92,7 +97,7 @@ For the latest canonical TOML config options, refer to:
 
 ### Documentation
 
-- The official documentation for the Polygon PoS chain can be found [here](https://wiki.polygon.technology/docs/pos/getting-started/). It contains all the conceptual and architectural details of the chain along with an operational guide for users running the nodes.
+- The official documentation for the Polygon PoS chain can be found [here](https://docs.polygon.technology/pos/). It contains all the conceptual and architectural details of the chain along with an operational guide for users running the nodes.
 - New release announcements and discussions can be found on our [forum page](https://forum.polygon.technology/).
 - Polygon improvement proposals can be found [here](https://github.com/maticnetwork/Polygon-Improvement-Proposals/)
 

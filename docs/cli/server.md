@@ -202,7 +202,11 @@ The ```bor server``` command runs the Bor client.
 
 ### Health Options
 
+- ```health.critical-returns-503```: Answer /health with HTTP 503 instead of 200 when the health status is critical (default: false)
+
 - ```health.max-goroutine-threshold```: Maximum number of goroutines before health check fails (0 = disabled) (default: 0)
+
+- ```health.max-head-age```: Maximum age of the latest block, while peers are ahead, before health check fails (0 = disabled) (default: 0s)
 
 - ```health.min-peer-threshold```: Minimum number of peers before health check fails (0 = disabled) (default: 0)
 
@@ -328,6 +332,20 @@ The ```bor server``` command runs the Bor client.
 
 - ```p2p.nosnap```: Disable serving snap sync requests to peers (snap/1 protocol is not advertised) (default: false)
 
+- ```peer-idle-eviction```: Rotate silent peers under slot pressure and request-only inbound peers after capacity refusals at full slots (requires peer reputation; disable with --peer-idle-eviction=false) (default: true)
+
+- ```peer-idle-grace-period```: Grace period for peer rotation (minimum 2m; request-only peers require at least 10m) (default: 10m0s)
+
+- ```peer-idle-max-removals```: Maximum peers rotated per check (1-64); request-only batches are separated by at least the grace period or 10m, whichever is longer (default: 1)
+
+- ```peer-idle-occupancy-threshold```: Peer slot occupancy percentage required to continue rotation (1-100; request-only batches must start at full capacity after a refusal) (default: 75)
+
+- ```peer-idle-reconnect-cooldown```: Reconnect cooldown after activity-based peer removal (1s-24h) (default: 5m0s)
+
+- ```peer-reputation```: Track peer activity and observe reputation scores (disable to also stop activity-based peer rotation) (default: true)
+
+- ```peer-reputation-per-peer-metrics```: Export peer reputation metrics labeled by peer ID (requires metrics and peer reputation) (default: false)
+
 - ```port```: Network listening port (default: 30303)
 
 - ```relay.bp-rpc-endpoints```: Comma separated rpc endpoints of all block producers
@@ -436,11 +454,11 @@ The ```bor server``` command runs the Bor client.
 
 - ```txpool.accountslots```: Minimum number of executable transaction slots guaranteed per account (default: 16)
 
-- ```txpool.conditional```: Accept PIP-15 conditional transactions (bor_sendRawTransactionConditional). They are never gossiped, so only a block producer can include them (default: false)
+- ```txpool.conditional```: Deprecated: has no effect, bor_sendRawTransactionConditional (PIP-15) was removed (default: false)
 
-- ```txpool.conditionallifetime```: Maximum amount of time a conditional transaction can stay in the pool (default: 5m0s)
+- ```txpool.conditionallifetime```: Deprecated: has no effect, bor_sendRawTransactionConditional (PIP-15) was removed
 
-- ```txpool.conditionalslots```: Maximum number of known accounts and slots across all pooled conditional transactions (default: 10000)
+- ```txpool.conditionalslots```: Deprecated: has no effect, bor_sendRawTransactionConditional (PIP-15) was removed (default: 0)
 
 - ```txpool.filter-reload```: Interval at which the filtered addresses file is re-read and applied without a restart (0 disables) (default: 1m0s)
 
