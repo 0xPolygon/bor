@@ -23,6 +23,23 @@ func newStartedBulkServer(t *testing.T) *Server {
 	return srv
 }
 
+func TestServerBulkSidecarDuringRollback(t *testing.T) {
+	// Model Start after sidecar setup but before discovery has succeeded.
+	srv := &Server{running: true, bulk: &BulkSidecar{closeCh: make(chan struct{})}}
+	srv.lock.Lock()
+	result := make(chan *BulkSidecar, 1)
+	go func() { result <- srv.BulkSidecar() }()
+	srv.rollbackStart()
+	srv.lock.Unlock()
+
+	select {
+	case sidecar := <-result:
+		require.Nil(t, sidecar, "a failed startup must not publish a sidecar")
+	case <-time.After(time.Second):
+		t.Fatal("sidecar lookup remained blocked after rollback")
+	}
+}
+
 func TestServerStartAcceptsBulkConnections(t *testing.T) {
 	left, right := newStartedBulkServer(t), newStartedBulkServer(t)
 	require.NoError(t, left.LocalNode().Database().UpdateNode(right.Self()))

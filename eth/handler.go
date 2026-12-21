@@ -650,10 +650,13 @@ func (h *handler) runWitExtension(peer *wit.Peer, handler wit.Handler) error {
 }
 
 func (h *handler) attachBulkSidecar(peer *eth.Peer, snapPeer *snap.Peer, witPeer *wit.Peer) {
-	if h.p2pServer == nil || h.p2pServer.BulkSidecar() == nil {
+	if h.p2pServer == nil {
 		return
 	}
 	sidecar := h.p2pServer.BulkSidecar()
+	if sidecar == nil {
+		return
+	}
 	go func() {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()

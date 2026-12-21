@@ -7,11 +7,11 @@ func (srv *Server) startLoops() {
 		srv.loopWG.Add(1)
 		go srv.listenLoop()
 	}
-	if srv.bulk != nil {
+	if bulk := srv.bulk; bulk != nil {
 		srv.loopWG.Add(1)
 		go func() {
 			defer srv.loopWG.Done()
-			srv.bulk.run()
+			bulk.run()
 		}()
 	}
 	srv.loopWG.Add(1)

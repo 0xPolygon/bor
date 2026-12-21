@@ -84,7 +84,7 @@ type Server struct {
 	newPeerHook  func(*Peer)
 	listenFunc   func(network, addr string) (net.Listener, error)
 
-	lock    sync.Mutex // protects running and stopped
+	lock    sync.Mutex // protects the server lifecycle and publication of the sidecar
 	running bool
 	stopped bool // Stop has begun. Failed starts may still be retried.
 
@@ -416,6 +416,8 @@ func (srv *Server) DiscoveryV5() *discover.UDPv5 {
 
 // BulkSidecar returns the auxiliary QUIC sidecar, if enabled.
 func (srv *Server) BulkSidecar() *BulkSidecar {
+	srv.lock.Lock()
+	defer srv.lock.Unlock()
 	return srv.bulk
 }
 
@@ -1287,8 +1289,8 @@ func (srv *Server) runPeer(p *Peer) {
 
 	// Run the per-peer main loop.
 	remoteRequested, err := p.run()
-	if srv.bulk != nil {
-		srv.bulk.DropPeer(p.ID())
+	if bulk := srv.BulkSidecar(); bulk != nil {
+		bulk.DropPeer(p.ID())
 	}
 
 	// Announce disconnect on the main loop to update the peer set.
