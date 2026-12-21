@@ -51,6 +51,17 @@ import (
 // skips a tx while its warm is queued, a steady stream of higher-tip heavy txs
 // could otherwise keep a lower-tip tx out of blocks for as long as it lasts.
 //
+// Aging bounds the order, not the wait. This is a deliberate trade-off: a
+// queued heavy tx is delayed, never applied cold. Under a backlog the builder,
+// which applies txs one by one, would be in a worse state than the parallel
+// warmer, and a cold heavy tx can run into the build deadline and be dropped
+// anyway (or empty the block when it is first). The worst-case wait is about
+// heavyWarmQueue * heavyWarmMaxRun / workers (256 * 2s / 4 = ~128s) and needs
+// a full queue of warms that each run to the cap. In that case a higher tip
+// does not jump aged items, and the sender's later nonces wait as well. It
+// costs late inclusion of some heavy txs, never empty blocks. Watch the
+// worker/heavywarm/queue gauge and the queuewait timer.
+//
 // Warms only run while the worker is mining: when it stops, the workers drop
 // the queue. Right before each run the fee cap and the effective tip are
 // re-checked against the current base fee and the miner tip, the same rule as
@@ -64,7 +75,8 @@ const (
 
 	// heavyWarmMaxQueueWait is how long a queued warm can be passed over by
 	// higher tips. After it, the item is warmed before any newer one, so
-	// its deferral is bounded by this plus the older items ahead of it.
+	// its deferral is bounded by this plus the older items ahead of it (see
+	// the trade-off note above).
 	heavyWarmMaxQueueWait = 2 * time.Second
 
 	heavyWarmTxChanSize = 4096
