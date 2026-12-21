@@ -24,9 +24,14 @@ const (
 func bulkServerConnContext(srv *Server) func(context.Context, *quic.ClientInfo) (context.Context, error) {
 	admit := newBulkConnContext(srv.MaxPendingPeers)
 	return func(ctx context.Context, info *quic.ClientInfo) (context.Context, error) {
+		// VerifySourceAddress requests Retry. Require its result before the
+		// source can consume either a per-IP or a global pending slot.
+		if info == nil || !info.AddrVerified {
+			return nil, errBulkAdmissionLimit
+		}
 		if srv.NetRestrict != nil {
 			addr, ok := info.RemoteAddr.(*net.UDPAddr)
-			if !ok || !srv.NetRestrict.Contains(addr.IP) {
+			if !ok || addr == nil || !srv.NetRestrict.Contains(addr.IP) {
 				return nil, errNetRestrict
 			}
 		}

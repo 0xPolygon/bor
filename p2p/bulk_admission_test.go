@@ -64,6 +64,11 @@ func TestBulkSidecarAdmission(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, first.CloseWithError(0, "test complete")) })
 
+	// Only bidirectional streams are negotiated, including for authentication.
+	_, err = first.OpenUniStream()
+	var limitErr *quic.StreamLimitReachedError
+	require.ErrorAs(t, err, &limitErr)
+
 	second, err := quic.DialAddr(ctx, server.bulk.Addr().String(), newBulkSidecarVerifiedTLSConfig(), nil)
 	if second != nil {
 		require.NoError(t, second.CloseWithError(0, "test complete"))

@@ -29,6 +29,19 @@ func TestBulkQUICReceiveLimits(t *testing.T) {
 	require.GreaterOrEqual(t, bulkConnReceiveWindowMax, bulkStreamReceiveWindowMax)
 }
 
+func TestBulkPendingRequiresVerifiedAddress(t *testing.T) {
+	admit := bulkServerConnContext(&Server{Config: Config{MaxPendingPeers: 1}})
+	_, err := admit(t.Context(), nil)
+	require.ErrorIs(t, err, errBulkAdmissionLimit)
+	info := bulkTestClientInfo(1)
+	_, err = admit(t.Context(), info)
+	require.ErrorIs(t, err, errBulkAdmissionLimit)
+	info.AddrVerified = true
+	ctx, err := admit(t.Context(), info)
+	require.NoError(t, err, "unverified address must not consume the pending slot")
+	releaseBulkPendingAuth(ctx)
+}
+
 func TestBulkNetRestrict(t *testing.T) {
 	list, err := netutil.ParseNetlist("192.0.2.0/24")
 	require.NoError(t, err)
@@ -38,10 +51,12 @@ func TestBulkNetRestrict(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	admit := bulkServerConnContext(server.server)
-	_, err = admit(ctx, &quic.ClientInfo{RemoteAddr: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}})
+	_, err = admit(ctx, &quic.ClientInfo{AddrVerified: true, RemoteAddr: (*net.UDPAddr)(nil)})
+	require.ErrorIs(t, err, errNetRestrict)
+	_, err = admit(ctx, &quic.ClientInfo{AddrVerified: true, RemoteAddr: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}})
 	require.ErrorIs(t, err, errNetRestrict)
 	_, err = server.bulk.dialConn(ctx, server.localnode.Node())
 	require.ErrorIs(t, err, errNetRestrict)
-	_, err = admit(ctx, &quic.ClientInfo{RemoteAddr: &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1)}})
+	_, err = admit(ctx, &quic.ClientInfo{AddrVerified: true, RemoteAddr: &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1)}})
 	require.NoError(t, err)
 }
