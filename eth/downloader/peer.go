@@ -334,8 +334,9 @@ func (ps *peerSet) backoffSoftFailure(peer *peerConnection, reason peerFailureRe
 	if !peer.backoffForClaim(peerSoftBackoff) {
 		return false, false
 	}
-	// Timeouts can reflect local load or network delays, so they don't establish peer misbehavior.
-	if reason != peerFailureTimeout && ps.recordSoftFailure(peer.id, time.Now()) >= softFailureJailThreshold {
+	// Timeouts can reflect local load or network delays, and a pending signer
+	// authorization our own span cache, so neither establishes peer misbehavior.
+	if reason != peerFailureTimeout && reason != peerFailureAuthorizationPending && ps.recordSoftFailure(peer.id, time.Now()) >= softFailureJailThreshold {
 		ps.clearSoftFailures(peer.id)
 		peer.backoffFor(peerJailBackoff)
 		jailed = true

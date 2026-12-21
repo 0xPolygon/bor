@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/eth/downloader/whitelist"
 	"github.com/ethereum/go-ethereum/eth/protocols/eth"
@@ -66,6 +67,11 @@ const (
 	peerFailureWhitelistMismatch peerFailureReason = "whitelist-mismatch"
 	peerFailureDisconnected      peerFailureReason = "disconnected"
 	peerFailureNoRemote          peerFailureReason = "whitelist-no-remote"
+	// The engine couldn't yet decide the signer from its cached span. The block
+	// may be valid, so the peer is only backed off, never jailed or dropped; the
+	// backoff still bounds a peer that keeps serving unknown-signer blocks to one
+	// attempt per peerSoftBackoff.
+	peerFailureAuthorizationPending peerFailureReason = "authorization-pending"
 )
 
 type peerResponseAction uint8
@@ -109,6 +115,8 @@ func classifySyncFailure(err error) (peerFailureReason, bool) {
 	switch {
 	case errors.Is(err, core.ErrStateSyncProcessing):
 		return "", false
+	case errors.Is(err, consensus.ErrAuthorizationPending):
+		return peerFailureAuthorizationPending, true
 	case isPrunedSidechainMismatch(err):
 		return peerFailurePrunedSidechain, true
 	case isTransientFailure(err):
@@ -252,7 +260,7 @@ func (p *peerConnection) responseDecision(reason peerFailureReason) peerResponse
 	case peerFailureWhitelistMismatch:
 		decision.action = peerResponseMismatch
 		decision.backoff = peerSoftBackoff
-	case peerFailureTimeout, peerFailureStalling, peerFailureUnsynced, peerFailureEmptyHeaderSet, peerFailureTooOld, peerFailureDisconnected:
+	case peerFailureTimeout, peerFailureStalling, peerFailureUnsynced, peerFailureEmptyHeaderSet, peerFailureTooOld, peerFailureDisconnected, peerFailureAuthorizationPending:
 		decision.action = peerResponseBackoff
 		decision.backoff = peerSoftBackoff
 	default:
