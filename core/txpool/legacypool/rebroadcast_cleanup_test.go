@@ -47,27 +47,15 @@ func TestRebroadcastRemovalDuringPromotion(t *testing.T) {
 }
 
 func TestRebroadcastRemovalDuringDemotion(t *testing.T) {
-	for _, mode := range []string{"balance", "conditional"} {
-		t.Run(mode, func(t *testing.T) {
-			pool, _, from, tx := setupRebroadcastTest(t, time.Hour, 24*time.Hour, 200)
-			defer pool.Close()
-			pool.recordRebroadcastAttempts([]*types.Transaction{tx})
-			pool.mu.Lock()
-			defer pool.mu.Unlock()
-			if mode == "balance" {
-				pool.currentState.SetBalance(from, new(uint256.Int), tracing.BalanceChangeUnspecified)
-			} else {
-				// Re-add it so the lookup counts it as conditional, as it would one that
-				// arrived with options; demotion skips the walk when none are counted.
-				pool.all.Remove(tx.Hash())
-				tx.PutOptions(&types.OptionsPIP15{BlockNumberMax: big.NewInt(-1)})
-				pool.all.Add(tx)
-			}
-			pool.demoteUnexecutables()
-			if pool.all.Get(tx.Hash()) != nil || len(pool.lastRebroadcastAttempt) != 0 {
-				t.Fatal("demotion left removed transaction or attempt history")
-			}
-		})
+	pool, _, from, tx := setupRebroadcastTest(t, time.Hour, 24*time.Hour, 200)
+	defer pool.Close()
+	pool.recordRebroadcastAttempts([]*types.Transaction{tx})
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	pool.currentState.SetBalance(from, new(uint256.Int), tracing.BalanceChangeUnspecified)
+	pool.demoteUnexecutables()
+	if pool.all.Get(tx.Hash()) != nil || len(pool.lastRebroadcastAttempt) != 0 {
+		t.Fatal("demotion left removed transaction or attempt history")
 	}
 }
 

@@ -150,10 +150,7 @@ func (tracker *TxTracker) Track(tx *types.Transaction) bool {
 
 // ignored reports whether tx is of a kind the tracker never tracks.
 func ignored(tx *types.Transaction) bool {
-	// bor: PIP-15 conditional txs are short-lived. Resubmitting them would undo
-	// the pool's conditional lifetime, and the journal would bring them back
-	// without their options as plain txs.
-	return tx.Type() == types.BlobTxType || tx.GetOptions() != nil
+	return tx.Type() == types.BlobTxType
 }
 
 // noteUntracked records a transaction the limits kept out of the tracked set,

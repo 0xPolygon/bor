@@ -324,28 +324,6 @@ func TestJournal(t *testing.T) {
 	}
 }
 
-// Conditional txs must not be tracked: resubmitting them would undo the pool's
-// conditional lifetime, and the journal would replay them as plain txs.
-func TestTrackSkipsConditional(t *testing.T) {
-	env := newTestEnv(t, 1, 0, "")
-	defer env.close()
-
-	txs := env.makeTxs(2)
-	txs[1].PutOptions(&types.OptionsPIP15{})
-	if n := env.tracker.TrackAll(txs); n != 1 {
-		t.Fatalf("tracked %d txs, want 1", n)
-	}
-
-	env.tracker.mu.Lock()
-	defer env.tracker.mu.Unlock()
-	if _, ok := env.tracker.all[txs[0].Hash()]; !ok {
-		t.Fatal("plain tx not tracked")
-	}
-	if _, ok := env.tracker.all[txs[1].Hash()]; ok {
-		t.Fatal("conditional tx tracked")
-	}
-}
-
 // TestBaseFeeFloorRejectIsFinal checks a refusal below the producers' base fee
 // floor is returned to RPC callers instead of being tracked and resubmitted.
 func TestBaseFeeFloorRejectIsFinal(t *testing.T) {
@@ -716,11 +694,11 @@ func TestTrackNotesUntracked(t *testing.T) {
 	nonce := env.pool.Nonce(address)
 	count := func() int64 { return untrackedMeter.Snapshot().Count() }
 
-	conditional := txWith(nonce, nil)
-	conditional.PutOptions(&types.OptionsPIP15{})
+	config := params.MergedTestChainConfig
+	blob := types.MustSignNewTx(key, types.LatestSigner(config), &types.BlobTx{ChainID: uint256.MustFromBig(config.ChainID)})
 	start := count()
-	if tracker.Track(conditional) || !tracker.Track(txWith(nonce, nil)) {
-		t.Fatal("want the conditional tx ignored and the plain one tracked")
+	if tracker.Track(blob) || !tracker.Track(txWith(nonce, nil)) {
+		t.Fatal("want the blob tx ignored and the plain one tracked")
 	}
 	if count() != start || !tracker.warned.IsZero() {
 		t.Fatal("noted a tx that no limit kept out")
@@ -835,15 +813,12 @@ func TestNumSlots(t *testing.T) {
 
 func TestTrackIgnored(t *testing.T) {
 	config := params.MergedTestChainConfig
-	conditional := txWith(1, nil)
-	conditional.PutOptions(&types.OptionsPIP15{})
 
 	tests := []struct {
 		name string
 		tx   *types.Transaction
 	}{
 		{"blob", types.MustSignNewTx(key, types.LatestSigner(config), &types.BlobTx{ChainID: uint256.MustFromBig(config.ChainID)})},
-		{"conditional", conditional},
 		{"unsigned", types.NewTransaction(1, common.Address{0x00}, big.NewInt(1000), params.TxGas, big.NewInt(params.GWei), nil)},
 	}
 	for _, tt := range tests {

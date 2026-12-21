@@ -15,6 +15,8 @@ import (
 	reflect "reflect"
 	time "time"
 
+	gomock "go.uber.org/mock/gomock"
+
 	ethereum "github.com/ethereum/go-ethereum"
 	accounts "github.com/ethereum/go-ethereum/accounts"
 	common "github.com/ethereum/go-ethereum/common"
@@ -31,7 +33,6 @@ import (
 	event "github.com/ethereum/go-ethereum/event"
 	params "github.com/ethereum/go-ethereum/params"
 	rpc "github.com/ethereum/go-ethereum/rpc"
-	gomock "go.uber.org/mock/gomock"
 )
 
 // MockBackend is a mock of Backend interface.
@@ -214,20 +215,6 @@ func (m *MockBackend) CheckPreconfStatus(hash common.Hash) (bool, error) {
 func (mr *MockBackendMockRecorder) CheckPreconfStatus(hash any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CheckPreconfStatus", reflect.TypeOf((*MockBackend)(nil).CheckPreconfStatus), hash)
-}
-
-// ConditionalTxsEnabled mocks base method.
-func (m *MockBackend) ConditionalTxsEnabled() bool {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ConditionalTxsEnabled")
-	ret0, _ := ret[0].(bool)
-	return ret0
-}
-
-// ConditionalTxsEnabled indicates an expected call of ConditionalTxsEnabled.
-func (mr *MockBackendMockRecorder) ConditionalTxsEnabled() *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ConditionalTxsEnabled", reflect.TypeOf((*MockBackend)(nil).ConditionalTxsEnabled))
 }
 
 // CurrentBlock mocks base method.
@@ -1391,6 +1378,20 @@ func (m *MockBackend) UnprotectedAllowed() bool {
 func (mr *MockBackendMockRecorder) UnprotectedAllowed() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UnprotectedAllowed", reflect.TypeOf((*MockBackend)(nil).UnprotectedAllowed))
+}
+
+// WaitForStateCommit mocks base method.
+func (m *MockBackend) WaitForStateCommit(ctx context.Context, root common.Hash) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "WaitForStateCommit", ctx, root)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// WaitForStateCommit indicates an expected call of WaitForStateCommit.
+func (mr *MockBackendMockRecorder) WaitForStateCommit(ctx, root any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "WaitForStateCommit", reflect.TypeOf((*MockBackend)(nil).WaitForStateCommit), ctx, root)
 }
 
 // WitnessByHash mocks base method.

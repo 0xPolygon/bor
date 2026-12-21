@@ -282,6 +282,11 @@ type PprofConfig struct {
 }
 
 type P2PConfig struct {
+	PeerRequestBurst int `hcl:"peer-request-burst,optional" toml:"peer-request-burst,optional"`
+	PeerGossipBurst  int `hcl:"peer-gossip-burst,optional" toml:"peer-gossip-burst,optional"`
+	PeerHashBurst    int `hcl:"peer-hash-burst,optional" toml:"peer-hash-burst,optional"`
+	PeerByteBurst    int `hcl:"peer-byte-burst,optional" toml:"peer-byte-burst,optional"`
+
 	PeerReputation               bool          `hcl:"peer-reputation,optional" toml:"peer-reputation,optional"`
 	PeerReputationPerPeerMetrics bool          `hcl:"peer-reputation-per-peer-metrics,optional" toml:"peer-reputation-per-peer-metrics,optional"`
 	PeerIdleEviction             bool          `hcl:"peer-idle-eviction,optional" toml:"peer-idle-eviction,optional"`
@@ -513,16 +518,11 @@ type TxPoolConfig struct {
 	StrandedLifetime    time.Duration `hcl:"-,optional" toml:"-"`
 	StrandedLifetimeRaw string        `hcl:"strandedlifetime,optional" toml:"strandedlifetime,optional"`
 
-	// Conditional enables PIP-15 conditional transactions (bor_sendRawTransactionConditional).
-	// They are never gossiped, so only a block producer can include them
-	Conditional bool `hcl:"conditional,optional" toml:"conditional,optional"`
-
-	// ConditionalLifetime is the maximum amount of time a conditional transaction can stay in the pool
-	ConditionalLifetime    time.Duration `hcl:"-,optional" toml:"-"`
-	ConditionalLifetimeRaw string        `hcl:"conditionallifetime,optional" toml:"conditionallifetime,optional"`
-
-	// ConditionalSlots is the maximum number of known accounts and slots across all pooled conditional transactions
-	ConditionalSlots uint64 `hcl:"conditionalslots,optional" toml:"conditionalslots,optional"`
+	// Deprecated: PIP-15 conditional transactions were removed. These keys are
+	// still parsed so existing config files keep loading, and have no effect.
+	Conditional            bool   `hcl:"conditional,optional" toml:"conditional,omitempty"`
+	ConditionalLifetimeRaw string `hcl:"conditionallifetime,optional" toml:"conditionallifetime,omitempty"`
+	ConditionalSlots       uint64 `hcl:"conditionalslots,optional" toml:"conditionalslots,omitzero"`
 	// BaseFeeFloor refuses and sweeps transactions that cannot pay the producers'
 	// base fee floor, learned from canonical headers
 	BaseFeeFloor bool `hcl:"basefeefloor,optional" toml:"basefeefloor,optional"`
@@ -1113,7 +1113,12 @@ func DefaultConfig() *Config {
 			EnableBlockTracking: false,
 		},
 		P2P: &P2PConfig{
-			PeerReputation:       true,
+			PeerReputation:   true,
+			PeerRequestBurst: peerpolicy.DefaultRequestBurst,
+			PeerGossipBurst:  peerpolicy.DefaultGossipBurst,
+			PeerHashBurst:    peerpolicy.DefaultHashBurst,
+			PeerByteBurst:    peerpolicy.DefaultByteBurst,
+
 			PeerIdleEviction:     true,
 			PeerIdleGracePeriod:  peerpolicy.IdleTimeout,
 			PeerIdleMaxRemovals:  1,
@@ -1173,9 +1178,6 @@ func DefaultConfig() *Config {
 			GlobalQueue:          131072,
 			LifeTime:             3 * time.Hour,
 			StrandedLifetime:     3 * time.Hour,
-			Conditional:          false,
-			ConditionalLifetime:  5 * time.Minute,
-			ConditionalSlots:     10000,
 			BaseFeeFloor:         false,
 			Rebroadcast:          true,
 			RebroadcastInterval:  30 * time.Second,
@@ -1443,7 +1445,6 @@ func (c *Config) fillTimeDurations() error {
 		{"txpool.lifetime", &c.TxPool.LifeTime, &c.TxPool.LifeTimeRaw},
 		{"txpool.strandedlifetime", &c.TxPool.StrandedLifetime, &c.TxPool.StrandedLifetimeRaw},
 		{"txpool.filter-reload", &c.TxPool.FilterReload, &c.TxPool.FilterReloadRaw},
-		{"txpool.conditionallifetime", &c.TxPool.ConditionalLifetime, &c.TxPool.ConditionalLifetimeRaw},
 		{"txpool.rejournal", &c.TxPool.Rejournal, &c.TxPool.RejournalRaw},
 		{"txpool.rebroadcast-interval", &c.TxPool.RebroadcastInterval, &c.TxPool.RebroadcastIntervalRaw},
 		{"txpool.rebroadcast-max-age", &c.TxPool.RebroadcastMaxAge, &c.TxPool.RebroadcastMaxAgeRaw},
@@ -1479,6 +1480,12 @@ func (c *Config) fillTimeDurations() error {
 	return nil
 }
 
+// setsDeprecatedConditional reports whether any of the removed PIP-15
+// conditional transaction settings is set.
+func (t *TxPoolConfig) setsDeprecatedConditional() bool {
+	return t.Conditional || t.ConditionalLifetimeRaw != "" || t.ConditionalSlots != 0
+}
+
 func readConfigFile(path string) (*Config, error) {
 	ext := filepath.Ext(path)
 	if ext == ".toml" {
@@ -1486,7 +1493,7 @@ func readConfigFile(path string) (*Config, error) {
 	}
 
 	config := &Config{
-		P2P:    &P2PConfig{PeerReputation: true, PeerIdleEviction: true, PeerIdleGracePeriod: peerpolicy.IdleTimeout, PeerIdleMaxRemovals: 1, PeerIdleReconnectCooldown: p2p.DefaultPeerIdleReconnectCooldown, PeerIdleOccupancyThreshold: p2p.DefaultPeerIdleOccupancyThreshold},
+		P2P:    &P2PConfig{PeerRequestBurst: peerpolicy.DefaultRequestBurst, PeerGossipBurst: peerpolicy.DefaultGossipBurst, PeerHashBurst: peerpolicy.DefaultHashBurst, PeerByteBurst: peerpolicy.DefaultByteBurst, PeerReputation: true, PeerIdleEviction: true, PeerIdleGracePeriod: peerpolicy.IdleTimeout, PeerIdleMaxRemovals: 1, PeerIdleReconnectCooldown: p2p.DefaultPeerIdleReconnectCooldown, PeerIdleOccupancyThreshold: p2p.DefaultPeerIdleOccupancyThreshold},
 		Cache:  &CacheConfig{},
 		Sealer: &SealerConfig{},
 		// HCL configs don't start from DefaultConfig, so an omitted
@@ -1591,6 +1598,10 @@ func (c *Config) buildEth(stack *node.Node, accountManager *accounts.Manager) (*
 	}
 
 	n := ethconfig.Defaults
+	n.PeerBurstLimits = c.P2P.peerBurstLimits()
+	if err := n.PeerBurstLimits.Validate(); err != nil {
+		return nil, err
+	}
 	n.PeerReputation = c.P2P.PeerReputation
 	n.PeerReputationPerPeerMetrics = c.P2P.PeerReputationPerPeerMetrics
 
@@ -1651,9 +1662,9 @@ func (c *Config) buildEth(stack *node.Node, accountManager *accounts.Manager) (*
 		n.TxPool.GlobalQueue = c.TxPool.GlobalQueue
 		n.TxPool.Lifetime = c.TxPool.LifeTime
 		n.TxPool.StrandedLifetime = c.TxPool.StrandedLifetime
-		n.TxPool.ConditionalTxs = c.TxPool.Conditional
-		n.TxPool.ConditionalLifetime = c.TxPool.ConditionalLifetime
-		n.TxPool.ConditionalSlots = c.TxPool.ConditionalSlots
+		if c.TxPool.setsDeprecatedConditional() {
+			log.Warn("txpool.conditional, txpool.conditionallifetime and txpool.conditionalslots are deprecated and have no effect: bor_sendRawTransactionConditional (PIP-15) was removed")
+		}
 		n.TxPool.BaseFeeFloor = c.TxPool.BaseFeeFloor
 
 		filteredAddrs, err := legacypool.LoadFilteredAddresses(c.TxPool.FilteredAddressesFile)

@@ -360,6 +360,28 @@ The ```bor server``` command runs the Bor client.
 
 - ```p2p.nosnap```: Disable serving snap sync requests to peers (snap/1 protocol is not advertised) (default: false)
 
+- ```peer-byte-burst```: Per-peer gossip and reply byte burst (20971520-1073741824 bytes; each reply queue holds up to half, capped at 32 MiB) (default: 67108864)
+
+- ```peer-gossip-burst```: Per-peer block gossip message burst (1-65536) (default: 64)
+
+- ```peer-hash-burst```: Per-peer block announcement hash burst (1-65536) (default: 256)
+
+- ```peer-idle-eviction```: Rotate silent peers under slot pressure and request-only inbound peers after capacity refusals at full slots (requires peer reputation; disable with --peer-idle-eviction=false) (default: true)
+
+- ```peer-idle-grace-period```: Grace period for peer rotation (minimum 2m; request-only peers require at least 10m) (default: 10m0s)
+
+- ```peer-idle-max-removals```: Maximum peers rotated per check (1-64); request-only batches are separated by at least the grace period or 10m, whichever is longer (default: 1)
+
+- ```peer-idle-occupancy-threshold```: Peer slot occupancy percentage required to continue rotation (1-100; request-only batches must start at full capacity after a refusal) (default: 75)
+
+- ```peer-idle-reconnect-cooldown```: Reconnect cooldown after activity-based peer removal (1s-24h) (default: 5m0s)
+
+- ```peer-reputation```: Track peer activity and observe reputation scores (disable to also stop activity-based peer rotation) (default: true)
+
+- ```peer-reputation-per-peer-metrics```: Export peer reputation metrics labeled by peer ID (requires metrics and peer reputation) (default: false)
+
+- ```peer-request-burst```: Per-peer block-data request burst (1-65536; each reply queue is capped at 128 slots) (default: 128)
+
 - ```port```: Network listening port (default: 30303)
 
 - ```relay.bp-rpc-endpoints```: Comma separated rpc endpoints of all block producers
@@ -472,11 +494,11 @@ The ```bor server``` command runs the Bor client.
 
 - ```txpool.basefeefloor```: Refuse and sweep transactions whose fee cap cannot pay the producers' base fee floor (learned from headers) plus the minimum tip (default: false)
 
-- ```txpool.conditional```: Accept PIP-15 conditional transactions (bor_sendRawTransactionConditional). They are never gossiped, so only a block producer can include them (default: false)
+- ```txpool.conditional```: Deprecated: has no effect, bor_sendRawTransactionConditional (PIP-15) was removed (default: false)
 
-- ```txpool.conditionallifetime```: Maximum amount of time a conditional transaction can stay in the pool (default: 5m0s)
+- ```txpool.conditionallifetime```: Deprecated: has no effect, bor_sendRawTransactionConditional (PIP-15) was removed
 
-- ```txpool.conditionalslots```: Maximum number of known accounts and slots across all pooled conditional transactions (default: 10000)
+- ```txpool.conditionalslots```: Deprecated: has no effect, bor_sendRawTransactionConditional (PIP-15) was removed (default: 0)
 
 - ```txpool.filter-reload```: Interval at which the filtered addresses file is re-read and applied without a restart (0 disables) (default: 1m0s)
 

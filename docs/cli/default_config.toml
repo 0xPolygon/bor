@@ -38,11 +38,17 @@ devfakeauthor = false
   enable-block-tracking = false
 
 [p2p]
+  peer-request-burst = 128
+  peer-gossip-burst = 64
+  peer-hash-burst = 256
+  peer-byte-burst = 67108864
+  peer-reputation = true
+  peer-reputation-per-peer-metrics = false
   peer-idle-eviction = true
-  peer-idle-occupancy-threshold = 75
-  peer-idle-grace-period = "10m"
+  peer-idle-grace-period = "10m0s"
   peer-idle-max-removals = 1
-  peer-idle-reconnect-cooldown = "5m"
+  peer-idle-reconnect-cooldown = "5m0s"
+  peer-idle-occupancy-threshold = 75
   maxpeers = 50
   maxpendpeers = 50
   bind = "0.0.0.0"
@@ -77,7 +83,7 @@ devfakeauthor = false
 
 [heimdall]
   url = "http://localhost:1317"
-  timeout = "5s"
+  timeout = "30s"
   "bor.without" = false
   grpc-address = ""
   ws-address = ""
@@ -100,9 +106,6 @@ devfakeauthor = false
   globalqueue = 131072
   lifetime = "3h0m0s"
   strandedlifetime = "3h0m0s"
-  conditional = false
-  conditionallifetime = "5m0s"
-  conditionalslots = 10000
   basefeefloor = false
   filtered-addresses = ""
   filter-reload = "1m0s"
