@@ -112,6 +112,7 @@ func New(conf *Config) (*Node, error) {
 	}
 	server := rpc.NewServer("", 0, 0)
 	server.SetBatchLimits(conf.BatchRequestLimit, conf.BatchResponseMaxSize)
+	conf.responseLimits().apply(server)
 	node := &Node{
 		config:        conf,
 		inprocHandler: server,
@@ -164,7 +165,7 @@ func New(conf *Config) (*Node, error) {
 	node.httpAuth = newHTTPServer(node.log, conf.HTTPTimeouts)
 	node.ws = newHTTPServer(node.log, rpc.DefaultHTTPTimeouts)
 	node.wsAuth = newHTTPServer(node.log, rpc.DefaultHTTPTimeouts)
-	node.ipc = newIPCServer(node.log, conf.IPCEndpoint())
+	node.ipc = newIPCServer(node.log, conf.IPCEndpoint(), conf.responseLimits())
 
 	return node, nil
 }
@@ -419,6 +420,7 @@ func (n *Node) startRPC() error {
 	rpcConfig := rpcEndpointConfig{
 		batchItemLimit:         n.config.BatchRequestLimit,
 		batchResponseSizeLimit: n.config.BatchResponseMaxSize,
+		responseLimits:         n.config.responseLimits(),
 	}
 
 	initHttp := func(server *httpServer, port int) error {
@@ -476,6 +478,7 @@ func (n *Node) startRPC() error {
 			batchItemLimit:         engineAPIBatchItemLimit,
 			batchResponseSizeLimit: engineAPIBatchResponseSizeLimit,
 			httpBodyLimit:          engineAPIBodyLimit,
+			responseLimits:         n.config.responseLimits(),
 		}
 		err := server.enableRPC(allAPIs, httpConfig{
 			CorsAllowedOrigins: DefaultAuthCors,

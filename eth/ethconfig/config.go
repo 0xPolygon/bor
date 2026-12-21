@@ -41,7 +41,9 @@ import (
 	"github.com/ethereum/go-ethereum/core/txpool/legacypool"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/eth/downloader"
+	"github.com/ethereum/go-ethereum/eth/fetcher"
 	"github.com/ethereum/go-ethereum/eth/gasprice"
+	"github.com/ethereum/go-ethereum/eth/tracers"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/internal/ethapi"
 	"github.com/ethereum/go-ethereum/log"
@@ -102,6 +104,8 @@ var Defaults = Config{
 	RPCEVMTimeout:         5 * time.Second,
 	GPO:                   FullNodeGPO,
 	RPCTxFeeCap:           1, // 1 ether
+	RPCVMTraceMaxCallMem:  tracers.DefaultVMTraceMaxCallMemBytes,
+	RPCVMTraceMaxMem:      tracers.DefaultVMTraceMaxMemBytes,
 	FastForwardThreshold:  6400,
 	WitnessPruneThreshold: 64000,
 	WitnessPruneInterval:  120 * time.Second,
@@ -261,6 +265,12 @@ type Config struct {
 	// RPCBlockRangeLimit is the maximum block range allowed in eth_getLogs / bor_getLogs (0 = unlimited)
 	RPCBlockRangeLimit uint64
 
+	// RPCVMTraceMaxCallMem caps, in bytes, the memory regions a vmTrace request
+	// retains at call opcodes. RPCVMTraceMaxMem caps everything a vmTrace
+	// request retains. Both are per request (per block for debug_traceChain).
+	RPCVMTraceMaxCallMem uint64
+	RPCVMTraceMaxMem     uint64
+
 	// URL to connect to Heimdall node (comma-separated for failover: "url1,url2,url3")
 	HeimdallURL string
 
@@ -306,6 +316,18 @@ type Config struct {
 	// SyncWithWitnesses enables syncing blocks with witnesses
 	SyncWithWitnesses bool
 
+	// WitnessPendingPeerLimit caps the blocks one peer may have waiting for
+	// witnesses in the block fetcher. Zero keeps the fetcher default.
+	WitnessPendingPeerLimit uint64
+
+	// WitnessPendingMaxMB caps the memory, in MiB, that all blocks waiting for
+	// witnesses may retain. Zero keeps the fetcher default.
+	WitnessPendingMaxMB uint64
+
+	// WitnessPendingMaxEntries caps how many blocks may wait for witnesses in
+	// total. Zero keeps the fetcher default.
+	WitnessPendingMaxEntries uint64
+
 	// SyncAndProduceWitnesses enables producing witnesses while syncing
 	SyncAndProduceWitnesses bool
 
@@ -323,6 +345,10 @@ type Config struct {
 
 	// Minimum necessary distance between local header and peer to fast forward
 	FastForwardThreshold uint64
+
+	// BlockFetcherLimits bounds what peers can make the block fetcher hold.
+	// Zero fields take their defaults.
+	BlockFetcherLimits fetcher.Limits
 
 	// Minimum necessary distance between local header and latest non pruned witness
 	WitnessPruneThreshold uint64
@@ -349,6 +375,9 @@ type Config struct {
 
 	// MaxBlindForkValidationLimit denotes the maximum number of blocks to traverse back in the database when validating blind forks
 	MaxBlindForkValidationLimit uint64
+
+	// MaxValidationThreshold is the block distance from a remote peer below which it must pass milestone validation
+	MaxValidationThreshold uint64
 
 	// EIP-7966: eth_sendRawTransactionSync timeouts
 	TxSyncDefaultTimeout time.Duration `toml:",omitempty"`

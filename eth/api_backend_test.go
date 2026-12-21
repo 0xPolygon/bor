@@ -86,7 +86,7 @@ func initBackend(withLocal bool) *EthAPIBackend {
 		config:     ethConfig,
 	}
 	if withLocal {
-		eth.localTxTracker = locals.New("", time.Minute, gspec.Config, txpool)
+		eth.localTxTracker = locals.New("", time.Minute, locals.Limits{}, gspec.Config, txpool)
 	}
 	return &EthAPIBackend{
 		eth: eth,
@@ -189,6 +189,31 @@ func testSendTx(t *testing.T, withLocal bool) {
 		if !errors.Is(err, txpool.ErrInflightTxLimitReached) {
 			t.Fatalf("Unexpected error, want: %v, got: %v", txpool.ErrInflightTxLimitReached, err)
 		}
+	}
+}
+
+// Nothing resubmits a transaction the tracker turned away, so a temporary pool
+// rejection has to reach the caller.
+func TestSendTxUntrackedRejection(t *testing.T) {
+	b := initBackend(true)
+
+	txA := pricedSetCodeTx(0, 250000, uint256.NewInt(25*params.GWei), uint256.NewInt(25*params.GWei), key, []unsignedAuth{{nonce: 0, key: key}})
+	if err := b.SendTx(t.Context(), txA); err != nil {
+		t.Fatalf("Unexpected error sending tx: %v", err)
+	}
+
+	var (
+		err   error
+		nonce uint64
+	)
+	for nonce = 1; nonce < 4096 && err == nil; nonce++ {
+		err = b.SendTx(t.Context(), makeTx(nonce, nil, nil, key))
+	}
+	if !errors.Is(err, txpool.ErrInflightTxLimitReached) {
+		t.Fatalf("Unexpected error after %d txs, want: %v, got: %v", nonce, txpool.ErrInflightTxLimitReached, err)
+	}
+	if err := b.SendTx(t.Context(), makeTx(1, nil, nil, key)); err != nil {
+		t.Fatalf("Unexpected error resending a tracked tx: %v", err)
 	}
 }
 
@@ -501,4 +526,22 @@ func TestRelayGracefulShutdownOnStop(t *testing.T) {
 			t.Fatal("relay.Close() did not complete within 5s, likely a goroutine leak or deadlock")
 		}
 	})
+}
+
+func TestEthAPIBackendVMTraceMemLimits(t *testing.T) {
+	t.Parallel()
+
+	b := &EthAPIBackend{eth: &Ethereum{config: &ethconfig.Config{RPCVMTraceMaxCallMem: 1 << 20, RPCVMTraceMaxMem: 8 << 20}}}
+	callBytes, totalBytes := b.RPCVMTraceMemLimits()
+	require.Equal(t, uint64(1<<20), callBytes)
+	require.Equal(t, uint64(8<<20), totalBytes)
+}
+
+func TestRPCLogQueryLimit(t *testing.T) {
+	t.Parallel()
+
+	for _, limit := range []int{0, 1000} {
+		b := &EthAPIBackend{eth: &Ethereum{config: &ethconfig.Config{LogQueryLimit: limit}}}
+		require.Equal(t, limit, b.RPCLogQueryLimit())
+	}
 }

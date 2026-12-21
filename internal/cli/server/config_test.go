@@ -18,6 +18,7 @@ import (
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/miner"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/rpc"
 )
 
 func TestConfigDefault(t *testing.T) {
@@ -870,7 +871,7 @@ func TestConfigFilteredAddresses(t *testing.T) {
 	}
 }
 
-// TestBaseFeeFloorConfig tests the miner.baseFeeFloor wiring.
+// TestBaseFeeFloorConfig tests the miner.baseFeeFloor and txpool.basefeefloor wiring.
 func TestBaseFeeFloorConfig(t *testing.T) {
 	build := func(t *testing.T, config *Config) *ethconfig.Config {
 		t.Helper()
@@ -887,6 +888,7 @@ func TestBaseFeeFloorConfig(t *testing.T) {
 		assert.Equal(t, uint64(0), config.Sealer.BaseFeeFloor)
 		ethConfig := build(t, config)
 		assert.Nil(t, ethConfig.Genesis.Config.Bor.BaseFeeFloor)
+		assert.False(t, ethConfig.TxPool.BaseFeeFloor)
 		assert.Equal(t, miner.DefaultConfig.TargetBaseFee, ethConfig.Miner.TargetBaseFee)
 	})
 
@@ -895,9 +897,11 @@ func TestBaseFeeFloorConfig(t *testing.T) {
 	t.Run("FloorIsTargetBaseFee", func(t *testing.T) {
 		config := DefaultConfig()
 		config.Sealer.BaseFeeFloor = 250_000_000_000
+		config.TxPool.BaseFeeFloor = true
 		ethConfig := build(t, config)
 		assert.True(t, *ethConfig.Genesis.Config.Bor.BaseFeeFloor)
 		assert.Equal(t, uint64(250_000_000_000), *ethConfig.Genesis.Config.Bor.TargetBaseFee)
+		assert.True(t, ethConfig.TxPool.BaseFeeFloor)
 		// The miner (dynamic gas limit) must use the same target as the Bor config.
 		assert.Equal(t, uint64(250_000_000_000), ethConfig.Miner.TargetBaseFee)
 	})
@@ -916,8 +920,9 @@ func TestBaseFeeFloorConfig(t *testing.T) {
 
 	t.Run("Flag", func(t *testing.T) {
 		var c Command
-		assert.NoError(t, c.extractFlags([]string{"--miner.baseFeeFloor", "300000000000"}))
+		assert.NoError(t, c.extractFlags([]string{"--miner.baseFeeFloor", "300000000000", "--txpool.basefeefloor"}))
 		assert.Equal(t, uint64(300_000_000_000), c.config.Sealer.BaseFeeFloor)
+		assert.True(t, c.config.TxPool.BaseFeeFloor)
 	})
 
 	// chains.GetChain returns a shared preset: a floor-enabled configuration
@@ -993,4 +998,44 @@ func TestHealthHeadAgeFlags(t *testing.T) {
 	require.NoError(t, c.extractFlags([]string{"--health.max-head-age", "7s", "--health.critical-returns-503"}))
 	require.Equal(t, 7*time.Second, c.config.Health.MaxHeadAge)
 	require.True(t, c.config.Health.CriticalReturns503)
+}
+
+func TestConfigResponseLimits(t *testing.T) {
+	t.Parallel()
+
+	var defaults Command
+	require.NoError(t, defaults.extractFlags(nil))
+	require.Equal(t, rpc.DefaultUnwrittenResponseMaxSize, defaults.config.UnwrittenResponseMaxSize)
+	require.Equal(t, rpc.DefaultConnPendingWriteLimit, defaults.config.ConnPendingWriteLimit)
+	require.Equal(t, rpc.DefaultConnPendingWriteMaxSize, defaults.config.ConnPendingWriteMaxSize)
+
+	file := filepath.Join(t.TempDir(), "config.toml")
+	toml := "\"rpc.unwritten-response-max-size\" = 1024\n\"rpc.conn-pending-write-limit\" = 8\n\"rpc.conn-pending-write-max-size\" = 0\n"
+	require.NoError(t, os.WriteFile(file, []byte(toml), 0o600))
+
+	var c Command
+	require.NoError(t, c.extractFlags([]string{"--config", file, "--rpc.conn-pending-write-limit", "16"}))
+	require.Equal(t, 1024, c.config.UnwrittenResponseMaxSize)
+	require.Equal(t, 16, c.config.ConnPendingWriteLimit)
+	require.Equal(t, 0, c.config.ConnPendingWriteMaxSize)
+
+	cfg, err := c.config.buildNode(log.Root())
+	require.NoError(t, err)
+	require.Equal(t, 1024, cfg.UnwrittenResponseMaxSize)
+	require.Equal(t, 16, cfg.ConnPendingWriteLimit)
+	require.Equal(t, 0, cfg.ConnPendingWriteMaxSize)
+}
+
+func TestHCLConfigResponseLimitDefaults(t *testing.T) {
+	t.Parallel()
+
+	file := filepath.Join(t.TempDir(), "config.hcl")
+	const hcl = "gpo {}\nminer {}\ntxpool {}\njsonrpc {\nhttp {}\nws {}\ntimeouts {}\n}\n"
+	require.NoError(t, os.WriteFile(file, []byte(hcl), 0o600))
+
+	config, err := readConfigFile(file)
+	require.NoError(t, err)
+	require.Equal(t, rpc.DefaultUnwrittenResponseMaxSize, config.UnwrittenResponseMaxSize)
+	require.Equal(t, rpc.DefaultConnPendingWriteLimit, config.ConnPendingWriteLimit)
+	require.Equal(t, rpc.DefaultConnPendingWriteMaxSize, config.ConnPendingWriteMaxSize)
 }

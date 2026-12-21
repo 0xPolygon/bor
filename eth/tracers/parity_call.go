@@ -42,7 +42,7 @@ func (api *TraceAPI) Call(ctx context.Context, args ethapi.TransactionArgs, trac
 	}
 	defer release()
 
-	result, err := api.traceCallExec(ctx, args, block, statedb, set)
+	result, err := api.traceCallExec(ctx, args, block, statedb, set, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -105,9 +105,10 @@ func (api *TraceAPI) CallMany(ctx context.Context, calls []traceCallManyItem, bl
 	defer release()
 
 	results := make([]*ReplayResult, len(calls))
+	budget := api.newVMTraceBudget()
 	for i := range calls {
 		// Reuse the shared statedb so each call sees prior calls' mutations.
-		result, err := api.traceCallExec(ctx, calls[i].args, block, statedb, sets[i])
+		result, err := api.traceCallExec(ctx, calls[i].args, block, statedb, sets[i], budget)
 		if err != nil {
 			return nil, fmt.Errorf("trace_callMany entry %d: %w", i, err)
 		}
@@ -157,7 +158,7 @@ func (api *API) traceCallState(ctx context.Context, blockNrOrHash rpc.BlockNumbe
 // shared parityTraceTx helper, returning a ReplayResult with the requested
 // outputs. It mirrors TraceCall's message-construction and basefee handling but
 // does not apply state/block overrides (not used by trace_call / trace_callMany).
-func (api *API) traceCallExec(ctx context.Context, args ethapi.TransactionArgs, block *types.Block, statedb *state.StateDB, set traceTypeSet) (*ReplayResult, error) {
+func (api *API) traceCallExec(ctx context.Context, args ethapi.TransactionArgs, block *types.Block, statedb *state.StateDB, set traceTypeSet, budget *vmTraceBudget) (*ReplayResult, error) {
 	blockCtx := core.NewEVMBlockContext(block.Header(), api.chainContext(ctx), nil)
 
 	if err := args.CallDefaults(api.backend.RPCGasCap(), blockCtx.BaseFee, api.backend.ChainConfig().ChainID); err != nil {
@@ -185,7 +186,7 @@ func (api *API) traceCallExec(ctx context.Context, args ethapi.TransactionArgs, 
 	// trace_call / trace_callMany have no real tx/block identity (empty Context).
 	in := parityExecInput{
 		tx: tx, msg: msg, txctx: new(Context), vmctx: blockCtx, statedb: statedb,
-		config: &TraceConfig{gasBailout: true},
+		config: &TraceConfig{gasBailout: true}, budget: budget,
 	}
 	result, _, err := api.buildReplayResult(ctx, in, set, false)
 	if err != nil {

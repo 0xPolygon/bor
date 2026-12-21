@@ -31,7 +31,6 @@ import (
 	"github.com/ethereum/go-ethereum/core/history"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/internal/ethapi"
-	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
 )
 
@@ -113,7 +112,6 @@ type FilterAPI struct {
 	timeout       time.Duration
 	logQueryLimit int
 	borLogs       bool
-	chainConfig   *params.ChainConfig
 }
 
 // NewFilterAPI returns a new FilterAPI instance.
@@ -468,6 +466,24 @@ func (api *FilterAPI) NewFilter(crit FilterCriteria) (rpc.ID, error) {
 	return logsSub.ID, nil
 }
 
+// checkLogQueryLimit rejects criteria with more addresses, or more topics in
+// one position, than the configured LogQueryLimit. A limit of 0 disables it.
+func (api *FilterAPI) checkLogQueryLimit(crit FilterCriteria) error {
+	if api.logQueryLimit == 0 {
+		return nil
+	}
+	if len(crit.Addresses) > api.logQueryLimit {
+		return errExceedLogQueryLimit
+	}
+	for _, topics := range crit.Topics {
+		if len(topics) > api.logQueryLimit {
+			return errExceedLogQueryLimit
+		}
+	}
+
+	return nil
+}
+
 // GetLogs returns logs matching the given argument that are stored within the state.
 func (api *FilterAPI) GetLogs(ctx context.Context, crit FilterCriteria) ([]*types.Log, error) {
 	if len(crit.Topics) > maxTopics {
@@ -476,15 +492,8 @@ func (api *FilterAPI) GetLogs(ctx context.Context, crit FilterCriteria) ([]*type
 
 	borConfig := api.sys.backend.ChainConfig().Bor
 
-	if api.logQueryLimit != 0 {
-		if len(crit.Addresses) > api.logQueryLimit {
-			return nil, errExceedLogQueryLimit
-		}
-		for _, topics := range crit.Topics {
-			if len(topics) > api.logQueryLimit {
-				return nil, errExceedLogQueryLimit
-			}
-		}
+	if err := api.checkLogQueryLimit(crit); err != nil {
+		return nil, err
 	}
 
 	var filter *Filter

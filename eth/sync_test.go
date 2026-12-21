@@ -503,13 +503,18 @@ func TestChainSyncerShutdownReturnsWithoutPendingSync(t *testing.T) {
 
 func newChainSyncerTestHandler(t *testing.T) (*handler, func()) {
 	t.Helper()
+	return newChainSyncerTestHandlerWithConfig(t, nil)
+}
+
+func newChainSyncerTestHandlerWithConfig(t *testing.T, config *core.BlockChainConfig) (*handler, func()) {
+	t.Helper()
 
 	db := rawdb.NewMemoryDatabase()
 	genesis := &core.Genesis{
 		Config: params.TestChainConfig,
 		Alloc:  types.GenesisAlloc{testAddr: {Balance: big.NewInt(1000000)}},
 	}
-	chain, err := core.NewBlockChain(db, genesis, ethash.NewFaker(), nil)
+	chain, err := core.NewBlockChain(db, genesis, ethash.NewFaker(), config)
 	if err != nil {
 		t.Fatal(err)
 	}

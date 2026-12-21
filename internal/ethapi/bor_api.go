@@ -23,7 +23,12 @@ import (
 const ErrHeaderNotFound = "current header not found"
 
 // errInvalidBlockHash is a sentinel error for invalid block hash queries
-var errInvalidBlockHash = errors.New("invalid block hash")
+var (
+	errInvalidBlockHash = errors.New("invalid block hash")
+	// errExceedMaxTopics and errExceedLogQueryLimit match the eth_getLogs errors.
+	errExceedMaxTopics     = errors.New("exceed max topics")
+	errExceedLogQueryLimit = errors.New("exceed max addresses or topics per search position")
+)
 
 // LogFilterOptions specifies options for GetLatestLogs
 type LogFilterOptions struct {
@@ -47,6 +52,10 @@ const (
 	GetLatestLogMaxBlockScan = 100000
 	// GetLogsMaxBlockRange is the maximum block range for bor_getLogs
 	GetLogsMaxBlockRange = 1000
+	// maxFilterTopics is the maximum number of topic positions in a filter
+	maxFilterTopics = 4
+	// maxFilterSubTopics is the maximum number of topics in one position, whatever LogQueryLimit is
+	maxFilterSubTopics = 1000
 )
 
 // borInternalCallKey is an unexported type used as a context key.
@@ -1057,6 +1066,9 @@ func (api *BorAPI) GetLogs(ctx context.Context, crit FilterCriteria) ([]*types.L
 	if filterQuery.Pending {
 		return nil, errors.New("pending logs are not supported by bor_getLogs")
 	}
+	if err := api.checkLogQueryLimit(crit); err != nil {
+		return nil, err
+	}
 
 	// Determine block range
 	begin, end, err := api.determineBlockRange(ctx, filterQuery)
@@ -1119,6 +1131,25 @@ func (api *BorAPI) GetLogs(ctx context.Context, crit FilterCriteria) ([]*types.L
 	return result, nil
 }
 
+// checkLogQueryLimit applies the configured LogQueryLimit to the addresses and
+// to each topic position, as eth_getLogs does. A limit of 0 disables it.
+func (api *BorAPI) checkLogQueryLimit(crit FilterCriteria) error {
+	limit := api.b.RPCLogQueryLimit()
+	if limit == 0 {
+		return nil
+	}
+	if len(crit.Addresses) > limit {
+		return errExceedLogQueryLimit
+	}
+	for _, topics := range crit.Topics {
+		if len(topics) > limit {
+			return errExceedLogQueryLimit
+		}
+	}
+
+	return nil
+}
+
 // GetLatestLogs returns the latest N logs matching the filter criteria in descending order.
 //
 // Parameters:
@@ -1136,15 +1167,18 @@ func (api *BorAPI) GetLatestLogs(ctx context.Context, crit FilterCriteria, logOp
 	if logOptions.LogCount != nil && *logOptions.LogCount != 0 && logOptions.BlockCount != nil && *logOptions.BlockCount != 0 {
 		return nil, errors.New("logs count & block count are ambiguous")
 	}
+	if err := api.checkLogQueryLimit(crit); err != nil {
+		return nil, err
+	}
 
 	// Set defaults if both are 0
 	logCount := uint64(0)
 	blockCount := uint64(1) // Default to 1 block
-	if logOptions.LogCount != nil {
+	if logOptions.LogCount != nil && *logOptions.LogCount != 0 {
 		logCount = *logOptions.LogCount
 		blockCount = 0
 	}
-	if logOptions.BlockCount != nil {
+	if logOptions.BlockCount != nil && *logOptions.BlockCount != 0 {
 		blockCount = *logOptions.BlockCount
 		logCount = 0
 	}
@@ -1471,6 +1505,9 @@ func (fc *FilterCriteria) UnmarshalJSON(data []byte) error {
 	}
 
 	// Parse topics
+	if len(raw.Topics) > maxFilterTopics {
+		return errExceedMaxTopics
+	}
 	if len(raw.Topics) > 0 {
 		fc.Topics = make([][]common.Hash, len(raw.Topics))
 		for i, t := range raw.Topics {
@@ -1484,6 +1521,9 @@ func (fc *FilterCriteria) UnmarshalJSON(data []byte) error {
 				}
 				fc.Topics[i] = []common.Hash{hash}
 			case []interface{}:
+				if len(topic) > maxFilterSubTopics {
+					return errExceedMaxTopics
+				}
 				for _, rawTopic := range topic {
 					if rawTopic == nil {
 						continue
