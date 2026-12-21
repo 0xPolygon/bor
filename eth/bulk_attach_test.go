@@ -61,8 +61,7 @@ func TestBulkAttachLifecycle(t *testing.T) {
 				require.Empty(t, attached)
 			case "during":
 				require.NotEmpty(t, opened)
-				require.Empty(t, attached)
-				require.ErrorIs(t, rw.WriteMsg(p2p.Msg{}), p2p.ErrPipeClosed)
+				require.ElementsMatch(t, opened, attached)
 			case "error":
 				require.Equal(t, []string{"eth-bulk"}, attached)
 			case "success":
@@ -127,53 +126,21 @@ func TestBulkAttachIndependentLanes(t *testing.T) {
 	}
 }
 
-type bulkCloseTestRW struct {
-	p2p.MsgReadWriter
-	closed bool
-	err    error
-}
+func TestBulkAttachOpenError(t *testing.T) {
+	var output bytes.Buffer
+	previous := log.Root()
+	log.SetDefault(log.NewLogger(log.NewTerminalHandlerWithLevel(&output, log.LevelDebug, false)))
+	defer log.SetDefault(previous)
 
-func (rw *bulkCloseTestRW) Close() error {
-	rw.closed = true
-	return rw.err
-}
-
-func TestBulkAttachErrors(t *testing.T) {
+	peer := p2p.NewPeer(enode.ID{}, "bulk", nil)
 	failure := errors.New("transport failure")
-	for _, test := range []struct {
-		name     string
-		openErr  error
-		closeErr error
-		message  string
-	}{
-		{name: "open", openErr: failure, message: "Bulk sidecar unavailable"},
-		{name: "close", closeErr: failure, message: "Bulk sidecar channel close failed"},
-		{name: "closed"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			var output bytes.Buffer
-			previous := log.Root()
-			log.SetDefault(log.NewLogger(log.NewTerminalHandlerWithLevel(&output, log.LevelDebug, false)))
-			defer log.SetDefault(previous)
-			peer := p2p.NewPeer(enode.ID{}, "bulk", nil)
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			rw := &bulkCloseTestRW{err: test.closeErr}
-			open := bulkTestOpener(func(context.Context, *p2p.Peer, string) (p2p.MsgReadWriter, error) {
-				cancel()
-				return rw, test.openErr
-			})
-			attachBulkChannels(ctx, open, peer, []string{"eth-control"}, func(string, p2p.MsgReadWriter) {
-				t.Error("cancelled lane was attached")
-			})
-			require.Equal(t, test.openErr == nil, rw.closed)
-			if test.message == "" {
-				require.Empty(t, output.String())
-			} else {
-				require.Contains(t, output.String(), test.message)
-				require.Contains(t, output.String(), "eth-control")
-				require.Contains(t, output.String(), failure.Error())
-			}
-		})
-	}
+	open := bulkTestOpener(func(context.Context, *p2p.Peer, string) (p2p.MsgReadWriter, error) {
+		return nil, failure
+	})
+	attachBulkChannel(t.Context(), open, peer, "eth-control", func(string, p2p.MsgReadWriter) {
+		t.Error("failed lane was attached")
+	})
+	require.Contains(t, output.String(), "Bulk sidecar unavailable")
+	require.Contains(t, output.String(), "eth-control")
+	require.Contains(t, output.String(), failure.Error())
 }

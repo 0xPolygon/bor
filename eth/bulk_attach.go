@@ -56,13 +56,7 @@ func attachBulkChannel(ctx context.Context, sidecar bulkChannelOpener, peer *p2p
 		peer.Log().Debug("Bulk sidecar unavailable", "channel", channel, "err", err)
 		return
 	}
-	if ctx.Err() != nil {
-		if closer, ok := rw.(interface{ Close() error }); ok {
-			if err := closer.Close(); err != nil {
-				peer.Log().Debug("Bulk sidecar channel close failed", "channel", channel, "err", err)
-			}
-		}
-		return
-	}
+	// A successful acknowledgement transfers the lane to the protocol. Its
+	// lifetime is owned by the peer even if the setup context expired.
 	attach(channel, rw)
 }
