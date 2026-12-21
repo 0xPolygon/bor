@@ -14,22 +14,13 @@ import (
 
 var errNoBorSprintConfig = errors.New("bor sprint config not set, bor block log ranges are unavailable")
 
-// SetChainConfig sets chain config
-func (api *FilterAPI) SetChainConfig(chainConfig *params.ChainConfig) {
-	api.chainConfig = chainConfig
-}
-
 func (api *FilterAPI) GetBorBlockLogs(ctx context.Context, crit FilterCriteria) ([]*types.Log, error) {
-	if api.chainConfig == nil {
-		return nil, errors.New("no chain config found. Proper PublicFilterAPI initialization required")
-	}
-
 	if err := api.checkLogQueryLimits(crit); err != nil {
 		return nil, err
 	}
 
 	// get sprint from bor config
-	borConfig := api.chainConfig.Bor
+	borConfig := api.sys.backend.ChainConfig().Bor
 
 	var filter *BorBlockLogsFilter
 	if crit.BlockHash != nil {

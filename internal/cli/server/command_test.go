@@ -41,6 +41,7 @@ func TestFlagsWithoutConfig(t *testing.T) {
 		"--ws.api", "",
 		"--gpo.maxprice", "5000000000000",
 		"--cache.addresscachepersist",
+		"--max-validation-threshold", "64",
 	}
 
 	err := c.extractFlags(args)
@@ -65,6 +66,7 @@ func TestFlagsWithoutConfig(t *testing.T) {
 	require.Equal(t, c.config.JsonRPC.Http.API, []string{"eth", "bor"})
 	require.Equal(t, c.config.JsonRPC.Ws.API, []string(nil))
 	require.Equal(t, c.config.Gpo.MaxPrice, big.NewInt(5000000000000))
+	require.Equal(t, c.config.MaxValidationThreshold, uint64(64))
 }
 
 // TestFlagsWithConfig tests all types of flags passed only

@@ -452,6 +452,10 @@ func (b *backendMock) SubscribeRemovedLogsEvent(ch chan<- core.RemovedLogsEvent)
 
 func (b *backendMock) Engine() consensus.Engine { return nil }
 
+func (b *backendMock) RPCLogQueryLimit() int {
+	return 0
+}
+
 func (b *backendMock) RPCRpcReturnDataLimit() uint64 {
 	return 0
 }

@@ -95,7 +95,7 @@ func TestGetBorBlockLogsRejectsInvalidCriteria(t *testing.T) {
 			backend, _ := newTestFilterSystem(rawdb.NewMemoryDatabase(), Config{})
 			sys := NewFilterSystem(&prunedBorTestBackend{testBackend: backend, cutoff: tt.cutoff}, Config{LogQueryLimit: 2})
 			api := NewFilterAPI(sys, true)
-			api.SetChainConfig(tt.config)
+			backend.chainConfig = tt.config
 
 			_, err := api.GetBorBlockLogs(t.Context(), tt.crit)
 
@@ -117,7 +117,7 @@ func TestGetBorBlockLogsAtPruningCutoff(t *testing.T) {
 	// RangeLimit stops the call right after the pruning check, before any scan.
 	sys := NewFilterSystem(&prunedBorTestBackend{testBackend: backend, cutoff: 10}, Config{RangeLimit: 1})
 	api := NewFilterAPI(sys, true)
-	api.SetChainConfig(params.BorUnittestChainConfig)
+	backend.chainConfig = params.BorUnittestChainConfig
 
 	_, err := api.GetBorBlockLogs(t.Context(), FilterCriteria{FromBlock: big.NewInt(10), ToBlock: big.NewInt(20)})
 	if !errors.Is(err, errExceedBlockRangeLimit) {
@@ -146,7 +146,7 @@ func TestGetBorBlockLogsRangeBoundaries(t *testing.T) {
 			backend, _ := newTestFilterSystem(rawdb.NewMemoryDatabase(), Config{})
 			sys := NewFilterSystem(&prunedBorTestBackend{testBackend: backend, cutoff: tt.cutoff}, Config{})
 			api := NewFilterAPI(sys, true)
-			api.SetChainConfig(params.BorUnittestChainConfig)
+			backend.chainConfig = params.BorUnittestChainConfig
 
 			_, err := api.GetBorBlockLogs(t.Context(), FilterCriteria{FromBlock: big.NewInt(tt.from), ToBlock: big.NewInt(tt.to)})
 			if pruned := errors.As(err, new(*history.PrunedHistoryError)); pruned != tt.wantPruned {
@@ -186,7 +186,7 @@ func TestGetBorBlockLogsResolvesSafeAndFinalized(t *testing.T) {
 			backend, _ := newTestFilterSystem(rawdb.NewMemoryDatabase(), Config{})
 			sys := NewFilterSystem(&prunedBorTestBackend{testBackend: backend, cutoff: tt.cutoff, final: 10}, Config{RangeLimit: tt.limit})
 			api := NewFilterAPI(sys, true)
-			api.SetChainConfig(params.BorUnittestChainConfig)
+			backend.chainConfig = params.BorUnittestChainConfig
 
 			_, err := api.GetBorBlockLogs(t.Context(), FilterCriteria{FromBlock: tt.from})
 
@@ -213,7 +213,7 @@ func TestGetBorBlockLogsMissingFinalizedHeader(t *testing.T) {
 		backend, _ := newTestFilterSystem(rawdb.NewMemoryDatabase(), Config{})
 		sys := NewFilterSystem(&prunedBorTestBackend{testBackend: backend, final: -1}, Config{})
 		api := NewFilterAPI(sys, true)
-		api.SetChainConfig(params.BorUnittestChainConfig)
+		backend.chainConfig = params.BorUnittestChainConfig
 
 		if _, err := api.GetBorBlockLogs(t.Context(), crit); err == nil || err.Error() != "finalized header not found" {
 			t.Fatalf("from %v to %v: got %v, want finalized header not found", crit.FromBlock, crit.ToBlock, err)
@@ -246,7 +246,7 @@ func TestGetBorBlockLogsLatestIsLastFullBlock(t *testing.T) {
 			backend, _ := newTestFilterSystem(rawdb.NewMemoryDatabase(), Config{})
 			sys := NewFilterSystem(&prunedBorTestBackend{testBackend: backend, tip: 112, full: tt.full, latestErr: tt.latestErr}, Config{RangeLimit: 10})
 			api := NewFilterAPI(sys, true)
-			api.SetChainConfig(params.BorUnittestChainConfig)
+			backend.chainConfig = params.BorUnittestChainConfig
 
 			logs, err := api.GetBorBlockLogs(t.Context(), FilterCriteria{FromBlock: big.NewInt(90)})
 			if !errors.Is(err, tt.want) {

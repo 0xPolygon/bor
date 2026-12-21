@@ -31,7 +31,6 @@ import (
 	"github.com/ethereum/go-ethereum/core/history"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/internal/ethapi"
-	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
 )
 
@@ -113,7 +112,6 @@ type FilterAPI struct {
 	timeout       time.Duration
 	logQueryLimit int
 	borLogs       bool
-	chainConfig   *params.ChainConfig
 }
 
 // NewFilterAPI returns a new FilterAPI instance.

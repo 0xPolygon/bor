@@ -99,6 +99,7 @@ func (c *Command) Flags(config *Config) *flagset.Flagset {
 		Value:   &c.cliConfig.BatchResponseMaxSize,
 		Default: c.cliConfig.BatchResponseMaxSize,
 	})
+	c.registerResponseLimitFlags(f)
 	f.Uint64Flag(&flagset.Uint64Flag{
 		Name:    "rpc.returndatalimit",
 		Usage:   "Maximum size (in bytes) a result of an rpc request could have (use 0 for no limits)",
@@ -157,6 +158,12 @@ func (c *Command) Flags(config *Config) *flagset.Flagset {
 		Usage:   `Maximum number of blocks to traverse back in the database when validating blind forks`,
 		Value:   &c.cliConfig.MaxBlindForkValidationLimit,
 		Default: c.cliConfig.MaxBlindForkValidationLimit,
+	})
+	f.Uint64Flag(&flagset.Uint64Flag{
+		Name:    "max-validation-threshold",
+		Usage:   `Block distance from a remote peer below which it must pass milestone validation`,
+		Value:   &c.cliConfig.MaxValidationThreshold,
+		Default: c.cliConfig.MaxValidationThreshold,
 	})
 
 	// logging related flags
@@ -335,6 +342,13 @@ func (c *Command) Flags(config *Config) *flagset.Flagset {
 		Usage:   "Maximum amount of time a pending transaction can stay below the base fee before its account's pending transactions are evicted (0 disables)",
 		Value:   &c.cliConfig.TxPool.StrandedLifetime,
 		Default: c.cliConfig.TxPool.StrandedLifetime,
+		Group:   "Transaction Pool",
+	})
+	f.BoolFlag(&flagset.BoolFlag{
+		Name:    "txpool.basefeefloor",
+		Usage:   "Refuse and sweep transactions whose fee cap cannot pay the producers' base fee floor (learned from headers) plus the minimum tip",
+		Value:   &c.cliConfig.TxPool.BaseFeeFloor,
+		Default: c.cliConfig.TxPool.BaseFeeFloor,
 		Group:   "Transaction Pool",
 	})
 	f.StringFlag(&flagset.StringFlag{
@@ -785,7 +799,7 @@ func (c *Command) Flags(config *Config) *flagset.Flagset {
 	})
 	f.IntFlag(&flagset.IntFlag{
 		Name:    "rpc.logquerylimit",
-		Usage:   "Maximum number of alternative addresses or topics allowed per search position in eth_getLogs filter criteria (0 = no cap)",
+		Usage:   "Maximum number of alternative addresses or topics allowed per search position in eth_getLogs, bor_getLogs and bor_getLatestLogs filter criteria (0 = no cap)",
 		Value:   &c.cliConfig.JsonRPC.LogQueryLimit,
 		Default: c.cliConfig.JsonRPC.LogQueryLimit,
 		Group:   "JsonRPC",
@@ -795,6 +809,20 @@ func (c *Command) Flags(config *Config) *flagset.Flagset {
 		Usage:   "Maximum block range allowed for eth_getLogs and bor_getLogs (0 = no limit)",
 		Value:   &c.cliConfig.JsonRPC.RangeLimit,
 		Default: c.cliConfig.JsonRPC.RangeLimit,
+		Group:   "JsonRPC",
+	})
+	f.Uint64Flag(&flagset.Uint64Flag{
+		Name:    "rpc.vmtrace.maxcallmem",
+		Usage:   "Maximum bytes of call memory regions one vmTrace request retains (must be > 0 and <= rpc.vmtrace.maxmem)",
+		Value:   &c.cliConfig.JsonRPC.VMTraceMaxCallMem,
+		Default: c.cliConfig.JsonRPC.VMTraceMaxCallMem,
+		Group:   "JsonRPC",
+	})
+	f.Uint64Flag(&flagset.Uint64Flag{
+		Name:    "rpc.vmtrace.maxmem",
+		Usage:   "Maximum bytes one vmTrace request retains, per block for debug_traceChain (must be > 0)",
+		Value:   &c.cliConfig.JsonRPC.VMTraceMaxMem,
+		Default: c.cliConfig.JsonRPC.VMTraceMaxMem,
 		Group:   "JsonRPC",
 	})
 	f.BoolFlag(&flagset.BoolFlag{
@@ -1156,6 +1184,7 @@ func (c *Command) Flags(config *Config) *flagset.Flagset {
 		Default: c.cliConfig.P2P.NoSnapServing,
 		Group:   "P2P",
 	})
+	c.registerBlockFetcherFlags(f)
 	f.SliceStringFlag(&flagset.SliceStringFlag{
 		Name:    "discovery.dns",
 		Usage:   "Comma separated list of enrtree:// URLs which will be queried for nodes to connect to",
@@ -1531,8 +1560,75 @@ func (c *Command) Flags(config *Config) *flagset.Flagset {
 
 	c.registerSequencerFlags(f)
 	c.registerConditionalTxPoolFlags(f)
+	c.registerLocalTxPoolFlags(f)
 
 	return f
+}
+
+// registerBlockFetcherFlags registers the [p2p.blockfetcher] limits.
+func (c *Command) registerBlockFetcherFlags(f *flagset.Flagset) {
+	// An HCL/JSON config without a [p2p.blockfetcher] block decodes the field
+	// as nil (only TOML starts from DefaultConfig); register against the
+	// defaults so startup does not require the block to exist.
+	if c.cliConfig.P2P.BlockFetcher == nil {
+		c.cliConfig.P2P.BlockFetcher = DefaultConfig().P2P.BlockFetcher
+	}
+	f.Uint64Flag(&flagset.Uint64Flag{
+		Name:    "blockfetcher.witness-peer-limit",
+		Usage:   "Maximum number of blocks one peer may have waiting for witnesses (stateless and witness sync; 0 = default)",
+		Value:   &c.cliConfig.P2P.BlockFetcher.WitnessPeerLimit,
+		Default: c.cliConfig.P2P.BlockFetcher.WitnessPeerLimit,
+		Group:   "P2P",
+	})
+	f.Uint64Flag(&flagset.Uint64Flag{
+		Name:    "blockfetcher.witness-max-mb",
+		Usage:   "Maximum memory in MiB that all blocks waiting for witnesses may retain (stateless and witness sync; minimum 16, 0 = default)",
+		Value:   &c.cliConfig.P2P.BlockFetcher.WitnessMaxMB,
+		Default: c.cliConfig.P2P.BlockFetcher.WitnessMaxMB,
+		Group:   "P2P",
+	})
+	f.Uint64Flag(&flagset.Uint64Flag{
+		Name:    "blockfetcher.witness-max-entries",
+		Usage:   "Maximum number of blocks that may wait for witnesses in total (stateless and witness sync; 0 = default)",
+		Value:   &c.cliConfig.P2P.BlockFetcher.WitnessMaxEntries,
+		Default: c.cliConfig.P2P.BlockFetcher.WitnessMaxEntries,
+		Group:   "P2P",
+	})
+	f.Uint64Flag(&flagset.Uint64Flag{
+		Name:    "blockfetcher.announce-peer-limit",
+		Usage:   "Maximum block hashes one peer can have in the block fetcher at once, from announcement until import",
+		Value:   &c.cliConfig.P2P.BlockFetcher.AnnouncePeerLimit,
+		Default: c.cliConfig.P2P.BlockFetcher.AnnouncePeerLimit,
+		Group:   "P2P",
+	})
+	f.Uint64Flag(&flagset.Uint64Flag{
+		Name:    "blockfetcher.queue-peer-limit",
+		Usage:   "Maximum propagated blocks one peer can have in the block import queue",
+		Value:   &c.cliConfig.P2P.BlockFetcher.QueuePeerLimit,
+		Default: c.cliConfig.P2P.BlockFetcher.QueuePeerLimit,
+		Group:   "P2P",
+	})
+	f.Uint64Flag(&flagset.Uint64Flag{
+		Name:    "blockfetcher.queue-max-mb",
+		Usage:   "Maximum estimated memory (MiB) of all blocks in the block import queue",
+		Value:   &c.cliConfig.P2P.BlockFetcher.QueueMaxMB,
+		Default: c.cliConfig.P2P.BlockFetcher.QueueMaxMB,
+		Group:   "P2P",
+	})
+	f.Uint64Flag(&flagset.Uint64Flag{
+		Name:    "blockfetcher.header-peer-max-kb",
+		Usage:   "Maximum bytes (KiB) of fetched block headers one peer can have held while their bodies are fetched",
+		Value:   &c.cliConfig.P2P.BlockFetcher.HeaderPeerMaxKB,
+		Default: c.cliConfig.P2P.BlockFetcher.HeaderPeerMaxKB,
+		Group:   "P2P",
+	})
+	f.Uint64Flag(&flagset.Uint64Flag{
+		Name:    "blockfetcher.header-max-mb",
+		Usage:   "Maximum bytes (MiB) of all fetched block headers held while their bodies are fetched",
+		Value:   &c.cliConfig.P2P.BlockFetcher.HeaderMaxMB,
+		Default: c.cliConfig.P2P.BlockFetcher.HeaderMaxMB,
+		Group:   "P2P",
+	})
 }
 
 func (c *Command) registerSequencerFlags(f *flagset.Flagset) {
@@ -1591,6 +1687,45 @@ func (c *Command) registerConditionalTxPoolFlags(f *flagset.Flagset) {
 		Usage:   "Deprecated: has no effect, bor_sendRawTransactionConditional (PIP-15) was removed",
 		Value:   &c.cliConfig.TxPool.ConditionalSlots,
 		Default: c.cliConfig.TxPool.ConditionalSlots,
+		Group:   "Transaction Pool",
+	})
+}
+
+func (c *Command) registerResponseLimitFlags(f *flagset.Flagset) {
+	f.IntFlag(&flagset.IntFlag{
+		Name:    "rpc.unwritten-response-max-size",
+		Usage:   "Maximum number of response bytes each RPC server may be writing after their calls freed their execution slots; a response that doesn't fit keeps its slot until written (use 0 to keep the slot for every write)",
+		Value:   &c.cliConfig.UnwrittenResponseMaxSize,
+		Default: c.cliConfig.UnwrittenResponseMaxSize,
+	})
+	f.IntFlag(&flagset.IntFlag{
+		Name:    "rpc.conn-pending-write-limit",
+		Usage:   "Maximum number of responses a WebSocket or IPC connection may have waiting to be written before it stops being read (use 0 for no limits)",
+		Value:   &c.cliConfig.ConnPendingWriteLimit,
+		Default: c.cliConfig.ConnPendingWriteLimit,
+	})
+	f.IntFlag(&flagset.IntFlag{
+		Name:    "rpc.conn-pending-write-max-size",
+		Usage:   "Maximum number of bytes a WebSocket or IPC connection may have waiting to be written, responses and their requests, before it stops being read (use 0 for no limits)",
+		Value:   &c.cliConfig.ConnPendingWriteMaxSize,
+		Default: c.cliConfig.ConnPendingWriteMaxSize,
+	})
+}
+
+// registerLocalTxPoolFlags registers the limits of the local transaction tracker.
+func (c *Command) registerLocalTxPoolFlags(f *flagset.Flagset) {
+	f.Uint64Flag(&flagset.Uint64Flag{
+		Name:    "txpool.accountlocals",
+		Usage:   "Maximum number of transactions the local tracker keeps per account",
+		Value:   &c.cliConfig.TxPool.AccountLocals,
+		Default: c.cliConfig.TxPool.AccountLocals,
+		Group:   "Transaction Pool",
+	})
+	f.Uint64Flag(&flagset.Uint64Flag{
+		Name:    "txpool.globallocals",
+		Usage:   "Maximum number of transaction slots the local tracker keeps for all accounts",
+		Value:   &c.cliConfig.TxPool.GlobalLocals,
+		Default: c.cliConfig.TxPool.GlobalLocals,
 		Group:   "Transaction Pool",
 	})
 }
