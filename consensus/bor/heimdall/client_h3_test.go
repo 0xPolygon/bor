@@ -12,8 +12,10 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -77,6 +79,16 @@ func TestHeimdallHTTP3Redirect(t *testing.T) {
 	conn, err := new(net.ListenConfig).ListenPacket(t.Context(), "udp4", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, conn.Close()) })
+	authority := conn.LocalAddr().String()
+	redirects := map[string]string{
+		"/relative": "/status",
+		"/absolute": "https://" + authority + "/status",
+		"/host":     "https://" + net.JoinHostPort("backend.test", strconv.Itoa(conn.LocalAddr().(*net.UDPAddr).Port)) + "/status",
+		"/port":     "https://127.0.0.1:1/status",
+		"/scheme":   "http://" + authority + "/status",
+		"/loop":     "/loop",
+	}
+	var loopCalls atomic.Int32
 	server := &http3.Server{
 		TLSConfig: tlsConf,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -84,7 +96,10 @@ func TestHeimdallHTTP3Redirect(t *testing.T) {
 				w.WriteHeader(http.StatusOK)
 				return
 			}
-			http.Redirect(w, r, "https://"+r.URL.Path[1:]+"/status", http.StatusFound)
+			if r.URL.Path == "/loop" {
+				loopCalls.Add(1)
+			}
+			http.Redirect(w, r, redirects[r.URL.Path], http.StatusFound)
 		}),
 	}
 	done := make(chan error, 1)
@@ -93,30 +108,90 @@ func TestHeimdallHTTP3Redirect(t *testing.T) {
 		require.NoError(t, server.Close())
 		require.ErrorIs(t, <-done, http.ErrServerClosed)
 	})
-	client, err := newHeimdallClientWithRootCAs("h3://"+conn.LocalAddr().String(), 5*time.Second, roots)
+	client, err := newHeimdallClientWithRootCAs("h3://"+authority, 5*time.Second, roots)
 	require.NoError(t, err)
 	t.Cleanup(client.Close)
-	// Route both names to the test listener, preserving the transport's TLS identity.
-	client.client.Transport.(*http3.Transport).Dial = func(ctx context.Context, _ string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
-		return quic.DialAddr(ctx, conn.LocalAddr().String(), tlsCfg, cfg)
+	var otherDials atomic.Int32
+	// Keep all test connections on loopback while observing their intended destination.
+	dial := func(ctx context.Context, addr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
+		if addr != authority {
+			otherDials.Add(1)
+		}
+		return quic.DialAddr(ctx, authority, tlsCfg, cfg)
 	}
-	for _, host := range []string{"backend.test", "other.test"} {
-		t.Run(host, func(t *testing.T) {
-			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, client.urlString+"/"+host, nil)
+	client.client.Transport.(*http3.Transport).Dial = dial
+	for _, tc := range []struct {
+		path    string
+		wantErr string
+	}{
+		{"/relative", ""},
+		{"/absolute", ""},
+		{"/host", "outside the configured Heimdall origin"},
+		{"/port", "outside the configured Heimdall origin"},
+		{"/scheme", "outside the configured Heimdall origin"},
+		{"/loop", "stopped after 10 Heimdall redirects"},
+	} {
+		t.Run(tc.path[1:], func(t *testing.T) {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, client.urlString+tc.path, nil)
 			require.NoError(t, err)
 			res, err := client.client.Do(req)
 			if err == nil {
 				require.NoError(t, res.Body.Close())
 			}
-			if host == "backend.test" {
-				require.NoError(t, err)
-				require.Equal(t, http.StatusOK, res.StatusCode)
-				require.Equal(t, host, res.Request.URL.Host)
-			} else {
-				var mismatch x509.HostnameError
-				require.ErrorAs(t, err, &mismatch)
-				require.Equal(t, host, mismatch.Host)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
 			}
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, res.StatusCode)
+			require.Equal(t, "/status", res.Request.URL.Path)
+		})
+	}
+	require.Zero(t, otherDials.Load(), "out-of-origin redirects must stop before dialing")
+	require.EqualValues(t, 10, loopCalls.Load())
+
+	badHost, err := newHeimdallClientWithRootCAs("h3://other.test", 5*time.Second, roots)
+	require.NoError(t, err)
+	t.Cleanup(badHost.Close)
+	badHost.client.Transport.(*http3.Transport).Dial = dial
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, badHost.urlString+"/status", nil)
+	require.NoError(t, err)
+	_, err = badHost.client.Do(req)
+	var mismatch x509.HostnameError
+	require.ErrorAs(t, err, &mismatch)
+	require.Equal(t, "other.test", mismatch.Host)
+}
+
+func TestHeimdallHTTP3RedirectDefaultPort(t *testing.T) {
+	for _, origin := range []string{"https://az.test", "https://az.test:443"} {
+		t.Run(origin, func(t *testing.T) {
+			endpoint, err := url.Parse(origin)
+			require.NoError(t, err)
+			policy := heimdallHTTP3RedirectPolicy(endpoint)
+			for _, target := range []string{"https://AZ.test/status", "https://az.test:443/status"} {
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, target, nil)
+				require.NoError(t, err)
+				require.NoError(t, policy(req, nil))
+			}
+		})
+	}
+}
+
+func TestHeimdallHTTP3RedirectHostIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		origin string
+		target string
+	}{
+		{"Unicode case fold", "https://k.test", "https://K.test/status"},
+		{"IPv6 zone", "https://[fe80::1%25eth0]:1317", "https://[fe80::1%25ETH0]:1317/status"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			endpoint, err := url.Parse(tc.origin)
+			require.NoError(t, err)
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, tc.target, nil)
+			require.NoError(t, err)
+			require.ErrorContains(t, heimdallHTTP3RedirectPolicy(endpoint)(req, nil), "outside the configured Heimdall origin")
 		})
 	}
 }

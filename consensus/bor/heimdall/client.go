@@ -136,6 +136,7 @@ func newHeimdallHTTPClient(urlString string, timeout time.Duration, rootCAs *x50
 	}
 	client.Transport = transport
 	u.Scheme = "https"
+	client.CheckRedirect = heimdallHTTP3RedirectPolicy(u)
 
 	return u.String(), client, transport, nil
 }

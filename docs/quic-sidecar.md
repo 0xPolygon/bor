@@ -26,3 +26,9 @@ are released when consumed, discarded, or canceled. Payload allocation still
 grows in 128 KiB chunks. Slow senders can hold their bounded reservations until
 the existing progress deadline expires. Other peers receive an admission
 refusal and use RLPx while the receive pool is full.
+
+## Heimdall HTTP/3 redirects
+
+An `h3://` endpoint can redirect to another HTTPS path on the configured
+hostname and port. If Heimdall redirects to a different origin, configure that
+trusted endpoint directly or add it to the Heimdall failover list.
