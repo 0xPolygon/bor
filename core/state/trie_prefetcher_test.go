@@ -18,9 +18,11 @@ package state
 
 import (
 	"math/big"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/holiman/uint256"
 
@@ -66,7 +68,7 @@ func TestUseAfterTerminate(t *testing.T) {
 	if err := prefetcher.prefetch(common.Hash{}, db.originalRoot, common.Address{}, nil, []common.Hash{skey}, false); err == nil {
 		t.Errorf("Prefetch succeeded after terminate: %v", err)
 	}
-	if tr := prefetcher.trie(common.Hash{}, db.originalRoot); tr == nil {
+	if tr := prefetcher.trie(db, common.Hash{}, db.originalRoot); tr == nil {
 		t.Errorf("Prefetcher returned nil trie after terminate")
 	}
 }
@@ -451,8 +453,8 @@ func TestVerklePrefetcher(t *testing.T) {
 	fetcher.prefetch(crypto.Keccak256Hash(addr.Bytes()), sRoot, addr, nil, []common.Hash{skey}, false)
 
 	fetcher.terminate(false)
-	accountTrie := fetcher.trie(common.Hash{}, root)
-	storageTrie := fetcher.trie(crypto.Keccak256Hash(addr.Bytes()), sRoot)
+	accountTrie := fetcher.trie(nil, common.Hash{}, root)
+	storageTrie := fetcher.trie(nil, crypto.Keccak256Hash(addr.Bytes()), sRoot)
 
 	rootA := accountTrie.Hash()
 	rootB := storageTrie.Hash()
@@ -701,5 +703,195 @@ func TestUsedStateCorrectAfterReport(t *testing.T) {
 		if got := len(fetcher.usedSlot); got != 2 {
 			t.Errorf("storage subfetcher %d: len(usedSlot) = %d, want 2", i, got)
 		}
+	}
+}
+
+func TestPeekWithoutOpenedTrie(t *testing.T) {
+	term := make(chan struct{})
+	close(term)
+	sf := &subfetcher{term: term}
+	if tr := sf.peek(); tr != nil {
+		t.Fatalf("peek returned %v for a subfetcher whose trie never opened", tr)
+	}
+}
+
+// Verkle resolves every account and storage lookup to one trie, so a StateDB
+// must get the same prefetched trie on each lookup or its storage writes are
+// lost from the root. Copies sharing the prefetcher still get their own.
+func TestVerklePrefetchedRootMatchesUnprefetched(t *testing.T) {
+	sdb := NewDatabase(triedb.NewDatabase(rawdb.NewMemoryDatabase(), triedb.VerkleDefaults), nil)
+	addrs := []common.Address{testrand.Address(), testrand.Address()}
+
+	base, _ := New(types.EmptyVerkleHash, sdb)
+	for _, addr := range addrs {
+		base.SetBalance(addr, uint256.NewInt(1), tracing.BalanceChangeUnspecified)
+		base.SetState(addr, common.Hash{0x01}, common.Hash{0x01})
+	}
+	root, err := base.Commit(0, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(s *StateDB, slot common.Hash) {
+		for _, addr := range addrs {
+			s.SetState(addr, slot, slot)
+		}
+	}
+
+	plain, _ := New(root, sdb)
+	write(plain, common.Hash{0x02})
+	want := plain.IntermediateRoot(true)
+
+	state, _ := New(root, sdb)
+	state.StartPrefetcher("test", nil, nil)
+	defer state.StopPrefetcher()
+	write(state, common.Hash{0x02})
+
+	cpy := state.Copy()
+	write(cpy, common.Hash{0x03})
+	cpy.IntermediateRoot(true)
+
+	if got := state.IntermediateRoot(true); got != want {
+		t.Fatalf("prefetched root %x, want %x", got, want)
+	}
+}
+
+func TestTrieMissReturnsNil(t *testing.T) {
+	db := filledStateDB()
+	prefetcher := newTriePrefetcher(db.db, db.originalRoot, "", true)
+	prefetcher.terminate(false)
+
+	if tr := prefetcher.trie(db, common.Hash{}, db.originalRoot); tr != nil {
+		t.Fatalf("got %v for a trie that was never prefetched", tr)
+	}
+}
+
+// The source keeps its prefetcher across many Copy/IntermediateRoot rounds, so
+// the prefetcher must not keep a finished copy, or its state, alive.
+func TestPrefetcherDoesNotRetainCopies(t *testing.T) {
+	addr := common.HexToAddress("0xaffeaffeaffeaffeaffeaffeaffeaffeaffeaffe")
+	db := NewDatabaseForTesting()
+
+	base, _ := New(types.EmptyRootHash, db)
+	base.SetState(addr, common.HexToHash("0x01"), common.HexToHash("0x01"))
+	root, err := base.Commit(0, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	state, _ := New(root, db)
+	state.StartPrefetcher("test", nil, nil)
+	defer state.StopPrefetcher()
+	state.SetState(addr, common.HexToHash("0x02"), common.HexToHash("0x02"))
+
+	ref := func() weak.Pointer[StateDB] {
+		cpy := state.Copy()
+		cpy.SetState(addr, common.HexToHash("0x03"), common.HexToHash("0x03"))
+		cpy.IntermediateRoot(true)
+		return weak.Make(cpy)
+	}()
+	for i := 0; i < 10 && ref.Value() != nil; i++ {
+		runtime.GC()
+	}
+	if ref.Value() != nil {
+		t.Fatal("the prefetcher keeps a finished copy alive")
+	}
+}
+
+func TestPrefetchedTriesDropAnotherPrefetchersCopies(t *testing.T) {
+	var (
+		c      = newPrefetchedTries()
+		p1, p2 = new(triePrefetcher), new(triePrefetcher)
+		first  = &blockingPrefetchTrie{}
+		second = &blockingPrefetchTrie{}
+		loads  int
+	)
+	load := func(tr Trie) func() Trie {
+		return func() Trie { loads++; return tr }
+	}
+	if got := c.get(p1, "id", load(first)); got != first {
+		t.Fatal("first lookup didn't return the loaded trie")
+	}
+	if got := c.get(p1, "id", load(second)); got != first || loads != 1 {
+		t.Fatalf("same prefetcher reloaded the trie (loads %d)", loads)
+	}
+	if got := c.get(p2, "id", load(second)); got != second || loads != 2 {
+		t.Fatalf("new prefetcher served the old copy (loads %d)", loads)
+	}
+}
+
+func TestPrefetchedTriesKeepTheFirstStoredCopy(t *testing.T) {
+	var (
+		c      = newPrefetchedTries()
+		p      = new(triePrefetcher)
+		first  = &blockingPrefetchTrie{}
+		second = &blockingPrefetchTrie{}
+	)
+	// Another lookup of the same trie finishes while this one loads.
+	got := c.get(p, "id", func() Trie {
+		c.get(p, "id", func() Trie { return first })
+		return second
+	})
+	if got != first {
+		t.Fatal("concurrent lookups of one trie returned different copies")
+	}
+	if again := c.get(p, "id", func() Trie { return second }); again != first {
+		t.Fatal("the cache kept the copy that lost the race")
+	}
+}
+
+func TestPrefetchedTriesSkipCachingForAReplacedPrefetcher(t *testing.T) {
+	var (
+		c      = newPrefetchedTries()
+		p1, p2 = new(triePrefetcher), new(triePrefetcher)
+		old    = &blockingPrefetchTrie{}
+		cur    = &blockingPrefetchTrie{}
+	)
+	// The consumer moves to a new prefetcher while the old one's trie loads.
+	got := c.get(p1, "id", func() Trie {
+		c.get(p2, "id", func() Trie { return cur })
+		return old
+	})
+	if got != old {
+		t.Fatal("the loading lookup didn't get its own trie")
+	}
+	if again := c.get(p2, "id", func() Trie { return old }); again != cur {
+		t.Fatal("the old prefetcher's trie replaced the new one's")
+	}
+}
+
+func TestRemovingThePrefetcherDropsItsCopies(t *testing.T) {
+	addr := common.HexToAddress("0xaffeaffeaffeaffeaffeaffeaffeaffeaffeaffe")
+	db := NewDatabaseForTesting()
+
+	base, _ := New(types.EmptyRootHash, db)
+	base.SetState(addr, common.HexToHash("0x01"), common.HexToHash("0x01"))
+	root, err := base.Commit(0, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, remove := range map[string]func(*StateDB){
+		"IntermediateRoot": func(s *StateDB) { s.IntermediateRoot(true) },
+		"StopPrefetcher":   func(s *StateDB) { s.StopPrefetcher() },
+		"DetachPrefetcher": func(s *StateDB) { s.DetachPrefetcher().Stop() },
+		"ResetPrefetcher":  func(s *StateDB) { s.ResetPrefetcher() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			state, _ := New(root, db)
+			state.StartPrefetcher("test", nil, nil)
+			defer state.StopPrefetcher()
+			state.SetState(addr, common.HexToHash("0x02"), common.HexToHash("0x02"))
+
+			p := state.prefetcher
+			p.terminate(false)
+			if state.prefetcher.trie(state, common.Hash{}, root) == nil {
+				t.Fatal("no prefetched account trie")
+			}
+			remove(state)
+
+			if state.prefetched.from != nil || len(state.prefetched.tries) != 0 {
+				t.Fatalf("state still holds the removed prefetcher's tries: from %p, %d tries", state.prefetched.from, len(state.prefetched.tries))
+			}
+		})
 	}
 }

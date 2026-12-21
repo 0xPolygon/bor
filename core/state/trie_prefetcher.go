@@ -273,22 +273,26 @@ func (p *triePrefetcher) prefetch(owner common.Hash, root common.Hash, addr comm
 	return fetcher.schedule(addrs, slots, read)
 }
 
-// trie returns the trie matching the root hash, blocking until the fetcher of
-// the given trie terminates. If no fetcher exists for the request, nil will be
-// returned.
-func (p *triePrefetcher) trie(owner common.Hash, root common.Hash) Trie {
-	p.lock.RLock()         // Lock for reading
-	defer p.lock.RUnlock() // Ensure the lock is released after the function
+// trie returns consumer's copy of the trie matching the root hash, blocking
+// until the fetcher of the given trie terminates. If no fetcher exists for the
+// request, nil will be returned.
+func (p *triePrefetcher) trie(consumer *StateDB, owner common.Hash, root common.Hash) Trie {
+	id := p.trieID(owner, root)
+
+	p.lock.RLock()
+	fetcher := p.fetchers[id]
+	p.lock.RUnlock()
 
 	// Bail if no trie was prefetched for this root
-	fetcher := p.fetchers[p.trieID(owner, root)]
 	if fetcher == nil {
 		log.Debug("Prefetcher missed to load trie", "owner", owner, "root", root)
 		p.deliveryMissMeter.Mark(1)
 		return nil
 	}
-	// Subfetcher exists, retrieve its trie
-	return fetcher.peek()
+	if consumer == nil {
+		return fetcher.peek()
+	}
+	return consumer.prefetched.get(p, id, fetcher.peek)
 }
 
 // used marks a batch of state items used to allow creating statistics as to
@@ -460,7 +464,11 @@ func (sf *subfetcher) appendUsed(addrs []common.Address, slots []common.Hash) {
 func (sf *subfetcher) peek() Trie {
 	// Block until the fetcher terminates, then retrieve the trie
 	sf.wait()
-	return sf.trie
+	if sf.trie == nil {
+		return nil
+	}
+	// Updating the fetcher's instance would leak one consumer's writes to another.
+	return mustCopyTrie(sf.trie)
 }
 
 // terminate requests the subfetcher to stop accepting new tasks and spin down
