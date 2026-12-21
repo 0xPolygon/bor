@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -102,6 +103,14 @@ func NewService(db ethdb.Database, disableBlindForkValidation bool, maxBlindFork
 	if err != nil {
 		order = make([]uint64, 0)
 		list = make(map[uint64]common.Hash)
+	}
+	// Queues persisted by older versions may be out of order.
+	if !slices.IsSorted(order) {
+		slices.Sort(order)
+
+		if err := rawdb.WriteFutureMilestoneList(db, order, list); err != nil {
+			log.Error("Error in writing future milestone data to db", "err", err)
+		}
 	}
 
 	return &Service{

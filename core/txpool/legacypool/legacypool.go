@@ -187,6 +187,11 @@ type Config struct {
 	Journal   string           // Journal of local transactions to survive node restarts
 	Rejournal time.Duration    // Time interval to regenerate the local transaction journal
 
+	// bor: limits of the local transaction tracker. It keeps transactions the
+	// pool rejected or dropped, so the limits below don't cover it.
+	AccountLocals uint64 // Maximum number of transactions the local tracker keeps per account
+	GlobalLocals  uint64 // Maximum number of transaction slots the local tracker keeps for all accounts
+
 	PriceLimit uint64 // Minimum gas price to enforce for acceptance into the pool
 	PriceBump  uint64 // Minimum price bump percentage to replace an already existing transaction (nonce)
 
@@ -197,6 +202,7 @@ type Config struct {
 
 	Lifetime         time.Duration // Maximum amount of time non-executable transaction are queued
 	StrandedLifetime time.Duration // Maximum amount of time a pending head can stay below the base fee (0 disables)
+	BaseFeeFloor     bool          // Refuse and sweep transactions below the producers' base fee floor learned from headers
 
 	// Transaction filtering configuration
 	FilteredAddresses     map[common.Address]struct{} // Pre-loaded filtered addresses (populated by config)
@@ -214,6 +220,9 @@ type Config struct {
 var DefaultConfig = Config{
 	Journal:   "transactions.rlp",
 	Rejournal: time.Hour,
+
+	AccountLocals: 1024,
+	GlobalLocals:  16384,
 
 	PriceLimit: params.BorDefaultTxPoolPriceLimit,
 	PriceBump:  10,
@@ -350,6 +359,10 @@ type LegacyPool struct {
 	isTxPrivate            func(common.Hash) bool
 
 	stranded strandedState // Pending chains blocked by an unminable head
+
+	floor         floorTracker    // Producers' base fee floor learned from canonical headers
+	floorSweepDue bool            // A floor was confirmed and the pool was not swept yet
+	floorLimits   floorLimitCache // Next base fee and fee cap limit, per head, threshold and tip
 }
 
 type txpoolResetRequest struct {
@@ -436,6 +449,8 @@ func (pool *LegacyPool) Init(gasTip uint64, head *types.Header, reserver txpool.
 	pool.currentHead.Store(head)
 	pool.currentState = statedb
 	pool.pendingNonces = newNoncer(statedb)
+	pool.floor.init(head, pool.floorHeader, pool.config.BaseFeeFloor)
+	pool.updateFloorGauges()
 
 	pool.wg.Add(1)
 	go pool.scheduleReorgLoop()
@@ -583,6 +598,10 @@ func (pool *LegacyPool) SetGasTip(tip *big.Int) {
 			pool.removeTx(tx.Hash(), false, true)
 		}
 		pool.priced.Removed(len(drop))
+		// The floor limit includes the tip, so it rose too.
+		if pool.floor.floor != nil {
+			pool.sweepBelowFloor()
+		}
 	}
 	log.Info("Legacy pool tip threshold updated", "tip", newTip)
 }
@@ -924,6 +943,13 @@ func (pool *LegacyPool) add(tx *types.Transaction, async bool) (replaced bool, e
 		underpricedTxMeter.Mark(1)
 		stage0Duration = time.Since(stage0Time)
 		return false, txpool.ErrUnderpriced
+	}
+
+	// Refuse transactions that cannot pay the producers' base fee floor
+	if err := pool.checkBaseFeeFloor(tx); err != nil {
+		underpricedTxMeter.Mark(1)
+		stage0Duration = time.Since(stage0Time)
+		return false, err
 	}
 
 	// If the address is not yet known, request exclusivity to track the account
@@ -1593,6 +1619,7 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 	// because of another transaction (e.g. higher gas price).
 	if reset != nil {
 		pool.demoteUnexecutables()
+		promoted = pool.sweepFloorIfDue(promoted, events)
 	}
 
 	// Bor: TxPool in order to maintain strict consistency acquires a lock for
@@ -1734,6 +1761,7 @@ func (pool *LegacyPool) reset(oldHead, newHead *types.Header) {
 	pool.currentHead.Store(newHead)
 	pool.currentState = statedb
 	pool.pendingNonces = newNoncer(statedb)
+	pool.updateFloor(newHead)
 
 	// Inject any transactions discarded due to reorgs
 	log.Debug("Reinjecting stale transactions", "count", len(reinject))

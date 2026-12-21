@@ -61,3 +61,7 @@ jobs:
           llm-api-key: ${{ secrets.CLAUDE_API_KEY }}
           trigger-phrase: "codegenie review"
           post-inline-comments: "true"
+          # codegenie skips every bot commenter that isn't listed here.
+          # pos-pr-bot is the PoS team's PR-tracking GitHub App: it posts the
+          # trigger phrase on high-risk PRs and never approves or merges.
+          allowed-users: "pos-pr-bot[bot]"

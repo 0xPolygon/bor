@@ -537,37 +537,46 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 			log.Warn("Sanitizing invalid txpool journal time", "provided", rejournal, "updated", time.Second)
 			rejournal = time.Second
 		}
-		eth.localTxTracker = locals.New(config.TxPool.Journal, rejournal, eth.blockchain.Config(), eth.txPool)
+		eth.localTxTracker = locals.New(config.TxPool.Journal, rejournal, locals.Limits{
+			AccountTxs: config.TxPool.AccountLocals,
+			Slots:      config.TxPool.GlobalLocals,
+			Lifetime:   config.TxPool.Lifetime,
+		}, eth.blockchain.Config(), eth.txPool)
 		stack.RegisterLifecycle(eth.localTxTracker)
 	}
 
 	// Permit the downloader to use the trie cache allowance during fast sync
 	cacheLimit := options.TrieCleanLimit + options.TrieDirtyLimit + options.SnapshotLimit
 	if eth.handler, err = newHandler(&handlerConfig{
-		NodeID:                  eth.p2pServer.Self().ID(),
-		Database:                chainDb,
-		Chain:                   eth.blockchain,
-		TxPool:                  eth.txPool,
-		Network:                 config.NetworkId,
-		Sync:                    config.SyncMode,
-		BloomCache:              uint64(cacheLimit),
-		EventMux:                eth.eventMux,
-		RequiredBlocks:          config.RequiredBlocks,
-		EthAPI:                  blockChainAPI,
-		gasCeil:                 config.Miner.GasCeil,
-		checker:                 checker,
-		enableBlockTracking:     eth.config.EnableBlockTracking,
-		txAnnouncementOnly:      eth.p2pServer.TxAnnouncementOnly,
-		disableTxPropagation:    eth.p2pServer.DisableTxPropagation,
-		peerReputation:          eth.config.PeerReputation,
-		peerBurstLimits:         eth.config.PeerBurstLimits,
-		peerReputationMetrics:   eth.config.PeerReputationPerPeerMetrics,
-		witnessProtocol:         eth.config.WitnessProtocol,
-		syncWithWitnesses:       eth.config.SyncWithWitnesses,
-		syncAndProduceWitnesses: eth.config.SyncAndProduceWitnesses,
-		fastForwardThreshold:    config.FastForwardThreshold,
-		p2pServer:               eth.p2pServer,
-		privateTxGetter:         privateTxGetter,
+		NodeID:                   eth.p2pServer.Self().ID(),
+		Database:                 chainDb,
+		Chain:                    eth.blockchain,
+		TxPool:                   eth.txPool,
+		Network:                  config.NetworkId,
+		Sync:                     config.SyncMode,
+		BloomCache:               uint64(cacheLimit),
+		EventMux:                 eth.eventMux,
+		RequiredBlocks:           config.RequiredBlocks,
+		EthAPI:                   blockChainAPI,
+		gasCeil:                  config.Miner.GasCeil,
+		checker:                  checker,
+		enableBlockTracking:      eth.config.EnableBlockTracking,
+		txAnnouncementOnly:       eth.p2pServer.TxAnnouncementOnly,
+		disableTxPropagation:     eth.p2pServer.DisableTxPropagation,
+		peerReputation:           eth.config.PeerReputation,
+		peerBurstLimits:          eth.config.PeerBurstLimits,
+		peerReputationMetrics:    eth.config.PeerReputationPerPeerMetrics,
+		witnessProtocol:          eth.config.WitnessProtocol,
+		syncWithWitnesses:        eth.config.SyncWithWitnesses,
+		syncAndProduceWitnesses:  eth.config.SyncAndProduceWitnesses,
+		witnessPendingPeerLimit:  eth.config.WitnessPendingPeerLimit,
+		witnessPendingMaxMB:      eth.config.WitnessPendingMaxMB,
+		witnessPendingMaxEntries: eth.config.WitnessPendingMaxEntries,
+		fastForwardThreshold:     config.FastForwardThreshold,
+		maxValidationThreshold:   config.MaxValidationThreshold,
+		blockFetcherLimits:       config.BlockFetcherLimits,
+		p2pServer:                eth.p2pServer,
+		privateTxGetter:          privateTxGetter,
 	}); err != nil {
 		return nil, err
 	}
@@ -641,10 +650,7 @@ func (s *Ethereum) APIs() []rpc.API {
 		LogQueryLimit: s.config.LogQueryLimit,
 		RangeLimit:    s.config.RPCBlockRangeLimit,
 	})
-	// set genesis to public filter api
 	publicFilterAPI := filters.NewFilterAPI(filterSystem, s.config.BorLogs)
-	// avoiding constructor changed by introducing new method to set genesis
-	publicFilterAPI.SetChainConfig(s.blockchain.Config())
 	// BOR change ends
 
 	// Append all the local APIs and return

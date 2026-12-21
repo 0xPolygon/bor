@@ -97,6 +97,9 @@ type Peer struct {
 	queuedBlocks    chan *blockPropagation // Queue of blocks to broadcast to the peer
 	queuedBlockAnns chan *types.Block      // Queue of blocks to announce to the peer
 
+	queuedBlockRange atomic.Pointer[BlockRangeUpdatePacket] // Latest block range update waiting to be sent to the peer
+	blockRangeReady  chan struct{}                          // Wakes the broadcaster when a block range update is waiting
+
 	txpool      TxPool              // Transaction pool used by the broadcasters for liveness checks
 	knownTxs    *knownCache         // Set of transaction hashes known to be known by this peer
 	txBroadcast chan *txPropagation // Channel used to queue transaction propagation requests
@@ -131,6 +134,7 @@ func newPeer(version uint, p *p2p.Peer, rw p2p.MsgReadWriter, txpool TxPool, bur
 		knownBlocks:     newKnownCache(maxKnownBlocks),
 		queuedBlocks:    make(chan *blockPropagation, maxQueuedBlocks),
 		queuedBlockAnns: make(chan *types.Block, maxQueuedBlockAnns),
+		blockRangeReady: make(chan struct{}, 1),
 		txBroadcast:     make(chan *txPropagation),
 		txAnnounce:      make(chan *txPropagation),
 		reqDispatch:     make(chan *request),
@@ -575,6 +579,26 @@ func (p *Peer) SendBlockRangeUpdate(msg BlockRangeUpdatePacket) error {
 		return nil
 	}
 	return p2p.Send(p.rw, BlockRangeUpdateMsg, &msg)
+}
+
+// AsyncSendBlockRangeUpdate queues a block range update for the peer. Only the
+// latest update is kept: a newer one replaces an update that is still waiting.
+func (p *Peer) AsyncSendBlockRangeUpdate(msg BlockRangeUpdatePacket) {
+	p.queuedBlockRange.Store(&msg)
+	select {
+	case p.blockRangeReady <- struct{}{}:
+	default:
+	}
+}
+
+// sendQueuedBlockRange writes the waiting block range update, if there is one.
+// There is none when an earlier wake-up already took it.
+func (p *Peer) sendQueuedBlockRange() error {
+	msg := p.queuedBlockRange.Swap(nil)
+	if msg == nil {
+		return nil
+	}
+	return p.SendBlockRangeUpdate(*msg)
 }
 
 // knownCache is a cache for known hashes.

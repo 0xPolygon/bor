@@ -34,6 +34,10 @@ func IsTemporaryReject(err error) bool {
 		return true
 	case errors.Is(err, legacypool.ErrAuthorityReserved):
 		return true
+	case errors.Is(err, legacypool.ErrBelowBaseFeeFloor):
+		// Wraps ErrUnderpriced, but the floor is producer policy, not pool
+		// state: retrying cannot help while the floor holds.
+		return false
 	case errors.Is(err, txpool.ErrUnderpriced):
 		return true
 	case errors.Is(err, legacypool.ErrTxPoolOverflow):

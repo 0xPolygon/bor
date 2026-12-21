@@ -56,6 +56,10 @@ func (b filterTestBackend) SubscribeStateSyncEvent(chan<- core.StateSyncEvent) e
 	return b.noopSubscription()
 }
 
+func (filterTestBackend) ChainConfig() *params.ChainConfig {
+	return params.BorUnittestChainConfig
+}
+
 func (filterTestBackend) ChainDb() ethdb.Database {
 	return rawdb.NewMemoryDatabase()
 }

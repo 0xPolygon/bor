@@ -130,3 +130,93 @@ func TestTxPropagationAfterClose(t *testing.T) {
 		t.Fatal("closed peer accepted transactions")
 	}
 }
+
+func TestAsyncSendBlockRangeUpdate(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		version          uint
+		stalled, resumed []uint64
+	}{
+		{"eth68 sends nothing", ETH68, nil, nil},
+		{"eth69 keeps only the latest waiting update", ETH69, []uint64{1, 3}, []uint64{4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				local, remote := p2p.MsgPipe()
+				pool := &broadcastTestPool{tx: types.NewTx(&types.LegacyTx{})}
+				peer := NewPeer(tc.version, p2p.NewPeer(enode.ID{1}, "", nil), local, pool)
+				defer peer.Close()
+				defer remote.Close()
+
+				// Nobody reads yet, so the first update stays in the writer.
+				peer.AsyncSendBlockRangeUpdate(BlockRangeUpdatePacket{LatestBlock: 1})
+				synctest.Wait()
+				peer.AsyncSendBlockRangeUpdate(BlockRangeUpdatePacket{LatestBlock: 2})
+				peer.AsyncSendBlockRangeUpdate(BlockRangeUpdatePacket{LatestBlock: 3})
+
+				got := make(chan uint64, 8)
+				go readBlockRangeUpdates(t, remote, got)
+				synctest.Wait()
+				if updates := drainBlockRangeUpdates(got); !slices.Equal(updates, tc.stalled) {
+					t.Fatalf("updates after a stalled read: got %v, want %v", updates, tc.stalled)
+				}
+
+				// A wake-up with nothing queued is skipped and the writer keeps running.
+				peer.blockRangeReady <- struct{}{}
+				synctest.Wait()
+				peer.AsyncSendBlockRangeUpdate(BlockRangeUpdatePacket{LatestBlock: 4})
+				synctest.Wait()
+				if updates := drainBlockRangeUpdates(got); !slices.Equal(updates, tc.resumed) {
+					t.Fatalf("updates after an empty wake-up: got %v, want %v", updates, tc.resumed)
+				}
+			})
+		})
+	}
+}
+
+func TestBlockRangeBroadcastStopsAfterFailedWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := &broadcastTestPool{tx: types.NewTx(&types.LegacyTx{})}
+		peer := NewPeer(ETH69, p2p.NewPeer(enode.ID{1}, "", nil), &replyTestRW{err: io.ErrClosedPipe}, pool)
+		defer peer.Close()
+
+		peer.AsyncSendBlockRangeUpdate(BlockRangeUpdatePacket{LatestBlock: 1})
+		synctest.Wait()
+		peer.AsyncSendBlockRangeUpdate(BlockRangeUpdatePacket{LatestBlock: 2})
+		synctest.Wait()
+		if peer.queuedBlockRange.Load() == nil {
+			t.Fatal("broadcaster took another update after a failed write")
+		}
+	})
+}
+
+func readBlockRangeUpdates(t *testing.T, rw p2p.MsgReader, got chan<- uint64) {
+	for {
+		msg, err := rw.ReadMsg()
+		if err != nil {
+			return
+		}
+		var update BlockRangeUpdatePacket
+		if msg.Code != BlockRangeUpdateMsg {
+			t.Errorf("unexpected message code %#x", msg.Code)
+			return
+		}
+		if err := msg.Decode(&update); err != nil {
+			t.Errorf("failed to decode block range update: %v", err)
+			return
+		}
+		got <- update.LatestBlock
+	}
+}
+
+func drainBlockRangeUpdates(ch <-chan uint64) []uint64 {
+	var updates []uint64
+	for {
+		select {
+		case n := <-ch:
+			updates = append(updates, n)
+		default:
+			return updates
+		}
+	}
+}

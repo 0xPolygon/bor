@@ -95,6 +95,7 @@ type Backend interface {
 	GetCanonicalTransaction(txHash common.Hash) (bool, *types.Transaction, common.Hash, uint64, uint64)
 	TxIndexDone() bool
 	RPCGasCap() uint64
+	RPCVMTraceMemLimits() (callBytes, totalBytes uint64)
 	ChainConfig() *params.ChainConfig
 	Engine() consensus.Engine
 	ChainDb() ethdb.Database
@@ -175,6 +176,9 @@ type TraceConfig struct {
 	// gasBailout suppresses the synthetic upfront gas debit/refund used by
 	// trace_call while retaining the normal balance validation.
 	gasBailout bool
+	// vmBudget is the request-scoped retained-memory budget handed to the
+	// vmTrace tracers created for this config.
+	vmBudget *vmTraceBudget
 	// Config specific to given tracer. Note struct logger
 	// config are historically embedded in main object.
 	TracerConfig json.RawMessage
@@ -210,6 +214,7 @@ type blockTraceTask struct {
 	block   *types.Block     // Block to trace the transactions from
 	release StateReleaseFunc // The function to release the held resource for this task
 	results []*txTraceResult // Trace results produced by the task
+	done    func()           // Reports delivery of the results to the traceChain gate
 }
 
 // blockTraceResult represents the results of tracing a single block when an entire
@@ -218,6 +223,15 @@ type blockTraceResult struct {
 	Block  hexutil.Uint64   `json:"block"`  // Block number corresponding to this trace
 	Hash   common.Hash      `json:"hash"`   // Block hash corresponding to this trace
 	Traces []*txTraceResult `json:"traces"` // Trace results produced by the task
+
+	done func() // Reports delivery to the traceChain gate
+}
+
+// delivered tells traceChain the consumer no longer holds the result.
+func (r *blockTraceResult) delivered() {
+	if r.done != nil {
+		r.done()
+	}
 }
 
 // txTraceTask represents a single transaction trace task when an entire block
@@ -254,11 +268,9 @@ func (api *API) TraceChain(ctx context.Context, start, end rpc.BlockNumber, conf
 	// nolint : contextcheck
 	resCh := api.traceChain(from, to, config, sub.Err())
 
-	go func() {
-		for result := range resCh {
-			_ = notifier.Notify(sub.ID, result)
-		}
-	}()
+	go notifyChainResults(resCh, func(result *blockTraceResult) {
+		_ = notifier.Notify(sub.ID, result)
+	})
 
 	return sub, nil
 }
@@ -275,11 +287,7 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 		reexec = *config.Reexec
 	}
 
-	blocks := int(end.NumberU64() - start.NumberU64())
-	threads := runtime.NumCPU()
-	if threads > blocks {
-		threads = blocks
-	}
+	threads := traceChainThreads(config, int(end.NumberU64()-start.NumberU64()))
 
 	var (
 		pend    = new(sync.WaitGroup)
@@ -287,6 +295,7 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 		taskCh  = make(chan *blockTraceTask, threads)
 		resCh   = make(chan *blockTraceTask, threads)
 		tracker = newStateTracker(maximumPendingTraceStates, start.NumberU64())
+		gate    = newTraceChainGate(config)
 	)
 
 	for th := 0; th < threads; th++ {
@@ -297,30 +306,11 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 
 			// Fetch and execute the block trace taskCh
 			for task := range taskCh {
-				var (
-					signer            = types.MakeSigner(api.backend.ChainConfig(), task.block.Number(), task.block.Time())
-					blockCtx          = core.NewEVMBlockContext(task.block.Header(), api.chainContext(ctx), nil)
-					cumulativeGasUsed uint64
-				)
-				for i, tx := range task.block.Transactions() {
-					msg, _ := core.TransactionToMessage(tx, signer, task.block.BaseFee())
-					txctx := &Context{
-						BlockHash:         task.block.Hash(),
-						BlockNumber:       task.block.Number(),
-						TxIndex:           i,
-						TxHash:            tx.Hash(),
-						CumulativeGasUsed: cumulativeGasUsed,
-						LogIndex:          task.statedb.LogCount(),
-					}
-					res, gasUsed, err := api.traceTx(ctx, tx, msg, txctx, blockCtx, task.statedb, config, nil)
-					if err != nil {
-						task.results[i] = &txTraceResult{TxHash: tx.Hash(), Error: err.Error()}
-						log.Warn("Tracing failed", "hash", tx.Hash(), "block", task.block.NumberU64(), "err", err)
-						break
-					}
-					cumulativeGasUsed += gasUsed
-					task.results[i] = &txTraceResult{TxHash: tx.Hash(), Result: res}
+				if !gate.acquire(closed) {
+					return
 				}
+				task.done = gate.release
+				api.traceChainTask(ctx, task, config)
 				// Tracing state is used up, queue it for de-referencing. Note the
 				// state is the parent state of trace block, use block.number-1 as
 				// the state number.
@@ -462,6 +452,7 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 				Block:  hexutil.Uint64(res.block.NumberU64()),
 				Hash:   res.block.Hash(),
 				Traces: res.results,
+				done:   res.done,
 			}
 			done[uint64(result.Block)] = result
 
@@ -473,6 +464,8 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 					// which will eventually block the entire chain tracer. It's the
 					// expected behavior to not waste node resources for a non-active user.
 					retCh <- result
+				} else {
+					result.delivered()
 				}
 
 				delete(done, next)
@@ -483,6 +476,86 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 	}()
 
 	return retCh
+}
+
+// traceChainThreads returns how many blocks traceChain traces at once. A vmTrace
+// tracer gets one worker: each block may retain up to the per-block vmTrace cap,
+// and tracing several such blocks at once would multiply it.
+func traceChainThreads(config *TraceConfig, blocks int) int {
+	threads := runtime.NumCPU()
+	if config != nil && usesVMTrace(config.Tracer, config.TracerConfig) {
+		threads = 1
+	}
+	return min(threads, blocks)
+}
+
+// traceChainGate makes a vmTrace traceChain trace a block only after the
+// consumer is done with the previous one, so a slow subscriber can't make it
+// hold more than one block's retained trace. It is nil for other tracers.
+type traceChainGate chan struct{}
+
+func newTraceChainGate(config *TraceConfig) traceChainGate {
+	if config == nil || !usesVMTrace(config.Tracer, config.TracerConfig) {
+		return nil
+	}
+	return make(traceChainGate, 1)
+}
+
+func (g traceChainGate) acquire(closed <-chan error) bool {
+	if g == nil {
+		return true
+	}
+	select {
+	case g <- struct{}{}:
+		return true
+	case <-closed:
+		return false
+	}
+}
+
+func (g traceChainGate) release() {
+	select {
+	case <-g:
+	default:
+	}
+}
+
+// notifyChainResults hands each result to notify and then marks it delivered.
+func notifyChainResults(resCh <-chan *blockTraceResult, notify func(*blockTraceResult)) {
+	for result := range resCh {
+		notify(result)
+		result.delivered()
+	}
+}
+
+// traceChainTask traces the transactions of one traceChain block into
+// task.results, with a fresh vmTrace budget for the block.
+func (api *API) traceChainTask(ctx context.Context, task *blockTraceTask, config *TraceConfig) {
+	config = api.withVMTraceBudget(config)
+	var (
+		signer            = types.MakeSigner(api.backend.ChainConfig(), task.block.Number(), task.block.Time())
+		blockCtx          = core.NewEVMBlockContext(task.block.Header(), api.chainContext(ctx), nil)
+		cumulativeGasUsed uint64
+	)
+	for i, tx := range task.block.Transactions() {
+		msg, _ := core.TransactionToMessage(tx, signer, task.block.BaseFee())
+		txctx := &Context{
+			BlockHash:         task.block.Hash(),
+			BlockNumber:       task.block.Number(),
+			TxIndex:           i,
+			TxHash:            tx.Hash(),
+			CumulativeGasUsed: cumulativeGasUsed,
+			LogIndex:          task.statedb.LogCount(),
+		}
+		res, gasUsed, err := api.traceTx(ctx, tx, msg, txctx, blockCtx, task.statedb, config, nil)
+		if err != nil {
+			task.results[i] = &txTraceResult{TxHash: tx.Hash(), Error: err.Error()}
+			log.Warn("Tracing failed", "hash", tx.Hash(), "block", task.block.NumberU64(), "err", err)
+			break
+		}
+		cumulativeGasUsed += gasUsed
+		task.results[i] = &txTraceResult{TxHash: tx.Hash(), Result: res}
+	}
 }
 
 // TraceBlockByNumber returns the structured logs created during the execution of
@@ -649,6 +722,7 @@ func (api *API) StandardTraceBadBlockToFile(ctx context.Context, hash common.Has
 // executes all the transactions contained within. The return value will be one item
 // per transaction, dependent on the requested tracer.
 func (api *API) traceBlock(ctx context.Context, block *types.Block, config *TraceConfig) ([]*txTraceResult, error) {
+	config = api.withVMTraceBudget(config)
 	if block.NumberU64() == 0 {
 		return nil, errors.New("genesis is not traceable")
 	}
@@ -1293,7 +1367,7 @@ func (api *API) TraceCallMany(ctx context.Context, bundles []Bundle, simulateCon
 		if err := applyBlockOverride(config.BlockOverrides, &blockContext, true); err != nil {
 			return nil, err
 		}
-		traceConfig = &config.TraceConfig
+		traceConfig = api.withVMTraceBudget(&config.TraceConfig)
 	}
 
 	results := make([][]interface{}, 0, len(bundles))
@@ -1412,6 +1486,7 @@ func (api *API) traceTx(ctx context.Context, tx *types.Transaction, message *cor
 	if config == nil {
 		config = &TraceConfig{}
 	}
+	txctx = api.withTxVMTraceBudget(txctx, config.vmBudget)
 	// Default tracer is the struct logger
 	if config.Tracer == nil {
 		logger := logger.NewStructLogger(config.Config)

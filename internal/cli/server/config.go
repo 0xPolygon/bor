@@ -31,6 +31,7 @@ import (
 	"github.com/ethereum/go-ethereum/eth/downloader"
 	"github.com/ethereum/go-ethereum/eth/downloader/whitelist"
 	"github.com/ethereum/go-ethereum/eth/ethconfig"
+	"github.com/ethereum/go-ethereum/eth/fetcher"
 	"github.com/ethereum/go-ethereum/eth/gasprice"
 	"github.com/ethereum/go-ethereum/internal/cli/server/chains"
 	"github.com/ethereum/go-ethereum/log"
@@ -101,6 +102,18 @@ type Config struct {
 	// Maximum number of response bytes across all requests in a batch (default=25MB, use 0 for no limits)
 	BatchResponseMaxSize int `hcl:"rpc.batch-response-max-size,optional" toml:"rpc.batch-response-max-size,optional"`
 
+	// Maximum number of response bytes each rpc server may be writing after their calls freed
+	// their execution slots (default=256MiB, use 0 to keep the slot until every response is written)
+	UnwrittenResponseMaxSize int `hcl:"rpc.unwritten-response-max-size,optional" toml:"rpc.unwritten-response-max-size,optional"`
+
+	// Maximum number of responses a websocket or ipc connection may have waiting to be written
+	// before it stops being read (default=64, use 0 for no limits)
+	ConnPendingWriteLimit int `hcl:"rpc.conn-pending-write-limit,optional" toml:"rpc.conn-pending-write-limit,optional"`
+
+	// Maximum number of bytes a websocket or ipc connection may have waiting to be written
+	// before it stops being read (default=32MiB, use 0 for no limits)
+	ConnPendingWriteMaxSize int `hcl:"rpc.conn-pending-write-max-size,optional" toml:"rpc.conn-pending-write-max-size,optional"`
+
 	// Maximum size (in bytes) a result of an rpc request could have (default=100000, use 0 for no limits)
 	RPCReturnDataLimit uint64 `hcl:"rpc.returndatalimit,optional" toml:"rpc.returndatalimit,optional"`
 
@@ -127,6 +140,9 @@ type Config struct {
 
 	// MaxBlindForkValidationLimit denotes the maximum number of blocks to traverse back in the database when validating blind forks
 	MaxBlindForkValidationLimit uint64 `hcl:"max-blind-fork-validation-limit,optional" toml:"max-blind-fork-validation-limit,optional"`
+
+	// MaxValidationThreshold is the block distance from a remote peer below which it must pass milestone validation
+	MaxValidationThreshold uint64 `hcl:"max-validation-threshold,optional" toml:"max-validation-threshold,optional"`
 
 	// Logging has the logging related settings
 	Logging *LoggingConfig `hcl:"log,block" toml:"log,block"`
@@ -335,6 +351,82 @@ type P2PConfig struct {
 
 	// NoSnapServing disables serving snap sync requests to peers (snap/1 protocol is not advertised)
 	NoSnapServing bool `hcl:"nosnap,optional" toml:"nosnap,optional"`
+
+	// BlockFetcher has the block fetcher limits
+	BlockFetcher *P2PBlockFetcher `hcl:"blockfetcher,block" toml:"blockfetcher,block"`
+}
+
+// P2PBlockFetcher bounds what peers can make the block fetcher hold: blocks
+// waiting for witnesses, block announcements, propagated blocks and fetched
+// headers. Zero means the default.
+type P2PBlockFetcher struct {
+	// WitnessPeerLimit caps the blocks one peer may have waiting for witnesses (0 = default, 16)
+	WitnessPeerLimit uint64 `hcl:"witness-peer-limit,optional" toml:"witness-peer-limit,optional"`
+
+	// WitnessMaxMB caps the memory, in MiB, that all blocks waiting for witnesses may retain (minimum 16, 0 = default, 256)
+	WitnessMaxMB uint64 `hcl:"witness-max-mb,optional" toml:"witness-max-mb,optional"`
+
+	// WitnessMaxEntries caps how many blocks may wait for witnesses in total (0 = default, 1024)
+	WitnessMaxEntries uint64 `hcl:"witness-max-entries,optional" toml:"witness-max-entries,optional"`
+
+	// AnnouncePeerLimit caps the block hashes one peer can have in the block
+	// fetcher at once, from the announcement until the block is imported
+	AnnouncePeerLimit uint64 `hcl:"announce-peer-limit,optional" toml:"announce-peer-limit,optional"`
+
+	// QueuePeerLimit caps the blocks one peer can have in the import queue
+	QueuePeerLimit uint64 `hcl:"queue-peer-limit,optional" toml:"queue-peer-limit,optional"`
+
+	// QueueMaxMB caps the estimated memory of all blocks in the import queue, in MiB
+	QueueMaxMB uint64 `hcl:"queue-max-mb,optional" toml:"queue-max-mb,optional"`
+
+	// HeaderPeerMaxKB caps the bytes of fetched headers one peer can have held
+	// while their bodies are fetched, in KiB
+	HeaderPeerMaxKB uint64 `hcl:"header-peer-max-kb,optional" toml:"header-peer-max-kb,optional"`
+
+	// HeaderMaxMB caps the bytes of all fetched headers held while their bodies
+	// are fetched, in MiB
+	HeaderMaxMB uint64 `hcl:"header-max-mb,optional" toml:"header-max-mb,optional"`
+}
+
+// Upper bounds of the blockfetcher settings, so a typo can't overflow the
+// byte conversion and silently fall back to the default.
+const (
+	maxBlockFetcherCount = 1 << 20 // announce-peer-limit, queue-peer-limit
+	maxBlockFetcherMB    = 1 << 20 // queue-max-mb, header-max-mb: 1 TiB
+	maxBlockFetcherKB    = 1 << 30 // header-peer-max-kb: 1 TiB
+
+	// minQueueMaxMB is the smallest queue-max-mb that holds a few large
+	// blocks; a smaller value is allowed but logged.
+	minQueueMaxMB = 64
+)
+
+// limits converts the settings to fetcher limits. Zero keeps the default.
+func (bf *P2PBlockFetcher) limits() (fetcher.Limits, error) {
+	for _, s := range []struct {
+		name       string
+		value, max uint64
+	}{
+		{"announce-peer-limit", bf.AnnouncePeerLimit, maxBlockFetcherCount},
+		{"queue-peer-limit", bf.QueuePeerLimit, maxBlockFetcherCount},
+		{"queue-max-mb", bf.QueueMaxMB, maxBlockFetcherMB},
+		{"header-peer-max-kb", bf.HeaderPeerMaxKB, maxBlockFetcherKB},
+		{"header-max-mb", bf.HeaderMaxMB, maxBlockFetcherMB},
+	} {
+		if s.value > s.max {
+			return fetcher.Limits{}, fmt.Errorf("blockfetcher.%s (%d) must not exceed %d", s.name, s.value, s.max)
+		}
+	}
+	if bf.QueueMaxMB != 0 && bf.QueueMaxMB < minQueueMaxMB {
+		log.Warn("blockfetcher.queue-max-mb is small, large blocks may not fit the import queue", "mb", bf.QueueMaxMB, "suggested", minQueueMaxMB)
+	}
+
+	return fetcher.Limits{
+		AnnouncesPerPeer:    int(bf.AnnouncePeerLimit),
+		QueuedBlocksPerPeer: int(bf.QueuePeerLimit),
+		QueuedBytes:         bf.QueueMaxMB * 1024 * 1024,
+		HeaderBytesPerPeer:  bf.HeaderPeerMaxKB * 1024,
+		HeaderBytes:         bf.HeaderMaxMB * 1024 * 1024,
+	}, nil
 }
 
 type P2PDiscovery struct {
@@ -403,6 +495,12 @@ type TxPoolConfig struct {
 	Rejournal    time.Duration `hcl:"-,optional" toml:"-"`
 	RejournalRaw string        `hcl:"rejournal,optional" toml:"rejournal,optional"`
 
+	// AccountLocals is the maximum number of transactions the local tracker keeps per account
+	AccountLocals uint64 `hcl:"accountlocals,optional" toml:"accountlocals,optional"`
+
+	// GlobalLocals is the maximum number of transaction slots the local tracker keeps for all accounts
+	GlobalLocals uint64 `hcl:"globallocals,optional" toml:"globallocals,optional"`
+
 	// PriceLimit is the minimum gas price to enforce for acceptance into the pool
 	PriceLimit uint64 `hcl:"pricelimit,optional" toml:"pricelimit,optional"`
 
@@ -435,6 +533,9 @@ type TxPoolConfig struct {
 	Conditional            bool   `hcl:"conditional,optional" toml:"conditional,omitempty"`
 	ConditionalLifetimeRaw string `hcl:"conditionallifetime,optional" toml:"conditionallifetime,omitempty"`
 	ConditionalSlots       uint64 `hcl:"conditionalslots,optional" toml:"conditionalslots,omitzero"`
+	// BaseFeeFloor refuses and sweeps transactions that cannot pay the producers'
+	// base fee floor, learned from canonical headers
+	BaseFeeFloor bool `hcl:"basefeefloor,optional" toml:"basefeefloor,optional"`
 
 	// FilteredAddressesFile is the path to newline-separated list of addresses whose transactions will be filtered
 	FilteredAddressesFile string `hcl:"filtered-addresses,optional" toml:"filtered-addresses,optional"`
@@ -548,6 +649,14 @@ type JsonRPCConfig struct {
 	// RangeLimit is the maximum block range allowed for eth_getLogs and bor_getLogs (0 = no limit).
 	RangeLimit uint64 `hcl:"rangelimit,optional" toml:"rangelimit,optional"`
 
+	// VMTraceMaxCallMem caps, in bytes, the memory regions one vmTrace request
+	// retains at call opcodes. Must be > 0 and <= VMTraceMaxMem.
+	VMTraceMaxCallMem uint64 `hcl:"vmtrace.maxcallmem,optional" toml:"vmtrace.maxcallmem,optional"`
+
+	// VMTraceMaxMem caps, in bytes, everything one vmTrace request retains (per
+	// block for debug_traceChain). Must be > 0.
+	VMTraceMaxMem uint64 `hcl:"vmtrace.maxmem,optional" toml:"vmtrace.maxmem,optional"`
+
 	// Http has the json-rpc http related settings
 	Http *APIConfig `hcl:"http,block" toml:"http,block"`
 
@@ -643,6 +752,18 @@ type APIConfig struct {
 	// ExecutionPoolRequestTimeout is timeout used by execution pool for rpc execution
 	ExecutionPoolRequestTimeout    time.Duration `hcl:"-,optional" toml:"-"`
 	ExecutionPoolRequestTimeoutRaw string        `hcl:"ep-requesttimeout,optional" toml:"ep-requesttimeout,optional"`
+}
+
+func (c *JsonRPCConfig) applyVMTraceLimits(n *ethconfig.Config) error {
+	if c.VMTraceMaxCallMem == 0 || c.VMTraceMaxMem == 0 {
+		return fmt.Errorf("rpc.vmtrace.maxcallmem (%d) and rpc.vmtrace.maxmem (%d) must be greater than 0", c.VMTraceMaxCallMem, c.VMTraceMaxMem)
+	}
+	if c.VMTraceMaxCallMem > c.VMTraceMaxMem {
+		return fmt.Errorf("rpc.vmtrace.maxcallmem (%d) must not exceed rpc.vmtrace.maxmem (%d)", c.VMTraceMaxCallMem, c.VMTraceMaxMem)
+	}
+	n.RPCVMTraceMaxCallMem = c.VMTraceMaxCallMem
+	n.RPCVMTraceMaxMem = c.VMTraceMaxMem
+	return nil
 }
 
 // Used from rpc.HTTPTimeouts
@@ -979,10 +1100,14 @@ func DefaultConfig() *Config {
 		KeyStoreDir:                 "",
 		DisableBlindForkValidation:  false,
 		MaxBlindForkValidationLimit: whitelist.DefaultMaxForkCorrectnessLimit,
+		MaxValidationThreshold:      downloader.DefaultMaxValidationThreshold,
 		VMTrace:                     "",
 		VMTraceJsonConfig:           "{}",
 		BatchRequestLimit:           node.DefaultConfig.BatchRequestLimit,
 		BatchResponseMaxSize:        node.DefaultConfig.BatchResponseMaxSize,
+		UnwrittenResponseMaxSize:    node.DefaultConfig.UnwrittenResponseMaxSize,
+		ConnPendingWriteLimit:       node.DefaultConfig.ConnPendingWriteLimit,
+		ConnPendingWriteMaxSize:     node.DefaultConfig.ConnPendingWriteMaxSize,
 		RPCReturnDataLimit:          100000,
 		SyncMode:                    "full",
 		GcMode:                      "full",
@@ -1020,6 +1145,16 @@ func DefaultConfig() *Config {
 			TxAnnouncementOnly:   false,
 			DisableTxPropagation: false,
 			NoSnapServing:        false,
+			BlockFetcher: &P2PBlockFetcher{
+				WitnessPeerLimit:  16,
+				WitnessMaxMB:      256,
+				WitnessMaxEntries: 1024,
+				AnnouncePeerLimit: uint64(fetcher.DefaultLimits().AnnouncesPerPeer),
+				QueuePeerLimit:    uint64(fetcher.DefaultLimits().QueuedBlocksPerPeer),
+				QueueMaxMB:        fetcher.DefaultLimits().QueuedBytes / (1024 * 1024),
+				HeaderPeerMaxKB:   fetcher.DefaultLimits().HeaderBytesPerPeer / 1024,
+				HeaderMaxMB:       fetcher.DefaultLimits().HeaderBytes / (1024 * 1024),
+			},
 			Discovery: &P2PDiscovery{
 				DiscoveryV4:  true,
 				DiscoveryV5:  true,
@@ -1045,6 +1180,8 @@ func DefaultConfig() *Config {
 			NoLocals:             false,
 			Journal:              "transactions.rlp",
 			Rejournal:            1 * time.Hour,
+			AccountLocals:        1024,
+			GlobalLocals:         16384,
 			PriceLimit:           params.BorDefaultTxPoolPriceLimit, // bor's default
 			PriceBump:            10,
 			AccountSlots:         16,
@@ -1053,6 +1190,7 @@ func DefaultConfig() *Config {
 			GlobalQueue:          131072,
 			LifeTime:             3 * time.Hour,
 			StrandedLifetime:     3 * time.Hour,
+			BaseFeeFloor:         false,
 			Rebroadcast:          true,
 			RebroadcastInterval:  30 * time.Second,
 			RebroadcastMaxAge:    10 * time.Minute,
@@ -1100,6 +1238,8 @@ func DefaultConfig() *Config {
 			TxFeeCap:             ethconfig.Defaults.RPCTxFeeCap,
 			LogQueryLimit:        ethconfig.Defaults.LogQueryLimit,
 			RPCEVMTimeout:        ethconfig.Defaults.RPCEVMTimeout,
+			VMTraceMaxCallMem:    ethconfig.Defaults.RPCVMTraceMaxCallMem,
+			VMTraceMaxMem:        ethconfig.Defaults.RPCVMTraceMaxMem,
 			AllowUnprotectedTxs:  false,
 			EnablePersonal:       false,
 			EnableTrace:          false,
@@ -1387,6 +1527,15 @@ func readConfigFile(path string) (*Config, error) {
 		// with it, and it is inert otherwise. The zero value would silently
 		// put HCL-configured witness nodes on the slower path.
 		Pipeline: &PipelineConfig{WarmSnapshot: true},
+		// Zero vmtrace caps are rejected at startup, so omitted keys keep the defaults.
+		JsonRPC: &JsonRPCConfig{
+			VMTraceMaxCallMem: ethconfig.Defaults.RPCVMTraceMaxCallMem,
+			VMTraceMaxMem:     ethconfig.Defaults.RPCVMTraceMaxMem,
+		},
+		// Zero turns these limits off, so omitted keys keep the defaults.
+		UnwrittenResponseMaxSize: node.DefaultConfig.UnwrittenResponseMaxSize,
+		ConnPendingWriteLimit:    node.DefaultConfig.ConnPendingWriteLimit,
+		ConnPendingWriteMaxSize:  node.DefaultConfig.ConnPendingWriteMaxSize,
 	}
 
 	if err := hclsimple.DecodeFile(path, nil, config); err != nil {
@@ -1527,6 +1676,8 @@ func (c *Config) buildEth(stack *node.Node, accountManager *accounts.Manager) (*
 		n.TxPool.NoLocals = c.TxPool.NoLocals
 		n.TxPool.Journal = c.TxPool.Journal
 		n.TxPool.Rejournal = c.TxPool.Rejournal
+		n.TxPool.AccountLocals = c.TxPool.AccountLocals
+		n.TxPool.GlobalLocals = c.TxPool.GlobalLocals
 		n.TxPool.PriceLimit = c.TxPool.PriceLimit
 		n.TxPool.PriceBump = c.TxPool.PriceBump
 		n.TxPool.AccountSlots = c.TxPool.AccountSlots
@@ -1538,6 +1689,7 @@ func (c *Config) buildEth(stack *node.Node, accountManager *accounts.Manager) (*
 		if c.TxPool.setsDeprecatedConditional() {
 			log.Warn("txpool.conditional, txpool.conditionallifetime and txpool.conditionalslots are deprecated and have no effect: bor_sendRawTransactionConditional (PIP-15) was removed")
 		}
+		n.TxPool.BaseFeeFloor = c.TxPool.BaseFeeFloor
 
 		filteredAddrs, err := legacypool.LoadFilteredAddresses(c.TxPool.FilteredAddressesFile)
 		if err != nil {
@@ -1913,6 +2065,9 @@ func (c *Config) buildEth(stack *node.Node, accountManager *accounts.Manager) (*
 
 	n.LogQueryLimit = c.JsonRPC.LogQueryLimit
 	n.RPCBlockRangeLimit = c.JsonRPC.RangeLimit
+	if err := c.JsonRPC.applyVMTraceLimits(&n); err != nil {
+		return nil, err
+	}
 
 	// Choose the sync mode
 	switch c.SyncMode {
@@ -1977,12 +2132,27 @@ func (c *Config) buildEth(stack *node.Node, accountManager *accounts.Manager) (*
 		n.WitnessProtocol = true
 	}
 	n.SyncWithWitnesses = c.Witness.SyncWithWitnesses
+	// An HCL config merged over the defaults can leave the block nil; zero
+	// limits then keep the fetcher defaults.
+	if c.P2P.BlockFetcher != nil {
+		n.WitnessPendingPeerLimit = c.P2P.BlockFetcher.WitnessPeerLimit
+		n.WitnessPendingMaxMB = c.P2P.BlockFetcher.WitnessMaxMB
+		n.WitnessPendingMaxEntries = c.P2P.BlockFetcher.WitnessMaxEntries
+	}
 	n.SyncAndProduceWitnesses = c.Witness.ProduceWitnesses
 	n.EnableParallelStatelessImport = c.Witness.EnableParallelStatelessImport
 	n.EnableParallelStatelessImportWorkers = c.Witness.ParallelStatelessImportWorkers
 	n.WitnessAPIEnabled = c.Witness.WitnessAPI
 	n.WitnessFileStore = c.Witness.FileStore
 	n.FastForwardThreshold = c.Witness.FastForwardThreshold
+
+	if bf := c.P2P.BlockFetcher; bf != nil {
+		limits, err := bf.limits()
+		if err != nil {
+			return nil, err
+		}
+		n.BlockFetcherLimits = limits
+	}
 	n.RPCReturnDataLimit = c.RPCReturnDataLimit
 
 	if c.Ancient != "" {
@@ -1994,6 +2164,7 @@ func (c *Config) buildEth(stack *node.Node, accountManager *accounts.Manager) (*
 	// Blind fork acceptance configs
 	n.DisableBlindForkValidation = c.DisableBlindForkValidation
 	n.MaxBlindForkValidationLimit = c.MaxBlindForkValidationLimit
+	n.MaxValidationThreshold = c.MaxValidationThreshold
 
 	// Sequence store: role is derived — a mining node publishes, a
 	// non-mining node consumes the stream for preconf receipts.
@@ -2260,6 +2431,9 @@ func (c *Config) buildNode(logger log.Logger) (*node.Config, error) {
 		AuthVirtualHosts:                       c.JsonRPC.Auth.VHosts,
 		BatchRequestLimit:                      c.BatchRequestLimit,
 		BatchResponseMaxSize:                   c.BatchResponseMaxSize,
+		UnwrittenResponseMaxSize:               c.UnwrittenResponseMaxSize,
+		ConnPendingWriteLimit:                  c.ConnPendingWriteLimit,
+		ConnPendingWriteMaxSize:                c.ConnPendingWriteMaxSize,
 		WSJsonRPCExecutionPoolSize:             c.JsonRPC.Ws.ExecutionPoolSize,
 		WSJsonRPCExecutionPoolRequestTimeout:   c.JsonRPC.Ws.ExecutionPoolRequestTimeout,
 		HTTPJsonRPCExecutionPoolSize:           c.JsonRPC.Http.ExecutionPoolSize,

@@ -926,6 +926,20 @@ func (mr *MockBackendMockRecorder) RPCGasCap() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RPCGasCap", reflect.TypeOf((*MockBackend)(nil).RPCGasCap))
 }
 
+// RPCLogQueryLimit mocks base method.
+func (m *MockBackend) RPCLogQueryLimit() int {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RPCLogQueryLimit")
+	ret0, _ := ret[0].(int)
+	return ret0
+}
+
+// RPCLogQueryLimit indicates an expected call of RPCLogQueryLimit.
+func (mr *MockBackendMockRecorder) RPCLogQueryLimit() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RPCLogQueryLimit", reflect.TypeOf((*MockBackend)(nil).RPCLogQueryLimit))
+}
+
 // RPCRpcReturnDataLimit mocks base method.
 func (m *MockBackend) RPCRpcReturnDataLimit() uint64 {
 	m.ctrl.T.Helper()

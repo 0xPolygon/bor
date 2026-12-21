@@ -77,6 +77,10 @@ var DefaultConfig = Config{
 		EnableBulkSidecar: false,
 	},
 	DBEngine: "", // Use whatever exists, will default to Pebble if non-existent and supported
+
+	UnwrittenResponseMaxSize: rpc.DefaultUnwrittenResponseMaxSize,
+	ConnPendingWriteLimit:    rpc.DefaultConnPendingWriteLimit,
+	ConnPendingWriteMaxSize:  rpc.DefaultConnPendingWriteMaxSize,
 }
 
 // DefaultDataDir is the default data directory to use for the databases and other

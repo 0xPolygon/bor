@@ -48,6 +48,12 @@ devfakeauthor = false
     static-nodes = []
     trusted-nodes = []
     dns = []
+  [p2p.blockfetcher]
+    announce-peer-limit = 256
+    queue-peer-limit = 192
+    queue-max-mb = 256
+    header-peer-max-kb = 1024
+    header-max-mb = 64
 
 [heimdall]
   url = "http://localhost:1317"
