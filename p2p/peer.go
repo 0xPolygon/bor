@@ -126,6 +126,9 @@ type Peer struct {
 
 	// Set before protocols start; nil for standalone peers.
 	bulkPool *bulkBufferPool
+
+	bulkBudget     *bulkBufferBudget
+	bulkBudgetOnce sync.Once
 }
 
 // NewPeer returns a peer for testing purposes.
@@ -524,16 +527,21 @@ outer:
 	return result
 }
 
-func (p *Peer) newBulkBudget() *bulkBufferBudget {
-	if p.bulkPool != nil {
-		return p.bulkPool.newBudget()
-	}
-	return newBulkBufferBudget()
+func (p *Peer) bulkBuffers() *bulkBufferBudget {
+	// Admission and protocol startup must use the same per-peer allowance.
+	p.bulkBudgetOnce.Do(func() {
+		if p.bulkPool != nil {
+			p.bulkBudget = p.bulkPool.newBudget()
+		} else {
+			p.bulkBudget = newBulkBufferBudget()
+		}
+	})
+	return p.bulkBudget
 }
 
 func (p *Peer) startProtocols(writeStart <-chan struct{}, writeErr chan<- error) {
 	p.wg.Add(len(p.running))
-	buffers := p.newBulkBudget()
+	buffers := p.bulkBuffers()
 	for _, proto := range p.running {
 		proto.owner = p
 		proto.buffers = buffers

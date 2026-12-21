@@ -107,19 +107,35 @@ type bulkBufferedPayload struct {
 	reader  bytes.Reader
 	pending [][]byte
 	budget  *bulkBufferBudget
+	grant   *bulkFrameGrant
 	size    uint32
 }
 
 // Reserve the whole frame before reading so partial frames cannot exhaust the
 // allowance while waiting for one another. Allocate only as data arrives.
 func (b *bulkBufferBudget) readPayload(ctx context.Context, msg Msg) (*bulkBufferedPayload, error) {
+	if admitted, ok := msg.Payload.(*bulkGrantedPayload); ok {
+		if err := ctx.Err(); err != nil {
+			admitted.grant.release()
+			return nil, err
+		}
+		if err := admitted.grant.takeBuffer(); err != nil {
+			return nil, err
+		}
+		msg.Payload = admitted.reader
+		return admitted.grant.owner.buffers.copyPayload(msg, admitted.grant)
+	}
 	if msg.Size == 0 {
 		return new(bulkBufferedPayload), nil
 	}
 	if err := b.acquire(ctx, msg.Size); err != nil {
 		return nil, err
 	}
-	p := &bulkBufferedPayload{budget: b, size: msg.Size}
+	return b.copyPayload(msg, nil)
+}
+
+func (b *bulkBufferBudget) copyPayload(msg Msg, grant *bulkFrameGrant) (*bulkBufferedPayload, error) {
+	p := &bulkBufferedPayload{budget: b, size: msg.Size, grant: grant}
 	for read := uint32(0); read < msg.Size; {
 		n := min(msg.Size-read, bulkPayloadChunkSize)
 		chunk := make([]byte, n)
@@ -156,7 +172,11 @@ func (p *bulkBufferedPayload) release() {
 		// before returning its allowance, including when Read races with close.
 		p.reader.Reset(nil)
 		p.pending = nil
-		p.budget.release(p.size)
+		if p.grant != nil {
+			p.grant.release()
+		} else {
+			p.budget.release(p.size)
+		}
 		p.budget = nil
 	}
 }

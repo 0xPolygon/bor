@@ -91,7 +91,7 @@ func (s *bulkSession) runConn(conn *quic.Conn) {
 	defer s.clearConn(conn)
 	var workers sync.WaitGroup
 	defer workers.Wait()
-	slots := make(chan struct{}, maxBulkChannelsPerSession)
+	slots := make(chan struct{}, 2*maxBulkChannelsPerSession)
 	for {
 		select {
 		case slots <- struct{}{}:
@@ -135,6 +135,11 @@ func (s *bulkSession) clearConn(conn *quic.Conn) {
 func (s *bulkSession) clearConnLocked() {
 	s.conn = nil
 	s.connClosed = nil
+	for _, channel := range s.channels {
+		if rw, ok := channel.(*bulkStreamMsgRW); ok {
+			rw.closeGrants()
+		}
+	}
 	clear(s.channels)
 	for name, waiters := range s.waiters {
 		for _, waiter := range waiters {
@@ -446,7 +451,11 @@ func (s *bulkSession) channelOpenGate(channel string) chan struct{} {
 func (s *bulkSession) openChannelStream(ctx context.Context, conn *quic.Conn, stream bulkFrameStream, channel string) (MsgReadWriter, error) {
 	rw := &bulkStreamMsgRW{
 		stream: stream, channel: channel, stats: &s.sidecar.stats,
-		log: log.New("peer", s.remoteID, "channel", channel),
+		log:  log.New("peer", s.remoteID, "channel", channel),
+		conn: conn,
+	}
+	if s.peer != nil {
+		rw.buffers = s.peer.bulkBuffers()
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, errors.Join(err, rw.Close())
@@ -470,7 +479,7 @@ func (s *bulkSession) openChannelStream(ctx context.Context, conn *quic.Conn, st
 }
 
 func (s *bulkSession) acceptChannel(conn *quic.Conn, stream bulkFrameStream) (err error) {
-	rw := &bulkStreamMsgRW{stream: stream, stats: &s.sidecar.stats}
+	rw := &bulkStreamMsgRW{stream: stream, stats: &s.sidecar.stats, conn: conn}
 	defer func() {
 		if err != nil {
 			s.removeChannel(rw.channel, rw)
@@ -499,6 +508,9 @@ func (s *bulkSession) acceptChannel(conn *quic.Conn, stream bulkFrameStream) (er
 	if s.peer == nil {
 		return errors.New("bulk channel on unauthenticated session")
 	}
+	if hello.Frame != nil {
+		return s.acceptFrameRequest(conn, stream, hello)
+	}
 	if bytes.Compare(s.sidecar.localID[:], s.remoteID[:]) <= 0 {
 		return errors.New("bulk channel opened by non-initiator")
 	}
@@ -506,6 +518,7 @@ func (s *bulkSession) acceptChannel(conn *quic.Conn, stream bulkFrameStream) (er
 		return err
 	}
 	rw.channel = hello.Channel
+	rw.buffers = s.peer.bulkBuffers()
 	rw.log = log.New("peer", s.remoteID, "channel", hello.Channel)
 	rw.ready = &bulkChannelReady{claimed: make(chan struct{}), done: make(chan struct{})}
 	if err := s.storeChannel(conn, hello.Channel, rw, false); err != nil {

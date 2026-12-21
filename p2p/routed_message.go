@@ -230,6 +230,12 @@ func (rw *routedMsgReadWriter) WriteMsg(msg Msg) error {
 	if err == nil {
 		return rw.completeBulkWrite(lane, msg)
 	}
+	// Admission is refused before any data-frame bytes are sent. The existing
+	// lane and its earlier deliveries are unaffected by this fallback.
+	if errors.Is(err, errBulkFrameRefused) {
+		msg.Payload = bytes.NewReader(payload)
+		return rw.writeFallback(msg, channel, lane.stats)
+	}
 	deliveryUncertain := rw.retireBulk(lane, err)
 	lane.closeReader()
 	err = errors.Join(err, lane.closeErr)

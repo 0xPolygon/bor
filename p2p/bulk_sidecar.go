@@ -38,8 +38,8 @@ import (
 )
 
 const (
-	bulkSidecarNextProto      = "bor-bulk/4"
-	bulkSidecarVersion        = uint64(4)
+	bulkSidecarNextProto      = "bor-bulk/5"
+	bulkSidecarVersion        = uint64(5)
 	bulkAuthControlMaxSize    = 1024
 	bulkChannelControlMaxSize = 256
 	bulkFrameHeaderSize       = 12
@@ -156,6 +156,7 @@ type bulkAuthResponse struct {
 type bulkChannelHello struct {
 	Version uint64
 	Channel string
+	Frame   *bulkFrameRequest `rlp:"nil,optional"`
 }
 
 type bulkFrameStream interface {
@@ -173,6 +174,11 @@ type bulkStreamMsgRW struct {
 	write    sync.Mutex
 	writeErr error
 	stats    *bulkSidecarStatsBook
+	conn     *quic.Conn
+	buffers  *bulkBufferBudget
+	grantMu  sync.Mutex
+	grant    *bulkFrameGrant
+	closed   bool
 }
 
 func newBulkSidecar(srv *Server, listenAddr string) (*BulkSidecar, error) {
@@ -200,8 +206,8 @@ func newBulkSidecar(srv *Server, listenAddr string) (*BulkSidecar, error) {
 		HandshakeIdleTimeout: bulkAuthTimeout,
 		MaxIdleTimeout:       60 * time.Second,
 		KeepAlivePeriod:      15 * time.Second,
-		// One stream per allowlisted lane, plus the authentication stream.
-		MaxIncomingStreams:             int64(len(bulkChannels) + 1),
+		// Each lane can have one data stream and one transient admission exchange.
+		MaxIncomingStreams:             int64(2*len(bulkChannels) + 1),
 		MaxIncomingUniStreams:          -1,
 		InitialStreamReceiveWindow:     bulkStreamReceiveWindow,
 		MaxStreamReceiveWindow:         bulkStreamReceiveWindowMax,
@@ -491,6 +497,13 @@ func (rw *bulkStreamMsgRW) ReadMsg() (Msg, error) {
 		Payload:    io.LimitReader(&bulkPayloadReader{stream: rw.stream, size: size}, int64(size)),
 		ReceivedAt: time.Now(),
 	}
+	if rw.conn != nil {
+		payload, err := rw.admittedPayload(msg)
+		if err != nil {
+			return Msg{}, err
+		}
+		msg.Payload = payload
+	}
 	if rw.stats != nil {
 		rw.stats.markChannelRead(rw.channel)
 	}
@@ -503,6 +516,11 @@ func (rw *bulkStreamMsgRW) WriteMsg(msg Msg) error {
 	defer rw.write.Unlock()
 	if rw.writeErr != nil {
 		return rw.writeErr
+	}
+	if rw.conn != nil && msg.Size <= bulkMaxMessageSize {
+		if err := rw.requestFrame(msg); err != nil {
+			return errors.Join(errBulkFrameRefused, err)
+		}
 	}
 	err := rw.writeFrame(msg)
 	if err != nil {
@@ -547,6 +565,7 @@ func (rw *bulkStreamMsgRW) writeFrame(msg Msg) error {
 }
 
 func (rw *bulkStreamMsgRW) Close() error {
+	rw.closeGrants()
 	var err error
 	if closer, ok := rw.stream.(interface{ Close() error }); ok {
 		err = closer.Close()

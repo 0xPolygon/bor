@@ -19,7 +19,7 @@ func TestBulkQUICReceiveLimits(t *testing.T) {
 	require.EqualValues(t, bulkConnReceiveWindowMax, config.MaxConnectionReceiveWindow)
 	require.EqualValues(t, bulkStreamReceiveWindow, config.InitialStreamReceiveWindow)
 	require.EqualValues(t, bulkStreamReceiveWindowMax, config.MaxStreamReceiveWindow)
-	require.EqualValues(t, len(bulkChannels)+1, config.MaxIncomingStreams)
+	require.EqualValues(t, 2*len(bulkChannels)+1, config.MaxIncomingStreams)
 	require.EqualValues(t, -1, config.MaxIncomingUniStreams)
 
 	// Auto-tuning only happens when the initial window is below the ceiling.
