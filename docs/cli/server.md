@@ -386,7 +386,7 @@ The ```bor server``` command runs the Bor client.
 
 - ```miner.heavywarm```: Execute heavy pool transactions once on arrival to cache their state, and (with continuous building) skip a heavy transaction for a build pass while its warm is queued or running (default: false)
 
-- ```miner.heavywarm.gas```: Minimum gas limit of a transaction warmed by miner.heavywarm (0 = default) (default: 5000000)
+- ```miner.heavywarm.gas```: Minimum gas limit of a transaction warmed by miner.heavywarm (0 = default) (default: 2000000)
 
 - ```miner.heavywarm.persender```: Maximum number of queued and running heavy-transaction warms per sender (default: 4)
 

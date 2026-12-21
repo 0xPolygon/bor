@@ -1077,7 +1077,7 @@ func DefaultConfig() *Config {
 			EnablePrefetch:           false, // Disabled by default, requires explicit opt-in
 			PrefetchGasLimitPercent:  100,
 			HeavyWarm:                false, // Disabled by default, requires explicit opt-in
-			HeavyWarmGas:             5_000_000,
+			HeavyWarmGas:             2_000_000,
 			HeavyWarmWorkers:         4,
 			HeavyWarmQueue:           256,
 			HeavyWarmPerSender:       4,
