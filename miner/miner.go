@@ -190,7 +190,7 @@ var DefaultConfig = Config{
 	EnablePrefetch:          true,
 	PrefetchGasLimitPercent: 100, // 100% of header gas limit
 
-	HeavyWarm:          false,
+	HeavyWarm:          true,
 	HeavyWarmGas:       2_000_000,
 	HeavyWarmWorkers:   4,
 	HeavyWarmQueue:     256,

@@ -1224,7 +1224,7 @@ func DefaultConfig() *Config {
 			BlockTime:                0,
 			EnablePrefetch:           false, // Disabled by default, requires explicit opt-in
 			PrefetchGasLimitPercent:  100,
-			HeavyWarm:                false, // Disabled by default, requires explicit opt-in
+			HeavyWarm:                true, // On by default; only acts while the node is mining
 			HeavyWarmGas:             2_000_000,
 			HeavyWarmWorkers:         4,
 			HeavyWarmQueue:           256,
