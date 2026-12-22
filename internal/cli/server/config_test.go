@@ -264,6 +264,34 @@ func TestConfigBuildNodeBulkSidecar(t *testing.T) {
 	}
 }
 
+func TestConfigBuildNodeBulkPortCollidesWithDiscovery(t *testing.T) {
+	newConfig := func() *Config {
+		config := DefaultConfig()
+		config.P2P.EnableBulkSidecar = true
+		config.P2P.Port = 30304
+		config.P2P.BulkPort = 30304
+		return config
+	}
+
+	_, err := newConfig().buildNode(log.Root())
+	assert.ErrorContains(t, err, "bulk-port 30304 must differ from port 30304")
+
+	for name, adjust := range map[string]func(*Config){
+		"sidecar disabled":   func(c *Config) { c.P2P.EnableBulkSidecar = false },
+		"discovery disabled": func(c *Config) { c.P2P.NoDiscover = true },
+		"developer mode":     func(c *Config) { c.Developer.Enabled = true },
+		"distinct ports":     func(c *Config) { c.P2P.BulkPort = 30305 },
+		"ephemeral ports":    func(c *Config) { c.P2P.Port, c.P2P.BulkPort = 0, 0 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			config := newConfig()
+			adjust(config)
+			_, err := config.buildNode(log.Root())
+			assert.NoError(t, err)
+		})
+	}
+}
+
 func TestServerQUICDocumentation(t *testing.T) {
 	document, err := os.ReadFile(filepath.Join("..", "..", "..", "docs", "cli", "server.md"))
 	if err != nil {

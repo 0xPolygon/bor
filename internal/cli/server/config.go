@@ -2535,6 +2535,13 @@ func (c *Config) buildNode(logger log.Logger) (*node.Config, error) {
 		cfg.P2P.NoDiscovery = true
 	}
 
+	// Discovery binds UDP on the p2p port, after the sidecar has bound bulk-port,
+	// so a shared port fails startup with a bind error that never names bulk-port.
+	// Port 0 asks for an ephemeral port and cannot collide.
+	if c.P2P.EnableBulkSidecar && !c.P2P.NoDiscover && c.P2P.BulkPort != 0 && c.P2P.BulkPort == c.P2P.Port {
+		return nil, fmt.Errorf("bulk-port %d must differ from port %d while discovery is enabled: both bind UDP", c.P2P.BulkPort, c.P2P.Port)
+	}
+
 	return cfg, nil
 }
 
