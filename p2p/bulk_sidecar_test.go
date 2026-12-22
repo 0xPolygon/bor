@@ -280,7 +280,7 @@ func TestBulkSidecarCarriesEmbeddedRequestResponsePackets(t *testing.T) {
 	// This test uses the bare QUIC lane, so wait for its returned credit
 	// before sending a second small packet.
 	require.Eventually(t, func() bool {
-		return leftRW.(*bulkStreamMsgRW).smallCredit.Load() == bulkSmallCreditReady
+		return leftRW.(*bulkStreamMsgRW).smallCredit.Load()&bulkSmallCreditReady != 0
 	}, time.Second, time.Millisecond)
 
 	req := testGetPooledTransactionsPacket{

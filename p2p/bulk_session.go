@@ -470,7 +470,7 @@ func (s *bulkSession) openChannelStream(ctx context.Context, conn *quic.Conn, st
 	}
 	// Sending the hello may let the receiver claim ownership. From this point,
 	// its bounded ack-or-reset decides the outcome, even if the caller cancels.
-	if err := writeBulkControl(stream, bulkChannelHello{Version: bulkSidecarVersion, Channel: channel, Small: rw.offerSmallFrame()}); err != nil {
+	if err := writeBulkControl(stream, bulkChannelHello{Version: bulkSidecarVersion, Channel: channel, Small: rw.offerSmallFrame(false)}); err != nil {
 		return nil, errors.Join(err, rw.Close())
 	}
 	var ack bulkChannelHello
@@ -482,7 +482,7 @@ func (s *bulkSession) openChannelStream(ctx context.Context, conn *quic.Conn, st
 	}
 	// A standalone credit can arrive while the opener is reading the ack.
 	if ack.Small {
-		rw.smallCredit.Store(bulkSmallCreditReady)
+		rw.receiveSmallCredit(1)
 	}
 	if err := s.storeChannel(conn, channel, rw, true); err != nil {
 		return nil, errors.Join(err, rw.Close())
@@ -535,7 +535,7 @@ func (s *bulkSession) acceptChannel(conn *quic.Conn, stream bulkFrameStream) (er
 	rw.channel = hello.Channel
 	rw.sidecar = s.sidecar
 	if hello.Small {
-		rw.smallCredit.Store(bulkSmallCreditReady)
+		rw.receiveSmallCredit(1)
 	}
 	rw.buffers = s.peer.bulkBuffers()
 	rw.log = log.New("peer", s.remoteID, "channel", hello.Channel)

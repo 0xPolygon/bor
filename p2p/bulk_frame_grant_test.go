@@ -19,7 +19,7 @@ func TestBulkFrameAdmissionControlErrors(t *testing.T) {
 	failed := errors.New("control request write failed")
 	stream := &writeTestStream{deadlineErr: failed}
 	request := bulkChannelHello{Version: bulkSidecarVersion, Channel: "eth-bulk", Frame: &bulkFrameRequest{Size: 4}}
-	require.ErrorIs(t, exchangeFrameRequest(stream, request), failed)
+	require.ErrorIs(t, exchangeBulkAdmission(stream, request), failed)
 
 	local, remote := net.Pipe()
 	t.Cleanup(func() { require.NoError(t, local.Close()) })
@@ -29,7 +29,7 @@ func TestBulkFrameAdmissionControlErrors(t *testing.T) {
 		var got bulkChannelHello
 		result <- readBulkControl(remote, bulkChannelControlMaxSize, &got)
 	}()
-	require.ErrorIs(t, exchangeFrameRequest(local, request), io.EOF)
+	require.ErrorIs(t, exchangeBulkAdmission(local, request), io.EOF)
 	require.NoError(t, <-result)
 }
 
@@ -168,7 +168,7 @@ func TestBulkFrameEmptyAdmission(t *testing.T) {
 
 func TestBulkSmallFrameGrantLifecycle(t *testing.T) {
 	rw := &bulkStreamMsgRW{buffers: newBulkBufferBudget()}
-	require.False(t, rw.offerSmallFrame())
+	require.False(t, rw.offerSmallFrame(false))
 	msg := Msg{Code: 1, Size: 1, Payload: bytes.NewReader([]byte{1})}
 	_, err := rw.smallFramePayload(msg)
 	require.ErrorContains(t, err, "no small frame credit")
@@ -176,8 +176,8 @@ func TestBulkSmallFrameGrantLifecycle(t *testing.T) {
 	// Issuing a credit spends one reservation. A frame accepted on that credit
 	// must retain it through lane shutdown until its buffered copy releases it.
 	rw.conn = new(quic.Conn)
-	require.True(t, rw.offerSmallFrame())
-	require.False(t, rw.offerSmallFrame())
+	require.True(t, rw.offerSmallFrame(false))
+	require.False(t, rw.offerSmallFrame(false))
 	grant := rw.smallGrant
 	msg.Payload, err = rw.smallFramePayload(msg)
 	require.NoError(t, err)
@@ -192,13 +192,13 @@ func TestBulkSmallFrameGrantLifecycle(t *testing.T) {
 	grant.release()
 	require.True(t, rw.buffers.total.TryAcquire(bulkPeerBufferLimit))
 	rw.buffers.total.Release(bulkPeerBufferLimit)
-	require.False(t, rw.offerSmallFrame())
+	require.False(t, rw.offerSmallFrame(false))
 }
 
 func TestBulkSmallFrameGrantIdleClose(t *testing.T) {
 	budget := newBulkBufferBudget()
 	rw := &bulkStreamMsgRW{conn: new(quic.Conn), buffers: budget}
-	require.True(t, rw.offerSmallFrame())
+	require.True(t, rw.offerSmallFrame(false))
 	require.False(t, budget.total.TryAcquire(bulkPeerBufferLimit))
 	rw.closeGrants()
 	rw.closeGrants()
@@ -207,4 +207,18 @@ func TestBulkSmallFrameGrantIdleClose(t *testing.T) {
 	budget.total.Release(bulkPeerBufferLimit)
 	require.True(t, budget.smallGlobal.TryAcquire(bulkNodeSmallFrameLimit))
 	budget.smallGlobal.Release(bulkNodeSmallFrameLimit)
+}
+
+func TestBulkSmallFrameCreditCannotBeSpentTwice(t *testing.T) {
+	rw := new(bulkStreamMsgRW)
+	require.False(t, rw.takeSmallCredit())
+	rw.receiveSmallCredit(1)
+	require.True(t, rw.takeSmallCredit())
+	rw.receiveSmallCredit(1)
+	require.False(t, rw.takeSmallCredit(), "a lost acknowledgement cannot restore spent credit")
+	rw.receiveSmallCredit(2)
+	rw.receiveSmallCredit(1)
+	require.True(t, rw.takeSmallCredit())
+	rw.receiveSmallCredit(2)
+	require.False(t, rw.takeSmallCredit())
 }

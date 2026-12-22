@@ -96,18 +96,17 @@ func TestBulkFrameAdmissionWhileOpenerReadsAcknowledgement(t *testing.T) {
 	// its own control stream before the opener finishes reading that ack.
 	releaseCredits()
 	inboundLane := inbound.(*bulkStreamMsgRW)
-	require.True(t, inboundLane.offerSmallFrame())
-	inboundLane.scheduleSmallFrameCredit()
+	require.True(t, inboundLane.offerSmallFrame(true))
 	require.Eventually(t, func() bool {
 		lane := session.frameLane(conn, "eth-bulk", uint64(stream.StreamID()))
-		return lane != nil && lane.smallCredit.Load() == bulkSmallCreditReady
+		return lane != nil && lane.smallCredit.Load()&bulkSmallCreditReady != 0
 	}, time.Second, time.Millisecond)
 	release()
 
 	select {
 	case result := <-opened:
 		require.NoError(t, result.err)
-		require.EqualValues(t, bulkSmallCreditReady, result.rw.(*bulkStreamMsgRW).smallCredit.Load())
+		require.EqualValues(t, 3, result.rw.(*bulkStreamMsgRW).smallCredit.Load())
 		require.NoError(t, ExpectMsg(result.rw, 5, payload))
 		session.lock.Lock()
 		pending := len(session.opening)

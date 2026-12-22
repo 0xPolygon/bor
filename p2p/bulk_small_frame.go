@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"time"
 
 	"github.com/quic-go/quic-go"
 )
@@ -13,17 +15,17 @@ import (
 // per-peer read budget.
 const bulkSmallFrameSize = 64 * 1024
 
-// The zero state means the remote has yet to offer a credit.
-const (
-	bulkSmallCreditReady = iota + 1
-	bulkSmallCreditInFlight
-)
+// The low bit records whether the current credit generation remains available.
+const bulkSmallCreditReady = 1
+
+const bulkSmallCreditRetryDelay = time.Second
 
 type bulkSmallFrameCredit struct {
-	Stream uint64
+	Stream     uint64
+	Generation uint64
 }
 
-func (rw *bulkStreamMsgRW) offerSmallFrame() bool {
+func (rw *bulkStreamMsgRW) offerSmallFrame(advertise bool) bool {
 	if rw.conn == nil {
 		return false
 	}
@@ -33,7 +35,24 @@ func (rw *bulkStreamMsgRW) offerSmallFrame() bool {
 		return false
 	}
 	rw.smallGrant = &bulkFrameGrant{owner: rw, small: true}
+	rw.smallCreditSeq = 1
+	if advertise {
+		rw.scheduleSmallFrameCreditLocked()
+	}
 	return true
+}
+
+func (rw *bulkStreamMsgRW) takeSmallCredit() bool {
+	credit := rw.smallCredit.Load()
+	return credit&bulkSmallCreditReady != 0 && rw.smallCredit.CompareAndSwap(credit, credit&^bulkSmallCreditReady)
+}
+
+func (rw *bulkStreamMsgRW) receiveSmallCredit(generation uint64) {
+	for current := rw.smallCredit.Load(); generation > current>>1; current = rw.smallCredit.Load() {
+		if rw.smallCredit.CompareAndSwap(current, generation<<1|bulkSmallCreditReady) {
+			return
+		}
+	}
 }
 
 func (rw *bulkStreamMsgRW) smallFramePayload(msg Msg) (io.Reader, error) {
@@ -59,46 +78,91 @@ func (g *bulkFrameGrant) releaseSmallLocked() {
 		return
 	}
 	rw.smallGrant = &bulkFrameGrant{owner: rw, small: true}
-	rw.scheduleSmallFrameCredit()
+	rw.smallCreditSeq++
+	rw.scheduleSmallFrameCreditLocked()
 }
 
-func (rw *bulkStreamMsgRW) scheduleSmallFrameCredit() {
-	rw.sidecar.startWorker(func() {
-		if err := rw.sendSmallFrameCredit(); err != nil {
-			rw.log.Debug("Bulk small frame credit update failed", "err", err)
-		}
-	})
+// One worker per lane retries the latest generation. The sender can use RLPx
+// while the control exchange is in progress.
+func (rw *bulkStreamMsgRW) scheduleSmallFrameCreditLocked() {
+	if rw.updatingCredit {
+		return
+	}
+	rw.updatingCredit = true
+	rw.sidecar.startWorker(rw.updateSmallFrameCredit)
 }
 
-// Return the allowance independently of writes and handler progress. The
-// sender can use RLPx until the credit update arrives.
-func (rw *bulkStreamMsgRW) sendSmallFrameCredit() (err error) {
+func (rw *bulkStreamMsgRW) updateSmallFrameCredit() {
 	dataStream := rw.stream.(interface {
 		Context() context.Context
 		StreamID() quic.StreamID
 	})
-	ctx, cancel := context.WithTimeout(dataStream.Context(), bulkAuthTimeout)
+	ctx, cancel := context.WithCancel(rw.conn.Context())
+	defer cancel()
+	stop := context.AfterFunc(dataStream.Context(), cancel)
+	defer stop()
+	var acknowledged uint64
+	for {
+		rw.grantMu.Lock()
+		generation := rw.smallCreditSeq
+		if rw.closed || ctx.Err() != nil || generation == acknowledged {
+			rw.updatingCredit = false
+			rw.grantMu.Unlock()
+			return
+		}
+		rw.grantMu.Unlock()
+
+		credit := bulkSmallFrameCredit{Stream: uint64(dataStream.StreamID()), Generation: generation}
+		err := rw.sendSmallFrameCredit(ctx, credit)
+		if err == nil || errors.Is(err, errBulkFrameRefused) {
+			acknowledged = generation
+			continue
+		}
+		rw.log.Debug("Bulk small frame credit update failed", "err", err)
+		timer := time.NewTimer(bulkSmallCreditRetryDelay)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+		}
+	}
+}
+
+func (rw *bulkStreamMsgRW) sendSmallFrameCredit(ctx context.Context, credit bulkSmallFrameCredit) error {
+	ctx, cancel := context.WithTimeout(ctx, bulkAuthTimeout)
 	defer cancel()
 	stream, err := rw.conn.OpenStreamSync(ctx)
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, closeBulkAdmissionStream(stream)) }()
-	return writeBulkControl(stream, bulkChannelHello{
+	defer func() {
+		if err := closeBulkAdmissionStream(stream); err != nil {
+			// The exchange result determines whether the credit was acknowledged.
+			rw.log.Debug("Bulk small frame credit stream close failed", "err", err)
+		}
+	}()
+	return exchangeBulkAdmission(stream, bulkChannelHello{
 		Version: bulkSidecarVersion,
 		Channel: rw.channel,
-		Credit:  &bulkSmallFrameCredit{Stream: uint64(dataStream.StreamID())},
+		Credit:  &credit,
 	})
 }
 
-func (s *bulkSession) acceptSmallFrameCredit(conn *quic.Conn, stream bulkFrameStream, hello bulkChannelHello) error {
-	if conn == nil || hello.Frame != nil || hello.Small {
+func (s *bulkSession) acceptSmallFrameCredit(conn *quic.Conn, stream bulkFrameStream, hello bulkChannelHello) (err error) {
+	defer func() {
+		if closeErr := closeBulkAdmissionStream(stream); closeErr != nil {
+			err = errors.Join(errBulkChannelAbandoned, err, closeErr)
+		}
+	}()
+	generation := hello.Credit.Generation
+	if conn == nil || hello.Frame != nil || hello.Small || generation == 0 || generation > math.MaxUint64>>1 {
 		return errors.New("invalid bulk small frame credit")
 	}
-	if rw := s.frameLane(conn, hello.Channel, hello.Credit.Stream); rw != nil {
-		rw.smallCredit.Store(bulkSmallCreditReady)
+	rw := s.frameLane(conn, hello.Channel, hello.Credit.Stream)
+	if rw != nil {
+		rw.receiveSmallCredit(generation)
 	}
-	if err := closeBulkAdmissionStream(stream); err != nil {
+	if err := writeBulkControl(stream, bulkAdmissionResult{Admitted: rw != nil}); err != nil {
 		return errors.Join(errBulkChannelAbandoned, err)
 	}
 	return nil

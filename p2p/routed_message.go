@@ -428,8 +428,8 @@ func (rw *routedMsgReadWriter) offerSmallCreditOnFallback(msg Msg) {
 	if !ok {
 		return
 	}
-	if stream, ok := lane.rw.(*bulkStreamMsgRW); ok && stream.offerSmallFrame() {
-		stream.scheduleSmallFrameCredit()
+	if stream, ok := lane.rw.(*bulkStreamMsgRW); ok {
+		stream.offerSmallFrame(true)
 	}
 }
 

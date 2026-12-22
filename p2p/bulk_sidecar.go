@@ -41,8 +41,8 @@ import (
 )
 
 const (
-	bulkSidecarNextProto      = "bor-bulk/6"
-	bulkSidecarVersion        = uint64(6)
+	bulkSidecarNextProto      = "bor-bulk/7"
+	bulkSidecarVersion        = uint64(7)
 	bulkAuthControlMaxSize    = 1024
 	bulkChannelControlMaxSize = 256
 	bulkFrameHeaderSize       = 12
@@ -173,22 +173,24 @@ type bulkFrameStream interface {
 }
 
 type bulkStreamMsgRW struct {
-	sidecar     *BulkSidecar
-	ready       *bulkChannelReady
-	stream      bulkFrameStream
-	channel     string
-	log         log.Logger
-	write       sync.Mutex
-	writeErr    error
-	sentFrame   atomic.Bool
-	stats       *bulkSidecarStatsBook
-	conn        *quic.Conn
-	buffers     *bulkBufferBudget
-	grantMu     sync.Mutex
-	grant       *bulkFrameGrant
-	smallGrant  *bulkFrameGrant
-	smallCredit atomic.Uint32
-	closed      bool
+	sidecar        *BulkSidecar
+	ready          *bulkChannelReady
+	stream         bulkFrameStream
+	channel        string
+	log            log.Logger
+	write          sync.Mutex
+	writeErr       error
+	sentFrame      atomic.Bool
+	stats          *bulkSidecarStatsBook
+	conn           *quic.Conn
+	buffers        *bulkBufferBudget
+	grantMu        sync.Mutex
+	grant          *bulkFrameGrant
+	smallGrant     *bulkFrameGrant
+	smallCredit    atomic.Uint64 // Generation in the high bits, available flag in the low bit.
+	smallCreditSeq uint64
+	updatingCredit bool
+	closed         bool
 }
 
 func newBulkSidecar(srv *Server, listenAddr string) (*BulkSidecar, error) {
@@ -541,12 +543,15 @@ func (rw *bulkStreamMsgRW) WriteMsg(msg Msg) error {
 		return rw.writeErr
 	}
 	if err := rw.admitWrite(msg, small); err != nil {
-		if errors.Is(err, errBulkFrameRefused) {
-			return rw.refuseFrame()
+		if cause := rw.dataWriteError(); cause != nil {
+			return rw.failFrameWrite(&bulkWriteError{err: cause})
 		}
-		// This frame never reached the data stream, but a failed exchange
-		// cannot guarantee the delivery of earlier frames on the lane.
-		return rw.failFrameWrite(&bulkWriteError{err: err})
+		if !errors.Is(err, errBulkFrameRefused) {
+			rw.log.Debug("Bulk frame admission exchange failed", "err", err)
+		}
+		// The failed exchange sent no data and the lane can still deliver
+		// its earlier frames. Keep it open for later writes.
+		return errBulkFrameRefused
 	}
 	if err := rw.writeFrame(msg); err != nil {
 		return rw.failFrameWrite(err)
@@ -560,13 +565,13 @@ func (rw *bulkStreamMsgRW) WriteMsg(msg Msg) error {
 func (rw *bulkStreamMsgRW) admitWrite(msg Msg, small bool) error {
 	switch {
 	case small:
-		if !rw.smallCredit.CompareAndSwap(bulkSmallCreditReady, bulkSmallCreditInFlight) {
+		if !rw.takeSmallCredit() {
 			return errBulkFrameRefused
 		}
 	case rw.conn != nil && msg.Size <= bulkMaxMessageSize:
 		// The control request could overtake an earlier small frame on the
 		// data stream. Use RLPx until its credit has returned.
-		if rw.smallCredit.Load() == bulkSmallCreditInFlight {
+		if credit := rw.smallCredit.Load(); credit != 0 && credit&bulkSmallCreditReady == 0 {
 			return errBulkFrameRefused
 		}
 		return rw.requestFrame(msg)
@@ -574,12 +579,18 @@ func (rw *bulkStreamMsgRW) admitWrite(msg Msg, small bool) error {
 	return nil
 }
 
-// Capacity refusal is safe only while the connection is still available.
 func (rw *bulkStreamMsgRW) refuseFrame() error {
-	if err := context.Cause(rw.conn.Context()); err != nil {
+	if err := rw.dataWriteError(); err != nil {
 		return &bulkWriteError{err: err, committed: rw.sentFrame.Load()}
 	}
 	return errBulkFrameRefused
+}
+
+func (rw *bulkStreamMsgRW) dataWriteError() error {
+	if err := context.Cause(rw.conn.Context()); err != nil {
+		return err
+	}
+	return context.Cause(rw.stream.(interface{ Context() context.Context }).Context())
 }
 
 func (rw *bulkStreamMsgRW) failFrameWrite(err *bulkWriteError) error {

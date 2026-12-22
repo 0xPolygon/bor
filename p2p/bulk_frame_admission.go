@@ -37,10 +37,10 @@ func (rw *bulkStreamMsgRW) requestFrame(msg Msg) error {
 		return errors.New("invalid bulk data stream ID")
 	}
 	request := &bulkFrameRequest{Stream: uint64(id), Code: msg.Code, Size: msg.Size}
-	return exchangeFrameRequest(stream, bulkChannelHello{Version: bulkSidecarVersion, Channel: rw.channel, Frame: request})
+	return exchangeBulkAdmission(stream, bulkChannelHello{Version: bulkSidecarVersion, Channel: rw.channel, Frame: request})
 }
 
-func exchangeFrameRequest(stream bulkFrameStream, request bulkChannelHello) error {
+func exchangeBulkAdmission(stream bulkFrameStream, request bulkChannelHello) error {
 	if err := writeBulkControl(stream, request); err != nil {
 		return err
 	}

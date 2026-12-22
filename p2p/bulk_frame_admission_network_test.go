@@ -13,6 +13,8 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"github.com/stretchr/testify/require"
+
+	"github.com/ethereum/go-ethereum/log"
 )
 
 type admissionTestPeer struct {
@@ -307,7 +309,7 @@ func TestBulkSmallFrameCredit(t *testing.T) {
 	lane, ok := lp.rw.bulk("eth-bulk")
 	require.True(t, ok)
 	raw := lane.rw.(*bulkStreamMsgRW)
-	require.EqualValues(t, bulkSmallCreditReady, raw.smallCredit.Load())
+	require.NotZero(t, raw.smallCredit.Load()&bulkSmallCreditReady)
 
 	openStreamID := func() quic.StreamID {
 		ctx, cancel := context.WithTimeout(t.Context(), bulkAuthTimeout)
@@ -322,7 +324,7 @@ func TestBulkSmallFrameCredit(t *testing.T) {
 	before := openStreamID()
 	require.NoError(t, lp.rw.WriteMsg(Msg{Code: 1, Size: uint32(len(page)), Payload: bytes.NewReader(page)}))
 	require.Equal(t, before+4, openStreamID(), "small frame opened an admission stream")
-	require.EqualValues(t, bulkSmallCreditInFlight, raw.smallCredit.Load(), "buffered frame still owns the credit")
+	require.EqualValues(t, 2, raw.smallCredit.Load(), "buffered frame still owns the credit")
 
 	// Receiver admission must also refuse while a small frame holds the lane.
 	inbound, ok := rp.rw.bulk("eth-bulk")
@@ -339,11 +341,11 @@ func TestBulkSmallFrameCredit(t *testing.T) {
 	control := &writeTestStream{closeErr: io.ErrClosedPipe}
 	session := left.bulk.peerSession(lp.peer.Node(), lp.peer)
 	otherID := uint64(raw.stream.(*quic.Stream).StreamID()) + 4
-	update := bulkChannelHello{Channel: "eth-bulk", Credit: &bulkSmallFrameCredit{Stream: otherID}}
+	update := bulkChannelHello{Channel: "eth-bulk", Credit: &bulkSmallFrameCredit{Stream: otherID, Generation: 2}}
 	err := session.acceptSmallFrameCredit(raw.conn, control, update)
 	require.ErrorIs(t, err, io.ErrClosedPipe)
 	require.ErrorIs(t, err, errBulkChannelAbandoned)
-	require.EqualValues(t, bulkSmallCreditInFlight, raw.smallCredit.Load())
+	require.EqualValues(t, 2, raw.smallCredit.Load())
 	update.Small = true
 	require.ErrorContains(t, session.acceptSmallFrameCredit(raw.conn, control, update), "invalid bulk small frame credit")
 
@@ -364,11 +366,11 @@ func TestBulkSmallFrameCredit(t *testing.T) {
 		delivered = append(delivered, <-received)
 	}
 	require.ElementsMatch(t, [][]byte{page, {7}, large}, delivered)
-	require.Eventually(t, func() bool { return raw.smallCredit.Load() == bulkSmallCreditReady }, time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return raw.smallCredit.Load()&bulkSmallCreditReady != 0 }, time.Second, time.Millisecond)
 
 	readGate <- struct{}{}
 	assertAdmissionDelivery(t, lp, received, []byte{})
-	require.Eventually(t, func() bool { return raw.smallCredit.Load() == bulkSmallCreditReady }, time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return raw.smallCredit.Load()&bulkSmallCreditReady != 0 }, time.Second, time.Millisecond)
 
 	before = openStreamID()
 	readGate <- struct{}{}
@@ -379,10 +381,10 @@ func TestBulkSmallFrameCredit(t *testing.T) {
 	raw.write.Lock()
 	defer raw.write.Unlock()
 	require.ErrorIs(t, raw.WriteMsg(Msg{Code: 1}), errBulkFrameRefused)
-	require.EqualValues(t, bulkSmallCreditReady, raw.smallCredit.Load())
+	require.NotZero(t, raw.smallCredit.Load()&bulkSmallCreditReady)
 
 	require.NoError(t, raw.conn.CloseWithError(bulkSidecarCloseErrorCode, "test complete"))
-	require.Error(t, raw.sendSmallFrameCredit())
+	require.Error(t, raw.sendSmallFrameCredit(t.Context(), bulkSmallFrameCredit{Generation: 1}))
 	require.Eventually(t, func() bool { return !rp.rw.HasBulk() }, time.Second, time.Millisecond)
 	assertBulkBudgetAvailable(t, rp.rw.buffers, bulkPeerBufferLimit/2)
 }
@@ -458,7 +460,7 @@ func TestBulkSmallFrameCreditRecoversAfterPressure(t *testing.T) {
 	require.False(t, reserved, "large primary frame must not reserve a small credit")
 
 	assertAdmissionDelivery(t, lp, received, make([]byte, bulkSmallFrameSize))
-	require.Eventually(t, func() bool { return raw.smallCredit.Load() == bulkSmallCreditReady }, time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return raw.smallCredit.Load()&bulkSmallCreditReady != 0 }, time.Second, time.Millisecond)
 	assertAdmissionDelivery(t, lp, received, []byte{3})
 
 	counters := left.bulk.Status().Counters.Channels["eth-bulk"]
@@ -473,6 +475,7 @@ func TestBulkAdmissionTransportFailureFallback(t *testing.T) {
 		sent    bool
 		raw     bool
 		timeout bool
+		reset   bool
 		size    uint32
 	}{
 		{name: "unused lane", size: bulkSmallFrameSize + 1},
@@ -480,10 +483,11 @@ func TestBulkAdmissionTransportFailureFallback(t *testing.T) {
 		{name: "earlier write awaiting routed bookkeeping", sent: true, raw: true, size: bulkSmallFrameSize + 1},
 		{name: "missing small credit on failed connection", sent: true, raw: true, size: 1},
 		{name: "control stream timeout on live connection", sent: true, timeout: true, size: bulkSmallFrameSize + 1},
+		{name: "reset data stream on live connection", sent: true, raw: true, reset: true, size: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			left, right, lp, rp := channelReadyTestServers(t)
-			sender, _ := openTestBulkChannel(t, left, right, lp, rp, "eth-bulk")
+			sender, receiver := openTestBulkChannel(t, left, right, lp, rp, "eth-bulk")
 			raw := sender.(*bulkStreamMsgRW)
 
 			primary := &recordingPrimary{stressMsgRW: newStressMsgRW()}
@@ -508,15 +512,34 @@ func TestBulkAdmissionTransportFailureFallback(t *testing.T) {
 				// Hold admission lookup so only the new control exchange times out.
 				session := right.bulk.peerSession(rp.Node(), rp)
 				session.lock.Lock()
-				defer session.lock.Unlock()
+				unlock := sync.OnceFunc(session.lock.Unlock)
+				defer unlock()
+				require.NoError(t, routed.WriteMsg(message()))
+				unlock()
+
+				require.Equal(t, [][]byte{page}, primary.payloads)
+				require.True(t, routed.HasBulk())
+				require.NoError(t, routed.terminalError())
+				// The preceding frame on the data stream was preserved, and
+				// the same lane can still admit another large frame.
+				msg, err := receiver.ReadMsg()
+				require.NoError(t, err)
+				require.NoError(t, msg.Discard())
+				require.NoError(t, routed.WriteMsg(message()))
+				msg, err = receiver.ReadMsg()
+				require.NoError(t, err)
+				require.NoError(t, msg.Discard())
+				require.Equal(t, [][]byte{page}, primary.payloads)
+				return
+			}
+			if test.reset {
+				raw.stream.(*quic.Stream).CancelWrite(quic.StreamErrorCode(bulkSidecarCloseErrorCode))
+				require.NoError(t, raw.conn.Context().Err())
 			} else {
 				require.NoError(t, raw.conn.CloseWithError(bulkSidecarCloseErrorCode, "test connection closed"))
 			}
 			err := routed.WriteMsg(message())
-			if test.timeout {
-				require.True(t, isTimeoutError(err))
-				require.NoError(t, raw.conn.Context().Err())
-			}
+
 			require.False(t, routed.HasBulk(), "a transport failure must retire the lane")
 			if !test.sent {
 				require.NoError(t, err)
@@ -532,4 +555,60 @@ func TestBulkAdmissionTransportFailureFallback(t *testing.T) {
 			waitRoutedClosed(t, routed.Done())
 		})
 	}
+}
+
+type creditUpdateTestLog struct {
+	log.Logger
+	failed chan struct{}
+}
+
+func (l *creditUpdateTestLog) Debug(msg string, fields ...any) {
+	if msg == "Bulk small frame credit update failed" {
+		select {
+		case l.failed <- struct{}{}:
+		default:
+		}
+	}
+	l.Logger.Debug(msg, fields...)
+}
+
+func TestBulkSmallFrameCreditRetriesAfterTimeout(t *testing.T) {
+	left, right, lp, rp := channelReadyTestServers(t)
+	sender, receiver := openTestBulkChannel(t, left, right, lp, rp, "eth-bulk")
+	outbound, inbound := sender.(*bulkStreamMsgRW), receiver.(*bulkStreamMsgRW)
+	failed := make(chan struct{}, 1)
+	inbound.log = &creditUpdateTestLog{Logger: log.New(), failed: failed}
+	probe := func() quic.StreamID {
+		t.Helper()
+		stream, err := inbound.conn.OpenStream()
+		require.NoError(t, err)
+		require.NoError(t, closeBulkAdmissionStream(stream))
+		return stream.StreamID()
+	}
+	require.NoError(t, SendItems(sender, 1, uint64(42)))
+	msg, err := receiver.ReadMsg()
+	require.NoError(t, err)
+
+	before := probe()
+	session := left.bulk.peerSession(lp.Node(), lp)
+	session.lock.Lock()
+	unlock := sync.OnceFunc(session.lock.Unlock)
+	defer unlock()
+	require.NoError(t, msg.Discard())
+	select {
+	case <-failed:
+	case <-time.After(bulkAuthTimeout + time.Second):
+		t.Fatal("credit exchange did not time out while the remote handler was held")
+	}
+	require.EqualValues(t, 2, outbound.smallCredit.Load(), "first credit remains spent")
+	unlock()
+
+	require.Eventually(t, func() bool {
+		inbound.grantMu.Lock()
+		defer inbound.grantMu.Unlock()
+		return !inbound.updatingCredit && outbound.smallCredit.Load() == 5
+	}, bulkAuthTimeout+2*bulkSmallCreditRetryDelay, time.Millisecond)
+	require.GreaterOrEqual(t, probe(), before+12, "the acknowledged credit must have been retried")
+	require.NoError(t, SendItems(sender, 1, uint64(43)))
+	require.NoError(t, ExpectMsg(receiver, 1, []uint64{43}))
 }
