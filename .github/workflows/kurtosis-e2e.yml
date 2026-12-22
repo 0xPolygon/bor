@@ -29,7 +29,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout bor
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -40,7 +40,7 @@ jobs:
         run: docker save bor:local | gzip > bor-image.tar.gz
 
       - name: Upload bor docker image
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bor-image
           path: bor-image.tar.gz
@@ -53,7 +53,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout heimdall-v2
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 0xPolygon/heimdall-v2
           ref: develop
@@ -66,7 +66,7 @@ jobs:
         run: docker save heimdall-v2:local | gzip > heimdall-v2-image.tar.gz
 
       - name: Upload heimdall-v2 docker image
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: heimdall-v2-image
           path: heimdall-v2-image.tar.gz
@@ -88,10 +88,10 @@ jobs:
     steps:
       # Set up kurtosis
       - name: Checkout kurtosis-pos
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 0xPolygon/kurtosis-pos
-          ref: kamuikatsurgi/rio-at-genesis
+          ref: v1.5.1
           persist-credentials: false
 
       # This step will free disk space and thus remove any docker images previously built
@@ -117,27 +117,27 @@ jobs:
       - name: Install Kurtosis and yq (fork)
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
         run: |
-          KURTOSIS_DEB=/tmp/kurtosis-cli_1.18.2_linux_amd64.deb
+          KURTOSIS_DEB=/tmp/kurtosis-cli_1.23.0_linux_amd64.deb
           curl --proto '=https' --tlsv1.2 -fsSL \
-            https://github.com/kurtosis-tech/kurtosis-cli-release-artifacts/releases/download/1.18.2/kurtosis-cli_1.18.2_linux_amd64.deb \
+            https://github.com/kurtosis-tech/kurtosis-cli-release-artifacts/releases/download/1.23.0/kurtosis-cli_1.23.0_linux_amd64.deb \
             -o "$KURTOSIS_DEB"
-          echo "6522717e33ede4e08b5fd3f2a47689c016c045075777c938f43d4b94e17c760d  $KURTOSIS_DEB" | sha256sum --check -
+          echo "3748766a91fd862345ea03f5b059dc9c25d9d266deb43d0f0fafafd934a4e229  $KURTOSIS_DEB" | sha256sum --check -
           sudo apt-get install -y "$KURTOSIS_DEB"
           kurtosis analytics disable
           python3 -m pip install --disable-pip-version-check yq==4.1.2
 
       - name: Install Foundry (fork)
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
-        uses: foundry-rs/foundry-toolchain@908c540300062bd5a7e473851cdb4282204cee09 # v1.9.1
+        uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
         with:
-          version: v1.5.1
+          version: v1.10.0
           cache: false
 
       - name: Checkout pos-workflows
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 0xPolygon/pos-workflows
-          ref: kamuikatsurgi/rio-at-genesis
+          ref: main
           path: pos-workflows
           persist-credentials: false
 
@@ -146,12 +146,12 @@ jobs:
 
       # Load images
       - name: Download bor docker image
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: bor-image
 
       - name: Download heimdall-v2 docker image
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: heimdall-v2-image
 
@@ -189,15 +189,16 @@ jobs:
         run: bash kurtosis_smoke_test.sh
 
       - name: Install Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: 'stable'
+          go-version-file: pos-workflows/tests/rpc_tests/go.mod
+          cache-dependency-path: pos-workflows/tests/rpc_tests/go.sum
 
       - name: Run RPC tests
         id: rpc-tests
         working-directory: pos-workflows/tests/rpc_tests
         run: |
-          export RPC_URL=$(kurtosis port print ${{ env.ENCLAVE_NAME }} l2-el-1-bor-heimdall-v2-validator rpc)
+          RPC_URL=$(kurtosis port print ${{ env.ENCLAVE_NAME }} l2-el-1-bor-heimdall-v2-validator rpc)
           export PRIV_KEY="0xd40311b5a5ca5eaeb48dfba5403bde4993ece8eccf4190e98e19fcd4754260ea"
           go run . --priv-key "$PRIV_KEY" --rpc-url "$RPC_URL" --log-req-res true
 
@@ -235,10 +236,10 @@ jobs:
     steps:
       # Set up kurtosis
       - name: Checkout kurtosis-pos
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 0xPolygon/kurtosis-pos
-          ref: kamuikatsurgi/rio-at-genesis
+          ref: v1.5.1
           persist-credentials: false
 
       # This step will free disk space and thus remove any docker images previously built
@@ -264,27 +265,27 @@ jobs:
       - name: Install Kurtosis and yq (fork)
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
         run: |
-          KURTOSIS_DEB=/tmp/kurtosis-cli_1.18.2_linux_amd64.deb
+          KURTOSIS_DEB=/tmp/kurtosis-cli_1.23.0_linux_amd64.deb
           curl --proto '=https' --tlsv1.2 -fsSL \
-            https://github.com/kurtosis-tech/kurtosis-cli-release-artifacts/releases/download/1.18.2/kurtosis-cli_1.18.2_linux_amd64.deb \
+            https://github.com/kurtosis-tech/kurtosis-cli-release-artifacts/releases/download/1.23.0/kurtosis-cli_1.23.0_linux_amd64.deb \
             -o "$KURTOSIS_DEB"
-          echo "6522717e33ede4e08b5fd3f2a47689c016c045075777c938f43d4b94e17c760d  $KURTOSIS_DEB" | sha256sum --check -
+          echo "3748766a91fd862345ea03f5b059dc9c25d9d266deb43d0f0fafafd934a4e229  $KURTOSIS_DEB" | sha256sum --check -
           sudo apt-get install -y "$KURTOSIS_DEB"
           kurtosis analytics disable
           python3 -m pip install --disable-pip-version-check yq==4.1.2
 
       - name: Install Foundry (fork)
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
-        uses: foundry-rs/foundry-toolchain@908c540300062bd5a7e473851cdb4282204cee09 # v1.9.1
+        uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
         with:
-          version: v1.5.1
+          version: v1.10.0
           cache: false
 
       - name: Checkout pos-workflows
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 0xPolygon/pos-workflows
-          ref: kamuikatsurgi/rio-at-genesis
+          ref: main
           path: pos-workflows
           persist-credentials: false
 
@@ -293,12 +294,12 @@ jobs:
 
       # Load images
       - name: Download bor docker image
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: bor-image
 
       - name: Download heimdall-v2 docker image
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: heimdall-v2-image
 
@@ -351,11 +352,12 @@ jobs:
           main_branch: develop
           enclave_name: ${{ env.ENCLAVE_NAME }}
 
-  # Runs the stateless-sync topology with `pipeline.enable-import-src = true`
-  # injected into every bor node's config template (POS-3697). The flag ships
-  # default-off, so without this leg no CI job exercises the pipelined import
-  # path on a real network. Adds a released-image baseline validator that
-  # ignores the injected section — a pipeline-off cross-check on every block.
+  # Runs the stateless-sync topology with pipelined import enabled on every
+  # bor node but one (`el_bor_enable_import_src` in pos-workflows' pipeline
+  # config, POS-3697). The flag ships default-off, so without this leg no CI
+  # job exercises the pipelined import path on a real network. Adds a baseline
+  # node on the same image that leaves it off — a pipeline-off cross-check on
+  # every block.
   pipeline-e2e-tests:
     env:
       ENCLAVE_NAME: kurtosis-pipeline-e2e
@@ -372,20 +374,11 @@ jobs:
     steps:
       # Set up kurtosis
       - name: Checkout kurtosis-pos
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 0xPolygon/kurtosis-pos
-          ref: kamuikatsurgi/rio-at-genesis
+          ref: v1.5.1
           persist-credentials: false
-
-      # The whole point of this leg: every bor node gets the pipeline flag.
-      # bor:local nodes enable pipelined import (stateless-sync nodes
-      # self-gate it off); the released-image baseline ignores the unknown
-      # section and stays pipeline-off.
-      - name: Enable pipelined import in the bor config template
-        run: |
-          printf '\n[pipeline]\n  enable-import-src = true\n  import-src-logs = true\n' >> static_files/el/bor/config.toml
-          tail -4 static_files/el/bor/config.toml
 
       # This step will free disk space and thus remove any docker images previously built
       - name: Pre kurtosis run (trusted)
@@ -410,27 +403,27 @@ jobs:
       - name: Install Kurtosis and yq (fork)
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
         run: |
-          KURTOSIS_DEB=/tmp/kurtosis-cli_1.18.2_linux_amd64.deb
+          KURTOSIS_DEB=/tmp/kurtosis-cli_1.23.0_linux_amd64.deb
           curl --proto '=https' --tlsv1.2 -fsSL \
-            https://github.com/kurtosis-tech/kurtosis-cli-release-artifacts/releases/download/1.18.2/kurtosis-cli_1.18.2_linux_amd64.deb \
+            https://github.com/kurtosis-tech/kurtosis-cli-release-artifacts/releases/download/1.23.0/kurtosis-cli_1.23.0_linux_amd64.deb \
             -o "$KURTOSIS_DEB"
-          echo "6522717e33ede4e08b5fd3f2a47689c016c045075777c938f43d4b94e17c760d  $KURTOSIS_DEB" | sha256sum --check -
+          echo "3748766a91fd862345ea03f5b059dc9c25d9d266deb43d0f0fafafd934a4e229  $KURTOSIS_DEB" | sha256sum --check -
           sudo apt-get install -y "$KURTOSIS_DEB"
           kurtosis analytics disable
           python3 -m pip install --disable-pip-version-check yq==4.1.2
 
       - name: Install Foundry (fork)
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
-        uses: foundry-rs/foundry-toolchain@908c540300062bd5a7e473851cdb4282204cee09 # v1.9.1
+        uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
         with:
-          version: v1.5.1
+          version: v1.10.0
           cache: false
 
       - name: Checkout pos-workflows
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 0xPolygon/pos-workflows
-          ref: kamuikatsurgi/rio-at-genesis
+          ref: main
           path: pos-workflows
           persist-credentials: false
 
@@ -450,12 +443,12 @@ jobs:
 
       # Load images
       - name: Download bor docker image
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: bor-image
 
       - name: Download heimdall-v2 docker image
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: heimdall-v2-image
 
@@ -543,10 +536,10 @@ jobs:
     steps:
       # v1.4.2 is the first release tag carrying the sequence-store launcher.
       - name: Checkout kurtosis-pos
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 0xPolygon/kurtosis-pos
-          ref: kamuikatsurgi/rio-at-genesis
+          ref: v1.5.1
           persist-credentials: false
 
       - name: Pre kurtosis run
@@ -557,10 +550,10 @@ jobs:
           docker_token: ${{ secrets.DOCKERHUB_KEY }}
 
       - name: Checkout pos-workflows
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 0xPolygon/pos-workflows
-          ref: kamuikatsurgi/rio-at-genesis
+          ref: main
           path: pos-workflows
           persist-credentials: false
 
@@ -569,12 +562,12 @@ jobs:
 
       # Load images
       - name: Download bor docker image
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: bor-image
 
       - name: Download heimdall-v2 docker image
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: heimdall-v2-image
 
@@ -596,9 +589,9 @@ jobs:
         env:
           GHCR_TOKEN: ${{ secrets.SEQUENCE_STORE_GHCR_TOKEN != '' && secrets.SEQUENCE_STORE_GHCR_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
-          echo "$GHCR_TOKEN" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
-          docker pull ghcr.io/0xpolygon/sequence-store:${{ env.SEQUENCE_STORE_TAG }}
-          docker tag ghcr.io/0xpolygon/sequence-store:${{ env.SEQUENCE_STORE_TAG }} seqstore:local
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker pull ghcr.io/0xpolygon/sequence-store:"$SEQUENCE_STORE_TAG"
+          docker tag ghcr.io/0xpolygon/sequence-store:"$SEQUENCE_STORE_TAG" seqstore:local
           docker images seqstore:local --format "{{.ID}} {{.CreatedAt}}"
 
       # Deploy kurtosis enclave

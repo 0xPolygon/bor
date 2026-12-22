@@ -187,6 +187,11 @@ type Config struct {
 	Journal   string           // Journal of local transactions to survive node restarts
 	Rejournal time.Duration    // Time interval to regenerate the local transaction journal
 
+	// bor: limits of the local transaction tracker. It keeps transactions the
+	// pool rejected or dropped, so the limits below don't cover it.
+	AccountLocals uint64 // Maximum number of transactions the local tracker keeps per account
+	GlobalLocals  uint64 // Maximum number of transaction slots the local tracker keeps for all accounts
+
 	PriceLimit uint64 // Minimum gas price to enforce for acceptance into the pool
 	PriceBump  uint64 // Minimum price bump percentage to replace an already existing transaction (nonce)
 
@@ -197,12 +202,7 @@ type Config struct {
 
 	Lifetime         time.Duration // Maximum amount of time non-executable transaction are queued
 	StrandedLifetime time.Duration // Maximum amount of time a pending head can stay below the base fee (0 disables)
-
-	// PIP-15 conditional transactions (bor_sendRawTransactionConditional). They are
-	// never gossiped, so only a block producer that received them can include them.
-	ConditionalTxs      bool          // Accept conditional transactions (off by default)
-	ConditionalLifetime time.Duration // Maximum amount of time a conditional transaction can stay in the pool
-	ConditionalSlots    uint64        // Maximum known accounts and slots across all pooled conditional transactions
+	BaseFeeFloor     bool          // Refuse and sweep transactions below the producers' base fee floor learned from headers
 
 	// Transaction filtering configuration
 	FilteredAddresses     map[common.Address]struct{} // Pre-loaded filtered addresses (populated by config)
@@ -221,6 +221,9 @@ var DefaultConfig = Config{
 	Journal:   "transactions.rlp",
 	Rejournal: time.Hour,
 
+	AccountLocals: 1024,
+	GlobalLocals:  16384,
+
 	PriceLimit: params.BorDefaultTxPoolPriceLimit,
 	PriceBump:  10,
 
@@ -232,9 +235,7 @@ var DefaultConfig = Config{
 	Lifetime:         3 * time.Hour,
 	StrandedLifetime: 3 * time.Hour,
 
-	FilterReload:        time.Minute,
-	ConditionalLifetime: 5 * time.Minute,
-	ConditionalSlots:    10000,
+	FilterReload: time.Minute,
 
 	Rebroadcast:          true,
 	RebroadcastInterval:  30 * time.Second,
@@ -278,14 +279,6 @@ func (config *Config) sanitize() Config {
 	if conf.StrandedLifetime < 0 {
 		log.Warn("Sanitizing invalid txpool stranded lifetime", "provided", conf.StrandedLifetime, "updated", DefaultConfig.StrandedLifetime)
 		conf.StrandedLifetime = DefaultConfig.StrandedLifetime
-	}
-	if conf.ConditionalLifetime < 1 {
-		log.Warn("Sanitizing invalid txpool conditional lifetime", "provided", conf.ConditionalLifetime, "updated", DefaultConfig.ConditionalLifetime)
-		conf.ConditionalLifetime = DefaultConfig.ConditionalLifetime
-	}
-	if conf.ConditionalSlots < 1 {
-		log.Warn("Sanitizing invalid txpool conditional slots", "provided", conf.ConditionalSlots, "updated", DefaultConfig.ConditionalSlots)
-		conf.ConditionalSlots = DefaultConfig.ConditionalSlots
 	}
 	// Sanitize rebroadcast configuration
 	if conf.RebroadcastInterval < 1*time.Second {
@@ -366,6 +359,10 @@ type LegacyPool struct {
 	isTxPrivate            func(common.Hash) bool
 
 	stranded strandedState // Pending chains blocked by an unminable head
+
+	floor         floorTracker    // Producers' base fee floor learned from canonical headers
+	floorSweepDue bool            // A floor was confirmed and the pool was not swept yet
+	floorLimits   floorLimitCache // Next base fee and fee cap limit, per head, threshold and tip
 }
 
 type txpoolResetRequest struct {
@@ -452,6 +449,8 @@ func (pool *LegacyPool) Init(gasTip uint64, head *types.Header, reserver txpool.
 	pool.currentHead.Store(head)
 	pool.currentState = statedb
 	pool.pendingNonces = newNoncer(statedb)
+	pool.floor.init(head, pool.floorHeader, pool.config.BaseFeeFloor)
+	pool.updateFloorGauges()
 
 	pool.wg.Add(1)
 	go pool.scheduleReorgLoop()
@@ -541,7 +540,6 @@ func (pool *LegacyPool) loop() {
 				pool.removeTx(hash, true, true)
 			}
 			pool.evictStranded(start)
-			pool.evictConditional(start)
 			evictTimer.Update(time.Since(start))
 			pool.mu.Unlock()
 		}
@@ -600,6 +598,10 @@ func (pool *LegacyPool) SetGasTip(tip *big.Int) {
 			pool.removeTx(tx.Hash(), false, true)
 		}
 		pool.priced.Removed(len(drop))
+		// The floor limit includes the tip, so it rose too.
+		if pool.floor.floor != nil {
+			pool.sweepBelowFloor()
+		}
 	}
 	log.Info("Legacy pool tip threshold updated", "tip", newTip)
 }
@@ -757,9 +759,6 @@ func (pool *LegacyPool) ValidateTxBasics(tx *types.Transaction) error {
 // rules and adheres to some heuristic limits of the local node (price and size).
 func (pool *LegacyPool) validateTx(tx *types.Transaction) error {
 	if err := pool.checkFiltered(tx); err != nil {
-		return err
-	}
-	if err := pool.checkConditional(tx); err != nil {
 		return err
 	}
 
@@ -944,6 +943,13 @@ func (pool *LegacyPool) add(tx *types.Transaction, async bool) (replaced bool, e
 		underpricedTxMeter.Mark(1)
 		stage0Duration = time.Since(stage0Time)
 		return false, txpool.ErrUnderpriced
+	}
+
+	// Refuse transactions that cannot pay the producers' base fee floor
+	if err := pool.checkBaseFeeFloor(tx); err != nil {
+		underpricedTxMeter.Mark(1)
+		stage0Duration = time.Since(stage0Time)
+		return false, err
 	}
 
 	// If the address is not yet known, request exclusivity to track the account
@@ -1613,6 +1619,7 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 	// because of another transaction (e.g. higher gas price).
 	if reset != nil {
 		pool.demoteUnexecutables()
+		promoted = pool.sweepFloorIfDue(promoted, events)
 	}
 
 	// Bor: TxPool in order to maintain strict consistency acquires a lock for
@@ -1754,6 +1761,7 @@ func (pool *LegacyPool) reset(oldHead, newHead *types.Header) {
 	pool.currentHead.Store(newHead)
 	pool.currentState = statedb
 	pool.pendingNonces = newNoncer(statedb)
+	pool.updateFloor(newHead)
 
 	// Inject any transactions discarded due to reorgs
 	log.Debug("Reinjecting stale transactions", "count", len(reinject))
@@ -1974,28 +1982,7 @@ func (pool *LegacyPool) demoteUnexecutables() {
 			// Internal shuffle shouldn't touch the lookup set.
 			pool.enqueueTx(hash, tx, false)
 		}
-		// bor: Drop all transactions that no longer have valid TxOptions. Skip the
-		// walk when the pool holds no conditional transactions.
-		var txConditionalsRemoved, txConditionalInvalids types.Transactions
-		if pool.all.ConditionalSlots() > 0 {
-			txConditionalsRemoved, txConditionalInvalids = list.FilterTxConditional(pool.currentState, currentHeader)
-		}
-
-		for _, tx := range txConditionalsRemoved {
-			hash := tx.Hash()
-			pool.all.Remove(hash)
-			pool.forgetRebroadcast(hash)
-			log.Trace("Removed invalid conditional transaction", "hash", hash)
-		}
-		for _, tx := range txConditionalInvalids {
-			hash := tx.Hash()
-			log.Trace("Demoting pending transaction behind dropped conditional transaction", "hash", hash)
-
-			// Internal shuffle shouldn't touch the lookup set.
-			pool.enqueueTx(hash, tx, false)
-		}
-
-		pendingGauge.Dec(int64(len(olds) + len(drops) + len(invalids) + len(txConditionalsRemoved) + len(txConditionalInvalids)))
+		pendingGauge.Dec(int64(len(olds) + len(drops) + len(invalids)))
 		// If there's a gap in front, alert (should never happen) and postpone all transactions
 		if list.Len() > 0 && list.txs.Get(nonce) == nil {
 			gapped := list.Cap(0)
@@ -2084,10 +2071,9 @@ func (as *accountSet) merge(other *accountSet) {
 // peeking into the pool in LegacyPool.Get without having to acquire the widely scoped
 // LegacyPool.mu mutex.
 type lookup struct {
-	slots            int
-	conditionalSlots int // bor: known accounts and slots of all PIP-15 conditional txs
-	lock             sync.RWMutex
-	txs              map[common.Hash]*types.Transaction
+	slots int
+	lock  sync.RWMutex
+	txs   map[common.Hash]*types.Transaction
 
 	auths map[common.Address][]common.Hash // All accounts with a pooled authorization
 }
@@ -2138,15 +2124,6 @@ func (t *lookup) Slots() int {
 	return t.slots
 }
 
-// ConditionalSlots returns the known accounts and slots of all conditional
-// transactions in the lookup.
-func (t *lookup) ConditionalSlots() int {
-	t.lock.RLock()
-	defer t.lock.RUnlock()
-
-	return t.conditionalSlots
-}
-
 // Add adds a transaction to the lookup.
 func (t *lookup) Add(tx *types.Transaction) {
 	t.lock.Lock()
@@ -2154,8 +2131,6 @@ func (t *lookup) Add(tx *types.Transaction) {
 
 	t.slots += numSlots(tx)
 	slotsGauge.Update(int64(t.slots))
-	t.conditionalSlots += conditionalWeight(tx)
-	conditionalSlotsGauge.Update(int64(t.conditionalSlots))
 
 	t.txs[tx.Hash()] = tx
 	t.addAuthorities(tx)
@@ -2174,8 +2149,6 @@ func (t *lookup) Remove(hash common.Hash) {
 	t.removeAuthorities(tx)
 	t.slots -= numSlots(tx)
 	slotsGauge.Update(int64(t.slots))
-	t.conditionalSlots -= conditionalWeight(tx)
-	conditionalSlotsGauge.Update(int64(t.conditionalSlots))
 
 	delete(t.txs, hash)
 }
@@ -2186,7 +2159,6 @@ func (t *lookup) Clear() {
 	defer t.lock.Unlock()
 
 	t.slots = 0
-	t.conditionalSlots = 0
 	t.txs = make(map[common.Hash]*types.Transaction)
 	t.auths = make(map[common.Address][]common.Hash)
 }

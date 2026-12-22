@@ -82,6 +82,8 @@ The ```bor server``` command runs the Bor client.
 
 - ```max-blind-fork-validation-limit```: Maximum number of blocks to traverse back in the database when validating blind forks (default: 256)
 
+- ```max-validation-threshold```: Block distance from a remote peer below which it must pass milestone validation (default: 1024)
+
 - ```parallelevm.enable```: Enable Block STM (default: true)
 
 - ```parallelevm.enforce```: Enforce block processing via Block STM (default: false)
@@ -104,7 +106,13 @@ The ```bor server``` command runs the Bor client.
 
 - ```rpc.batch-response-max-size```: Maximum number of response bytes across all requests in a batch (use 0 for no limits) (default: 25000000)
 
+- ```rpc.conn-pending-write-limit```: Maximum number of responses a WebSocket or IPC connection may have waiting to be written before it stops being read (use 0 for no limits) (default: 64)
+
+- ```rpc.conn-pending-write-max-size```: Maximum number of bytes a WebSocket or IPC connection may have waiting to be written, responses and their requests, before it stops being read (use 0 for no limits) (default: 33554432)
+
 - ```rpc.returndatalimit```: Maximum size (in bytes) a result of an rpc request could have (use 0 for no limits) (default: 100000)
+
+- ```rpc.unwritten-response-max-size```: Maximum number of response bytes each RPC server may be writing after their calls freed their execution slots; a response that doesn't fit keeps its slot until written (use 0 to keep the slot for every write) (default: 268435456)
 
 - ```sequencer.consumer-endpoint```: Sequence store consumer service gRPC endpoint (tail reads during reconciliation)
 
@@ -202,7 +210,11 @@ The ```bor server``` command runs the Bor client.
 
 ### Health Options
 
+- ```health.critical-returns-503```: Answer /health with HTTP 503 instead of 200 when the health status is critical (default: false)
+
 - ```health.max-goroutine-threshold```: Maximum number of goroutines before health check fails (0 = disabled) (default: 0)
+
+- ```health.max-head-age```: Maximum age of the latest block, while peers are ahead, before health check fails (0 = disabled) (default: 0s)
 
 - ```health.min-peer-threshold```: Minimum number of peers before health check fails (0 = disabled) (default: 0)
 
@@ -262,7 +274,7 @@ The ```bor server``` command runs the Bor client.
 
 - ```rpc.gascap```: Sets a cap on gas that can be used in eth_call/estimateGas (0=infinite) (default: 50000000)
 
-- ```rpc.logquerylimit```: Maximum number of alternative addresses or topics allowed per search position in eth_getLogs filter criteria (0 = no cap) (default: 1000)
+- ```rpc.logquerylimit```: Maximum number of alternative addresses or topics allowed per search position in eth_getLogs, bor_getLogs and bor_getLatestLogs filter criteria (0 = no cap) (default: 1000)
 
 - ```rpc.rangelimit```: Maximum block range allowed for eth_getLogs and bor_getLogs (0 = no limit) (default: 0)
 
@@ -273,6 +285,10 @@ The ```bor server``` command runs the Bor client.
 - ```rpc.txsync.maxconcurrent```: Maximum eth_sendRawTransactionSync calls waiting for a receipt at once (0 = no limit) (default: 4096)
 
 - ```rpc.txsync.maxtimeout```: Maximum allowed timeout for eth_sendRawTransactionSync (e.g. 5m) (default: 1m0s)
+
+- ```rpc.vmtrace.maxcallmem```: Maximum bytes of call memory regions one vmTrace request retains (must be > 0 and <= rpc.vmtrace.maxmem) (default: 16777216)
+
+- ```rpc.vmtrace.maxmem```: Maximum bytes one vmTrace request retains, per block for debug_traceChain (must be > 0) (default: 1073741824)
 
 - ```ws```: Enable the WS-RPC server (default: false)
 
@@ -306,6 +322,22 @@ The ```bor server``` command runs the Bor client.
 
 - ```bind```: Network binding address (default: 0.0.0.0)
 
+- ```blockfetcher.announce-peer-limit```: Maximum block hashes one peer can have in the block fetcher at once, from announcement until import (default: 256)
+
+- ```blockfetcher.header-max-mb```: Maximum bytes (MiB) of all fetched block headers held while their bodies are fetched (default: 64)
+
+- ```blockfetcher.header-peer-max-kb```: Maximum bytes (KiB) of fetched block headers one peer can have held while their bodies are fetched (default: 1024)
+
+- ```blockfetcher.queue-max-mb```: Maximum estimated memory (MiB) of all blocks in the block import queue (default: 256)
+
+- ```blockfetcher.queue-peer-limit```: Maximum propagated blocks one peer can have in the block import queue (default: 192)
+
+- ```blockfetcher.witness-max-entries```: Maximum number of blocks that may wait for witnesses in total (stateless and witness sync; 0 = default) (default: 1024)
+
+- ```blockfetcher.witness-max-mb```: Maximum memory in MiB that all blocks waiting for witnesses may retain (stateless and witness sync; minimum 16, 0 = default) (default: 256)
+
+- ```blockfetcher.witness-peer-limit```: Maximum number of blocks one peer may have waiting for witnesses (stateless and witness sync; 0 = default) (default: 16)
+
 - ```bootnodes```: Comma separated enode URLs for P2P discovery bootstrap
 
 - ```disable-tx-propagation```: Disable transaction broadcast and announcements to all peers (default: false)
@@ -327,6 +359,28 @@ The ```bor server``` command runs the Bor client.
 - ```nodiscover```: Disables the peer discovery mechanism (manual peer addition) (default: false)
 
 - ```p2p.nosnap```: Disable serving snap sync requests to peers (snap/1 protocol is not advertised) (default: false)
+
+- ```peer-byte-burst```: Per-peer gossip and reply byte burst (20971520-1073741824 bytes; each reply queue holds up to half, capped at 32 MiB) (default: 67108864)
+
+- ```peer-gossip-burst```: Per-peer block gossip message burst (1-65536) (default: 64)
+
+- ```peer-hash-burst```: Per-peer block announcement hash burst (1-65536) (default: 256)
+
+- ```peer-idle-eviction```: Rotate silent peers under slot pressure and request-only inbound peers after capacity refusals at full slots (requires peer reputation; disable with --peer-idle-eviction=false) (default: true)
+
+- ```peer-idle-grace-period```: Grace period for peer rotation (minimum 2m; request-only peers require at least 10m) (default: 10m0s)
+
+- ```peer-idle-max-removals```: Maximum peers rotated per check (1-64); request-only batches are separated by at least the grace period or 10m, whichever is longer (default: 1)
+
+- ```peer-idle-occupancy-threshold```: Peer slot occupancy percentage required to continue rotation (1-100; request-only batches must start at full capacity after a refusal) (default: 75)
+
+- ```peer-idle-reconnect-cooldown```: Reconnect cooldown after activity-based peer removal (1s-24h) (default: 5m0s)
+
+- ```peer-reputation```: Track peer activity and observe reputation scores (disable to also stop activity-based peer rotation) (default: true)
+
+- ```peer-reputation-per-peer-metrics```: Export peer reputation metrics labeled by peer ID (requires metrics and peer reputation) (default: false)
+
+- ```peer-request-burst```: Per-peer block-data request burst (1-65536; each reply queue is capped at 128 slots) (default: 128)
 
 - ```port```: Network listening port (default: 30303)
 
@@ -432,19 +486,25 @@ The ```bor server``` command runs the Bor client.
 
 ### Transaction Pool Options
 
+- ```txpool.accountlocals```: Maximum number of transactions the local tracker keeps per account (default: 1024)
+
 - ```txpool.accountqueue```: Maximum number of non-executable transaction slots permitted per account (default: 64)
 
 - ```txpool.accountslots```: Minimum number of executable transaction slots guaranteed per account (default: 16)
 
-- ```txpool.conditional```: Accept PIP-15 conditional transactions (bor_sendRawTransactionConditional). They are never gossiped, so only a block producer can include them (default: false)
+- ```txpool.basefeefloor```: Refuse and sweep transactions whose fee cap cannot pay the producers' base fee floor (learned from headers) plus the minimum tip (default: false)
 
-- ```txpool.conditionallifetime```: Maximum amount of time a conditional transaction can stay in the pool (default: 5m0s)
+- ```txpool.conditional```: Deprecated: has no effect, bor_sendRawTransactionConditional (PIP-15) was removed (default: false)
 
-- ```txpool.conditionalslots```: Maximum number of known accounts and slots across all pooled conditional transactions (default: 10000)
+- ```txpool.conditionallifetime```: Deprecated: has no effect, bor_sendRawTransactionConditional (PIP-15) was removed
+
+- ```txpool.conditionalslots```: Deprecated: has no effect, bor_sendRawTransactionConditional (PIP-15) was removed (default: 0)
 
 - ```txpool.filter-reload```: Interval at which the filtered addresses file is re-read and applied without a restart (0 disables) (default: 1m0s)
 
 - ```txpool.filtered-addresses```: Path to the file containing a newline-separated list of addresses whose transactions will be filtered
+
+- ```txpool.globallocals```: Maximum number of transaction slots the local tracker keeps for all accounts (default: 16384)
 
 - ```txpool.globalqueue```: Maximum number of non-executable transaction slots for all accounts (default: 131072)
 

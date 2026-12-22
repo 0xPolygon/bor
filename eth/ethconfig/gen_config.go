@@ -13,13 +13,16 @@ import (
 	"github.com/ethereum/go-ethereum/core/txpool/blobpool"
 	"github.com/ethereum/go-ethereum/core/txpool/legacypool"
 	"github.com/ethereum/go-ethereum/eth/downloader"
+	"github.com/ethereum/go-ethereum/eth/fetcher"
 	"github.com/ethereum/go-ethereum/eth/gasprice"
 	"github.com/ethereum/go-ethereum/miner"
+	"github.com/ethereum/go-ethereum/p2p/peerpolicy"
 )
 
 // MarshalTOML marshals as TOML.
 func (c Config) MarshalTOML() (interface{}, error) {
 	type Config struct {
+		PeerBurstLimits                      peerpolicy.BurstLimits
 		PeerReputation                       bool
 		PeerReputationPerPeerMetrics         bool
 		Genesis                              *core.Genesis `toml:",omitempty"`
@@ -30,6 +33,9 @@ func (c Config) MarshalTOML() (interface{}, error) {
 		SnapDiscoveryURLs                    []string
 		NoPruning                            bool
 		NoPrefetch                           bool
+		EnablePipelinedImportSRC             bool
+		PipelinedImportSRCLogs               bool
+		PipelinedSRCWarmSnapshot             bool
 		TxLookupLimit                        uint64 `toml:",omitempty"`
 		TransactionHistory                   uint64 `toml:",omitempty"`
 		LogHistory                           uint64 `toml:",omitempty"`
@@ -76,6 +82,8 @@ func (c Config) MarshalTOML() (interface{}, error) {
 		RPCEVMTimeout                        time.Duration
 		RPCTxFeeCap                          float64
 		RPCBlockRangeLimit                   uint64
+		RPCVMTraceMaxCallMem                 uint64
+		RPCVMTraceMaxMem                     uint64
 		HeimdallURL                          string
 		HeimdallTimeout                      time.Duration
 		WithoutHeimdall                      bool
@@ -88,13 +96,18 @@ func (c Config) MarshalTOML() (interface{}, error) {
 		BorLogs                              bool
 		ParallelEVM                          core.ParallelEVMConfig `toml:",omitempty"`
 		WitnessProtocol                      bool
+		NoSnapServing                        bool
 		SyncWithWitnesses                    bool
+		WitnessPendingPeerLimit              uint64
+		WitnessPendingMaxMB                  uint64
+		WitnessPendingMaxEntries             uint64
 		SyncAndProduceWitnesses              bool
 		DevFakeAuthor                        bool     `hcl:"devfakeauthor,optional" toml:"devfakeauthor,optional"`
 		OverrideOsaka                        *big.Int `toml:",omitempty"`
 		OverrideVerkle                       *big.Int `toml:",omitempty"`
 		EnableBlockTracking                  bool
 		FastForwardThreshold                 uint64
+		BlockFetcherLimits                   fetcher.Limits
 		WitnessPruneThreshold                uint64
 		WitnessPruneInterval                 time.Duration
 		EnableParallelStatelessImport        bool
@@ -103,9 +116,14 @@ func (c Config) MarshalTOML() (interface{}, error) {
 		WitnessFileStore                     bool
 		DisableBlindForkValidation           bool
 		MaxBlindForkValidationLimit          uint64
+		MaxValidationThreshold               uint64
 		TxSyncDefaultTimeout                 time.Duration `toml:",omitempty"`
-		TxSyncMaxConcurrent                  int           `toml:",omitempty"`
 		TxSyncMaxTimeout                     time.Duration `toml:",omitempty"`
+		TxSyncMaxConcurrent                  int           `toml:",omitempty"`
+		SequencerRole                        string
+		SequencerPublisherEndpoint           string
+		SequencerConsumerEndpoint            string
+		SequencerPoll                        time.Duration
 		EnablePreconfs                       bool
 		EnablePrivateTx                      bool
 		BlockProducerRpcEndpoints            []string
@@ -113,6 +131,7 @@ func (c Config) MarshalTOML() (interface{}, error) {
 		AcceptPrivateTx                      bool
 	}
 	var enc Config
+	enc.PeerBurstLimits = c.PeerBurstLimits
 	enc.PeerReputation = c.PeerReputation
 	enc.PeerReputationPerPeerMetrics = c.PeerReputationPerPeerMetrics
 	enc.Genesis = c.Genesis
@@ -123,6 +142,9 @@ func (c Config) MarshalTOML() (interface{}, error) {
 	enc.SnapDiscoveryURLs = c.SnapDiscoveryURLs
 	enc.NoPruning = c.NoPruning
 	enc.NoPrefetch = c.NoPrefetch
+	enc.EnablePipelinedImportSRC = c.EnablePipelinedImportSRC
+	enc.PipelinedImportSRCLogs = c.PipelinedImportSRCLogs
+	enc.PipelinedSRCWarmSnapshot = c.PipelinedSRCWarmSnapshot
 	enc.TxLookupLimit = c.TxLookupLimit
 	enc.TransactionHistory = c.TransactionHistory
 	enc.LogHistory = c.LogHistory
@@ -169,6 +191,8 @@ func (c Config) MarshalTOML() (interface{}, error) {
 	enc.RPCEVMTimeout = c.RPCEVMTimeout
 	enc.RPCTxFeeCap = c.RPCTxFeeCap
 	enc.RPCBlockRangeLimit = c.RPCBlockRangeLimit
+	enc.RPCVMTraceMaxCallMem = c.RPCVMTraceMaxCallMem
+	enc.RPCVMTraceMaxMem = c.RPCVMTraceMaxMem
 	enc.HeimdallURL = c.HeimdallURL
 	enc.HeimdallTimeout = c.HeimdallTimeout
 	enc.WithoutHeimdall = c.WithoutHeimdall
@@ -181,13 +205,18 @@ func (c Config) MarshalTOML() (interface{}, error) {
 	enc.BorLogs = c.BorLogs
 	enc.ParallelEVM = c.ParallelEVM
 	enc.WitnessProtocol = c.WitnessProtocol
+	enc.NoSnapServing = c.NoSnapServing
 	enc.SyncWithWitnesses = c.SyncWithWitnesses
+	enc.WitnessPendingPeerLimit = c.WitnessPendingPeerLimit
+	enc.WitnessPendingMaxMB = c.WitnessPendingMaxMB
+	enc.WitnessPendingMaxEntries = c.WitnessPendingMaxEntries
 	enc.SyncAndProduceWitnesses = c.SyncAndProduceWitnesses
 	enc.DevFakeAuthor = c.DevFakeAuthor
 	enc.OverrideOsaka = c.OverrideOsaka
 	enc.OverrideVerkle = c.OverrideVerkle
 	enc.EnableBlockTracking = c.EnableBlockTracking
 	enc.FastForwardThreshold = c.FastForwardThreshold
+	enc.BlockFetcherLimits = c.BlockFetcherLimits
 	enc.WitnessPruneThreshold = c.WitnessPruneThreshold
 	enc.WitnessPruneInterval = c.WitnessPruneInterval
 	enc.EnableParallelStatelessImport = c.EnableParallelStatelessImport
@@ -196,9 +225,14 @@ func (c Config) MarshalTOML() (interface{}, error) {
 	enc.WitnessFileStore = c.WitnessFileStore
 	enc.DisableBlindForkValidation = c.DisableBlindForkValidation
 	enc.MaxBlindForkValidationLimit = c.MaxBlindForkValidationLimit
+	enc.MaxValidationThreshold = c.MaxValidationThreshold
 	enc.TxSyncDefaultTimeout = c.TxSyncDefaultTimeout
-	enc.TxSyncMaxConcurrent = c.TxSyncMaxConcurrent
 	enc.TxSyncMaxTimeout = c.TxSyncMaxTimeout
+	enc.TxSyncMaxConcurrent = c.TxSyncMaxConcurrent
+	enc.SequencerRole = c.SequencerRole
+	enc.SequencerPublisherEndpoint = c.SequencerPublisherEndpoint
+	enc.SequencerConsumerEndpoint = c.SequencerConsumerEndpoint
+	enc.SequencerPoll = c.SequencerPoll
 	enc.EnablePreconfs = c.EnablePreconfs
 	enc.EnablePrivateTx = c.EnablePrivateTx
 	enc.BlockProducerRpcEndpoints = c.BlockProducerRpcEndpoints
@@ -210,6 +244,7 @@ func (c Config) MarshalTOML() (interface{}, error) {
 // UnmarshalTOML unmarshals from TOML.
 func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	type Config struct {
+		PeerBurstLimits                      *peerpolicy.BurstLimits
 		PeerReputation                       *bool
 		PeerReputationPerPeerMetrics         *bool
 		Genesis                              *core.Genesis `toml:",omitempty"`
@@ -220,6 +255,9 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 		SnapDiscoveryURLs                    []string
 		NoPruning                            *bool
 		NoPrefetch                           *bool
+		EnablePipelinedImportSRC             *bool
+		PipelinedImportSRCLogs               *bool
+		PipelinedSRCWarmSnapshot             *bool
 		TxLookupLimit                        *uint64 `toml:",omitempty"`
 		TransactionHistory                   *uint64 `toml:",omitempty"`
 		LogHistory                           *uint64 `toml:",omitempty"`
@@ -266,6 +304,8 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 		RPCEVMTimeout                        *time.Duration
 		RPCTxFeeCap                          *float64
 		RPCBlockRangeLimit                   *uint64
+		RPCVMTraceMaxCallMem                 *uint64
+		RPCVMTraceMaxMem                     *uint64
 		HeimdallURL                          *string
 		HeimdallTimeout                      *time.Duration
 		WithoutHeimdall                      *bool
@@ -278,13 +318,18 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 		BorLogs                              *bool
 		ParallelEVM                          *core.ParallelEVMConfig `toml:",omitempty"`
 		WitnessProtocol                      *bool
+		NoSnapServing                        *bool
 		SyncWithWitnesses                    *bool
+		WitnessPendingPeerLimit              *uint64
+		WitnessPendingMaxMB                  *uint64
+		WitnessPendingMaxEntries             *uint64
 		SyncAndProduceWitnesses              *bool
 		DevFakeAuthor                        *bool    `hcl:"devfakeauthor,optional" toml:"devfakeauthor,optional"`
 		OverrideOsaka                        *big.Int `toml:",omitempty"`
 		OverrideVerkle                       *big.Int `toml:",omitempty"`
 		EnableBlockTracking                  *bool
 		FastForwardThreshold                 *uint64
+		BlockFetcherLimits                   *fetcher.Limits
 		WitnessPruneThreshold                *uint64
 		WitnessPruneInterval                 *time.Duration
 		EnableParallelStatelessImport        *bool
@@ -293,9 +338,14 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 		WitnessFileStore                     *bool
 		DisableBlindForkValidation           *bool
 		MaxBlindForkValidationLimit          *uint64
+		MaxValidationThreshold               *uint64
 		TxSyncDefaultTimeout                 *time.Duration `toml:",omitempty"`
-		TxSyncMaxConcurrent                  *int           `toml:",omitempty"`
 		TxSyncMaxTimeout                     *time.Duration `toml:",omitempty"`
+		TxSyncMaxConcurrent                  *int           `toml:",omitempty"`
+		SequencerRole                        *string
+		SequencerPublisherEndpoint           *string
+		SequencerConsumerEndpoint            *string
+		SequencerPoll                        *time.Duration
 		EnablePreconfs                       *bool
 		EnablePrivateTx                      *bool
 		BlockProducerRpcEndpoints            []string
@@ -305,6 +355,9 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	var dec Config
 	if err := unmarshal(&dec); err != nil {
 		return err
+	}
+	if dec.PeerBurstLimits != nil {
+		c.PeerBurstLimits = *dec.PeerBurstLimits
 	}
 	if dec.PeerReputation != nil {
 		c.PeerReputation = *dec.PeerReputation
@@ -335,6 +388,15 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	}
 	if dec.NoPrefetch != nil {
 		c.NoPrefetch = *dec.NoPrefetch
+	}
+	if dec.EnablePipelinedImportSRC != nil {
+		c.EnablePipelinedImportSRC = *dec.EnablePipelinedImportSRC
+	}
+	if dec.PipelinedImportSRCLogs != nil {
+		c.PipelinedImportSRCLogs = *dec.PipelinedImportSRCLogs
+	}
+	if dec.PipelinedSRCWarmSnapshot != nil {
+		c.PipelinedSRCWarmSnapshot = *dec.PipelinedSRCWarmSnapshot
 	}
 	if dec.TxLookupLimit != nil {
 		c.TxLookupLimit = *dec.TxLookupLimit
@@ -474,6 +536,12 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	if dec.RPCBlockRangeLimit != nil {
 		c.RPCBlockRangeLimit = *dec.RPCBlockRangeLimit
 	}
+	if dec.RPCVMTraceMaxCallMem != nil {
+		c.RPCVMTraceMaxCallMem = *dec.RPCVMTraceMaxCallMem
+	}
+	if dec.RPCVMTraceMaxMem != nil {
+		c.RPCVMTraceMaxMem = *dec.RPCVMTraceMaxMem
+	}
 	if dec.HeimdallURL != nil {
 		c.HeimdallURL = *dec.HeimdallURL
 	}
@@ -510,8 +578,20 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	if dec.WitnessProtocol != nil {
 		c.WitnessProtocol = *dec.WitnessProtocol
 	}
+	if dec.NoSnapServing != nil {
+		c.NoSnapServing = *dec.NoSnapServing
+	}
 	if dec.SyncWithWitnesses != nil {
 		c.SyncWithWitnesses = *dec.SyncWithWitnesses
+	}
+	if dec.WitnessPendingPeerLimit != nil {
+		c.WitnessPendingPeerLimit = *dec.WitnessPendingPeerLimit
+	}
+	if dec.WitnessPendingMaxMB != nil {
+		c.WitnessPendingMaxMB = *dec.WitnessPendingMaxMB
+	}
+	if dec.WitnessPendingMaxEntries != nil {
+		c.WitnessPendingMaxEntries = *dec.WitnessPendingMaxEntries
 	}
 	if dec.SyncAndProduceWitnesses != nil {
 		c.SyncAndProduceWitnesses = *dec.SyncAndProduceWitnesses
@@ -530,6 +610,9 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	}
 	if dec.FastForwardThreshold != nil {
 		c.FastForwardThreshold = *dec.FastForwardThreshold
+	}
+	if dec.BlockFetcherLimits != nil {
+		c.BlockFetcherLimits = *dec.BlockFetcherLimits
 	}
 	if dec.WitnessPruneThreshold != nil {
 		c.WitnessPruneThreshold = *dec.WitnessPruneThreshold
@@ -555,14 +638,29 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	if dec.MaxBlindForkValidationLimit != nil {
 		c.MaxBlindForkValidationLimit = *dec.MaxBlindForkValidationLimit
 	}
+	if dec.MaxValidationThreshold != nil {
+		c.MaxValidationThreshold = *dec.MaxValidationThreshold
+	}
 	if dec.TxSyncDefaultTimeout != nil {
 		c.TxSyncDefaultTimeout = *dec.TxSyncDefaultTimeout
+	}
+	if dec.TxSyncMaxTimeout != nil {
+		c.TxSyncMaxTimeout = *dec.TxSyncMaxTimeout
 	}
 	if dec.TxSyncMaxConcurrent != nil {
 		c.TxSyncMaxConcurrent = *dec.TxSyncMaxConcurrent
 	}
-	if dec.TxSyncMaxTimeout != nil {
-		c.TxSyncMaxTimeout = *dec.TxSyncMaxTimeout
+	if dec.SequencerRole != nil {
+		c.SequencerRole = *dec.SequencerRole
+	}
+	if dec.SequencerPublisherEndpoint != nil {
+		c.SequencerPublisherEndpoint = *dec.SequencerPublisherEndpoint
+	}
+	if dec.SequencerConsumerEndpoint != nil {
+		c.SequencerConsumerEndpoint = *dec.SequencerConsumerEndpoint
+	}
+	if dec.SequencerPoll != nil {
+		c.SequencerPoll = *dec.SequencerPoll
 	}
 	if dec.EnablePreconfs != nil {
 		c.EnablePreconfs = *dec.EnablePreconfs

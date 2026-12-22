@@ -51,7 +51,7 @@ func (es *EventSystem) SubscribePendingLogs(crit ethereum.FilterQuery, logs chan
 		return nil, errInvalidBlockRange
 	}
 	sub := &subscription{
-		id: rpc.NewID(), typ: PendingLogsSubscription, logsCrit: crit, created: time.Now(), logs: logs,
+		id: rpc.NewID(), typ: PendingLogsSubscription, logsCrit: crit, logsMatcher: newLogMatcher(crit.Addresses, crit.Topics), created: time.Now(), logs: logs,
 		txs: make(chan []*types.Transaction), headers: make(chan *types.Header),
 		receipts: make(chan []*ReceiptWithTx), installed: make(chan struct{}), err: make(chan error),
 	}

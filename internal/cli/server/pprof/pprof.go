@@ -10,6 +10,7 @@ import (
 	"runtime/trace"
 	"time"
 
+	"github.com/ethereum/go-ethereum/internal/debug"
 	"github.com/ethereum/go-ethereum/log"
 )
 
@@ -127,11 +128,12 @@ func SetSetBlockProfileRate(rate int) {
 }
 
 func StartPProf(address string) {
+	debug.WarnIfNonLoopback(address)
 	log.Info("Starting pprof server", "addr", fmt.Sprintf("http://%s/debug/pprof", address))
 
 	go func() {
 		// nolint:gosec
-		if err := http.ListenAndServe(address, nil); err != nil {
+		if err := http.ListenAndServe(address, debug.PProfHandler(false)); err != nil {
 			log.Error("Failure in running pprof server", "err", err)
 		}
 	}()

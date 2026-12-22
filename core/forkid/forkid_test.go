@@ -159,8 +159,10 @@ func TestCreation(t *testing.T) {
 				{5423599, 0, ID{Hash: checksumToBytes(0x135d2cd5), Next: 5423600}},   // Last block before Napoli
 				{5423600, 0, ID{Hash: checksumToBytes(0xb4f6ec4f), Next: 22765056}},  // First Napoli block
 				{22765055, 0, ID{Hash: checksumToBytes(0xb4f6ec4f), Next: 22765056}}, // Last block before Bhilai
-				{22765056, 0, ID{Hash: checksumToBytes(0x8b7e4175), Next: 0}},        // First Bhilai block
-				{51978200, 0, ID{Hash: checksumToBytes(0x8b7e4175), Next: 0}},        // First Uburu block, unchanged
+				{22765056, 0, ID{Hash: checksumToBytes(0x8b7e4175), Next: 54483500}}, // First Bhilai block
+				{51978200, 0, ID{Hash: checksumToBytes(0x8b7e4175), Next: 54483500}}, // First Uburu block, unchanged
+				{54483499, 0, ID{Hash: checksumToBytes(0x8b7e4175), Next: 54483500}}, // Last block before Salvador
+				{54483500, 0, ID{Hash: checksumToBytes(0xdbfe071c), Next: 0}},        // First Salvador block
 			},
 		},
 		{
@@ -179,8 +181,10 @@ func TestCreation(t *testing.T) {
 				{54875999, 0, ID{Hash: checksumToBytes(0xdc08865c), Next: 54876000}}, // Last Agra block
 				{54876000, 0, ID{Hash: checksumToBytes(0xf097bc13), Next: 73440256}}, // First Napoli block
 				{73440255, 0, ID{Hash: checksumToBytes(0xf097bc13), Next: 73440256}}, // Last Napoli block
-				{73440256, 0, ID{Hash: checksumToBytes(0x22d523b2), Next: 0}},        // First Bhilai block
-				{96787900, 0, ID{Hash: checksumToBytes(0x22d523b2), Next: 0}},        // First Uburu block, unchanged
+				{73440256, 0, ID{Hash: checksumToBytes(0x22d523b2), Next: 99034200}}, // First Bhilai block
+				{96787900, 0, ID{Hash: checksumToBytes(0x22d523b2), Next: 99034200}}, // First Uburu block, unchanged
+				{99034199, 0, ID{Hash: checksumToBytes(0x22d523b2), Next: 99034200}}, // Last block before Salvador
+				{99034200, 0, ID{Hash: checksumToBytes(0xf97dd23d), Next: 0}},        // First Salvador block
 			},
 		},
 	}

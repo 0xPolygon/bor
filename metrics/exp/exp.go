@@ -30,6 +30,10 @@ func (exp *exp) expHandler(w http.ResponseWriter, r *http.Request) {
 	first := true
 
 	expvar.Do(func(kv expvar.KeyValue) {
+		// expvar publishes os.Args under "cmdline".
+		if kv.Key == "cmdline" {
+			return
+		}
 		if _, exists := vectors[kv.Key]; exists {
 			return
 		}

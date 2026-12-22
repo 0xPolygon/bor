@@ -18,6 +18,7 @@
 package locals
 
 import (
+	"errors"
 	"slices"
 	"sync"
 	"time"
@@ -31,20 +32,64 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 )
 
+// txSlotSize is the pool's unit for transaction size.
+const txSlotSize = 32 * 1024
+
 var (
 	recheckInterval = time.Minute
 	localGauge      = metrics.GetOrRegisterGauge("txpool/local", nil)
+	untrackedMeter  = metrics.GetOrRegisterMeter("txpool/local/untracked", nil)
+
+	// floorDroppedMeter counts local transactions no longer tracked because the
+	// pool refused them below the producers' base fee floor.
+	floorDroppedMeter = metrics.GetOrRegisterMeter("txpool/local/floordropped", nil)
 )
+
+// Limits bounds the tracked set. The tracker keeps transactions the pool
+// rejected or has since dropped, so the pool's own limits don't cover it. A
+// field that is zero or out of range takes the pool's default.
+type Limits struct {
+	AccountTxs uint64        // Maximum number of transactions tracked per account
+	Slots      uint64        // Maximum number of slots taken by all tracked transactions
+	Lifetime   time.Duration // How long a transaction stays tracked without being included
+}
+
+func (l Limits) maxAccountTxs() int {
+	return positive(l.AccountTxs, legacypool.DefaultConfig.AccountLocals)
+}
+
+func (l Limits) maxSlots() int {
+	return positive(l.Slots, legacypool.DefaultConfig.GlobalLocals)
+}
+
+// positive returns v as an int, or def if v is zero or doesn't fit one.
+func positive(v, def uint64) int {
+	if n := int(v); n > 0 {
+		return n
+	}
+	return int(def)
+}
+
+func (l Limits) lifetime() time.Duration {
+	if l.Lifetime <= 0 {
+		return legacypool.DefaultConfig.Lifetime
+	}
+	return l.Lifetime
+}
 
 // TxTracker is a struct used to track priority transactions; it will check from
 // time to time if the main pool has forgotten about any of the transaction
 // it is tracking, and if so, submit it again.
 // This is used to track 'locals'.
-// This struct does not care about transaction validity, price-bumps or account limits,
-// but optimistically accepts transactions.
+// This struct does not care about transaction validity or price-bumps, but
+// optimistically accepts transactions up to its own limits.
 type TxTracker struct {
-	all    map[common.Hash]*types.Transaction       // All tracked transactions
-	byAddr map[common.Address]*legacypool.SortedMap // Transactions by address
+	all       map[common.Hash]*types.Transaction       // All tracked transactions
+	byAddr    map[common.Address]*legacypool.SortedMap // Transactions by address
+	slots     int                                      // Slots taken by the tracked transactions
+	journaled int                                      // Slots appended to the journal since its last rotation
+	limits    Limits                                   // Bounds of the tracked set
+	warned    time.Time                                // Last warning about a transaction the limits kept out
 
 	journal   *journal      // Journal of local transaction to back up to disk
 	rejournal time.Duration // How often to rotate journal
@@ -69,10 +114,11 @@ type recheckResult struct {
 }
 
 // New creates a new TxTracker
-func New(journalPath string, journalTime time.Duration, chainConfig *params.ChainConfig, next *txpool.TxPool) *TxTracker {
+func New(journalPath string, journalTime time.Duration, limits Limits, chainConfig *params.ChainConfig, next *txpool.TxPool) *TxTracker {
 	pool := &TxTracker{
 		all:        make(map[common.Hash]*types.Transaction),
 		byAddr:     make(map[common.Address]*legacypool.SortedMap),
+		limits:     limits,
 		signer:     types.LatestSigner(chainConfig),
 		shutdownCh: make(chan struct{}),
 		pool:       next,
@@ -84,51 +130,185 @@ func New(journalPath string, journalTime time.Duration, chainConfig *params.Chai
 	return pool
 }
 
-// Track adds a transaction to the tracked set.
+// Track adds a transaction to the tracked set and reports whether it is tracked.
 // Note: blob-type transactions are ignored.
-func (tracker *TxTracker) Track(tx *types.Transaction) {
-	tracker.TrackAll([]*types.Transaction{tx})
+func (tracker *TxTracker) Track(tx *types.Transaction) bool {
+	if ignored(tx) {
+		return false
+	}
+	if tracker.TrackAll([]*types.Transaction{tx}) == 1 {
+		return true
+	}
+	// Included transactions hold their slots until the next recheck. Release
+	// the sender's before giving up on the limits.
+	if tracker.releaseIncluded(tx) && tracker.TrackAll([]*types.Transaction{tx}) == 1 {
+		return true
+	}
+	tracker.noteUntracked()
+	return false
 }
 
-// TrackAll adds a list of transactions to the tracked set.
-// Note: blob-type transactions are ignored.
-func (tracker *TxTracker) TrackAll(txs []*types.Transaction) {
+// ignored reports whether tx is of a kind the tracker never tracks.
+func ignored(tx *types.Transaction) bool {
+	return tx.Type() == types.BlobTxType
+}
+
+// noteUntracked records a transaction the limits kept out of the tracked set,
+// and warns about it at most once per recheck interval.
+func (tracker *TxTracker) noteUntracked() {
+	untrackedMeter.Mark(1)
+
 	tracker.mu.Lock()
 	defer tracker.mu.Unlock()
 
-	for _, tx := range txs {
-		if tx.Type() == types.BlobTxType {
-			continue
-		}
-		// bor: PIP-15 conditional txs are short-lived. Resubmitting them would undo
-		// the pool's conditional lifetime, and the journal would bring them back
-		// without their options as plain txs.
-		if tx.GetOptions() != nil {
-			continue
-		}
-		// If we're already tracking it, it's a no-op
-		if _, ok := tracker.all[tx.Hash()]; ok {
-			continue
-		}
-		// Theoretically, checking the error here is unnecessary since sender recovery
-		// is already part of basic validation. However, retrieving the sender address
-		// from the transaction cache is effectively a no-op if it was previously verified.
-		// Therefore, the error is still checked just in case.
-		addr, err := types.Sender(tracker.signer, tx)
-		if err != nil {
-			continue
-		}
-		tracker.all[tx.Hash()] = tx
-		if tracker.byAddr[addr] == nil {
-			tracker.byAddr[addr] = legacypool.NewSortedMap()
-		}
-		tracker.byAddr[addr].Put(tx)
+	if time.Since(tracker.warned) < recheckInterval {
+		return
+	}
+	tracker.warned = time.Now()
+	log.Warn("Local transaction tracker at its limits, not tracking new transactions", "tracked", len(tracker.all), "slots", tracker.slots)
+}
 
-		if tracker.journal != nil {
-			_ = tracker.journal.insert(tx)
+// releaseIncluded drops the tracked transactions of tx's sender that the chain
+// has already included, and reports whether there were any. The nonce is read
+// before taking the lock, so the lock is never held across a state read.
+func (tracker *TxTracker) releaseIncluded(tx *types.Transaction) bool {
+	addr, err := types.Sender(tracker.signer, tx)
+	if err != nil {
+		return false
+	}
+	nonce := tracker.pool.Nonce(addr)
+
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+
+	txs := tracker.byAddr[addr]
+	if txs == nil {
+		return false
+	}
+	stales := txs.Forward(nonce)
+	for _, tx := range stales {
+		delete(tracker.all, tx.Hash())
+		tracker.slots -= numSlots(tx)
+	}
+	return len(stales) > 0
+}
+
+// TrackAll adds a list of transactions to the tracked set and returns how many
+// of them are tracked.
+// Note: blob-type transactions are ignored.
+func (tracker *TxTracker) TrackAll(txs []*types.Transaction) int {
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+
+	var tracked int
+	for _, tx := range txs {
+		if tracker.track(tx) {
+			tracked++
 		}
 	}
 	localGauge.Update(int64(len(tracker.all)))
+	return tracked
+}
+
+// track adds a transaction to the tracked set, in place of any tracked one with
+// the same sender and nonce, and reports whether it is tracked.
+func (tracker *TxTracker) track(tx *types.Transaction) bool {
+	if ignored(tx) {
+		return false
+	}
+	// If we're already tracking it, it's a no-op
+	if _, ok := tracker.all[tx.Hash()]; ok {
+		return true
+	}
+	// Theoretically, checking the error here is unnecessary since sender recovery
+	// is already part of basic validation. However, retrieving the sender address
+	// from the transaction cache is effectively a no-op if it was previously verified.
+	// Therefore, the error is still checked just in case.
+	addr, err := types.Sender(tracker.signer, tx)
+	if err != nil {
+		return false
+	}
+	old, ok := tracker.reserve(addr, tx)
+	if !ok {
+		return false
+	}
+	if old != nil {
+		delete(tracker.all, old.Hash())
+	}
+	tracker.all[tx.Hash()] = tx
+	if tracker.byAddr[addr] == nil {
+		tracker.byAddr[addr] = legacypool.NewSortedMap()
+	}
+	tracker.byAddr[addr].Put(tx)
+	tracker.appendJournal(tx)
+	return true
+}
+
+// appendJournal writes a newly tracked transaction to the journal while the
+// append budget lasts. Past it the transaction reaches the journal with the
+// next rotation, which recheck brings forward.
+func (tracker *TxTracker) appendJournal(tx *types.Transaction) {
+	if tracker.journal == nil || tracker.journaled >= tracker.limits.maxSlots() {
+		return
+	}
+	if err := tracker.journal.insert(tx); err == nil {
+		tracker.journaled += numSlots(tx)
+	}
+}
+
+// reserve takes the slots a transaction needs and returns the tracked
+// transaction it replaces, if any. It reports false, changing nothing, if the
+// transaction doesn't fit the tracker's limits.
+func (tracker *TxTracker) reserve(addr common.Address, tx *types.Transaction) (*types.Transaction, bool) {
+	var (
+		old   *types.Transaction
+		slots = tracker.slots + numSlots(tx)
+	)
+	if txs := tracker.byAddr[addr]; txs != nil {
+		if old = txs.Get(tx.Nonce()); old != nil {
+			slots -= numSlots(old)
+		} else if txs.Len() >= tracker.limits.maxAccountTxs() {
+			return nil, false
+		}
+	}
+	if slots > tracker.limits.maxSlots() {
+		return nil, false
+	}
+	tracker.slots = slots
+	return old, true
+}
+
+func numSlots(tx *types.Transaction) int {
+	return int((tx.Size() + txSlotSize - 1) / txSlotSize)
+}
+
+// expire drops an account's transactions that the node first saw more than
+// the lifetime ago, and returns how many it dropped. A transaction that can
+// never be included, such as one above a nonce gap, would otherwise hold its
+// slots for good.
+func (tracker *TxTracker) expire(txs *legacypool.SortedMap) int {
+	deadline := time.Now().Add(-tracker.limits.lifetime())
+	expired := txs.Filter(func(tx *types.Transaction) bool {
+		return tx.Time().Before(deadline)
+	})
+	for _, tx := range expired {
+		delete(tracker.all, tx.Hash())
+		tracker.slots -= numSlots(tx)
+	}
+	return len(expired)
+}
+
+// rotateJournal rewrites the journal with the given transactions. A failed
+// rotation leaves the append budget spent, so the next recheck tries again.
+func (tracker *TxTracker) rotateJournal(txs map[common.Address]types.Transactions) {
+	if tracker.journal == nil {
+		return
+	}
+	if err := tracker.journal.rotate(txs); err != nil {
+		log.Warn("Transaction journal rotation failed", "err", err)
+		return
+	}
+	tracker.journaled = 0
 }
 
 // recheck checks and returns any transactions that needs to be resubmitted.
@@ -145,7 +325,9 @@ func (tracker *TxTracker) recheck(journalCheck bool) []*types.Transaction {
 		stales := txs.Forward(nonce)
 		for _, tx := range stales {
 			delete(tracker.all, tx.Hash())
+			tracker.slots -= numSlots(tx)
 		}
+		numStales += tracker.expire(txs)
 		numStales += len(stales)
 		if txs.Len() == 0 {
 			delete(tracker.byAddr, sender)
@@ -158,7 +340,7 @@ func (tracker *TxTracker) recheck(journalCheck bool) []*types.Transaction {
 		}
 	}
 
-	if journalCheck { // rejournal
+	if journalCheck || tracker.journaled >= tracker.limits.maxSlots() { // rejournal
 		rejournal := make(map[common.Address]types.Transactions)
 		for _, tx := range tracker.all {
 			addr, _ := types.Sender(tracker.signer, tx)
@@ -174,11 +356,7 @@ func (tracker *TxTracker) recheck(journalCheck bool) []*types.Transaction {
 		// Rejournal the tracker while holding the lock. No new transactions will
 		// be added to the old journal during this period, preventing any potential
 		// transaction loss.
-		if tracker.journal != nil {
-			if err := tracker.journal.rotate(rejournal); err != nil {
-				log.Warn("Transaction journal rotation failed", "err", err)
-			}
-		}
+		tracker.rotateJournal(rejournal)
 	}
 	localGauge.Update(int64(len(tracker.all)))
 	log.Debug("Tx tracker status", "need-resubmit", len(resubmits), "stale", numStales, "ok", result.numOk)
@@ -233,6 +411,50 @@ func (tracker *TxTracker) Stop() error {
 	return nil
 }
 
+// resubmit adds txs back to the pool and stops tracking those refused below the
+// producers' base fee floor: they were swept after a floor was confirmed, and
+// retrying cannot help while it holds. The next rejournal drops them from disk.
+func (tracker *TxTracker) resubmit(txs []*types.Transaction) {
+	errs := tracker.pool.Add(txs, false)
+
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	for i, err := range errs {
+		if errors.Is(err, legacypool.ErrBelowBaseFeeFloor) {
+			tracker.dropFloorRefusedLocked(txs[i], err)
+		}
+	}
+	localGauge.Update(int64(len(tracker.all)))
+}
+
+// dropFloorRefusedLocked stops tracking a transaction the pool refused below
+// the base fee floor. The caller must hold tracker.mu.
+func (tracker *TxTracker) dropFloorRefusedLocked(tx *types.Transaction, err error) {
+	// The tracker may have dropped it already while the pool was busy
+	// (included, expired): release its slots only once.
+	if _, ok := tracker.all[tx.Hash()]; !ok {
+		return
+	}
+	delete(tracker.all, tx.Hash())
+	tracker.slots -= numSlots(tx)
+	floorDroppedMeter.Mark(1)
+	log.Warn("Stopped tracking local transaction below the base fee floor", "hash", tx.Hash(), "err", err)
+	addr, serr := types.Sender(tracker.signer, tx)
+	if serr != nil {
+		return
+	}
+	// A replacement with the same nonce may have been tracked while the
+	// pool was busy: only unlink the refused transaction itself.
+	if list := tracker.byAddr[addr]; list != nil {
+		if cur := list.Get(tx.Nonce()); cur != nil && cur.Hash() == tx.Hash() {
+			list.Remove(tx.Nonce())
+		}
+		if list.Len() == 0 {
+			delete(tracker.byAddr, addr)
+		}
+	}
+}
+
 func (tracker *TxTracker) loop() {
 	defer tracker.wg.Done()
 
@@ -265,7 +487,7 @@ func (tracker *TxTracker) loop() {
 			}
 			resubmits := tracker.recheck(rejournal)
 			if len(resubmits) > 0 {
-				tracker.pool.Add(resubmits, false)
+				tracker.resubmit(resubmits)
 			}
 			timer.Reset(recheckInterval)
 		}

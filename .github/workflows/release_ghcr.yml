@@ -21,18 +21,26 @@ jobs:
       attestations: write
       id-token: write
 
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+    timeout-minutes: 90
     steps:
+      - name: Validate image tag
+        run: '[[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]'
+
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Log in to the Container registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -40,7 +48,7 @@ jobs:
 
       - name: Extract tags for image
         id: image_tag
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
@@ -48,7 +56,7 @@ jobs:
 
       - name: Build and push Docker image
         id: push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           push: true
@@ -57,37 +65,40 @@ jobs:
           platforms: linux/amd64,linux/arm64
 
       - name: Generate artifact attestation
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
+          create-storage-record: false
 
       - name: Export amd64 Docker image as tar.gz
         run: |
-          docker pull --platform linux/amd64 ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.ref_name }}
-          docker tag ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.ref_name }} bor:${{ github.ref_name }}
-          docker save bor:${{ github.ref_name }} | gzip > bor-${{ github.ref_name }}-amd64.tar.gz
+          docker pull --platform linux/amd64 ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:"$RELEASE_TAG"
+          docker tag ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:"$RELEASE_TAG" bor:"$RELEASE_TAG"
+          docker save bor:"$RELEASE_TAG" | gzip > bor-"$RELEASE_TAG"-amd64.tar.gz
 
       - name: Export arm64 Docker image as tar.gz
         run: |
-          docker pull --platform linux/arm64 ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.ref_name }}
-          docker tag ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.ref_name }} bor:${{ github.ref_name }}
-          docker save bor:${{ github.ref_name }} | gzip > bor-${{ github.ref_name }}-arm64.tar.gz
+          docker pull --platform linux/arm64 ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:"$RELEASE_TAG"
+          docker tag ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:"$RELEASE_TAG" bor:"$RELEASE_TAG"
+          docker save bor:"$RELEASE_TAG" | gzip > bor-"$RELEASE_TAG"-arm64.tar.gz
 
       - name: Checksum exported Docker images
         run: |
-          for file in bor-${{ github.ref_name }}-*.tar.gz; do
+          for file in bor-"$RELEASE_TAG"-*.tar.gz; do
             sha256sum "$file" > "$file.checksum"
           done
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.7.0
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v2.6.6
 
       - name: Sign Docker image tarballs with cosign
         run: |
           shopt -s nullglob
-          artifacts=(bor-${{ github.ref_name }}-*.tar.gz)
+          artifacts=(bor-"$RELEASE_TAG"-*.tar.gz)
           if [ ${#artifacts[@]} -eq 0 ]; then
             echo "No artifacts found to sign"
             exit 1
@@ -99,7 +110,7 @@ jobs:
           done
 
       - name: Authenticate with GCP via OIDC
-        uses: google-github-actions/auth@71f986410dfbc7added4569d411d040a91dc6935 # v2.1.5
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
           token_format: access_token
           workload_identity_provider: ${{ secrets.GCP_OIDC_PROVIDER }}
@@ -107,7 +118,7 @@ jobs:
           project_id: ${{ secrets.GCP_OIDC_PROJECT_ID }}
 
       - name: Set up gcloud CLI
-        uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2.2.1
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
 
       - name: Upload Docker images to GCP buckets
         env:
@@ -115,7 +126,7 @@ jobs:
           BUCKET_SECONDARY: ${{ secrets.GCP_BUCKET_SECONDARY }}
         run: |
           for bucket in "$BUCKET_PRIMARY" "$BUCKET_SECONDARY"; do
-            for file in bor-${{ github.ref_name }}-*.tar.gz; do
+            for file in bor-"$RELEASE_TAG"-*.tar.gz; do
               gcloud storage cp "$file" "$bucket"
               gcloud storage cp "$file.checksum" "$bucket"
               gcloud storage cp "$file.sig" "$bucket"

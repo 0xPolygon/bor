@@ -3,6 +3,7 @@ package whitelist
 import (
 	"math"
 	"math/big"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/ethdb"
 )
 
 func TestPurgeAfter(t *testing.T) {
@@ -337,4 +339,96 @@ func TestMilestoneUnlockSprintRace(t *testing.T) {
 	time.Sleep(runFor)
 	atomic.StoreInt32(&stop, 1)
 	wg.Wait()
+}
+
+// TestFutureMilestonesOutOfOrder checks that a chain is validated against the
+// highest queued future milestone regardless of the order they arrived in, and
+// that an out-of-order queue persisted by an older version is fixed on load.
+func TestFutureMilestonesOutOfOrder(t *testing.T) {
+	header := func(number uint64, parent common.Hash, extra string) *types.Header {
+		return &types.Header{Number: new(big.Int).SetUint64(number), ParentHash: parent, Extra: []byte(extra)}
+	}
+
+	base := header(100, common.Hash{}, "base")
+	older := header(101, base.Hash(), "older")
+	newer := header(102, older.Hash(), "newer")
+	conflicting := header(102, older.Hash(), "conflicting")
+
+	good := []*types.Header{base, older, newer}
+	bad := []*types.Header{base, older, conflicting}
+
+	check := func(t *testing.T, svc *Service) {
+		t.Helper()
+
+		for _, tc := range []struct {
+			chain []*types.Header
+			want  bool
+		}{{good, true}, {bad, false}} {
+			got, err := svc.IsValidChain(base, tc.chain)
+			if err != nil {
+				t.Fatalf("IsValidChain: %v", err)
+			}
+
+			if got != tc.want {
+				t.Fatalf("IsValidChain = %v, want %v", got, tc.want)
+			}
+		}
+	}
+
+	checkOrder := func(t *testing.T, db ethdb.Database) {
+		t.Helper()
+
+		order, _, err := rawdb.ReadFutureMilestoneList(db)
+		if err != nil {
+			t.Fatalf("read future milestones: %v", err)
+		}
+
+		if !slices.Equal(order, []uint64{101, 102}) {
+			t.Fatalf("persisted order = %v, want [101 102]", order)
+		}
+	}
+
+	t.Run("enqueue", func(t *testing.T) {
+		db := rawdb.NewMemoryDatabase()
+		svc := NewService(db, false, 0)
+		svc.ProcessFutureMilestone(102, newer.Hash())
+		svc.ProcessFutureMilestone(101, older.Hash())
+
+		check(t, svc)
+		checkOrder(t, db)
+	})
+
+	t.Run("load", func(t *testing.T) {
+		db := rawdb.NewMemoryDatabase()
+		list := map[uint64]common.Hash{101: older.Hash(), 102: newer.Hash()}
+
+		if err := rawdb.WriteFutureMilestoneList(db, []uint64{102, 101}, list); err != nil {
+			t.Fatal(err)
+		}
+
+		check(t, NewService(db, false, 0))
+		checkOrder(t, db)
+	})
+}
+
+// TestProcessDequeuesReachedFutureMilestones checks that processing a milestone
+// drops every queued future milestone at or below it.
+func TestProcessDequeuesReachedFutureMilestones(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	svc := NewService(db, false, 0)
+
+	for _, num := range []uint64{101, 102, 103, 104, 105} {
+		svc.ProcessFutureMilestone(num, common.Hash{byte(num)})
+	}
+
+	svc.ProcessMilestone(104, common.Hash{104})
+
+	order, list, err := rawdb.ReadFutureMilestoneList(db)
+	if err != nil {
+		t.Fatalf("read future milestones: %v", err)
+	}
+
+	if !slices.Equal(order, []uint64{105}) || len(list) != 1 {
+		t.Fatalf("persisted queue = %v (%d hashes), want [105]", order, len(list))
+	}
 }

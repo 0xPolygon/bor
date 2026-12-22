@@ -1415,24 +1415,34 @@ func TestHandleNeedDistanceCheck(t *testing.T) {
 		0,
 	)
 
-	// Create block that's too far away (block 10 when chain is at 100)
-	block := createTestBlock(10)
 	fetchWitness := func(hash common.Hash, responseCh chan *eth.Response) (*eth.Request, error) {
 		return nil, nil
 	}
 
-	msg := &injectBlockNeedWitnessMsg{
-		origin:       "test-peer",
-		block:        block,
-		fetchWitness: fetchWitness,
+	tests := []struct {
+		name    string
+		number  uint64
+		pending bool
+	}{
+		{"far behind", 10, false},
+		{"one past uncle distance", 100 - maxUncleDist - 1, false},
+		{"at uncle distance", 100 - maxUncleDist, true},
+		{"at queue distance", 100 + maxQueueDist, true},
+		{"one past queue distance", 100 + maxQueueDist + 1, false},
+		{"far ahead", 100 + 10*maxQueueDist, false},
 	}
-
-	// Test handleNeed with distant block - should be discarded
-	manager.handleNeed(msg)
-
-	// Check that no pending requests were created
-	if manager.isPending(block.Hash()) {
-		t.Error("Expected distant block to be discarded")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			block := createTestBlock(tt.number)
+			manager.handleNeed(&injectBlockNeedWitnessMsg{
+				origin:       "test-peer",
+				block:        block,
+				fetchWitness: fetchWitness,
+			})
+			if got := manager.isPending(block.Hash()); got != tt.pending {
+				t.Errorf("isPending = %v, want %v", got, tt.pending)
+			}
+		})
 	}
 }
 
