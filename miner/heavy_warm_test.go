@@ -241,10 +241,12 @@ func TestCommitTransactionsDefersRunningHeavyWarm(t *testing.T) {
 	// Same sender, nonces 0 and 1: skipping nonce 0 also skips nonce 1.
 	txs := []*types.Transaction{pendingTxs[0], newTxs[0]}
 
-	// commit builds a fresh block whose announce time is `ahead` from now
-	// and returns how many of txs were committed.
 	// prefetched is the block prefetcher's set of txs it ran in full (nil = none).
 	var prefetched *sync.Map
+	// adopted holds txs seeded into the block before the pool fill.
+	var adopted []*types.Transaction
+	// commit builds a fresh block whose announce time is `ahead` from now
+	// and returns how many txs it holds.
 	commit := func(ahead time.Duration) int {
 		parent := backend.chain.CurrentBlock()
 		statedb, _, prefetchReader, processReader, err := backend.chain.StateAtWithReaders(parent.Root)
@@ -260,6 +262,10 @@ func TestCommitTransactionsDefersRunningHeavyWarm(t *testing.T) {
 		require.NoError(t, err)
 		work.header.ActualTime = time.Now().Add(ahead)
 		work.prefetchedTxHashes = prefetched
+		if len(adopted) > 0 {
+			w.seedAdopted(work, &AdoptedWindow{Txs: adopted})
+			require.Equal(t, len(adopted), work.tcount)
+		}
 
 		signer := types.MakeSigner(&chainConfig, work.header.Number, work.header.Time)
 		var lazy []*txpool.LazyTransaction
@@ -317,6 +323,12 @@ func TestCommitTransactionsDefersRunningHeavyWarm(t *testing.T) {
 	prefetched.Store(txs[0].Hash(), struct{}{})
 	require.Equal(t, 2, commit(5*time.Second), "prefetched in full: applied while its warm runs")
 	prefetched = nil
+
+	// The heavy tx is already in the block (adopted window) and the pool still
+	// offers it: step over it, do not drop its sender's next nonce.
+	adopted = txs[:1]
+	require.Equal(t, 2, commit(5*time.Second), "already in the block: sender's next nonce applied")
+	adopted = nil
 
 	// Warm finished: apply.
 	setRunning(false)

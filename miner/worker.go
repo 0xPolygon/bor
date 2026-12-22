@@ -887,6 +887,19 @@ func (w *worker) heavyDeferAllowed(env *environment) bool {
 	return w.sequencerPoll(env.header.Number) > 0
 }
 
+// deferHeavyTx reports whether tx, sent by from, must wait for its pending
+// warm. Two cases do not wait: a tx the block prefetcher already ran in full
+// is warm (an interrupted prefetch run is not recorded as a success), and a tx
+// whose nonce is already used in this block (e.g. seeded from an adopted
+// window) must reach the nonce check, which steps over it and keeps its
+// sender's later txs.
+func (w *worker) deferHeavyTx(env *environment, tx *types.Transaction, from common.Address) bool {
+	// shouldDefer goes last: it counts the skip in the deferred meter.
+	return !prefetchedInFull(env, tx.Hash()) &&
+		tx.Nonce() >= env.state.GetNonce(from) &&
+		w.heavyWarm.shouldDefer(tx)
+}
+
 // prefetchedInFull reports whether the block prefetcher ran hash to the end
 // for this build, so its state is already warm.
 func prefetchedInFull(env *environment, hash common.Hash) bool {
@@ -1977,10 +1990,8 @@ mainloop:
 		// Pop) so a later pass applies it warm. A heavy tx is never applied
 		// cold while its own warm is pending: that cold apply is what runs
 		// into the deadline and empties the block. heavyDeferAllowed limits
-		// skipping to continuous building. A tx the block prefetcher already
-		// ran in full is warm, so it is not skipped (an interrupted prefetch
-		// run is not recorded as a success).
-		if w.heavyDeferAllowed(env) && !prefetchedInFull(env, tx.Hash()) && w.heavyWarm.shouldDefer(tx) {
+		// skipping to continuous building.
+		if w.heavyDeferAllowed(env) && w.deferHeavyTx(env, tx, from) {
 			log.Trace("Deferring heavy transaction while its warm is pending", "hash", ltx.Hash)
 			txs.Pop()
 
