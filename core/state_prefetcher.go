@@ -18,7 +18,6 @@ package core
 
 import (
 	"bytes"
-	"errors"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -257,8 +256,10 @@ func (p *StatePrefetcher) prefetchOneTx(
 	}
 	// An interrupted run ends without an ApplyMessage error but has warmed
 	// only part of the tx's state. Reporting it as prefetched would keep the
-	// tx out of later prefetch rounds while it is still cold.
-	if errors.Is(result.Err, vm.ErrInterrupt) {
+	// tx out of later prefetch rounds, and let the builder apply it, while it
+	// is still cold. result.Err is not enough: the flag can be cleared after
+	// only a nested call saw it.
+	if evm.Interrupted() {
 		fails.Add(1)
 		return 0, false
 	}

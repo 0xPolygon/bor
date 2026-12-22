@@ -108,3 +108,44 @@ func TestPrefetchStreamInterruptedRunNotMarkedDone(t *testing.T) {
 		t.Fatalf("onSuccess calls = %d, want 0 for an interrupted run", got)
 	}
 }
+
+// The prefetch handoff sets the interrupt and clears it again shortly after.
+// If only a nested call sees it, the outer frame carries on and the tx ends
+// without ErrInterrupt, but part of its state is still cold: a failure.
+func TestPrefetchOneTxNestedInterruptIsFailure(t *testing.T) {
+	t.Parallel()
+
+	p, statedb, header, tx, signer := newPrefetchLoopFixture(t)
+
+	// Outer: CALL(gas, 0x2000, 0, 0, 0, 0, 0) STOP. Inner: the endless loop.
+	inner := common.HexToAddress("0x2000")
+	statedb.SetCode(*tx.To(), common.FromHex("600060006000600060006120005af100"), tracing.CodeChangeUnspecified)
+	statedb.SetCode(inner, prefetchLoopCode, tracing.CodeChangeUnspecified)
+
+	// Interrupt exactly while the nested call runs.
+	interrupt := new(atomic.Bool)
+	nested := 0
+	cfg := vm.Config{Tracer: &tracing.Hooks{
+		OnEnter: func(depth int, _ byte, _, _ common.Address, _ []byte, _ uint64, _ *big.Int) {
+			if depth == 1 {
+				nested++
+				interrupt.Store(true)
+			}
+		},
+		OnExit: func(depth int, _ []byte, _ uint64, _ error, _ bool) {
+			if depth == 1 {
+				interrupt.Store(false)
+			}
+		},
+	}}
+
+	var fails atomic.Int64
+	_, ok := p.prefetchOneTx(tx, 0, header, statedb, statedb.Reader(), signer, cfg, false, interrupt, &fails)
+
+	if nested != 1 {
+		t.Fatalf("nested calls = %d, want 1", nested)
+	}
+	if ok || fails.Load() != 1 {
+		t.Fatalf("nested interrupt: got ok=%v fails=%d, want ok=false fails=1", ok, fails.Load())
+	}
+}

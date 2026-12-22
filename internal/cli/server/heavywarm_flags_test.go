@@ -40,8 +40,8 @@ func TestHeavyWarmOnByDefault(t *testing.T) {
 
 		return c.config.Sealer.HeavyWarm
 	}
-	configFile := func(content string) string {
-		path := filepath.Join(t.TempDir(), "config.toml")
+	configFile := func(name, content string) string {
+		path := filepath.Join(t.TempDir(), name)
 		require.NoError(t, os.WriteFile(path, []byte(content), 0600))
 
 		return path
@@ -49,6 +49,17 @@ func TestHeavyWarmOnByDefault(t *testing.T) {
 
 	require.True(t, extract())
 	require.False(t, extract("--miner.heavywarm=false"))
-	require.True(t, extract("--config", configFile("[miner]\n  mine = true\n")))
-	require.False(t, extract("--config", configFile("[miner]\n  heavywarm = false\n")))
+	require.True(t, extract("--config", configFile("config.toml", "[miner]\n  mine = true\n")))
+	require.False(t, extract("--config", configFile("config.toml", "[miner]\n  heavywarm = false\n")))
+
+	// HCL configs do not start from DefaultConfig.
+	hcl := func(miner string) bool {
+		config, err := readConfigFile(configFile("config.hcl",
+			"gpo {}\nminer {\n"+miner+"}\ntxpool {}\njsonrpc {\nhttp {}\nws {}\ntimeouts {}\n}\n"))
+		require.NoError(t, err)
+
+		return config.Sealer.HeavyWarm
+	}
+	require.True(t, hcl(""))
+	require.False(t, hcl("heavywarm = false\n"))
 }

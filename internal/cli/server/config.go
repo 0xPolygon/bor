@@ -1515,9 +1515,10 @@ func readConfigFile(path string) (*Config, error) {
 	}
 
 	config := &Config{
-		P2P:    &P2PConfig{PeerRequestBurst: peerpolicy.DefaultRequestBurst, PeerGossipBurst: peerpolicy.DefaultGossipBurst, PeerHashBurst: peerpolicy.DefaultHashBurst, PeerByteBurst: peerpolicy.DefaultByteBurst, PeerReputation: true, PeerIdleEviction: true, PeerIdleGracePeriod: peerpolicy.IdleTimeout, PeerIdleMaxRemovals: 1, PeerIdleReconnectCooldown: p2p.DefaultPeerIdleReconnectCooldown, PeerIdleOccupancyThreshold: p2p.DefaultPeerIdleOccupancyThreshold},
-		Cache:  &CacheConfig{},
-		Sealer: &SealerConfig{},
+		P2P:   &P2PConfig{PeerRequestBurst: peerpolicy.DefaultRequestBurst, PeerGossipBurst: peerpolicy.DefaultGossipBurst, PeerHashBurst: peerpolicy.DefaultHashBurst, PeerByteBurst: peerpolicy.DefaultByteBurst, PeerReputation: true, PeerIdleEviction: true, PeerIdleGracePeriod: peerpolicy.IdleTimeout, PeerIdleMaxRemovals: 1, PeerIdleReconnectCooldown: p2p.DefaultPeerIdleReconnectCooldown, PeerIdleOccupancyThreshold: p2p.DefaultPeerIdleOccupancyThreshold},
+		Cache: &CacheConfig{},
+		// The heavy-tx warmer is on by default; the zero value would turn it off.
+		Sealer: &SealerConfig{HeavyWarm: true},
 		// HCL configs don't start from DefaultConfig, so an omitted
 		// filter-reload would otherwise disable reloading.
 		TxPool: &TxPoolConfig{FilterReload: time.Minute},
