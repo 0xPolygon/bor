@@ -978,6 +978,9 @@ func applyMessageWithEVM(ctx context.Context, evm *vm.EVM, msg *core.Message, ti
 
 	// If the timer caused an abort, return an appropriate error message
 	if evm.Cancelled() {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("execution aborted (timeout = %v): %w", timeout, err)
+		}
 		return nil, fmt.Errorf("execution aborted (timeout = %v)", timeout)
 	}
 
