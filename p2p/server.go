@@ -851,6 +851,14 @@ func (srv *Server) setupUDPListening() (*net.UDPConn, error) {
 }
 
 // doPeerOp runs fn on the main loop.
+//
+// The acknowledgement wait is deliberately not cancellable by srv.quit.
+// peerOp and peerOpDone are unbuffered, so once the send succeeds the main
+// loop is inside its peerOp case and must send the acknowledgement before it
+// can observe quit; Stop closing quit after the send cannot strand this wait.
+// Returning on quit instead would let the caller read fn's results while the
+// main loop is still running fn, and would leave the loop blocked on the
+// acknowledgement.
 func (srv *Server) doPeerOp(fn peerOpFunc) {
 	select {
 	case srv.peerOp <- fn:
@@ -860,6 +868,8 @@ func (srv *Server) doPeerOp(fn peerOpFunc) {
 }
 
 // Peer retrieves a connected peer by ID, or nil if the server is not running.
+// The running check guards the nil channels of an unstarted server; a Stop
+// that races past it is handled by doPeerOp.
 func (srv *Server) Peer(id enode.ID) *Peer {
 	srv.lock.Lock()
 	running := srv.running
