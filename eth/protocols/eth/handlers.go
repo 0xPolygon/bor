@@ -295,6 +295,10 @@ func blockBodyRLP(chain *core.BlockChain, hash common.Hash) rlp.RawValue {
 	if data := chain.GetBodyRLP(hash); len(data) != 0 {
 		return data
 	}
+	return emptyBlockBodyRLP(chain, hash)
+}
+
+func emptyBlockBodyRLP(chain *core.BlockChain, hash common.Hash) rlp.RawValue {
 	// Empty-body blocks such as genesis may lack a persisted body RLP entry.
 	header := chain.GetHeaderByHash(hash)
 	if header == nil || !header.EmptyBody() {
@@ -494,7 +498,12 @@ func ServiceGetReceiptsQuery69(chain *core.BlockChain, query GetReceiptsRequest)
 		if err != nil {
 			continue
 		}
-		body := blockBodyRLP(chain, hash)
+		body := chain.GetBodyRLP(hash)
+		// Before Madhugiri, the header receipt root excludes the state-sync
+		// receipt. A header alone cannot show whether sync has stored it.
+		if body == nil && (number == 0 || len(normalReceipts) != 0 || len(borReceipt) != 0) {
+			body = emptyBlockBodyRLP(chain, hash)
+		}
 		if body == nil {
 			continue
 		}

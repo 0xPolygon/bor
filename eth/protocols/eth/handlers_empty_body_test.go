@@ -127,10 +127,24 @@ func TestServiceGetReceiptsQueryEmptyBody(t *testing.T) {
 		query := append(append(GetReceiptsRequest(nil), empty...),
 			missingBody.Hash(), missingReceipts.Hash(), common.Hash{3})
 		responses := ServiceGetReceiptsQuery69(chain, query)
-		require.Len(t, responses, len(empty))
+		require.Len(t, responses, len(empty)-1, "a pre-Madhugiri header cannot prove the state-sync receipt is absent")
 		for _, response := range responses {
 			require.Equal(t, rlp.RawValue(rlp.EmptyList), response)
 		}
+		beforeFork := empty[1]
+		rawdb.WriteReceipts(db, beforeFork, 1, nil)
+		require.Equal(t, []rlp.RawValue{rlp.EmptyList}, ServiceGetReceiptsQuery69(chain, GetReceiptsRequest{beforeFork}))
+
+		rawdb.DeleteReceipts(db, beforeFork, 1)
+		rawdb.WriteBorReceipt(db, beforeFork, 1, &types.ReceiptForStorage{
+			Status: types.ReceiptStatusSuccessful,
+			Logs:   []*types.Log{{Address: common.Address{1}}},
+		})
+		responses = ServiceGetReceiptsQuery69(chain, GetReceiptsRequest{beforeFork})
+		require.Len(t, responses, 1)
+		var list ReceiptList69
+		require.NoError(t, rlp.DecodeBytes(responses[0], &list))
+		require.Len(t, list.items, 1)
 	})
 	t.Run("eth68", func(t *testing.T) {
 		// Explicitly stored empty receipts also go through body conversion in eth/68.
