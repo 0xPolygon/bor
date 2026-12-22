@@ -161,7 +161,7 @@ type routedRead struct {
 
 type bulkWriteError struct {
 	err       error
-	committed bool
+	committed bool // The current frame or earlier lane traffic may have been committed.
 }
 
 func (e *bulkWriteError) Error() string { return e.err.Error() }

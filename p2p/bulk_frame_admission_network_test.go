@@ -466,3 +466,70 @@ func TestBulkSmallFrameCreditRecoversAfterPressure(t *testing.T) {
 	require.EqualValues(t, 1, counters.WriteMessages)
 	require.True(t, lp.rw.HasBulk())
 }
+
+func TestBulkAdmissionTransportFailureFallback(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		sent    bool
+		raw     bool
+		timeout bool
+		size    uint32
+	}{
+		{name: "unused lane", size: bulkSmallFrameSize + 1},
+		{name: "earlier routed write", sent: true, size: bulkSmallFrameSize + 1},
+		{name: "earlier write awaiting routed bookkeeping", sent: true, raw: true, size: bulkSmallFrameSize + 1},
+		{name: "missing small credit on failed connection", sent: true, raw: true, size: 1},
+		{name: "control stream timeout on live connection", sent: true, timeout: true, size: bulkSmallFrameSize + 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			left, right, lp, rp := channelReadyTestServers(t)
+			sender, _ := openTestBulkChannel(t, left, right, lp, rp, "eth-bulk")
+			raw := sender.(*bulkStreamMsgRW)
+
+			primary := &recordingPrimary{stressMsgRW: newStressMsgRW()}
+			routed := NewMultiChannelRoutedMsgReadWriter(primary, func(uint64) string { return "eth-bulk" }).(*routedMsgReadWriter)
+			t.Cleanup(func() { require.NoError(t, routed.Close()) })
+			// Delay read-side retirement so WriteMsg observes the failed transport first.
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			require.NotNil(t, routed.setBulkChannels([]string{"eth-bulk"}, raw, ctx.Done(), cancel))
+			page := bytes.Repeat([]byte{42}, int(test.size))
+			message := func() Msg {
+				return Msg{Code: 1, Size: test.size, Payload: bytes.NewReader(page)}
+			}
+			if test.sent {
+				writer := MsgWriter(routed)
+				if test.raw {
+					writer = raw
+				}
+				require.NoError(t, writer.WriteMsg(message()))
+			}
+			if test.timeout {
+				// Hold admission lookup so only the new control exchange times out.
+				session := right.bulk.peerSession(rp.Node(), rp)
+				session.lock.Lock()
+				defer session.lock.Unlock()
+			} else {
+				require.NoError(t, raw.conn.CloseWithError(bulkSidecarCloseErrorCode, "test connection closed"))
+			}
+			err := routed.WriteMsg(message())
+			if test.timeout {
+				require.True(t, isTimeoutError(err))
+				require.NoError(t, raw.conn.Context().Err())
+			}
+			require.False(t, routed.HasBulk(), "a transport failure must retire the lane")
+			if !test.sent {
+				require.NoError(t, err)
+				require.Equal(t, [][]byte{page}, primary.payloads)
+				require.NoError(t, routed.terminalError())
+				return
+			}
+			var failure *bulkWriteError
+			require.ErrorAs(t, err, &failure)
+			require.True(t, failure.committed)
+			require.NotErrorIs(t, err, errBulkFrameRefused)
+			require.Empty(t, primary.payloads, "a lane with uncertain delivery must not fall back")
+			waitRoutedClosed(t, routed.Done())
+		})
+	}
+}

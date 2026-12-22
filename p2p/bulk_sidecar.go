@@ -180,6 +180,7 @@ type bulkStreamMsgRW struct {
 	log         log.Logger
 	write       sync.Mutex
 	writeErr    error
+	sentFrame   atomic.Bool
 	stats       *bulkSidecarStatsBook
 	conn        *quic.Conn
 	buffers     *bulkBufferBudget
@@ -530,7 +531,7 @@ func (rw *bulkStreamMsgRW) WriteMsg(msg Msg) error {
 	// lane, including while a large frame waits for its admission response.
 	if small {
 		if !rw.write.TryLock() {
-			return errBulkFrameRefused
+			return rw.refuseFrame()
 		}
 	} else {
 		rw.write.Lock()
@@ -539,6 +540,24 @@ func (rw *bulkStreamMsgRW) WriteMsg(msg Msg) error {
 	if rw.writeErr != nil {
 		return rw.writeErr
 	}
+	if err := rw.admitWrite(msg, small); err != nil {
+		if errors.Is(err, errBulkFrameRefused) {
+			return rw.refuseFrame()
+		}
+		// This frame never reached the data stream, but a failed exchange
+		// cannot guarantee the delivery of earlier frames on the lane.
+		return rw.failFrameWrite(&bulkWriteError{err: err})
+	}
+	if err := rw.writeFrame(msg); err != nil {
+		return rw.failFrameWrite(err)
+	}
+	// Record acceptance before releasing the write lock. A following writer
+	// may observe a failure before the routed writer records this success.
+	rw.sentFrame.Store(true)
+	return nil
+}
+
+func (rw *bulkStreamMsgRW) admitWrite(msg Msg, small bool) error {
 	switch {
 	case small:
 		if !rw.smallCredit.CompareAndSwap(bulkSmallCreditReady, bulkSmallCreditInFlight) {
@@ -546,25 +565,33 @@ func (rw *bulkStreamMsgRW) WriteMsg(msg Msg) error {
 		}
 	case rw.conn != nil && msg.Size <= bulkMaxMessageSize:
 		// The control request could overtake an earlier small frame on the
-		// data stream. Wait for its returned credit by using RLPx meanwhile.
+		// data stream. Use RLPx until its credit has returned.
 		if rw.smallCredit.Load() == bulkSmallCreditInFlight {
 			return errBulkFrameRefused
 		}
-		if err := rw.requestFrame(msg); err != nil {
-			return errors.Join(errBulkFrameRefused, err)
-		}
+		return rw.requestFrame(msg)
 	}
-	err := rw.writeFrame(msg)
-	if err != nil {
-		rw.writeErr = err
-		if closeErr := rw.Close(); closeErr != nil {
-			rw.log.Debug("Bulk sidecar failed stream close", "err", closeErr)
-		}
+	return nil
+}
+
+// Capacity refusal is safe only while the connection is still available.
+func (rw *bulkStreamMsgRW) refuseFrame() error {
+	if err := context.Cause(rw.conn.Context()); err != nil {
+		return &bulkWriteError{err: err, committed: rw.sentFrame.Load()}
+	}
+	return errBulkFrameRefused
+}
+
+func (rw *bulkStreamMsgRW) failFrameWrite(err *bulkWriteError) error {
+	err.committed = err.committed || rw.sentFrame.Load()
+	rw.writeErr = err
+	if closeErr := rw.Close(); closeErr != nil {
+		rw.log.Debug("Bulk sidecar failed stream close", "err", closeErr)
 	}
 	return err
 }
 
-func (rw *bulkStreamMsgRW) writeFrame(msg Msg) error {
+func (rw *bulkStreamMsgRW) writeFrame(msg Msg) *bulkWriteError {
 	if msg.Size > bulkMaxMessageSize {
 		return &bulkWriteError{err: fmt.Errorf("bulk message too large: %d", msg.Size)}
 	}
