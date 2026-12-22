@@ -7,6 +7,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -65,6 +66,10 @@ func (s *heldBulkAckStream) Read(p []byte) (int, error) {
 func TestBulkFrameAdmissionWhileOpenerReadsAcknowledgement(t *testing.T) {
 	left, right, lp, rp := channelReadyTestServers(t)
 	session := left.bulk.peerSession(lp.Node(), lp)
+	credits := rp.bulkBuffers().smallGlobal
+	require.True(t, credits.TryAcquire(bulkNodeSmallFrameLimit))
+	releaseCredits := sync.OnceFunc(func() { credits.Release(bulkNodeSmallFrameLimit) })
+	defer releaseCredits()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	conn, err := session.ensureConn(ctx)
@@ -86,11 +91,23 @@ func TestBulkFrameAdmissionWhileOpenerReadsAcknowledgement(t *testing.T) {
 	require.False(t, visible, "the pending lane must stay hidden from local callers")
 	payload := bytes.Repeat([]byte{42}, bulkSmallFrameSize+1)
 	require.NoError(t, Send(inbound, 5, payload))
+
+	// The ack carries no initial credit. A subsequent update may arrive on
+	// its own control stream before the opener finishes reading that ack.
+	releaseCredits()
+	inboundLane := inbound.(*bulkStreamMsgRW)
+	require.True(t, inboundLane.offerSmallFrame())
+	inboundLane.scheduleSmallFrameCredit()
+	require.Eventually(t, func() bool {
+		lane := session.frameLane(conn, "eth-bulk", uint64(stream.StreamID()))
+		return lane != nil && lane.smallCredit.Load() == bulkSmallCreditReady
+	}, time.Second, time.Millisecond)
 	release()
 
 	select {
 	case result := <-opened:
 		require.NoError(t, result.err)
+		require.EqualValues(t, bulkSmallCreditReady, result.rw.(*bulkStreamMsgRW).smallCredit.Load())
 		require.NoError(t, ExpectMsg(result.rw, 5, payload))
 		session.lock.Lock()
 		pending := len(session.opening)
@@ -360,6 +377,40 @@ func TestBulkChannelClaimKeepsAckedLaneOnCancel(t *testing.T) {
 	require.True(t, exists, "the live lane must stay registered")
 	require.Same(t, rw, stored)
 	require.False(t, stream.closed, "the live lane must not be closed")
+}
+
+func TestBulkChannelClaimKeepsPendingAckOnCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		session := newHelloTestSession()
+		stream := &helloTestStream{writeLimit: 1024}
+		ready := &bulkChannelReady{claimed: make(chan struct{}), done: make(chan struct{})}
+		rw := &bulkStreamMsgRW{stream: stream, channel: "eth-bulk", ready: ready}
+		require.NoError(t, session.storeChannel(nil, "eth-bulk", rw, true))
+
+		first := make(chan bulkChannelResult, 1)
+		go func() {
+			lane, err := session.claimChannel(t.Context(), rw.channel, rw)
+			first <- bulkChannelResult{rw: lane, err: err}
+		}()
+		<-ready.claimed
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		second := make(chan bulkChannelResult, 1)
+		go func() {
+			lane, err := session.claimChannel(ctx, rw.channel, rw)
+			second <- bulkChannelResult{rw: lane, err: err}
+		}()
+		synctest.Wait()
+		premature := len(second) != 0
+		close(ready.done)
+		for _, result := range []bulkChannelResult{<-first, <-second} {
+			require.NoError(t, result.err)
+			require.Same(t, rw, result.rw)
+		}
+		require.False(t, premature, "the second caller should wait for the acknowledgement")
+		require.False(t, stream.closed)
+	})
 }
 
 func TestBulkChannelAcknowledgementShutdown(t *testing.T) {

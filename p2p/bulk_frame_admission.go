@@ -141,7 +141,8 @@ func closeBulkAdmissionStream(stream bulkFrameStream) error {
 func (rw *bulkStreamMsgRW) reserveFrame(request bulkFrameRequest) *bulkFrameGrant {
 	rw.grantMu.Lock()
 	defer rw.grantMu.Unlock()
-	if rw.closed || rw.grant != nil || !rw.buffers.tryAcquire(request.Size) {
+	if rw.closed || rw.grant != nil || (rw.smallGrant != nil && rw.smallGrant.claimed) ||
+		!rw.buffers.tryAcquire(request.Size) {
 		return nil
 	}
 	// Keep the lane reserved until its reader can accept the next frame,

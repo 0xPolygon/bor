@@ -13,6 +13,12 @@ import (
 // per-peer read budget.
 const bulkSmallFrameSize = 64 * 1024
 
+// The zero state means the remote has yet to offer a credit.
+const (
+	bulkSmallCreditReady = iota + 1
+	bulkSmallCreditInFlight
+)
+
 type bulkSmallFrameCredit struct {
 	Stream uint64
 }
@@ -53,6 +59,10 @@ func (g *bulkFrameGrant) releaseSmallLocked() {
 		return
 	}
 	rw.smallGrant = &bulkFrameGrant{owner: rw, small: true}
+	rw.scheduleSmallFrameCredit()
+}
+
+func (rw *bulkStreamMsgRW) scheduleSmallFrameCredit() {
 	rw.sidecar.startWorker(func() {
 		if err := rw.sendSmallFrameCredit(); err != nil {
 			rw.log.Debug("Bulk small frame credit update failed", "err", err)
@@ -86,7 +96,7 @@ func (s *bulkSession) acceptSmallFrameCredit(conn *quic.Conn, stream bulkFrameSt
 		return errors.New("invalid bulk small frame credit")
 	}
 	if rw := s.frameLane(conn, hello.Channel, hello.Credit.Stream); rw != nil {
-		rw.smallCredit.Store(true)
+		rw.smallCredit.Store(bulkSmallCreditReady)
 	}
 	if err := closeBulkAdmissionStream(stream); err != nil {
 		return errors.Join(errBulkChannelAbandoned, err)

@@ -307,7 +307,7 @@ func TestBulkSmallFrameCredit(t *testing.T) {
 	lane, ok := lp.rw.bulk("eth-bulk")
 	require.True(t, ok)
 	raw := lane.rw.(*bulkStreamMsgRW)
-	require.True(t, raw.smallCredit.Load())
+	require.EqualValues(t, bulkSmallCreditReady, raw.smallCredit.Load())
 
 	openStreamID := func() quic.StreamID {
 		ctx, cancel := context.WithTimeout(t.Context(), bulkAuthTimeout)
@@ -322,7 +322,18 @@ func TestBulkSmallFrameCredit(t *testing.T) {
 	before := openStreamID()
 	require.NoError(t, lp.rw.WriteMsg(Msg{Code: 1, Size: uint32(len(page)), Payload: bytes.NewReader(page)}))
 	require.Equal(t, before+4, openStreamID(), "small frame opened an admission stream")
-	require.False(t, raw.smallCredit.Load(), "buffered frame still owns the credit")
+	require.EqualValues(t, bulkSmallCreditInFlight, raw.smallCredit.Load(), "buffered frame still owns the credit")
+
+	// Receiver admission must also refuse while a small frame holds the lane.
+	inbound, ok := rp.rw.bulk("eth-bulk")
+	require.True(t, ok)
+	receiving := inbound.rw.(*bulkStreamMsgRW)
+	require.Eventually(t, func() bool {
+		receiving.grantMu.Lock()
+		defer receiving.grantMu.Unlock()
+		return receiving.smallGrant.claimed
+	}, time.Second, time.Millisecond)
+	require.Nil(t, receiving.reserveFrame(bulkFrameRequest{Code: 1, Size: bulkSmallFrameSize + 1}))
 
 	// A credit for a different stream cannot replenish the active lane.
 	control := &writeTestStream{closeErr: io.ErrClosedPipe}
@@ -332,25 +343,32 @@ func TestBulkSmallFrameCredit(t *testing.T) {
 	err := session.acceptSmallFrameCredit(raw.conn, control, update)
 	require.ErrorIs(t, err, io.ErrClosedPipe)
 	require.ErrorIs(t, err, errBulkChannelAbandoned)
-	require.False(t, raw.smallCredit.Load())
+	require.EqualValues(t, bulkSmallCreditInFlight, raw.smallCredit.Load())
 	update.Small = true
 	require.ErrorContains(t, session.acceptSmallFrameCredit(raw.conn, control, update), "invalid bulk small frame credit")
 
 	// A second message uses RLPx while the handler holds the QUIC frame.
 	require.NoError(t, lp.rw.WriteMsg(Msg{Code: 1, Size: 1, Payload: bytes.NewReader([]byte{7})}))
+	large := make([]byte, bulkSmallFrameSize+1)
+	before = openStreamID()
+	require.NoError(t, lp.rw.WriteMsg(Msg{Code: 1, Size: uint32(len(large)), Payload: bytes.NewReader(large)}))
+	require.Equal(t, before+4, openStreamID(), "large frame asked for admission while a small frame was pending")
 	counters := left.bulk.Status().Counters.Channels["eth-bulk"]
 	require.EqualValues(t, 1, counters.WriteMessages)
-	require.EqualValues(t, 1, counters.WriteFallback)
+	require.EqualValues(t, 2, counters.WriteFallback)
 	require.True(t, lp.rw.HasBulk())
 
-	readGate <- struct{}{}
-	readGate <- struct{}{}
-	require.ElementsMatch(t, [][]byte{page, {7}}, [][]byte{<-received, <-received})
-	require.Eventually(t, raw.smallCredit.Load, time.Second, time.Millisecond)
+	var delivered [][]byte
+	for range 3 {
+		readGate <- struct{}{}
+		delivered = append(delivered, <-received)
+	}
+	require.ElementsMatch(t, [][]byte{page, {7}, large}, delivered)
+	require.Eventually(t, func() bool { return raw.smallCredit.Load() == bulkSmallCreditReady }, time.Second, time.Millisecond)
 
 	readGate <- struct{}{}
 	assertAdmissionDelivery(t, lp, received, []byte{})
-	require.Eventually(t, raw.smallCredit.Load, time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return raw.smallCredit.Load() == bulkSmallCreditReady }, time.Second, time.Millisecond)
 
 	before = openStreamID()
 	readGate <- struct{}{}
@@ -361,7 +379,7 @@ func TestBulkSmallFrameCredit(t *testing.T) {
 	raw.write.Lock()
 	defer raw.write.Unlock()
 	require.ErrorIs(t, raw.WriteMsg(Msg{Code: 1}), errBulkFrameRefused)
-	require.True(t, raw.smallCredit.Load())
+	require.EqualValues(t, bulkSmallCreditReady, raw.smallCredit.Load())
 
 	require.NoError(t, raw.conn.CloseWithError(bulkSidecarCloseErrorCode, "test complete"))
 	require.Error(t, raw.sendSmallFrameCredit())
@@ -403,4 +421,48 @@ func TestBulkSmallFrameCreditBudget(t *testing.T) {
 		require.True(t, pool.smallGlobal.TryAcquire(bulkNodeSmallFrameLimit))
 		pool.smallGlobal.Release(bulkNodeSmallFrameLimit)
 	}
+}
+
+func TestBulkSmallFrameCreditRecoversAfterPressure(t *testing.T) {
+	left, leftReady, _ := newAdmissionTestServer(t)
+	right, rightReady, received := newAdmissionTestServer(t)
+	credits := right.bulkBuffers.smallGlobal
+	require.True(t, credits.TryAcquire(bulkNodeSmallFrameLimit))
+	release := sync.OnceFunc(func() { credits.Release(bulkNodeSmallFrameLimit) })
+	defer release()
+
+	connectBulkLivePeers(t, left, right, true)
+	lp, rp := <-leftReady, <-rightReady
+	lane, ok := lp.rw.bulk("eth-bulk")
+	require.True(t, ok)
+	raw := lane.rw.(*bulkStreamMsgRW)
+	require.Zero(t, raw.smallCredit.Load())
+	assertAdmissionDelivery(t, lp, received, []byte{1})
+	require.Zero(t, raw.smallCredit.Load())
+
+	release()
+	large := make([]byte, bulkSmallFrameSize+1)
+	require.NoError(t, lp.rw.primary.WriteMsg(Msg{Code: 1, Size: uint32(len(large)), Payload: bytes.NewReader(large)}))
+	select {
+	case got := <-received:
+		require.Equal(t, large, got)
+	case <-time.After(5 * time.Second):
+		t.Fatal("primary frame was not delivered")
+	}
+	inbound, ok := rp.rw.bulk("eth-bulk")
+	require.True(t, ok)
+	receiving := inbound.rw.(*bulkStreamMsgRW)
+	receiving.grantMu.Lock()
+	reserved := receiving.smallGrant != nil
+	receiving.grantMu.Unlock()
+	require.False(t, reserved, "large primary frame must not reserve a small credit")
+
+	assertAdmissionDelivery(t, lp, received, make([]byte, bulkSmallFrameSize))
+	require.Eventually(t, func() bool { return raw.smallCredit.Load() == bulkSmallCreditReady }, time.Second, time.Millisecond)
+	assertAdmissionDelivery(t, lp, received, []byte{3})
+
+	counters := left.bulk.Status().Counters.Channels["eth-bulk"]
+	require.EqualValues(t, 2, counters.WriteFallback)
+	require.EqualValues(t, 1, counters.WriteMessages)
+	require.True(t, lp.rw.HasBulk())
 }

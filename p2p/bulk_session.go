@@ -480,7 +480,10 @@ func (s *bulkSession) openChannelStream(ctx context.Context, conn *quic.Conn, st
 	if ack.Version != bulkSidecarVersion || ack.Channel != channel || ack.Frame != nil || ack.Credit != nil {
 		return nil, errors.Join(errors.New("invalid bulk channel acknowledgement"), rw.Close())
 	}
-	rw.smallCredit.Store(ack.Small)
+	// A standalone credit can arrive while the opener is reading the ack.
+	if ack.Small {
+		rw.smallCredit.Store(bulkSmallCreditReady)
+	}
 	if err := s.storeChannel(conn, channel, rw, true); err != nil {
 		return nil, errors.Join(err, rw.Close())
 	}
@@ -531,7 +534,9 @@ func (s *bulkSession) acceptChannel(conn *quic.Conn, stream bulkFrameStream) (er
 	}
 	rw.channel = hello.Channel
 	rw.sidecar = s.sidecar
-	rw.smallCredit.Store(hello.Small)
+	if hello.Small {
+		rw.smallCredit.Store(bulkSmallCreditReady)
+	}
 	rw.buffers = s.peer.bulkBuffers()
 	rw.log = log.New("peer", s.remoteID, "channel", hello.Channel)
 	rw.ready = &bulkChannelReady{claimed: make(chan struct{}), done: make(chan struct{})}

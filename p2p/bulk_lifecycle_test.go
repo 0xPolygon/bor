@@ -110,6 +110,7 @@ func TestBulkCloseCancelsQueuedChannelOpen(t *testing.T) {
 		synctest.Wait()
 		started := time.Now()
 		bulk.Close()
+		require.True(t, session.closed, "shutdown left a registered session open")
 		require.Zero(t, time.Since(started), "shutdown waited for the channel-open timeout")
 		require.ErrorIs(t, <-result, io.EOF)
 		_, err := bulk.OpenChannel(peer, "eth-bulk")

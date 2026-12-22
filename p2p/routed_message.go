@@ -410,10 +410,26 @@ func (rw *routedMsgReadWriter) readPrimaryLoop() {
 			rw.closeWithError(err)
 			return
 		}
+		rw.offerSmallCreditOnFallback(msg)
 		if err := rw.forwardMsg(msg, nil); err != nil {
 			rw.closeWithError(err)
 			return
 		}
+	}
+}
+
+// A small frame on the primary transport gives a lane that opened under
+// budget pressure another chance to advertise a credit as capacity frees up.
+func (rw *routedMsgReadWriter) offerSmallCreditOnFallback(msg Msg) {
+	if msg.Size > bulkSmallFrameSize {
+		return
+	}
+	lane, ok := rw.bulk(rw.route(msg.Code))
+	if !ok {
+		return
+	}
+	if stream, ok := lane.rw.(*bulkStreamMsgRW); ok && stream.offerSmallFrame() {
+		stream.scheduleSmallFrameCredit()
 	}
 }
 

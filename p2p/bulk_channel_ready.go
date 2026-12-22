@@ -63,20 +63,16 @@ func (s *bulkSession) claimChannel(ctx context.Context, channel string, channelR
 	if !ok || rw.ready == nil {
 		return channelRW, nil
 	}
-	// A later caller's cancellation must not close a lane already owned by the
-	// first caller.
-	select {
-	case <-rw.ready.done:
-		if rw.ready.err == nil {
-			return rw, nil
+	// Only the first caller can cancel an unclaimed lane. Later callers wait
+	// for the same bounded acknowledgement, even if their context has ended.
+	var err error
+	rw.ready.once.Do(func() {
+		err = ctx.Err()
+		if err == nil {
+			close(rw.ready.claimed)
 		}
-	default:
-	}
-	err := ctx.Err()
+	})
 	if err == nil {
-		rw.ready.once.Do(func() { close(rw.ready.claimed) })
-		// Once claimed, the bounded acknowledgement determines ownership. A
-		// concurrent caller timeout must not discard a successfully acked lane.
 		<-rw.ready.done
 		err = rw.ready.err
 	}

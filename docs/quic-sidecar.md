@@ -7,15 +7,18 @@ communicate over their existing RLPx connection.
 Frames up to 64 KiB can use a credit offered during lane setup. A credit allows
 one frame and is returned asynchronously after the receiver consumes it. If
 the credit is unavailable or a write is already in progress on that lane,
-the sender uses RLPx immediately. This avoids an admission round trip for small
-block announcements, header requests, and other latency-sensitive messages.
+the sender uses RLPx immediately. A small RLPx frame lets the receiver offer
+credit to a previously uncredited lane when capacity is available. This avoids
+an admission round trip for small block announcements, header requests, and
+other latency-sensitive messages.
 
-Larger frames require explicit admission. The sender opens a short-lived
-control stream and requests admission for its lane, stream ID, message code,
-and payload size. The receiver reserves the full allowance without waiting or
-refuses the request. Refusal and admission control errors use RLPx before any
-data-frame bytes are written to QUIC. Errors after data transmission begins
-retain the existing peer-failure behavior.
+Larger frames require explicit admission. If an earlier small frame still holds
+the lane credit, the larger frame uses RLPx. Otherwise the sender opens a
+short-lived control stream and requests admission for its lane, stream ID,
+message code, and payload size. The receiver reserves the full allowance
+without waiting or refuses the request. Refusal and admission control errors
+use RLPx before any data-frame bytes are written to QUIC. Errors after data
+transmission begins retain the existing peer-failure behavior.
 
 The larger-frame exchange adds one control round trip. Its dedicated control
 stream keeps admission independent of payload flow control in either direction.
@@ -28,8 +31,9 @@ or matching grant.
 Application-copy limits are 128 MiB per node and 32 MiB per peer. The node
 splits its pool evenly between reads and writes. Small-frame credits count
 against the node's receive pool and the peer's total, with a separate 8 MiB cap
-on credits across the node. Payload allocation grows in 128 KiB chunks. Under receive pressure, larger transfers can fall back to RLPx
-while pre-credited small frames continue on QUIC.
+on credits across the node. Payload allocation grows in 128 KiB chunks. Under
+receive pressure, larger transfers can fall back to RLPx while pre-credited
+small frames continue on QUIC.
 
 ## Heimdall HTTP/3 redirects
 

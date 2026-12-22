@@ -24,7 +24,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -184,7 +186,7 @@ type bulkStreamMsgRW struct {
 	grantMu     sync.Mutex
 	grant       *bulkFrameGrant
 	smallGrant  *bulkFrameGrant
-	smallCredit atomic.Bool
+	smallCredit atomic.Uint32
 	closed      bool
 }
 
@@ -274,10 +276,7 @@ func (b *BulkSidecar) Close() {
 			}
 		}
 		b.lock.Lock()
-		sessions := make([]*bulkSession, 0, len(b.sessions))
-		for _, session := range b.sessions {
-			sessions = append(sessions, session)
-		}
+		sessions := slices.Collect(maps.Values(b.sessions))
 		b.lock.Unlock()
 		for _, session := range sessions {
 			session.close()
@@ -542,10 +541,15 @@ func (rw *bulkStreamMsgRW) WriteMsg(msg Msg) error {
 	}
 	switch {
 	case small:
-		if !rw.smallCredit.Swap(false) {
+		if !rw.smallCredit.CompareAndSwap(bulkSmallCreditReady, bulkSmallCreditInFlight) {
 			return errBulkFrameRefused
 		}
 	case rw.conn != nil && msg.Size <= bulkMaxMessageSize:
+		// The control request could overtake an earlier small frame on the
+		// data stream. Wait for its returned credit by using RLPx meanwhile.
+		if rw.smallCredit.Load() == bulkSmallCreditInFlight {
+			return errBulkFrameRefused
+		}
 		if err := rw.requestFrame(msg); err != nil {
 			return errors.Join(errBulkFrameRefused, err)
 		}
