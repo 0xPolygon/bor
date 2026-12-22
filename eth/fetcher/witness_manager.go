@@ -260,17 +260,28 @@ func (m *witnessManager) start() {
 	}()
 }
 
-// runWitnessCache expires entries without the start/stop race in ttlcache's
-// automatic cleanup goroutine. The parent quit channel is its sole stop signal.
+// runWitnessCache expires entries at their actual deadlines without the
+// start/stop race in ttlcache's automatic cleanup goroutine.
 func (m *witnessManager) runWitnessCache() {
-	ticker := time.NewTicker(witnessCacheTTL)
-	defer ticker.Stop()
+	timer := time.NewTimer(witnessCacheTTL)
+	defer timer.Stop()
 	for {
 		select {
 		case <-m.parentQuit:
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			m.witnessCache.DeleteExpired()
+			delay := witnessCacheTTL
+			now := time.Now()
+			for _, item := range m.witnessCache.Items() {
+				if d := item.ExpiresAt().Sub(now); d < delay {
+					delay = d
+				}
+			}
+			if delay <= 0 {
+				delay = time.Nanosecond
+			}
+			timer.Reset(delay)
 		}
 	}
 }
