@@ -368,7 +368,7 @@ func ServiceGetReceiptsQuery68(chain *core.BlockChain, query GetReceiptsRequest)
 			}
 			results = rlp.EmptyList
 		} else {
-			body := chain.GetBodyRLP(hash)
+			body := blockBodyRLP(chain, hash)
 			if body == nil {
 				continue
 			}
@@ -417,7 +417,7 @@ func ServiceGetReceiptsQuery69(chain *core.BlockChain, query GetReceiptsRequest)
 				// to encode in the final response.
 				allReceipts = rlp.EmptyList
 			}
-			body := chain.GetBodyRLP(hash)
+			body := blockBodyRLP(chain, hash)
 			if body == nil {
 				continue
 			}
@@ -494,7 +494,7 @@ func ServiceGetReceiptsQuery69(chain *core.BlockChain, query GetReceiptsRequest)
 		if err != nil {
 			continue
 		}
-		body := chain.GetBodyRLP(hash)
+		body := blockBodyRLP(chain, hash)
 		if body == nil {
 			continue
 		}

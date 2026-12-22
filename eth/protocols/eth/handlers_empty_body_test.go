@@ -8,8 +8,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus/ethash"
+	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
 )
 
@@ -79,4 +82,58 @@ func TestServiceGetBlockBodiesQueryMissingNonEmptyBody(t *testing.T) {
 			require.Empty(t, ServiceGetBlockBodiesQuery(backend.chain, GetBlockBodiesRequest{header.Hash(), common.Hash{99}}))
 		})
 	}
+}
+
+func TestServiceGetReceiptsQueryEmptyBody(t *testing.T) {
+	config := *params.TestChainConfig
+	borConfig := *config.Bor
+	borConfig.MadhugiriBlock = big.NewInt(2)
+	config.Bor = &borConfig
+	db := rawdb.NewMemoryDatabase()
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	chain, err := core.NewBlockChain(db, &core.Genesis{Config: &config}, ethash.NewFaker(), nil)
+	require.NoError(t, err)
+	t.Cleanup(chain.Stop)
+
+	genesis := chain.Genesis()
+	rawdb.DeleteBody(db, genesis.Hash(), 0)
+	emptyHeader := &types.Header{
+		TxHash: types.EmptyTxsHash, UncleHash: types.EmptyUncleHash, ReceiptHash: types.EmptyReceiptsHash,
+	}
+	empty := GetReceiptsRequest{genesis.Hash()}
+	for _, n := range []uint64{1, 2, 3} {
+		header := types.CopyHeader(emptyHeader)
+		header.Number = new(big.Int).SetUint64(n)
+		rawdb.WriteHeader(db, header)
+		empty = append(empty, header.Hash())
+	}
+	// Exercise both absent receipts and an explicitly stored empty list.
+	rawdb.WriteReceipts(db, empty[2], 2, nil)
+	require.Equal(t, rlp.RawValue(rlp.EmptyList), chain.GetReceiptsRLP(empty[2]))
+	for _, hash := range empty {
+		require.Empty(t, chain.GetBodyRLP(hash))
+	}
+
+	missingBody := types.CopyHeader(emptyHeader)
+	missingBody.Number = big.NewInt(4)
+	missingBody.TxHash = common.Hash{1}
+	rawdb.WriteHeader(db, missingBody)
+	missingReceipts := types.CopyHeader(emptyHeader)
+	missingReceipts.Number = big.NewInt(5)
+	missingReceipts.ReceiptHash = common.Hash{2}
+	rawdb.WriteHeader(db, missingReceipts)
+
+	t.Run("eth69", func(t *testing.T) {
+		query := append(append(GetReceiptsRequest(nil), empty...),
+			missingBody.Hash(), missingReceipts.Hash(), common.Hash{3})
+		responses := ServiceGetReceiptsQuery69(chain, query)
+		require.Len(t, responses, len(empty))
+		for _, response := range responses {
+			require.Equal(t, rlp.RawValue(rlp.EmptyList), response)
+		}
+	})
+	t.Run("eth68", func(t *testing.T) {
+		// Explicitly stored empty receipts also go through body conversion in eth/68.
+		require.Equal(t, []rlp.RawValue{rlp.EmptyList}, ServiceGetReceiptsQuery68(chain, GetReceiptsRequest{empty[2]}))
+	})
 }
