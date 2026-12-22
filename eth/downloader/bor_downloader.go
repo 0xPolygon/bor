@@ -1676,7 +1676,7 @@ func invalidHeaderChainError(headers []*types.Header, hashes []common.Hash, inde
 		log.Warn("Invalid header encountered", "number", headers[index].Number, "hash", hashes[index], "parent", headers[index].ParentHash, "err", err)
 	}
 	if localInterruption {
-		return fmt.Errorf("%w: %w", errInvalidChain, err)
+		return err
 	}
 	return fmt.Errorf("%w: %v", errInvalidChain, err)
 }
@@ -2224,6 +2224,9 @@ func (d *Downloader) commitSnapSyncData(results []*fetchResult, stateSync *state
 
 	if index, err := d.blockchain.InsertReceiptChain(blocks, receipts, d.ancientLimit); err != nil {
 		log.Debug("Downloaded item processing failed", "number", results[index].Header.Number, "hash", results[index].Header.Hash(), "err", err)
+		if errors.Is(err, consensus.ErrEngineStopped) || errors.Is(err, core.ErrInsertionInterrupted) {
+			return err
+		}
 		return fmt.Errorf("%w: %v", errInvalidChain, err)
 	}
 

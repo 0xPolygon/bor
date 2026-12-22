@@ -22,6 +22,7 @@ import (
 	"github.com/ethereum/go-ethereum/eth/protocols/eth"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/rlp"
 )
 
 type gatedHeaderVerifier struct {
@@ -321,7 +322,30 @@ func TestInvalidHeaderChainErrorDoesNotExposeDeadline(t *testing.T) {
 	}
 }
 
-type shutdownTestChain struct{ BlockChain }
+func TestInvalidHeaderChainErrorReturnsLocalInterrupt(t *testing.T) {
+	header := &types.Header{Number: big.NewInt(1)}
+	for _, interrupt := range []error{core.ErrInsertionInterrupted, consensus.NewEngineStoppedError(context.Canceled)} {
+		err := invalidHeaderChainError([]*types.Header{header}, []common.Hash{header.Hash()}, 0, interrupt)
+		if !errors.Is(err, interrupt) {
+			t.Errorf("local interruption %v lost its cause: %v", interrupt, err)
+		}
+		if errors.Is(err, errInvalidChain) {
+			t.Errorf("local interruption %v classified as invalid chain: %v", interrupt, err)
+		}
+		if reason, ok := classifySyncFailure(err); ok {
+			t.Errorf("local interruption %v classified for peer response %q", interrupt, reason)
+		}
+	}
+}
+
+type shutdownTestChain struct {
+	BlockChain
+	insertReceiptErr error
+}
+
+func (c *shutdownTestChain) InsertReceiptChain(types.Blocks, []rlp.RawValue, uint64) (int, error) {
+	return 0, c.insertReceiptErr
+}
 
 func (*shutdownTestChain) GetTd(common.Hash, uint64) *big.Int { return big.NewInt(100) }
 func (*shutdownTestChain) CurrentBlock() *types.Header {
@@ -343,6 +367,27 @@ type shutdownTestLightChain struct {
 
 func (c *shutdownTestLightChain) InsertHeaderChain([]*types.Header) (int, error) {
 	return 0, c.insertErr
+}
+
+func TestSnapReceiptImportReturnsLocalInterrupt(t *testing.T) {
+	d := &Downloader{
+		blockchain: &shutdownTestChain{insertReceiptErr: core.ErrInsertionInterrupted},
+		quitCh:     make(chan struct{}),
+	}
+	results := []*fetchResult{{
+		Header:   &types.Header{Number: big.NewInt(1)},
+		Receipts: rlp.RawValue{},
+	}}
+	err := d.commitSnapSyncData(results, &stateSync{})
+	if !errors.Is(err, core.ErrInsertionInterrupted) {
+		t.Fatalf("receipt insertion interruption = %v, want %v", err, core.ErrInsertionInterrupted)
+	}
+	if errors.Is(err, errInvalidChain) {
+		t.Fatalf("receipt insertion interruption classified as invalid chain: %v", err)
+	}
+	if reason, ok := classifySyncFailure(err); ok {
+		t.Fatalf("receipt insertion interruption classified for peer response %q", reason)
+	}
 }
 
 func TestSnapHeaderImportPreservesShutdownClassification(t *testing.T) {
