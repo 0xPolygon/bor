@@ -594,8 +594,7 @@ func txDependencyValidPreValencia(chainConfig *params.ChainConfig, number *big.I
 		return true
 	}
 
-	var txDep [][]uint64
-	return rlp.DecodeBytes(raw, &txDep) == nil
+	return isTxDependencyEncoding(raw)
 }
 
 // DecodeBlockExtraData decodes the full BlockExtraData struct from the header's
