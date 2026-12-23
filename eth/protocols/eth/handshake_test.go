@@ -17,15 +17,45 @@
 package eth
 
 import (
+	"bytes"
 	"errors"
+	"io"
 	"math/big"
 	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/forkid"
 	"github.com/ethereum/go-ethereum/p2p"
 	"github.com/ethereum/go-ethereum/p2p/enode"
+	"github.com/ethereum/go-ethereum/rlp"
 )
+
+func TestRoutedStatusPayload(t *testing.T) {
+	app, remote := p2p.MsgPipe()
+	defer app.Close()
+	defer remote.Close()
+	rw := p2p.NewMultiChannelRoutedMsgReadWriter(remote, ethSidecarChannelForMsg)
+	defer rw.(io.Closer).Close()
+	peer := &Peer{rw: rw}
+	status, err := rlp.EncodeToBytes(&StatusPacket69{ProtocolVersion: ETH69, TD: new(big.Int)})
+	require.NoError(t, err)
+	// Deliver the trailing byte separately so the RLP reader cannot prefetch it.
+	payload := io.MultiReader(bytes.NewReader(status), bytes.NewReader([]byte{0}))
+	sent := make(chan error, 1)
+	go func() {
+		sent <- app.WriteMsg(p2p.Msg{Code: StatusMsg, Size: uint32(len(status) + 1), Payload: payload})
+	}()
+	require.NoError(t, peer.readStatusMsg(new(StatusPacket69)))
+	select {
+	case err := <-sent:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("status payload still pending")
+	}
+}
 
 // Tests that handshake failures are detected and reported correctly.
 func TestHandshake69(t *testing.T) { testHandshake(t, ETH69) }

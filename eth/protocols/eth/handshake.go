@@ -187,7 +187,8 @@ func (p *Peer) readStatusMsg(dst any) error {
 	if err := msg.Decode(dst); err != nil {
 		return err
 	}
-	return nil
+	// The routed reader waits for the entire frame before forwarding the next message.
+	return msg.Discard()
 }
 
 func waitForHandshake(errc <-chan error, p *Peer) error {

@@ -214,6 +214,105 @@ func TestConfigBootnodesDefault(t *testing.T) {
 	})
 }
 
+func TestBulkPortHCL(t *testing.T) {
+	const base = "gpo {}\nminer {}\njsonrpc {\nhttp {}\nws {}\ntimeouts {}\n}\np2p {\nbulk-sidecar = true\n"
+	for _, tc := range []struct {
+		name, setting string
+		want          uint64
+	}{
+		{"default", "", 30304},
+		{"ephemeral", "bulk-port = 0", 0},
+		{"custom", "bulk-port = 30305", 30305},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.hcl")
+			require.NoError(t, os.WriteFile(path, []byte(base+tc.setting+"\n}\n"), 0o600))
+			config, err := readConfigFile(path)
+			require.NoError(t, err)
+			require.True(t, config.P2P.EnableBulkSidecar)
+			require.Equal(t, tc.want, config.P2P.BulkPort)
+		})
+	}
+}
+
+func TestConfigBuildNodeBulkSidecar(t *testing.T) {
+	config := DefaultConfig()
+	config.P2P.EnableBulkSidecar = true
+	config.P2P.BulkPort = 30304
+	config.P2P.Bind = "0.0.0.0"
+
+	cfg, err := config.buildNode(log.Root())
+	assert.NoError(t, err)
+	assert.True(t, cfg.P2P.EnableBulkSidecar)
+	assert.Equal(t, "0.0.0.0:30304", cfg.P2P.BulkListenAddr)
+	for _, bind := range []string{"::1", "[::1]"} {
+		config.P2P.Bind = bind
+		cfg, err := config.buildNode(log.Root())
+		if assert.NoError(t, err) {
+			assert.Equal(t, "[::1]:30304", cfg.P2P.BulkListenAddr)
+			assert.Equal(t, "[::1]:30303", cfg.P2P.ListenAddr)
+		}
+	}
+	for _, port := range []uint64{0, 65535, 65536, ^uint64(0)} {
+		config.P2P.BulkPort = port
+		_, err := config.buildNode(log.Root())
+		if port <= 65535 {
+			assert.NoError(t, err)
+		} else {
+			assert.ErrorContains(t, err, "bulk port out of range")
+		}
+	}
+}
+
+func TestConfigBuildNodeBulkPortCollidesWithDiscovery(t *testing.T) {
+	newConfig := func() *Config {
+		config := DefaultConfig()
+		config.P2P.EnableBulkSidecar = true
+		config.P2P.Port = 30304
+		config.P2P.BulkPort = 30304
+		return config
+	}
+
+	_, err := newConfig().buildNode(log.Root())
+	assert.ErrorContains(t, err, "bulk-port 30304 must differ from port 30304")
+
+	for name, adjust := range map[string]func(*Config){
+		"sidecar disabled":   func(c *Config) { c.P2P.EnableBulkSidecar = false },
+		"discovery disabled": func(c *Config) { c.P2P.NoDiscover = true },
+		"developer mode":     func(c *Config) { c.Developer.Enabled = true },
+		"distinct ports":     func(c *Config) { c.P2P.BulkPort = 30305 },
+		"ephemeral ports":    func(c *Config) { c.P2P.Port, c.P2P.BulkPort = 0, 0 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			config := newConfig()
+			adjust(config)
+			_, err := config.buildNode(log.Root())
+			assert.NoError(t, err)
+		})
+	}
+}
+
+func TestServerQUICDocumentation(t *testing.T) {
+	document, err := os.ReadFile(filepath.Join("..", "..", "..", "docs", "cli", "server.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	generated := new(Command).MarkDown()
+	for _, name := range []string{"bulk-sidecar", "bulk-port", "bor.heimdall"} {
+		t.Run(name, func(t *testing.T) {
+			prefix := "- ```" + name + "```:"
+			for _, line := range strings.Split(generated, "\n") {
+				if strings.HasPrefix(line, prefix) {
+					assert.Contains(t, string(document), line)
+					return
+				}
+			}
+			t.Fatalf("missing generated option %s", name)
+		})
+	}
+	assert.Contains(t, string(document), "h3://host:port")
+}
+
 func TestMakePasswordListFromFile(t *testing.T) {
 	t.Parallel()
 

@@ -9,3 +9,5 @@ tests/testdata
 data/
 dist/
 cover.out
+.gocache
+.gomodcache
