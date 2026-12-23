@@ -1331,16 +1331,16 @@ func TestDeferredAnnounceCacheHasWitnessSizeWithin(t *testing.T) {
 	}, "p1")
 	ceiling := func(signedSize uint64) uint64 { return 3 * signedSize }
 
-	require.True(t, c.hasWitnessSizeWithin(hash, 300, ceiling), "a body exactly at the ceiling is within band")
-	require.False(t, c.hasWitnessSizeWithin(hash, 301, ceiling), "one byte over the ceiling is out of band")
-	require.False(t, c.hasWitnessSizeWithin(common.HexToHash("0xe2"), 1, ceiling), "unknown block matches nothing")
+	require.True(t, c.hasWitnessSizeWithin(hash, 1, 300, ceiling), "a body exactly at the ceiling is within band")
+	require.False(t, c.hasWitnessSizeWithin(hash, 1, 301, ceiling), "one byte over the ceiling is out of band")
+	require.False(t, c.hasWitnessSizeWithin(common.HexToHash("0xe2"), 1, 1, ceiling), "unknown block matches nothing")
 
 	c.mu.Lock()
 	for _, e := range c.entries[hash] {
 		e.receivedAt = time.Now().Add(-2 * wit2AnnounceTTL)
 	}
 	c.mu.Unlock()
-	require.False(t, c.hasWitnessSizeWithin(hash, 300, ceiling), "an expired candidate must not bind a body")
+	require.False(t, c.hasWitnessSizeWithin(hash, 1, 300, ceiling), "an expired candidate must not bind a body")
 }
 
 // TestFetcherWitnessPenaltiesAreWiredToHandler pins the newHandler wiring of the
@@ -1371,5 +1371,5 @@ func TestFetcherWitnessPenaltiesAreWiredToHandler(t *testing.T) {
 }
 
 func (c *deferredAnnounceCache) put(ann wit.SignedWitnessAnnouncement, peerID string) {
-	c.putObserved(ann, peerID, nil)
+	c.putObserved(ann, peerID, nil, false)
 }

@@ -246,8 +246,9 @@ func (h *witHandler) acceptDeferredBroadcast(peer *wit.Peer, witness *stateless.
 	// time, and import validates the content.
 	hh := (*handler)(h)
 	bodyHash := stateless.WitnessCommitHash(bodyBytes)
-	hashMatch := hh.deferredAnnounces.hasWitnessHash(hash, bodyHash)
-	if !hashMatch && !hh.deferredAnnounces.hasWitnessSizeWithin(hash, uint64(len(bodyBytes)), hh.witnessSizeCeiling) {
+	number := witness.Header().Number.Uint64()
+	hashMatch := hh.deferredAnnounces.hasWitnessHash(hash, number, bodyHash)
+	if !hashMatch && !hh.deferredAnnounces.hasWitnessSizeWithin(hash, number, uint64(len(bodyBytes)), hh.witnessSizeCeiling) {
 		wit2BroadcastOversizeMeter.Mark(1)
 		peer.Log().Warn("wit2: broadcast witness exceeds the size band of every deferred announce; dropping",
 			"blockHash", hash, "received", len(bodyBytes))
@@ -383,7 +384,8 @@ func (h *witHandler) acceptSignedAnnouncement(peer *wit.Peer, ann wit.SignedWitn
 	if !headerAvailable {
 		peer.Log().Debug("wit2: header not yet local for announced block; deferring announce",
 			"blockHash", ann.BlockHash, "blockNumber", ann.BlockNumber)
-		(*handler)(h).deferredAnnounces.putObserved(ann, peer.ID(), peer.Observer())
+		producer := (*handler)(h).isCachedSpanProducer(signer, ann.BlockNumber)
+		(*handler)(h).deferredAnnounces.putObserved(ann, peer.ID(), peer.Observer(), producer)
 		return false
 	}
 	wit2NotValidatorMeter.Mark(1)
