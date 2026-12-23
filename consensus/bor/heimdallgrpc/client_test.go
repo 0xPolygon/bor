@@ -11,8 +11,12 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/ethereum/go-ethereum/metrics"
+
 	borTypes "github.com/0xPolygon/heimdall-v2/x/bor/types"
+	checkpointTypes "github.com/0xPolygon/heimdall-v2/x/checkpoint/types"
 	clerkTypes "github.com/0xPolygon/heimdall-v2/x/clerk/types"
+	milestoneTypes "github.com/0xPolygon/heimdall-v2/x/milestone/types"
 )
 
 type stalledBorServer struct {
@@ -38,6 +42,39 @@ func (stalledClerkServer) GetRecordListWithTime(ctx context.Context, _ *clerkTyp
 	return nil, ctx.Err()
 }
 
+type stalledCheckpointServer struct {
+	checkpointTypes.UnimplementedQueryServer
+}
+
+func (stalledCheckpointServer) GetAckCount(ctx context.Context, _ *checkpointTypes.QueryAckCountRequest) (*checkpointTypes.QueryAckCountResponse, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (stalledCheckpointServer) GetCheckpointLatest(ctx context.Context, _ *checkpointTypes.QueryCheckpointLatestRequest) (*checkpointTypes.QueryCheckpointLatestResponse, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (stalledCheckpointServer) GetCheckpoint(ctx context.Context, _ *checkpointTypes.QueryCheckpointRequest) (*checkpointTypes.QueryCheckpointResponse, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+type stalledMilestoneServer struct {
+	milestoneTypes.UnimplementedQueryServer
+}
+
+func (stalledMilestoneServer) GetMilestoneCount(ctx context.Context, _ *milestoneTypes.QueryCountRequest) (*milestoneTypes.QueryCountResponse, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (stalledMilestoneServer) GetLatestMilestone(ctx context.Context, _ *milestoneTypes.QueryLatestMilestoneRequest) (*milestoneTypes.QueryLatestMilestoneResponse, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
 // newStalledHeimdall also returns the time left on the deadline of the
 // first request it receives, so tests can check which timeout was applied.
 func newStalledHeimdall(t *testing.T) (string, <-chan time.Duration) {
@@ -58,6 +95,8 @@ func newStalledHeimdall(t *testing.T) (string, <-chan time.Duration) {
 	}))
 	borTypes.RegisterQueryServer(srv, &stalledBorServer{})
 	clerkTypes.RegisterQueryServer(srv, &stalledClerkServer{})
+	checkpointTypes.RegisterQueryServer(srv, &stalledCheckpointServer{})
+	milestoneTypes.RegisterQueryServer(srv, &stalledMilestoneServer{})
 
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)
@@ -84,6 +123,26 @@ func TestRequestsHonorConfiguredTimeout(t *testing.T) {
 		}},
 		{"StateSyncEvents", func(ctx context.Context, c *HeimdallGRPCClient) error {
 			_, err := c.StateSyncEvents(ctx, 1, time.Now().Unix())
+			return err
+		}},
+		{"FetchCheckpointCount", func(ctx context.Context, c *HeimdallGRPCClient) error {
+			_, err := c.FetchCheckpointCount(ctx)
+			return err
+		}},
+		{"FetchLatestCheckpoint", func(ctx context.Context, c *HeimdallGRPCClient) error {
+			_, err := c.FetchCheckpoint(ctx, -1)
+			return err
+		}},
+		{"FetchCheckpoint", func(ctx context.Context, c *HeimdallGRPCClient) error {
+			_, err := c.FetchCheckpoint(ctx, 1)
+			return err
+		}},
+		{"FetchMilestoneCount", func(ctx context.Context, c *HeimdallGRPCClient) error {
+			_, err := c.FetchMilestoneCount(ctx)
+			return err
+		}},
+		{"FetchMilestone", func(ctx context.Context, c *HeimdallGRPCClient) error {
+			_, err := c.FetchMilestone(ctx)
 			return err
 		}},
 	}
@@ -119,4 +178,27 @@ func TestUnsetTimeoutFallsBackToDefault(t *testing.T) {
 	defer client.Close()
 
 	require.Equal(t, defaultTimeout, client.timeout)
+}
+
+// Not parallel: it reads the package-level checkpoint request meters, which the
+// parallel timeout test also marks.
+func TestFetchCheckpointFailureIsRecordedAsFailure(t *testing.T) {
+	valid := metrics.GetOrRegisterMeter("client/requests/checkpoint/valid", nil)
+	invalid := metrics.GetOrRegisterMeter("client/requests/checkpoint/invalid", nil)
+
+	for _, number := range []int64{-1, 1} {
+		addr, _ := newStalledHeimdall(t)
+		client, err := NewHeimdallGRPCClient(addr, "http://127.0.0.1:1", 100*time.Millisecond)
+		require.NoError(t, err)
+
+		validBefore, invalidBefore := valid.Snapshot().Count(), invalid.Snapshot().Count()
+
+		_, err = client.FetchCheckpoint(t.Context(), number)
+		require.Error(t, err)
+
+		require.Equal(t, validBefore, valid.Snapshot().Count(), "number=%d: failed request counted as valid", number)
+		require.Equal(t, invalidBefore+1, invalid.Snapshot().Count(), "number=%d: failed request not counted as invalid", number)
+
+		client.Close()
+	}
 }
