@@ -46,8 +46,20 @@ var ProtocolVersions = []uint{ETH69, ETH68}
 // different protocol versions.
 var protocolLengths = map[uint]uint64{ETH68: 17, ETH69: 18}
 
-// maxMessageSize is the maximum cap on the size of a protocol message.
-const maxMessageSize = 10 * 1024 * 1024
+const (
+	maxMessageSize = 10 * 1024 * 1024
+
+	// maxReceiptsMessageSize is the largest receipts payload an RLPx frame can
+	// carry: the frame size field is 24 bits and also covers the message code.
+	maxReceiptsMessageSize = (1 << 24) - 2
+)
+
+func maxMessageSizeFor(code uint64) uint64 {
+	if code == ReceiptsMsg {
+		return maxReceiptsMessageSize
+	}
+	return maxMessageSize
+}
 
 const (
 	StatusMsg                     = 0x00
