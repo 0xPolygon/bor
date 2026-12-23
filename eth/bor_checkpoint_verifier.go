@@ -11,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/metrics"
+	"github.com/ethereum/go-ethereum/miner"
 	"github.com/ethereum/go-ethereum/rpc"
 )
 
@@ -181,9 +182,11 @@ func borVerify(ctx context.Context, eth *Ethereum, handler *ethHandler, start ui
 		}
 
 		if len(canonicalChain) > 0 {
-			if reorgToFinalized(eth, head, rewindTo, canonicalChain) {
+			rewindPaused(eth, head, rewindTo, func() {
+				// The insert is best-effort and a partial insert still counts.
+				insertFinalized(eth, canonicalChain)
 				ethHandler.downloader.PurgeMilestonesAfter(rewindTo)
-			}
+			})
 			return hash, errHashMismatch
 		}
 
@@ -195,14 +198,11 @@ func borVerify(ctx context.Context, eth *Ethereum, handler *ethHandler, start ui
 			log.Warn("Milestone mismatch: rewinding to attested canonical ancestor without local sidechain; canonical chain will resync from peers",
 				"head", head, "rewindTo", rewindTo, "start", start, "end", end)
 
-			defer pauseMiner(eth)()
-			if err := rewind(eth, head, rewindTo); err != nil {
-				// Chain still on bad fork; keep whitelist intact rather than weakening.
-				return hash, errHashMismatch
-			}
 			// Stale future-fork entries would reject canonical peers via
 			// IsValidChain / IsReorgAllowed / IsFutureMilestoneCompatible.
-			ethHandler.downloader.PurgeMilestonesAfter(rewindTo)
+			rewindPaused(eth, head, rewindTo, func() {
+				ethHandler.downloader.PurgeMilestonesAfter(rewindTo)
+			})
 			return hash, errHashMismatch
 		}
 
@@ -229,23 +229,25 @@ func borVerify(ctx context.Context, eth *Ethereum, handler *ethHandler, start ui
 	return hash, nil
 }
 
-// reorgToFinalized rewinds head to rewindTo and inserts canonicalChain. Returns
-// true if head actually moved (the insert is best-effort and a partial insert
-// still counts).
-func reorgToFinalized(eth *Ethereum, head uint64, rewindTo uint64, canonicalChain []*types.Block) bool {
-	if len(canonicalChain) == 0 {
-		log.Warn("Refusing to reorg finalized without canonical chain",
-			"head", head, "rewindTo", rewindTo)
-		return false
-	}
+// rearmFinality re-arms the producer's finality gate. Var for tests.
+var rearmFinality = func(m *miner.Miner, floor uint64) { m.RearmFinalityGrace(floor) }
 
+// rewindPaused rewinds head to rewindTo and, if that succeeded, runs then
+// (canonical insert, whitelist purge) with the miner paused throughout. The
+// finality gate is re-armed right before the miner restarts, so a restarted
+// producer can't latch on a milestone that then purges. A failed rewind
+// leaves the chain, and so the whitelist, on the bad fork untouched.
+func rewindPaused(eth *Ethereum, head uint64, rewindTo uint64, then func()) {
 	defer pauseMiner(eth)()
 
 	if err := rewind(eth, head, rewindTo); err != nil {
-		return false
+		return
 	}
-	insertFinalized(eth, canonicalChain)
-	return true
+	then()
+
+	if eth.Miner() != nil {
+		rearmFinality(eth.Miner(), rewindTo)
+	}
 }
 
 // pauseMiner stops the miner and returns a restart function for the caller to
