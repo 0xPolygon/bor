@@ -48,6 +48,7 @@ func (evm *EVM) runSwitch(
 
 	for {
 		if interrupt.Load() {
+			evm.interrupted = true
 			opcodeCommitInterruptCounter.Inc(1)
 			return nil, ErrInterrupt
 		}

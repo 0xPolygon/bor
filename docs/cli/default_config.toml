@@ -137,6 +137,11 @@ devfakeauthor = false
   base-fee-change-denominator = 0
   prefetch = false
   prefetch-gaslimit-percent = 100
+  heavywarm = true
+  heavywarm-gas = 2000000
+  heavywarm-workers = 4
+  heavywarm-queue = 256
+  heavywarm-persender = 4
   disable-pending-block = false
 
 [jsonrpc]

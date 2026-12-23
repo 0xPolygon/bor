@@ -1560,6 +1560,7 @@ func (c *Command) Flags(config *Config) *flagset.Flagset {
 
 	c.registerSequencerFlags(f)
 	c.registerConditionalTxPoolFlags(f)
+	c.registerHeavyWarmFlags(f)
 	c.registerLocalTxPoolFlags(f)
 
 	return f
@@ -1688,6 +1689,45 @@ func (c *Command) registerConditionalTxPoolFlags(f *flagset.Flagset) {
 		Value:   &c.cliConfig.TxPool.ConditionalSlots,
 		Default: c.cliConfig.TxPool.ConditionalSlots,
 		Group:   "Transaction Pool",
+	})
+}
+
+// registerHeavyWarmFlags registers the miner.heavywarm flags (heavy-tx warmer).
+func (c *Command) registerHeavyWarmFlags(f *flagset.Flagset) {
+	f.BoolFlag(&flagset.BoolFlag{
+		Name:    "miner.heavywarm",
+		Usage:   "Execute heavy pool transactions once on arrival to cache their state, and (with continuous building) skip a heavy transaction for a build pass while its warm is queued or running",
+		Value:   &c.cliConfig.Sealer.HeavyWarm,
+		Default: c.cliConfig.Sealer.HeavyWarm,
+		Group:   "Sealer",
+	})
+	f.Uint64Flag(&flagset.Uint64Flag{
+		Name:    "miner.heavywarm.gas",
+		Usage:   "Minimum gas limit of a transaction warmed by miner.heavywarm (0 = default)",
+		Value:   &c.cliConfig.Sealer.HeavyWarmGas,
+		Default: c.cliConfig.Sealer.HeavyWarmGas,
+		Group:   "Sealer",
+	})
+	f.IntFlag(&flagset.IntFlag{
+		Name:    "miner.heavywarm.workers",
+		Usage:   "Number of concurrent heavy-transaction warm runs",
+		Value:   &c.cliConfig.Sealer.HeavyWarmWorkers,
+		Default: c.cliConfig.Sealer.HeavyWarmWorkers,
+		Group:   "Sealer",
+	})
+	f.IntFlag(&flagset.IntFlag{
+		Name:    "miner.heavywarm.queue",
+		Usage:   "Maximum number of queued heavy-transaction warms (lowest fee evicted first)",
+		Value:   &c.cliConfig.Sealer.HeavyWarmQueue,
+		Default: c.cliConfig.Sealer.HeavyWarmQueue,
+		Group:   "Sealer",
+	})
+	f.IntFlag(&flagset.IntFlag{
+		Name:    "miner.heavywarm.persender",
+		Usage:   "Maximum number of queued and running heavy-transaction warms per sender",
+		Value:   &c.cliConfig.Sealer.HeavyWarmPerSender,
+		Default: c.cliConfig.Sealer.HeavyWarmPerSender,
+		Group:   "Sealer",
 	})
 }
 
