@@ -3110,8 +3110,7 @@ func TestFetchAndCommitSpan_ChainIDMismatch(t *testing.T) {
 	h := &types.Header{Number: big.NewInt(64), ParentHash: genesis.Hash()}
 
 	err := b.FetchAndCommitSpan(context.Background(), 1, statedb, h, statefull.ChainContext{Chain: chain.HeaderChain(), Bor: b})
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "doesn't match")
+	require.ErrorIs(t, err, errSpanChainIdMismatch)
 }
 
 func TestFetchAndCommitSpan_NilResponse(t *testing.T) {

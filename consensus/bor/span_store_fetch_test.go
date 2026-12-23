@@ -315,7 +315,7 @@ func TestSpanStore_SpanByBlockNumber_FaultySpanResponse(t *testing.T) {
 		wantMsg string
 	}{
 		{name: "no span", wantMsg: "span not found for id 2"},
-		{name: "no selected producers", span: &types.Span{Id: 2, StartBlock: 256, EndBlock: 319}, wantMsg: "span 2 has empty SelectedProducers, possibly incomplete"},
+		{name: "no selected producers", span: &types.Span{Id: 2, StartBlock: 256, EndBlock: 319, BorChainId: "1337"}, wantMsg: "span 2 has empty SelectedProducers, possibly incomplete"},
 		{name: "fetch panics", panics: true, wantMsg: "fetching span 2: unexpected response"},
 	}
 
