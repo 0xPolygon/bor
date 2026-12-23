@@ -69,6 +69,7 @@ func TestCalcExcessBlobGas(t *testing.T) {
 	for i, tt := range tests {
 		blobGasUsed := uint64(tt.blobs) * params.BlobTxBlobGasPerBlob
 		header := &types.Header{
+			Number:        big.NewInt(0),
 			ExcessBlobGas: &tt.excess,
 			BlobGasUsed:   &blobGasUsed,
 		}
@@ -93,7 +94,7 @@ func TestCalcBlobFee(t *testing.T) {
 	}
 	for i, tt := range tests {
 		config := &params.ChainConfig{LondonBlock: big.NewInt(0), CancunBlock: big.NewInt(0), BlobScheduleConfig: params.DefaultBlobSchedule}
-		header := &types.Header{ExcessBlobGas: &tt.excessBlobGas}
+		header := &types.Header{Number: big.NewInt(1), ExcessBlobGas: &tt.excessBlobGas}
 		have := CalcBlobFee(config, header)
 		if have.Int64() != tt.blobfee {
 			t.Errorf("test %d: blobfee mismatch: have %v want %v", i, have, tt.blobfee)
@@ -127,6 +128,7 @@ func TestCalcBlobFeePostOsaka(t *testing.T) {
 				Osaka:  params.DefaultOsakaBlobConfig,
 			}}
 		parent := &types.Header{
+			Number:        big.NewInt(0),
 			ExcessBlobGas: &tt.excessBlobGas,
 			BlobGasUsed:   &tt.blobGasUsed,
 			BaseFee:       big.NewInt(int64(tt.basefee)),
@@ -220,6 +222,95 @@ func TestCalcExcessBlobGasEIP7918(t *testing.T) {
 		if got != tc.wantExcessGas {
 			t.Fatalf("%s: excess-blob-gas mismatch – have %d, want %d",
 				tc.name, got, tc.wantExcessGas)
+		}
+	}
+}
+
+func TestBlobScheduleFollowsBlockNumber(t *testing.T) {
+	cfg := *params.BorMainnetChainConfig
+	cfg.BlobScheduleConfig = params.DefaultBlobSchedule
+	if err := cfg.CheckConfigForkOrder(); err != nil {
+		t.Fatal(err)
+	}
+	cancun, prague := cfg.CancunBlock.Uint64(), cfg.PragueBlock.Uint64()
+
+	tests := []struct {
+		name   string
+		number uint64
+		want   *params.BlobConfig
+	}{
+		{"london", cfg.LondonBlock.Uint64(), nil},
+		{"before cancun", cancun - 1, nil},
+		{"cancun", cancun, params.DefaultCancunBlobConfig},
+		{"before prague", prague - 1, params.DefaultCancunBlobConfig},
+		{"prague", prague, params.DefaultPragueBlobConfig},
+		{"after prague", prague + 1, params.DefaultPragueBlobConfig},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			wantMax := 0
+			if tt.want != nil {
+				wantMax = tt.want.Max
+			}
+			if got := MaxBlobsPerBlock(&cfg, tt.number); got != wantMax {
+				t.Fatalf("max blobs: have %d, want %d", got, wantMax)
+			}
+
+			excess := uint64(10 * 1024 * 1024)
+			header := &types.Header{Number: new(big.Int).SetUint64(tt.number), ExcessBlobGas: &excess}
+			if tt.want == nil {
+				defer func() {
+					if recover() == nil {
+						t.Fatal("expected CalcBlobFee to panic before cancun")
+					}
+				}()
+				CalcBlobFee(&cfg, header)
+				return
+			}
+			fee := CalcBlobFee(&cfg, header)
+			want := fakeExponential(minBlobGasPrice, new(big.Int).SetUint64(excess), new(big.Int).SetUint64(tt.want.UpdateFraction))
+			if fee.Cmp(want) != 0 {
+				t.Fatalf("blob fee: have %v, want %v", fee, want)
+			}
+		})
+	}
+}
+
+func TestCalcExcessBlobGasUsesHeadNumber(t *testing.T) {
+	cfg := *params.BorMainnetChainConfig
+	cfg.BlobScheduleConfig = params.DefaultBlobSchedule
+	used := uint64(params.DefaultPragueBlobConfig.Max) * params.BlobTxBlobGasPerBlob
+
+	tests := []struct {
+		name   string
+		parent uint64
+		target int
+	}{
+		{"parent before cancun", cfg.CancunBlock.Uint64() - 1, params.DefaultCancunBlobConfig.Target},
+		{"parent before prague", cfg.PragueBlock.Uint64() - 1, params.DefaultPragueBlobConfig.Target},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			excess := uint64(0)
+			parent := &types.Header{Number: new(big.Int).SetUint64(tt.parent), ExcessBlobGas: &excess, BlobGasUsed: &used}
+			want := used - uint64(tt.target)*params.BlobTxBlobGasPerBlob
+			if got := CalcExcessBlobGas(&cfg, parent, 0); got != want {
+				t.Fatalf("have %d, want %d", got, want)
+			}
+		})
+	}
+}
+
+func TestNoBlobScheduleIsInert(t *testing.T) {
+	for _, cfg := range []*params.ChainConfig{params.BorMainnetChainConfig, params.AmoyChainConfig} {
+		for _, n := range []uint64{0, cfg.CancunBlock.Uint64(), cfg.PragueBlock.Uint64() + 1} {
+			if got := MaxBlobsPerBlock(cfg, n); got != 0 {
+				t.Fatalf("chain %v block %d: max blobs %d, want 0", cfg.ChainID, n, got)
+			}
+			parent := &types.Header{Number: new(big.Int).SetUint64(n)}
+			if got := CalcExcessBlobGas(cfg, parent, 0); got != 0 {
+				t.Fatalf("chain %v block %d: excess %d, want 0", cfg.ChainID, n, got)
+			}
 		}
 	}
 }
