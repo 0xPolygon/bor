@@ -47,6 +47,11 @@ type DatabaseOptions struct {
 	BlockPruneEnabled   bool
 	Stateless           bool
 	WitnessFileStore    bool
+
+	// LevelDB holds the compaction settings used when the key-value store is
+	// LevelDB. Pebble ignores them.
+	LevelDB leveldb.LevelDBConfig
+
 	// Ephemeral means that filesystem sync operations should be avoided:
 	// data integrity in the face of a crash is not important. This option
 	// should typically be used in tests.
@@ -120,7 +125,7 @@ func openKeyValueDatabase(o internalOpenOptions) (ethdb.KeyValueStore, error) {
 	}
 	if o.dbEngine == rawdb.DBLeveldb || existingDb == rawdb.DBLeveldb {
 		log.Info("Using leveldb as the backing database")
-		return newLevelDBDatabase(o.directory, o.Cache, o.Handles, o.MetricsNamespace, o.ReadOnly)
+		return newLevelDBDatabase(o.directory, o.Cache, o.Handles, o.MetricsNamespace, o.ReadOnly, o.LevelDB)
 	}
 	// No pre-existing database, no user-requested one either. Default to Pebble.
 	log.Info("Defaulting to pebble as the backing database")
@@ -129,8 +134,8 @@ func openKeyValueDatabase(o internalOpenOptions) (ethdb.KeyValueStore, error) {
 
 // newLevelDBDatabase creates a persistent key-value database without a freezer
 // moving immutable chain segments into cold storage.
-func newLevelDBDatabase(file string, cache int, handles int, namespace string, readonly bool) (ethdb.KeyValueStore, error) {
-	db, err := leveldb.New(file, cache, handles, namespace, readonly)
+func newLevelDBDatabase(file string, cache int, handles int, namespace string, readonly bool, config leveldb.LevelDBConfig) (ethdb.KeyValueStore, error) {
+	db, err := leveldb.NewWithConfig(file, cache, handles, namespace, readonly, config)
 	if err != nil {
 		return nil, err
 	}

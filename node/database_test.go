@@ -1,12 +1,19 @@
 package node
 
 import (
+	"context"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
+	"github.com/syndtr/goleveldb/leveldb/opt"
+
 	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/ethdb/leveldb"
 	"github.com/ethereum/go-ethereum/ethdb/memorydb"
+	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/p2p"
 )
 
@@ -87,6 +94,92 @@ func TestOpenDatabase_WitnessFileStore_Disabled(t *testing.T) {
 	got := ws.ReadWitness(hash)
 	if string(got) != "db-witness" {
 		t.Fatalf("expected DB witness, got %q", got)
+	}
+}
+
+// leveldbOpenLogHandler collects the options that LevelDB logs when it opens a
+// database, together with the database path carried by the logger.
+type leveldbOpenLogHandler struct {
+	attrs []slog.Attr
+	opens chan map[string]any
+}
+
+func (h *leveldbOpenLogHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *leveldbOpenLogHandler) WithGroup(string) slog.Handler            { return h }
+
+func (h *leveldbOpenLogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &leveldbOpenLogHandler{attrs: append(slices.Clip(h.attrs), attrs...), opens: h.opens}
+}
+
+func (h *leveldbOpenLogHandler) Handle(_ context.Context, r slog.Record) error {
+	if r.Message != "Allocated cache and file handles" {
+		return nil
+	}
+	fields := make(map[string]any)
+	for _, a := range h.attrs {
+		fields[a.Key] = a.Value.Any()
+	}
+	r.Attrs(func(a slog.Attr) bool {
+		fields[a.Key] = a.Value.Any()
+		return true
+	})
+	select {
+	case h.opens <- fields:
+	default:
+	}
+	return nil
+}
+
+// TestOpenDatabase_LevelDB_AppliesCompactionSettings verifies that the LevelDB
+// compaction settings in DatabaseOptions reach goleveldb when the node uses the
+// leveldb engine.
+func TestOpenDatabase_LevelDB_AppliesCompactionSettings(t *testing.T) {
+	opens := make(chan map[string]any, 1)
+	previous := log.Root()
+	log.SetDefault(log.NewLogger(&leveldbOpenLogHandler{opens: opens}))
+	t.Cleanup(func() { log.SetDefault(previous) })
+
+	n, err := New(&Config{
+		Name:     "test",
+		DataDir:  t.TempDir(),
+		DBEngine: rawdb.DBLeveldb,
+		P2P:      p2p.Config{MaxPeers: 0},
+	})
+	if err != nil {
+		t.Fatalf("failed to create test node: %v", err)
+	}
+	defer n.Close()
+
+	db, err := n.OpenDatabaseWithOptions("chaindata", DatabaseOptions{
+		DisableFreeze: true,
+		LevelDB: leveldb.LevelDBConfig{
+			CompactionTableSize:           4,
+			CompactionTableSizeMultiplier: 2,
+			CompactionTotalSize:           20,
+			CompactionTotalSizeMultiplier: 5,
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenDatabaseWithOptions failed: %v", err)
+	}
+	defer db.Close()
+
+	want := map[string]any{
+		"database":                      n.ResolvePath("chaindata"),
+		"compactionTableSize":           int64(4 * opt.MiB),
+		"compactionTableSizeMultiplier": 2.0,
+		"compactionTotalSize":           int64(20 * opt.MiB),
+		"compactionTotalSizeMultiplier": 5.0,
+	}
+	select {
+	case got := <-opens:
+		for key, value := range want {
+			if got[key] != value {
+				t.Errorf("%s: got %v, want %v", key, got[key], value)
+			}
+		}
+	default:
+		t.Fatal("opening the database logged no LevelDB options")
 	}
 }
 

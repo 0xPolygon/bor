@@ -86,6 +86,8 @@ type Database struct {
 	log log.Logger // Contextual logger tracking the database path
 }
 
+// LevelDBConfig holds the LevelDB compaction settings. A zero field keeps the
+// goleveldb default for that setting.
 type LevelDBConfig struct {
 	CompactionTableSize           uint64  // LevelDB SSTable/file size in mebibytes
 	CompactionTableSizeMultiplier float64 // Multiplier on LevelDB SSTable/file size
@@ -96,6 +98,11 @@ type LevelDBConfig struct {
 // New returns a wrapped LevelDB object. The namespace is the prefix that the
 // metrics reporting should use for surfacing internal stats.
 func New(file string, cache int, handles int, namespace string, readonly bool) (*Database, error) {
+	return NewWithConfig(file, cache, handles, namespace, readonly, LevelDBConfig{})
+}
+
+// NewWithConfig is like New, but also applies the compaction settings in config.
+func NewWithConfig(file string, cache int, handles int, namespace string, readonly bool, config LevelDBConfig) (*Database, error) {
 	return NewCustom(file, namespace, func(options *opt.Options) {
 		// Ensure we have some minimal caching and file guarantees
 		if cache < minCache {
@@ -108,10 +115,28 @@ func New(file string, cache int, handles int, namespace string, readonly bool) (
 		options.OpenFilesCacheCapacity = handles
 		options.BlockCacheCapacity = cache / 2 * opt.MiB
 		options.WriteBuffer = cache / 4 * opt.MiB // Two of these are used internally
+		config.apply(options)
 		if readonly {
 			options.ReadOnly = true
 		}
 	})
+}
+
+// apply overrides the goleveldb compaction options with the non-zero settings
+// in c.
+func (c LevelDBConfig) apply(options *opt.Options) {
+	if c.CompactionTableSize != 0 {
+		options.CompactionTableSize = int(c.CompactionTableSize * opt.MiB)
+	}
+	if c.CompactionTableSizeMultiplier != 0 {
+		options.CompactionTableSizeMultiplier = c.CompactionTableSizeMultiplier
+	}
+	if c.CompactionTotalSize != 0 {
+		options.CompactionTotalSize = int(c.CompactionTotalSize * opt.MiB)
+	}
+	if c.CompactionTotalSizeMultiplier != 0 {
+		options.CompactionTotalSizeMultiplier = c.CompactionTotalSizeMultiplier
+	}
 }
 
 // NewCustom returns a wrapped LevelDB object. The namespace is the prefix that the
