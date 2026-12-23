@@ -24,6 +24,8 @@ import (
 	"math"
 	"math/big"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -699,5 +701,119 @@ func TestForkIDBorForkSet(t *testing.T) {
 		} else if have.Next != 1000 {
 			t.Errorf("%s missing from the fork ID: have %x", name, have)
 		}
+	}
+}
+
+func withBlockAlloc(config *params.ChainConfig, alloc map[string]interface{}) *params.ChainConfig {
+	cpy := *config
+	bor := *config.Bor
+	bor.BlockAlloc = alloc
+	cpy.Bor = &bor
+	return &cpy
+}
+
+// TestForkIDBlockAllocPresetsUnchanged requires the mainnet, Amoy and Mumbai
+// fork IDs to match what released binaries announce, at every head: none of
+// their existing BlockAlloc heights may add a fork ID entry.
+func TestForkIDBlockAllocPresetsUnchanged(t *testing.T) {
+	for name, tc := range map[string]struct {
+		config  *params.ChainConfig
+		genesis *types.Block
+	}{
+		"mainnet": {params.BorMainnetChainConfig, core.DefaultBorMainnetGenesisBlock().ToBlock()},
+		"amoy":    {params.AmoyChainConfig, core.DefaultAmoyGenesisBlock().ToBlock()},
+		"mumbai":  {params.MumbaiChainConfig, core.DefaultMumbaiGenesisBlock().ToBlock()},
+	} {
+		released := withBlockAlloc(tc.config, nil)
+		releasedForks, _ := gatherForks(released, tc.genesis.Time())
+		heads := []uint64{0, 200_000_000}
+		for key := range tc.config.Bor.BlockAlloc {
+			n, err := strconv.ParseUint(key, 10, 64)
+			if err != nil {
+				t.Fatalf("%s: BlockAlloc key %q", name, key)
+			}
+			// Mumbai doesn't count BlockAlloc heights at all. A height scheduled
+			// with a Bor fork is already in the fork ID, so counting it is a no-op.
+			if name != "mumbai" && !preForkIDBlockAllocs[tc.config.ChainID.Uint64()][n] && !slices.Contains(releasedForks, n) {
+				t.Errorf("%s: BlockAlloc height %d would change the fork ID", name, n)
+			}
+			heads = append(heads, n-1, n, n+1)
+		}
+		for _, head := range heads {
+			if have, want := NewID(tc.config, tc.genesis, head, 0), NewID(released, tc.genesis, head, 0); have != want {
+				t.Errorf("%s at %d: have %x, want %x", name, head, have, want)
+			}
+		}
+	}
+}
+
+// TestForkIDNewBlockAlloc schedules a code swap at a height the chain hasn't
+// frozen: it must enter the fork ID, and a peer that missed it must fail
+// validation after it activates. That includes a height frozen only on the
+// other network.
+func TestForkIDNewBlockAlloc(t *testing.T) {
+	mainnet := core.DefaultBorMainnetGenesisBlock().ToBlock()
+	amoy := core.DefaultAmoyGenesisBlock().ToBlock()
+
+	for name, tc := range map[string]struct {
+		config  *params.ChainConfig
+		genesis *types.Block
+		swap    uint64
+	}{
+		"mainnet":                  {params.BorMainnetChainConfig, mainnet, 100_000_000},
+		"mainnet at amoy's height": {params.BorMainnetChainConfig, mainnet, 51978200},
+		"amoy at mainnet's height": {params.AmoyChainConfig, amoy, 22156660},
+	} {
+		alloc := maps.Clone(tc.config.Bor.BlockAlloc)
+		alloc[strconv.FormatUint(tc.swap, 10)] = map[string]interface{}{}
+		config := withBlockAlloc(tc.config, alloc)
+
+		stale := NewID(tc.config, tc.genesis, tc.swap, 0)
+		if have, want := NewID(config, tc.genesis, tc.swap-1, 0), (ID{Hash: stale.Hash, Next: tc.swap}); have != want {
+			t.Errorf("%s before swap: have %x, want %x", name, have, want)
+		}
+		upgraded := NewID(config, tc.genesis, tc.swap, 0)
+		if upgraded.Hash == stale.Hash || upgraded.Next != stale.Next {
+			t.Errorf("%s after swap: have %x, want a new hash with next fork %d", name, upgraded, stale.Next)
+		}
+		filter := newFilter(config, tc.genesis, func() (uint64, uint64) { return tc.swap, 0 })
+		if err := filter(stale); err != ErrRemoteStale {
+			t.Errorf("%s stale peer after swap: have %v, want %v", name, err, ErrRemoteStale)
+		}
+	}
+}
+
+// TestForkIDBlockAllocSkipped covers the BlockAlloc entries that stay out of
+// the fork ID: any on a chain other than mainnet and Amoy, such as the code
+// swaps a devnet genesis adds at Uburu or through overrides, and keys that
+// never apply because they aren't canonical decimal.
+func TestForkIDBlockAllocSkipped(t *testing.T) {
+	genesis := core.DefaultBorMainnetGenesisBlock().ToBlock()
+	entry := map[string]interface{}{}
+
+	devnet := &params.ChainConfig{ChainID: big.NewInt(4927), Bor: &params.BorConfig{UburuBlock: big.NewInt(128)}}
+	// Truncates to mainnet's chain ID.
+	wide := &params.ChainConfig{ChainID: new(big.Int).Add(new(big.Int).Lsh(big.NewInt(1), 64), big.NewInt(137)), Bor: &params.BorConfig{}}
+	mainnet := params.BorMainnetChainConfig
+	nonCanonical := maps.Clone(mainnet.Bor.BlockAlloc)
+	nonCanonical["0x5f5e100"], nonCanonical["0100000000"] = entry, entry
+
+	for name, tc := range map[string]struct {
+		config *params.ChainConfig
+		alloc  map[string]interface{}
+	}{
+		"devnet":        {devnet, map[string]interface{}{"128": entry, "500": entry}},
+		"no chain id":   {&params.ChainConfig{Bor: &params.BorConfig{}}, map[string]interface{}{"500": entry}},
+		"wide chain id": {wide, map[string]interface{}{"500": entry}},
+		"non-canonical": {mainnet, nonCanonical},
+	} {
+		for _, head := range []uint64{0, 600, 200_000_000} {
+			if have, want := NewID(withBlockAlloc(tc.config, tc.alloc), genesis, head, 0), NewID(tc.config, genesis, head, 0); have != want {
+				t.Errorf("%s at %d: have %x, want %x", name, head, have, want)
+			}
+		}
+	}
+	if forks := borBlockAllocForks(&params.ChainConfig{ChainID: mainnet.ChainID}); forks != nil {
+		t.Fatalf("nil Bor config: have %v, want none", forks)
 	}
 }
