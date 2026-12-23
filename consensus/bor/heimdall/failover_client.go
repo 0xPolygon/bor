@@ -231,12 +231,15 @@ func cascadeClients[T any](f *MultiHeimdallClient, ctx context.Context, fn func(
 			cancel()
 
 			if err == nil {
-				f.registry.SetActive(i)
 				f.registry.MarkSuccess(i)
 
-				failoverSwitchCounter.Inc(1)
+				// The request may have outlived a switch the health registry made
+				// while it ran; only move off the endpoint that failed.
+				if f.registry.CompareAndSetActive(failed, i) {
+					failoverSwitchCounter.Inc(1)
 
-				log.Warn("Heimdall failover: switched to client", "index", i)
+					log.Warn("Heimdall failover: switched to client", "index", i)
+				}
 
 				return result, nil
 			}
