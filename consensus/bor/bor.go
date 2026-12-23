@@ -1321,11 +1321,14 @@ func (c *Bor) Finalize(chain consensus.ChainHeaderReader, header *types.Header, 
 	if stateSyncTx.Hash() != lastTx.Hash() {
 		return nil, fmt.Errorf("%w: hash mismatch, got %s want %s", core.ErrStateSyncMismatch, lastTx.Hash(), stateSyncTx.Hash())
 	}
-	receipts = insertStateSyncTransactionAndCalculateReceipt(lastTx, header, body, wrappedState, receipts)
+	receipts = insertStateSyncTransactionAndCalculateReceipt(lastTx, header, header.Hash(), body, wrappedState, receipts)
 	return receipts, nil
 }
 
-func insertStateSyncTransactionAndCalculateReceipt(stateSyncTx *types.Transaction, header *types.Header, body *types.Body, state vm.StateDB, receipts []*types.Receipt) []*types.Receipt {
+// insertStateSyncTransactionAndCalculateReceipt appends the state-sync receipt.
+// blockHash is zero while the block is still being produced; the miner stamps
+// it after sealing.
+func insertStateSyncTransactionAndCalculateReceipt(stateSyncTx *types.Transaction, header *types.Header, blockHash common.Hash, body *types.Body, state vm.StateDB, receipts []*types.Receipt) []*types.Receipt {
 	allLogs := state.Logs()
 	sort.SliceStable(allLogs, func(i, j int) bool {
 		return allLogs[i].Index < allLogs[j].Index
@@ -1333,9 +1336,17 @@ func insertStateSyncTransactionAndCalculateReceipt(stateSyncTx *types.Transactio
 	logsFromReceiptCount := countLogsFromReceipts(receipts)
 	stateSyncLogs := allLogs[logsFromReceiptCount:]
 
+	// The state-sync calls run with the StateDB tx context of the block's last
+	// ordinary tx, as the state-sync tx hash depends on which records got
+	// committed. Re-attribute the logs here; none of these fields are part of
+	// the consensus encoding.
 	txIndex := uint(len(body.Transactions) - 1)
 	for _, l := range stateSyncLogs {
+		l.TxHash = stateSyncTx.Hash()
 		l.TxIndex = txIndex
+		l.BlockNumber = header.Number.Uint64()
+		l.BlockHash = blockHash
+		l.BlockTimestamp = header.Time
 	}
 
 	var cumulativeGasUsed uint64
@@ -1353,6 +1364,7 @@ func insertStateSyncTransactionAndCalculateReceipt(stateSyncTx *types.Transactio
 		TxHash:  stateSyncTx.Hash(),
 		GasUsed: 0,
 		// Inclusion information
+		BlockHash:        blockHash,
 		BlockNumber:      header.Number,
 		TransactionIndex: txIndex,
 	}
@@ -1456,7 +1468,7 @@ func (c *Bor) finalizeAndAssemble(chain consensus.ChainHeaderReader, header *typ
 			StateSyncData: stateSyncData,
 		})
 		body.Transactions = append(body.Transactions, stateSyncTx)
-		receipts = insertStateSyncTransactionAndCalculateReceipt(stateSyncTx, header, body, state, receipts)
+		receipts = insertStateSyncTransactionAndCalculateReceipt(stateSyncTx, header, common.Hash{}, body, state, receipts)
 	} else {
 		// set state sync
 		bc := chain.(core.BorStateSyncer)
@@ -1523,7 +1535,7 @@ func (c *Bor) AssembleBlock(chain consensus.ChainHeaderReader, header *types.Hea
 			StateSyncData: stateSyncData,
 		})
 		body.Transactions = append(body.Transactions, stateSyncTx)
-		receipts = insertStateSyncTransactionAndCalculateReceipt(stateSyncTx, header, body, statedb, receipts)
+		receipts = insertStateSyncTransactionAndCalculateReceipt(stateSyncTx, header, common.Hash{}, body, statedb, receipts)
 	} else {
 		bc := chain.(core.BorStateSyncer)
 		bc.SetStateSync(stateSyncData)

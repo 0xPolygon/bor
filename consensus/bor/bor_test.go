@@ -2266,7 +2266,7 @@ func TestInsertStateSyncTransactionAndCalculateReceipt(t *testing.T) {
 		},
 	}
 
-	receipts := insertStateSyncTransactionAndCalculateReceipt(stateSyncTx, header, body, mockState, existingReceipts)
+	receipts := insertStateSyncTransactionAndCalculateReceipt(stateSyncTx, header, common.Hash{}, body, mockState, existingReceipts)
 	require.Len(t, receipts, 2)
 
 	ssReceipt := receipts[1]
@@ -6139,4 +6139,57 @@ func TestFinalizeAndAssembleForSimulationSkipsSprintCommits(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, block)
 	require.Equal(t, uint64(16), block.NumberU64())
+}
+
+func TestStateSyncReceiptLogsCarryStateSyncTxMetadata(t *testing.T) {
+	t.Parallel()
+
+	statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+	require.NoError(t, err)
+
+	prevTxHash := common.HexToHash("0x01")
+	statedb.SetTxContext(prevTxHash, 0)
+	prevLog := &types.Log{Address: common.HexToAddress("0xaa"), Topics: []common.Hash{{0x01}}}
+	statedb.AddLog(prevLog)
+	prevReceipt := &types.Receipt{CumulativeGasUsed: 21000, Logs: []*types.Log{prevLog}}
+
+	// The state-sync call runs without a tx context switch, as in CommitStates.
+	syncLog := &types.Log{Address: common.HexToAddress("0x1001"), Topics: []common.Hash{{0x02}}, Data: []byte{0x03}}
+	statedb.AddLog(syncLog)
+
+	stateSyncTx := types.NewTx(&types.StateSyncTx{
+		StateSyncData: []*types.StateSyncData{{ID: 1, Contract: common.HexToAddress("0xabc"), Data: []byte{0x01}}},
+	})
+	header := &types.Header{Number: big.NewInt(64), Time: 1000}
+	body := &types.Body{Transactions: types.Transactions{types.NewTx(&types.LegacyTx{}), stateSyncTx}}
+	blockHash := common.HexToHash("0xbb")
+
+	receipts := insertStateSyncTransactionAndCalculateReceipt(stateSyncTx, header, blockHash, body, statedb, []*types.Receipt{prevReceipt})
+	require.Len(t, receipts, 2)
+
+	ssReceipt := receipts[1]
+	require.Equal(t, []*types.Log{syncLog}, ssReceipt.Logs)
+	require.Equal(t, stateSyncTx.Hash(), syncLog.TxHash)
+	require.Equal(t, uint(1), syncLog.TxIndex)
+	require.Equal(t, uint(1), syncLog.Index)
+	require.Equal(t, uint64(64), syncLog.BlockNumber)
+	require.Equal(t, blockHash, syncLog.BlockHash)
+	require.Equal(t, uint64(1000), syncLog.BlockTimestamp)
+	require.Equal(t, blockHash, ssReceipt.BlockHash)
+	require.Equal(t, prevTxHash, prevLog.TxHash)
+
+	// The consensus encoding only depends on the log's address, topics and data.
+	bare := &types.Receipt{
+		Type:              types.StateSyncTxType,
+		Status:            types.ReceiptStatusSuccessful,
+		CumulativeGasUsed: 21000,
+		Logs:              []*types.Log{{Address: syncLog.Address, Topics: syncLog.Topics, Data: syncLog.Data}},
+	}
+	bare.Bloom = types.CreateBloom(bare)
+	want, err := bare.MarshalBinary()
+	require.NoError(t, err)
+	got, err := ssReceipt.MarshalBinary()
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	require.Equal(t, types.DeriveSha(types.Receipts{bare}, trie.NewStackTrie(nil)), types.DeriveSha(types.Receipts{ssReceipt}, trie.NewStackTrie(nil)))
 }
