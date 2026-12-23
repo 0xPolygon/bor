@@ -75,6 +75,13 @@ func (p *PeersStatusCommand) Run(args []string) int {
 		return 1
 	}
 
+	// The node answers without a peer, and without an error, when no
+	// connected peer id starts with the given one.
+	if resp.Peer == nil {
+		p.UI.Error(fmt.Sprintf("No connected peer matches %q", args[0]))
+		return 1
+	}
+
 	p.UI.Output(formatPeer(resp.Peer))
 
 	return 0
