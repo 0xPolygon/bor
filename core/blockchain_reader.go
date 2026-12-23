@@ -165,7 +165,7 @@ func (bc *BlockChain) GetBodyRLP(hash common.Hash) rlp.RawValue {
 // until the SRC completes and the witness is written.
 func (bc *BlockChain) GetWitness(hash common.Hash) []byte {
 	// Short circuit if the witness is already in the cache, retrieve otherwise
-	if cached, ok := bc.witnessCache.Get(hash); ok {
+	if cached, ok := bc.witnessCache.Peek(hash); ok {
 		return cached
 	}
 
@@ -178,8 +178,6 @@ func (bc *BlockChain) GetWitness(hash common.Hash) []byte {
 	if len(witness) == 0 {
 		return nil
 	}
-	// Cache the found witness for next time and return
-	bc.witnessCache.Add(hash, witness)
 	return witness
 }
 
@@ -259,7 +257,7 @@ func (bc *BlockChain) waitForPendingSRCWitness(hash common.Hash) ([]byte, bool) 
 	case <-timer.C:
 		return nil, true
 	}
-	if w, ok := bc.witnessCache.Get(hash); ok {
+	if w, ok := bc.witnessCache.Peek(hash); ok {
 		return w, true
 	}
 	return bc.witnessStore.ReadWitness(hash), true
@@ -277,7 +275,7 @@ func (bc *BlockChain) pollWitnessCache(hash common.Hash, timeout, interval time.
 	for {
 		select {
 		case <-ticker.C:
-			if w, ok := bc.witnessCache.Get(hash); ok {
+			if w, ok := bc.witnessCache.Peek(hash); ok {
 				return w
 			}
 		case <-deadline.C:
@@ -290,7 +288,7 @@ func (bc *BlockChain) pollWitnessCache(hash common.Hash, timeout, interval time.
 // witness cache. Serving peer requests must not evict witnesses that the import
 // path depends on, so this path reads through the cache but never populates it.
 func (bc *BlockChain) GetWitnessUncached(hash common.Hash) []byte {
-	if cached, ok := bc.witnessCache.Get(hash); ok {
+	if cached, ok := bc.witnessCache.Peek(hash); ok {
 		return cached
 	}
 	return bc.witnessStore.ReadWitness(hash)
@@ -327,6 +325,13 @@ func (bc *BlockChain) CacheWitness(hash common.Hash, witness []byte) {
 func (bc *BlockChain) WriteWitness(hash common.Hash, witness []byte) {
 	bc.witnessStore.WriteWitness(hash, witness)
 	bc.witnessCache.Add(hash, witness)
+}
+
+// WriteWitnessUncached persists an externally supplied witness without letting
+// arbitrary hashes displace the import-critical cache window.
+func (bc *BlockChain) WriteWitnessUncached(hash common.Hash, witness []byte) {
+	bc.witnessStore.WriteWitness(hash, witness)
+	bc.witnessCache.Remove(hash)
 }
 
 // HasBlock checks if a block is fully present in the database or not.
