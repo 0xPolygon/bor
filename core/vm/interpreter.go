@@ -294,10 +294,6 @@ func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte
 			} else {
 				contract.Gas -= dynamicCost
 			}
-
-			if memorySize > 0 {
-				mem.Resize(memorySize)
-			}
 		}
 
 		// Do tracing before potential memory expansion
