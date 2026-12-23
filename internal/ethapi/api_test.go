@@ -6001,3 +6001,34 @@ func TestRPCGetTransactionReceiptRetriesCanonicalAfterPreconfMiss(t *testing.T) 
 		}
 	}
 }
+
+func TestRPCGetBlockReceiptsWithoutBorTxLookup(t *testing.T) {
+	api, _, _ := setupBlocksToApiTest(t)
+
+	head := api.b.CurrentBlock()
+	block := rpc.BlockNumberOrHashWithHash(head.Hash(), true)
+
+	// Drop the lookup before the first call, so the bor receipt is read from
+	// storage without it rather than served from a cache.
+	rawdb.DeleteBorTxLookupEntry(api.b.ChainDb(), head.Hash(), head.Number.Uint64())
+
+	withoutLookup, err := api.GetBlockReceipts(t.Context(), block)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if txs := rawdb.ReadBody(api.b.ChainDb(), head.Hash(), head.Number.Uint64()).Transactions; len(withoutLookup) != len(txs)+1 {
+		t.Fatalf("got %d receipts, want %d with the bor receipt", len(withoutLookup), len(txs)+1)
+	}
+
+	rawdb.WriteBorTxLookupEntry(api.b.ChainDb(), head.Hash(), head.Number.Uint64())
+
+	withLookup, err := api.GetBlockReceipts(t.Context(), block)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !reflect.DeepEqual(withoutLookup, withLookup) {
+		t.Fatalf("receipts changed without the bor tx lookup:\nhave %v\nwant %v", withoutLookup, withLookup)
+	}
+}
