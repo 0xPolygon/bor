@@ -2212,3 +2212,81 @@ func TestNewAddressBiasedCacheLogsSnapshotRemovalFailure(t *testing.T) {
 		t.Fatal("expected no removal to be reported")
 	}
 }
+
+// TestNewAddressBiasedCacheRemovesInterruptedSaves checks that startup deletes
+// the temporary directory of a snapshot save that was killed before fastcache
+// renamed it into place, keeps the configured snapshot, and only logs a
+// removal that fails.
+func TestNewAddressBiasedCacheRemovesInterruptedSaves(t *testing.T) {
+	addr := common.HexToAddress("0x1111111111111111111111111111111111111111")
+	sizes := map[common.Address]int{addr: 32 * 1024}
+
+	tests := []struct {
+		name      string
+		readOnly  bool // a read-only snapshot directory makes the removal fail
+		logged    string
+		notLogged string
+	}{
+		{
+			name:      "removed",
+			logged:    "Removed interrupted address cache snapshot save",
+			notLogged: "Failed to remove interrupted address cache snapshot save",
+		},
+		{
+			name:      "removal fails",
+			readOnly:  true,
+			logged:    "Failed to remove interrupted address cache snapshot save",
+			notLogged: "Removed interrupted address cache snapshot save",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.readOnly {
+				skipIfRoot(t)
+			}
+			journalDir := t.TempDir()
+			first, err := NewAddressBiasedCache(rawdb.NewMemoryDatabase(), sizes, 16*1024, 0, journalDir)
+			if err != nil {
+				t.Fatalf("failed to create cache: %v", err)
+			}
+			first.wg.Wait()
+			first.Close(true)
+
+			// fastcache saves into a directory named like this one, with a random
+			// suffix, and renames it to the snapshot path only once the save
+			// completes.
+			dir := snapshotDir(journalDir)
+			tmp := filepath.Join(dir, "fastcache.tmp.123456789")
+			if err := os.Mkdir(tmp, 0o700); err != nil {
+				t.Fatalf("failed to create temp dir: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(tmp, "data.0.bin"), []byte("partial"), 0o644); err != nil {
+				t.Fatalf("failed to write partial save: %v", err)
+			}
+			if tt.readOnly {
+				if err := os.Chmod(dir, 0o500); err != nil {
+					t.Fatalf("failed to chmod: %v", err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+			}
+
+			h := installCapturingHandler(t)
+			second, err := NewAddressBiasedCache(rawdb.NewMemoryDatabase(), sizes, 16*1024, 0, journalDir)
+			if err != nil {
+				t.Fatalf("failed to reopen cache: %v", err)
+			}
+			second.Close(false)
+
+			if !h.contains(tt.logged) || h.contains(tt.notLogged) {
+				t.Errorf("expected %q to be logged and %q not to be", tt.logged, tt.notLogged)
+			}
+			_, err = os.Stat(tmp)
+			if removed := os.IsNotExist(err); removed == tt.readOnly {
+				t.Errorf("temp dir removed = %v, want %v (stat err: %v)", removed, !tt.readOnly, err)
+			}
+			if _, err := os.Stat(snapshotPath(journalDir, crypto.Keccak256Hash(addr.Bytes()))); err != nil {
+				t.Errorf("expected the configured snapshot to be kept: %v", err)
+			}
+		})
+	}
+}
