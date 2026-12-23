@@ -285,19 +285,31 @@ func (api *API) GetCurrentValidators() ([]*valset.Validator, error) {
 // rootHashCache is normally initialized eagerly inside Bor.APIs (sync.Once);
 // the lazy init below is kept as fallback for direct-API paths (e.g., tests) that don't go through Bor.APIs.
 func (api *API) GetRootHash(start uint64, end uint64) (string, error) {
+	root, _, err := api.rootHashAt(start, end)
+	return root, err
+}
+
+// RootHashAt is GetRootHash that also returns the hash of the end block the
+// root was computed over. It is a function rather than an API method so that
+// it isn't served over RPC.
+func RootHashAt(api *API, start uint64, end uint64) (string, common.Hash, error) {
+	return api.rootHashAt(start, end)
+}
+
+func (api *API) rootHashAt(start uint64, end uint64) (string, common.Hash, error) {
 	if err := api.initializeRootHashCache(); err != nil {
-		return "", err
+		return "", common.Hash{}, err
 	}
 
 	// Snapshot the current canonical tip number for request bounds.
 	head := api.chain.CurrentHeader()
 	if head == nil {
-		return "", errUnknownBlock
+		return "", common.Hash{}, errUnknownBlock
 	}
 	headNumber := head.Number.Uint64()
 
 	if start > end || end > headNumber {
-		return "", &valset.InvalidStartEndBlockError{
+		return "", common.Hash{}, &valset.InvalidStartEndBlockError{
 			Start:         start,
 			End:           end,
 			CurrentHeader: headNumber,
@@ -307,7 +319,7 @@ func (api *API) GetRootHash(start uint64, end uint64) (string, error) {
 	// Compute at end-block hash.
 	endHeader := api.chain.GetHeaderByNumber(end)
 	if endHeader == nil {
-		return "", errUnknownBlock
+		return "", common.Hash{}, errUnknownBlock
 	}
 	endHash := endHeader.Hash()
 
@@ -317,7 +329,7 @@ func (api *API) GetRootHash(start uint64, end uint64) (string, error) {
 	if cached, ok := api.rootHashCache.Get(key); ok {
 		if entry, ok := cached.(*rootHashCacheEntry); ok {
 			if entry.endHash == endHash {
-				return entry.root, nil
+				return entry.root, endHash, nil
 			}
 			// End block changed, so the canonical range may have changed.
 			api.rootHashCache.Remove(key)
@@ -327,7 +339,7 @@ func (api *API) GetRootHash(start uint64, end uint64) (string, error) {
 	length := end - start + 1
 
 	if length > MaxCheckpointLength {
-		return "", &MaxCheckpointLengthExceededError{start, end}
+		return "", common.Hash{}, &MaxCheckpointLengthExceededError{start, end}
 	}
 
 	// endHash is in the key: a reorg changes the root for the same [start, end].
@@ -335,10 +347,10 @@ func (api *API) GetRootHash(start uint64, end uint64) (string, error) {
 		return api.computeRootHash(start, end, length, key, endHash)
 	})
 	if err != nil {
-		return "", err
+		return "", common.Hash{}, err
 	}
 
-	return root.(string), nil
+	return root.(string), endHash, nil
 }
 
 // computeRootHash builds the root for a validated, cache-missed range, and
@@ -370,6 +382,13 @@ func (api *API) computeRootHash(start, end, length uint64, key string, endHash c
 	// while reading headers, abort instead of potentially returning a mixed-fork root.
 	newEndHeader := api.chain.GetHeaderByNumber(end)
 	if newEndHeader == nil || newEndHeader.Hash() != endHash {
+		return "", errReorgDuringRootComputation
+	}
+
+	// The re-read above can match again after the end flips away and back; the
+	// header actually read at end must be endHash too, so that the continuity
+	// check below binds every leaf to endHash.
+	if last := blockHeaders[length-1]; last != nil && last.Hash() != endHash {
 		return "", errReorgDuringRootComputation
 	}
 
