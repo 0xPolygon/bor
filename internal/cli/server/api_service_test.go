@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	protobor "github.com/0xPolygon/polyproto/bor"
 	commonproto "github.com/0xPolygon/polyproto/common"
@@ -100,6 +101,36 @@ func TestHeaderToProtoBorHeader_RoundTrip_CancunZeroBlobGas(t *testing.T) {
 	if got.ExcessBlobGas == nil {
 		t.Fatalf("ExcessBlobGas must round-trip to &0, not nil")
 	}
+}
+
+func TestHeaderToProtoBorHeader_RoundTrip_ZeroBaseFee(t *testing.T) {
+	src := &types.Header{
+		ParentHash:  common.HexToHash("0x01"),
+		UncleHash:   types.EmptyUncleHash,
+		Coinbase:    common.HexToAddress("0x0123456789abcdef0123456789abcdef01234567"),
+		Root:        common.HexToHash("0x02"),
+		TxHash:      common.HexToHash("0x03"),
+		ReceiptHash: common.HexToHash("0x04"),
+		Difficulty:  big.NewInt(1),
+		Number:      big.NewInt(100),
+		GasLimit:    30_000_000,
+		Time:        1_700_000_000,
+		BaseFee:     new(big.Int),
+	}
+
+	pb := headerToProtoBorHeader(src)
+	require.Equal(t, []byte{0}, pb.BaseFee)
+
+	// Go through the wire so proto3's empty-bytes handling is exercised too.
+	wire, err := proto.Marshal(pb)
+	require.NoError(t, err)
+	var received protobor.Header
+	require.NoError(t, proto.Unmarshal(wire, &received))
+
+	got := protoHeaderToEthHeaderLocal(t, &received)
+	require.NotNil(t, got.BaseFee)
+	require.Zero(t, got.BaseFee.Sign())
+	require.Equal(t, src.Hash(), got.Hash())
 }
 
 func TestHeaderToProtoBorHeader_RoundTrip_PreShanghai(t *testing.T) {
