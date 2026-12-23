@@ -470,6 +470,8 @@ type testChain struct {
 	canonical []common.Hash
 	blocks    map[common.Hash]*types.Block
 	receipts  map[common.Hash]types.Receipts
+
+	receiptsHook func() // called by GetReceiptsByHash if set
 }
 
 func (ts *testSetup) newTestChain() *testChain {
@@ -512,9 +514,13 @@ func (tc *testChain) GetCanonicalHash(number uint64) common.Hash {
 
 func (tc *testChain) GetReceiptsByHash(hash common.Hash) types.Receipts {
 	tc.lock.RLock()
-	defer tc.lock.RUnlock()
+	hook, receipts := tc.receiptsHook, tc.receipts[hash]
+	tc.lock.RUnlock()
 
-	return tc.receipts[hash]
+	if hook != nil {
+		hook()
+	}
+	return receipts
 }
 
 func (tc *testChain) GetRawReceipts(hash common.Hash, number uint64) types.Receipts {
