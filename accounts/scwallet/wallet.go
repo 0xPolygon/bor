@@ -732,7 +732,29 @@ func (w *Wallet) signHash(account accounts.Account, hash []byte) ([]byte, error)
 		return nil, err
 	}
 
-	return w.session.sign(path, hash)
+	sig, err := w.session.sign(path, hash)
+
+	return checkSigner(account, hash, sig, err)
+}
+
+// checkSigner passes through the card's signature after verifying that it was
+// produced by the requested account, which may differ if the card was
+// reinitialized after pairing.
+func checkSigner(account accounts.Account, hash, sig []byte, signErr error) ([]byte, error) {
+	if signErr != nil {
+		return nil, signErr
+	}
+
+	pub, err := crypto.SigToPub(hash, sig)
+	if err != nil {
+		return nil, fmt.Errorf("invalid signature from card: %w", err)
+	}
+
+	if signer := crypto.PubkeyToAddress(*pub); signer != account.Address {
+		return nil, fmt.Errorf("signer mismatch: expected %s, got %s", account.Address.Hex(), signer.Hex())
+	}
+
+	return sig, nil
 }
 
 // SignTx requests the wallet to sign the given transaction.
