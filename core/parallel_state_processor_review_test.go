@@ -3,7 +3,9 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"maps"
 	"math/big"
 	"strings"
 	"sync"
@@ -768,6 +770,81 @@ func TestNewV2StateProcessor_ClampsNumWorkers(t *testing.T) {
 	p := NewV2StateProcessor(nil, nil, 4)
 	if p.numWorkers != 4 {
 		t.Errorf("NewV2StateProcessor(numWorkers=4) → got %d, want 4", p.numWorkers)
+	}
+}
+
+// TestV2StateProcessor_ConcurrentProcessBlock runs ProcessBlock from two
+// goroutines on one chain, as block import and debug_executionWitness can,
+// since the debug API re-executes blocks without holding the chain lock. Both
+// runs share the chain's V2StateProcessor, and every V2 run reads the conflict
+// address hint and stores the one it learned. The parallel processor is
+// enforced so that every round runs V2 to the end. Run with -race.
+func TestV2StateProcessor_ConcurrentProcessBlock(t *testing.T) {
+	genesis, block := transferBlock(t, 32)
+	chain := newV2Chain(t, genesis, true, nil)
+	parent := chain.CurrentBlock()
+
+	start := make(chan struct{})
+	errs := make(chan error, 2)
+	for _, withWitness := range []bool{false, true} {
+		go func() {
+			<-start
+			errs <- processBlockRounds(chain, block, parent, withWitness, 20)
+		}()
+	}
+	close(start)
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+// processBlockRounds runs ProcessBlock on block the given number of times. With
+// withWitness set, each run fills a fresh witness, as debug_executionWitness does.
+func processBlockRounds(chain *BlockChain, block *types.Block, parent *types.Header, withWitness bool, rounds int) error {
+	for i := 0; i < rounds; i++ {
+		var witness *stateless.Witness
+		if withWitness {
+			var err error
+			if witness, err = stateless.NewWitness(block.Header(), chain); err != nil {
+				return fmt.Errorf("round %d: new witness: %w", i, err)
+			}
+		}
+		if _, _, _, _, _, err := chain.ProcessBlock(block, parent, witness, nil, nil); err != nil {
+			return fmt.Errorf("witness=%v round %d: %w", withWitness, i, err)
+		}
+	}
+	return nil
+}
+
+// TestV2StateProcessor_ConflictAddrsHandoff checks the conflict address hint
+// V2 runs pass on: none before the first run, then the stored set, and after
+// each run the set that run learned in place of the old one.
+func TestV2StateProcessor_ConflictAddrsHandoff(t *testing.T) {
+	genesis, block := transferBlock(t, 1)
+	chain := newV2Chain(t, genesis, true, nil)
+	p := chain.parallelProcessor.(*V2StateProcessor)
+	if got := p.loadConflictAddrs(); got != nil {
+		t.Fatalf("conflict addresses before the first run = %v, want nil", got)
+	}
+	stale := map[common.Address]bool{common.HexToAddress("0xc0fe"): true}
+	p.conflictAddrs.Store(&stale)
+	if got := p.loadConflictAddrs(); !maps.Equal(got, stale) {
+		t.Fatalf("loaded conflict addresses = %v, want %v", got, stale)
+	}
+
+	statedb, err := chain.StateAt(chain.CurrentBlock().Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Process(block, statedb, vm.Config{}, nil, context.Background()); err != nil {
+		t.Fatalf("Process: %v", err)
+	}
+	// A block's first tx cannot fail validation, so this run learned an empty
+	// set, which must replace the stale one.
+	if got := p.loadConflictAddrs(); len(got) != 0 {
+		t.Fatalf("conflict addresses after a run without validation failures = %v, want none", got)
 	}
 }
 
