@@ -765,6 +765,15 @@ func (bc *BlockChain) SealingStateAt(root common.Hash) (*state.StateDB, error) {
 
 // SealingStateAtContext is SealingStateAt with a cancellable commit wait.
 func (bc *BlockChain) SealingStateAtContext(ctx context.Context, root common.Hash) (*state.StateDB, error) {
+	return bc.CommittedStateAt(ctx, root)
+}
+
+// CommittedStateAt is StateAt without the FlatDiff overlay: it waits (bounded)
+// for a pending pipelined SRC of root to commit and opens the committed trie.
+// Use it when the caller walks the tries itself (state dumps, iterators): an
+// overlay statedb is rooted at the parent block, so a trie walk on it returns
+// the parent's state.
+func (bc *BlockChain) CommittedStateAt(ctx context.Context, root common.Hash) (*state.StateDB, error) {
 	if err := bc.WaitForPipelinedStateCommit(ctx, root); err != nil {
 		return nil, err
 	}

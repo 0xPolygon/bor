@@ -486,8 +486,25 @@ func (api *BlockChainAPI) GetProof(ctx context.Context, address common.Address, 
 	if err := api.b.WaitForStateCommit(ctx, header.Root); err != nil {
 		return nil, err
 	}
-	codeHash := statedb.GetCodeHash(address)
+	// Prefer the storage root committed in the account trie, so the storage
+	// hash and storage proofs come from the same state as the account proof.
+	// With pipelined import SRC, the statedb above can be a FlatDiff overlay
+	// whose account storage roots are not recomputed. Fall back to the statedb
+	// when the trie has no such account, e.g. for the pending block, whose
+	// header has no state root yet.
+	tr, err := trie.NewStateTrie(trie.StateTrieID(header.Root), statedb.Database().TrieDB())
+	if err != nil {
+		return nil, err
+	}
+	account, err := tr.GetAccount(address)
+	if err != nil {
+		return nil, err
+	}
 	storageRoot := statedb.GetStorageRoot(address)
+	if account != nil {
+		storageRoot = account.Root
+	}
+	codeHash := statedb.GetCodeHash(address)
 
 	if len(keys) > 0 {
 		var storageTrie state.Trie
@@ -524,10 +541,6 @@ func (api *BlockChainAPI) GetProof(ctx context.Context, address common.Address, 
 		}
 	}
 	// Create the accountProof.
-	tr, err := trie.NewStateTrie(trie.StateTrieID(header.Root), statedb.Database().TrieDB())
-	if err != nil {
-		return nil, err
-	}
 	var accountProof proofList
 	if err := tr.Prove(crypto.Keccak256(address.Bytes()), &accountProof); err != nil {
 		return nil, err

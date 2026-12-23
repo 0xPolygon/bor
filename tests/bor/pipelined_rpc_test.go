@@ -22,6 +22,7 @@ import (
 	"github.com/ethereum/go-ethereum/eth"
 	"github.com/ethereum/go-ethereum/ethdb/memorydb"
 	"github.com/ethereum/go-ethereum/log"
+	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/ethereum/go-ethereum/trie"
 )
@@ -38,7 +39,16 @@ type pipelinedRPCTarget struct {
 	client    *rpc.Client
 	sender    common.Address
 	recipient common.Address
+	contract  common.Address // has storage, written in every block with a stream tx
 }
+
+var (
+	// storageContract runs NUMBER PUSH1 0 SSTORE STOP: every call writes the
+	// block number to slot 0. Slot 1 is set in genesis and never written.
+	storageContract     = common.HexToAddress("0x00000000000000000000000000000000000c0ded")
+	storageContractCode = []byte{0x43, 0x60, 0x00, 0x55, 0x00}
+	storageProofKeys    = []string{"0x0", "0x1"}
+)
 
 // TestPipelinedImportSRC_RPCDuringImport verifies that the read-only RPC
 // surface stays correct on a node importing with pipelined SRC enabled:
@@ -71,6 +81,11 @@ func TestPipelinedImportSRC_RPCDuringImport(t *testing.T) {
 	genesis.Config.Bor.Period = map[string]uint64{"0": 2}
 	genesis.Config.Bor.Sprint = map[string]uint64{"0": 16}
 	genesis.Config.Bor.RioBlock = big.NewInt(0)
+	genesis.Alloc[storageContract] = types.Account{
+		Code:    storageContractCode,
+		Storage: map[common.Hash]common.Hash{common.HexToHash("0x1"): common.HexToHash("0x7")},
+		Balance: new(big.Int),
+	}
 
 	bpStack, bpBackend, err := InitMiner(genesis, keys[0], true)
 	require.NoError(t, err)
@@ -97,13 +112,14 @@ func TestPipelinedImportSRC_RPCDuringImport(t *testing.T) {
 		client:    importerStack.Attach(),
 		sender:    crypto.PubkeyToAddress(pkey1.PublicKey),
 		recipient: crypto.PubkeyToAddress(pkey2.PublicKey),
+		contract:  storageContract,
 	}
 	defer imp.client.Close()
-	bp := &pipelinedRPCTarget{client: bpStack.Attach(), sender: imp.sender, recipient: imp.recipient}
+	bp := &pipelinedRPCTarget{client: bpStack.Attach(), sender: imp.sender, recipient: imp.recipient, contract: imp.contract}
 	defer bp.client.Close()
 
 	// Continuous transfer stream so imported blocks mutate state.
-	txStream := newTransferStream(t, bpBackend, pkey1, imp.recipient)
+	txStream := newTransferStream(t, bpBackend, pkey1, imp.recipient, imp.contract)
 
 	const targetBlock = uint64(24)
 	recorded := make(map[uint64]map[string]json.RawMessage)
@@ -166,6 +182,7 @@ func pinnedCalls(target *pipelinedRPCTarget, blockArg interface{}) []rpcCall {
 		{"getLogs", "eth_getLogs", []interface{}{map[string]interface{}{"fromBlock": blockArg, "toBlock": blockArg}}},
 		{"traceBlockByNumber", "debug_traceBlockByNumber", []interface{}{blockArg, nil}},
 		{"getProof", "eth_getProof", []interface{}{target.sender, []string{}, blockArg}},
+		{"getProof-contract", "eth_getProof", []interface{}{target.contract, storageProofKeys, blockArg}},
 	}
 }
 
@@ -260,6 +277,64 @@ func verifyAccountProofParity(t *testing.T, imp, bp *pipelinedRPCTarget, blockAr
 	val, err := trie.VerifyProof(header.StateRoot, crypto.Keccak256(imp.sender.Bytes()), proofDb)
 	require.NoError(t, err, "account proof at height %d must verify against state root %x", blockArg, header.StateRoot)
 	require.NotEmpty(t, val, "account proof at height %d must resolve to a non-empty account", blockArg)
+
+	verifyContractProofParity(t, imp, bp, blockArg, header.StateRoot)
+}
+
+// verifyContractProofParity checks getProof with storage keys on the storage
+// contract: equality between the two nodes, storageHash equal to the storage
+// root in the account proof, and every storage proof verifying against it
+// and proving the returned value.
+func verifyContractProofParity(t *testing.T, imp, bp *pipelinedRPCTarget, blockArg hexutil.Uint64, stateRoot common.Hash) {
+	t.Helper()
+	impProof, err := callRPC(imp.client, "eth_getProof", imp.contract, storageProofKeys, blockArg)
+	require.NoError(t, err, "contract eth_getProof on importer at height %d", blockArg)
+	bpProof, err := callRPC(bp.client, "eth_getProof", bp.contract, storageProofKeys, blockArg)
+	require.NoError(t, err)
+	require.JSONEq(t, string(bpProof), string(impProof), "contract getProof parity at height %d", blockArg)
+
+	var res struct {
+		AccountProof []hexutil.Bytes `json:"accountProof"`
+		StorageHash  common.Hash     `json:"storageHash"`
+		StorageProof []struct {
+			Key   string          `json:"key"`
+			Value *hexutil.Big    `json:"value"`
+			Proof []hexutil.Bytes `json:"proof"`
+		} `json:"storageProof"`
+	}
+	require.NoError(t, json.Unmarshal(impProof, &res))
+
+	blob, err := trie.VerifyProof(stateRoot, crypto.Keccak256(imp.contract.Bytes()), proofNodes(t, res.AccountProof))
+	require.NoError(t, err, "contract account proof at height %d", blockArg)
+	account, err := types.FullAccount(blob)
+	require.NoError(t, err)
+	require.Equal(t, account.Root, res.StorageHash, "storageHash must match the account proof at height %d", blockArg)
+
+	require.Len(t, res.StorageProof, len(storageProofKeys))
+	for _, sp := range res.StorageProof {
+		slot := common.HexToHash(sp.Key)
+		enc, err := trie.VerifyProof(res.StorageHash, crypto.Keccak256(slot.Bytes()), proofNodes(t, sp.Proof))
+		require.NoError(t, err, "storage proof of slot %s at height %d", sp.Key, blockArg)
+		proven := new(big.Int)
+		if len(enc) > 0 {
+			_, content, _, err := rlp.Split(enc)
+			require.NoError(t, err)
+			proven.SetBytes(content)
+		}
+		require.Zerof(t, proven.Cmp(sp.Value.ToInt()), "slot %s at height %d: proof proves %v, response says %v", sp.Key, blockArg, proven, sp.Value.ToInt())
+		if slot == common.HexToHash("0x1") {
+			require.NotZerof(t, proven.Sign(), "genesis slot 1 at height %d must be non-zero", blockArg)
+		}
+	}
+}
+
+func proofNodes(t *testing.T, nodes []hexutil.Bytes) *memorydb.Database {
+	t.Helper()
+	db := memorydb.New()
+	for _, node := range nodes {
+		require.NoError(t, db.Put(crypto.Keccak256(node), node))
+	}
+	return db
 }
 
 func callRPC(client *rpc.Client, method string, params ...interface{}) (json.RawMessage, error) {
@@ -271,13 +346,15 @@ func callRPC(client *rpc.Client, method string, params ...interface{}) (json.Raw
 }
 
 // transferStream submits plain transfers to the BP's txpool so imported
-// blocks carry state mutations.
+// blocks carry state mutations. Each batch also calls the storage contract,
+// so its storage changes too.
 type transferStream struct {
 	t           *testing.T
 	pool        *txpool.TxPool
 	signer      types.Signer
 	key         *ecdsa.PrivateKey
 	to          common.Address
+	contract    common.Address
 	nonce       uint64
 	sent        int
 	firstTxHash common.Hash
@@ -285,16 +362,17 @@ type transferStream struct {
 
 const transferStreamMaxTxs = 40
 
-func newTransferStream(t *testing.T, bpBackend *eth.Ethereum, key *ecdsa.PrivateKey, to common.Address) *transferStream {
+func newTransferStream(t *testing.T, bpBackend *eth.Ethereum, key *ecdsa.PrivateKey, to, contract common.Address) *transferStream {
 	sender := crypto.PubkeyToAddress(key.PublicKey)
 	pool := bpBackend.TxPool()
 	return &transferStream{
-		t:      t,
-		pool:   pool,
-		signer: types.LatestSignerForChainID(bpBackend.BlockChain().Config().ChainID),
-		key:    key,
-		to:     to,
-		nonce:  pool.Nonce(sender),
+		t:        t,
+		pool:     pool,
+		signer:   types.LatestSignerForChainID(bpBackend.BlockChain().Config().ChainID),
+		key:      key,
+		to:       to,
+		contract: contract,
+		nonce:    pool.Nonce(sender),
 	}
 }
 
@@ -312,4 +390,12 @@ func (s *transferStream) sendBatch(n int) {
 		s.nonce++
 		s.sent++
 	}
+	// One storage contract call per batch, past the transfer cap too, so the
+	// contract storage root changes in every block until the target height.
+	call := types.NewTransaction(s.nonce, s.contract, common.Big0, 100000, big.NewInt(30000000000), nil)
+	signedCall, err := types.SignTx(call, s.signer, s.key)
+	require.NoError(s.t, err)
+	errs := s.pool.Add([]*types.Transaction{signedCall}, true)
+	require.NoError(s.t, errs[0], "failed to add storage contract call at nonce %d", s.nonce)
+	s.nonce++
 }
