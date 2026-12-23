@@ -1,16 +1,19 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -597,6 +600,42 @@ func TestHealthEndpoint_CriticalStatus(t *testing.T) {
 			require.Equal(t, tc.wantStatus, code)
 			require.Equal(t, "CRITICAL", body.Status.Level)
 			require.Contains(t, body.Status.Message, "peers")
+		})
+	}
+}
+
+// TestWarnDeprecatedLogOptions checks that log.backtrace and log.debug, which
+// the logger no longer supports, are reported instead of being accepted silently.
+func TestWarnDeprecatedLogOptions(t *testing.T) {
+	t.Parallel()
+
+	const (
+		backtraceWarning = "Option log.backtrace is deprecated and has no effect"
+		debugWarning     = "Option log.debug is deprecated and has no effect"
+	)
+
+	cases := []struct {
+		name          string
+		logging       LoggingConfig
+		wantBacktrace bool
+		wantDebug     bool
+	}{
+		{name: "defaults", logging: *DefaultConfig().Logging},
+		{name: "other options", logging: LoggingConfig{Vmodule: "p2p=4", Json: true, EnableBlockTracking: true}},
+		{name: "backtrace", logging: LoggingConfig{Backtrace: "block.go:271"}, wantBacktrace: true},
+		{name: "debug", logging: LoggingConfig{Debug: true}, wantDebug: true},
+		{name: "both", logging: LoggingConfig{Backtrace: "block.go:271", Debug: true}, wantBacktrace: true, wantDebug: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var output bytes.Buffer
+			warnDeprecatedLogOptions(log.NewLogger(log.LogfmtHandlerWithLevel(&output, log.LevelWarn)), tc.logging)
+
+			logs := output.String()
+			require.Equal(t, tc.wantBacktrace, strings.Contains(logs, backtraceWarning), "backtrace warning; logs: %s", logs)
+			require.Equal(t, tc.wantDebug, strings.Contains(logs, debugWarning), "debug warning; logs: %s", logs)
 		})
 	}
 }
