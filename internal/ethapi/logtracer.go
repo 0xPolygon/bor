@@ -57,6 +57,8 @@ type tracer struct {
 	blockHash      common.Hash
 	txHash         common.Hash
 	txIdx          uint
+	logBudget      *simulationLogBudget
+	stop           func()
 }
 
 func newTracer(traceTransfers bool, blockNumber uint64, blockTimestamp uint64, blockHash, txHash common.Hash, txIndex uint) *tracer {
@@ -116,6 +118,10 @@ func (t *tracer) onLog(log *types.Log) {
 }
 
 func (t *tracer) captureLog(address common.Address, topics []common.Hash, data []byte) {
+	if t.logBudget != nil && !t.logBudget.reserve(len(topics), len(data)) {
+		t.stop()
+		return
+	}
 	t.logs[len(t.logs)-1] = append(t.logs[len(t.logs)-1], &types.Log{
 		Address:        address,
 		Topics:         topics,
