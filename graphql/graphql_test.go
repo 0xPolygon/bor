@@ -583,3 +583,26 @@ func newGQLService(t *testing.T, stack *node.Node, shanghai bool, gspec *core.Ge
 	}
 	return handler, chain
 }
+
+type privatePoolBackend struct {
+	ethapi.Backend
+	txs     types.Transactions
+	private common.Hash
+}
+
+func (b *privatePoolBackend) GetPoolTransactions() (types.Transactions, error) { return b.txs, nil }
+func (b *privatePoolBackend) IsTxPrivate(hash common.Hash) bool                { return hash == b.private }
+
+func TestPendingSkipsPrivateTransactions(t *testing.T) {
+	public, private := types.NewTx(&types.LegacyTx{Nonce: 0}), types.NewTx(&types.LegacyTx{Nonce: 1})
+	pending := &Pending{r: &Resolver{backend: &privatePoolBackend{txs: types.Transactions{public, private}, private: private.Hash()}}}
+
+	count, err := pending.TransactionCount(t.Context())
+	if err != nil || count != 1 {
+		t.Fatalf("TransactionCount = %d, %v; want 1", count, err)
+	}
+	txs, err := pending.Transactions(t.Context())
+	if err != nil || len(*txs) != 1 || (*txs)[0].hash != public.Hash() {
+		t.Fatalf("Transactions = %v, %v; want only the public transaction", txs, err)
+	}
+}

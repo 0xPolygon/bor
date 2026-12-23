@@ -330,7 +330,7 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	privateTxGetter := relayService.GetPrivateTxGetter()
 
 	// START: Bor changes
-	eth.APIBackend = &EthAPIBackend{stack.Config().ExtRPCEnabled(), stack.Config().AllowUnprotectedTxs, eth, nil, relayService}
+	eth.APIBackend = &EthAPIBackend{extRPCEnabled: stack.Config().ExtRPCEnabled(), allowUnprotectedTxs: stack.Config().AllowUnprotectedTxs, eth: eth, relay: relayService}
 	if eth.APIBackend.allowUnprotectedTxs {
 		log.Info("Unprotected transactions allowed")
 	}
@@ -526,9 +526,6 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 		// The `config.TxPool.PriceLimit` used above doesn't reflect the sanitized/enforced changes
 		// made in the txpool. Update the `gasTip` explicitly to reflect the enforced value.
 		eth.txPool.SetGasTip(new(big.Int).SetUint64(params.BorDefaultTxPoolPriceLimit))
-
-		// Allow private tx store to check if txs are still in the pool for cleanup
-		relayService.SetTxPoolChecker(eth.txPool.Has)
 	}
 
 	if !config.TxPool.NoLocals {
@@ -544,6 +541,8 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 		}, eth.blockchain.Config(), eth.txPool)
 		stack.RegisterLifecycle(eth.localTxTracker)
 	}
+
+	relayService.SetTxPoolChecker(eth.retainsTransaction)
 
 	// Permit the downloader to use the trie cache allowance during fast sync
 	cacheLimit := options.TrieCleanLimit + options.TrieDirtyLimit + options.SnapshotLimit
@@ -1286,4 +1285,10 @@ func (s *Ethereum) SyncMode() downloader.SyncMode {
 	} else {
 		return downloader.FullSync
 	}
+}
+
+// retainsTransaction reports whether the txpool or the local transaction tracker
+// still holds hash.
+func (s *Ethereum) retainsTransaction(hash common.Hash) bool {
+	return s.txPool.Has(hash) || (s.localTxTracker != nil && s.localTxTracker.Has(hash))
 }

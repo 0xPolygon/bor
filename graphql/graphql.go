@@ -1221,13 +1221,25 @@ type Pending struct {
 	r *Resolver
 }
 
-func (p *Pending) TransactionCount(ctx context.Context) (hexutil.Uint64, error) {
+// publicTransactions returns the pending pool transactions not marked private.
+func (p *Pending) publicTransactions() (types.Transactions, error) {
 	txs, err := p.r.backend.GetPoolTransactions()
+	public := make(types.Transactions, 0, len(txs))
+	for _, tx := range txs {
+		if !p.r.backend.IsTxPrivate(tx.Hash()) {
+			public = append(public, tx)
+		}
+	}
+	return public, err
+}
+
+func (p *Pending) TransactionCount(_ context.Context) (hexutil.Uint64, error) {
+	txs, err := p.publicTransactions()
 	return hexutil.Uint64(len(txs)), err
 }
 
 func (p *Pending) Transactions(ctx context.Context) (*[]*Transaction, error) {
-	txs, err := p.r.backend.GetPoolTransactions()
+	txs, err := p.publicTransactions()
 	if err != nil {
 		return nil, err
 	}

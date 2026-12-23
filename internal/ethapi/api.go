@@ -25,6 +25,7 @@ import (
 	"math/big"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/davecgh/go-spew/spew"
@@ -1792,9 +1793,10 @@ func AccessList(ctx context.Context, b Backend, blockNrOrHash rpc.BlockNumberOrH
 
 // TransactionAPI exposes methods for reading and creating transaction data.
 type TransactionAPI struct {
-	b         Backend
-	nonceLock *AddrLocker
-	signer    types.Signer
+	b               Backend
+	nonceLock       *AddrLocker
+	privateSubmitMu sync.Mutex // serializes the marker decision in submitPrivateLocally
+	signer          types.Signer
 
 	// admission for calls parked in awaitReceipt; nil when unbounded.
 	txSyncWaiters  chan struct{}
@@ -2480,8 +2482,8 @@ func (api *TransactionAPI) waitForPendingTx(ctx context.Context, hash common.Has
 	}
 }
 
-// SendRawTransactionForPreconf will accept a private transaction from relay if enabled. It will ensure
-// that the transaction is not gossiped over public network.
+// SendRawTransactionPrivate accepts a transaction and keeps it out of public gossip
+// and pending-transaction RPC responses while it is marked private.
 func (api *TransactionAPI) SendRawTransactionPrivate(ctx context.Context, input hexutil.Bytes) (common.Hash, error) {
 	if !api.b.AcceptPrivateTxs() && !api.b.PrivateTxEnabled() {
 		return common.Hash{}, errors.New("private transactions are not accepted on this node")
@@ -2492,16 +2494,8 @@ func (api *TransactionAPI) SendRawTransactionPrivate(ctx context.Context, input 
 		return common.Hash{}, err
 	}
 
-	// Track the tx hash to ensure it is not gossiped in public
-	api.b.RecordPrivateTx(tx.Hash())
-
-	hash, err := SubmitTransaction(ctx, api.b, tx)
+	hash, err := api.submitPrivateLocally(ctx, tx)
 	if err != nil {
-		// Purge tx from private tx tracker if submission failed. Don't purge
-		// if `ErrAlreadyKnown` is being returned.
-		if !errors.Is(err, txpool.ErrAlreadyKnown) {
-			api.b.PurgePrivateTx(tx.Hash())
-		}
 		return hash, err
 	}
 
@@ -2515,6 +2509,38 @@ func (api *TransactionAPI) SendRawTransactionPrivate(ctx context.Context, input 
 		}
 	}
 
+	return hash, err
+}
+
+// submitPrivateLocally marks tx private and adds it to the local pool.
+func (api *TransactionAPI) submitPrivateLocally(ctx context.Context, tx *types.Transaction) (common.Hash, error) {
+	api.privateSubmitMu.Lock()
+	defer api.privateSubmitMu.Unlock()
+
+	// A pooled transaction without a private marker is public. Resending its
+	// bytes here must not mark it private and hide it from public responses.
+	wasPrivate := api.b.IsTxPrivate(tx.Hash())
+	if !wasPrivate && api.b.TxStatus(tx.Hash()) != txpool.TxStatusUnknown {
+		return common.Hash{}, txpool.ErrAlreadyKnown
+	}
+
+	// Track the tx hash to ensure it is not gossiped in public
+	api.b.RecordPrivateTx(tx.Hash())
+
+	hash, err := SubmitTransaction(ctx, api.b, tx)
+	// On failure, roll back only a marker this call created. A marker that
+	// predates the call belongs to an earlier private submission that the pool
+	// or local tracker may still hold.
+	if err != nil && !wasPrivate {
+		api.b.PurgePrivateTx(tx.Hash())
+		// A pooled transaction here was added publicly while this call's
+		// marker existed, whatever rejected this call. If it went straight to
+		// pending, its new-transaction event was withheld, so publish it now;
+		// a queued one is announced when it is promoted.
+		if api.b.TxStatus(tx.Hash()) == txpool.TxStatusPending {
+			api.b.ReannounceTx(tx)
+		}
+	}
 	return hash, err
 }
 
@@ -2628,7 +2654,7 @@ func (api *TransactionAPI) PendingTransactions() ([]*RPCTransaction, error) {
 
 	for _, tx := range pending {
 		from, _ := types.Sender(api.signer, tx)
-		if _, exists := accounts[from]; exists {
+		if _, exists := accounts[from]; exists && !api.b.IsTxPrivate(tx.Hash()) {
 			transactions = append(transactions, NewRPCPendingTransaction(tx, curHeader, api.b.ChainConfig()))
 		}
 	}

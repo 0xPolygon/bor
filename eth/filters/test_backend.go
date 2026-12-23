@@ -206,3 +206,5 @@ func (b *TestBackend) CurrentView() *filtermaps.ChainView {
 func (b *TestBackend) HistoryPruningCutoff() uint64 {
 	return 0
 }
+
+func (b *TestBackend) IsTxPrivate(common.Hash) bool { return false }
