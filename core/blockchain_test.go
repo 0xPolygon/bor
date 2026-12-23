@@ -5008,6 +5008,7 @@ func testHeaderVerificationLoop(t *testing.T, scheme string) {
 		engine := &mockFailingEngine{
 			Ethash:                ethash.NewFaker(),
 			shouldFailHeader:      failingHeaders,
+			failErr:               fmt.Errorf("verify: %w", consensus.ErrUnauthorizedSigner),
 			allowInitialInsertion: true, // Allow initial insertion to succeed
 		}
 
@@ -5518,6 +5519,153 @@ func TestVerifyStalledTailConfirmsWithFreshSpan(t *testing.T) {
 				t.Errorf("reorgs marked %d, want %d", got, tc.wantRewinds)
 			}
 		})
+	}
+}
+
+// Above the milestone, only an unauthorized signer that a fresh span fetch
+// confirms proves a header invalid. Any other verification failure says
+// nothing about the header, and rewinding on it would drop valid blocks.
+func TestVerifyPendingHeadersRewindsOnlyUnauthorizedSigner(t *testing.T) {
+	unauthorized := fmt.Errorf("verify: %w", consensus.ErrUnauthorizedSigner)
+
+	cases := []struct {
+		name          string
+		failErr       error
+		refreshErr    error
+		rotation      bool
+		missing       uint64 // canonical header to drop; 0 for none
+		wantHead      uint64
+		wantRefreshes int64
+		wantRewinds   int64
+	}{
+		{name: "unauthorized signer", failErr: unauthorized, wantHead: 5, wantRefreshes: 1, wantRewinds: 1},
+		{name: "unauthorized signer, refresh fails", failErr: unauthorized, refreshErr: errors.New("heimdall unreachable"),
+			wantHead: 8, wantRefreshes: 1},
+		{name: "unauthorized signer, refresh reveals a rotation", failErr: unauthorized, rotation: true, wantHead: 8, wantRefreshes: 1},
+		{name: "a missing header skips the pass", failErr: unauthorized, missing: 5, wantHead: 8},
+		{name: "future block after the clock stepped back", failErr: consensus.ErrFutureBlock, wantHead: 8},
+		{name: "unknown ancestor", failErr: consensus.ErrUnknownAncestor, wantHead: 8},
+		{name: "span fetch timed out", failErr: fmt.Errorf("fetch span: %w", context.DeadlineExceeded), wantHead: 8},
+		{name: "span fetch failed", failErr: errors.New("service unavailable: response code 503"), wantHead: 8},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := &rotatingEngine{
+				mockFailingEngine: &mockFailingEngine{
+					Ethash:                ethash.NewFaker(),
+					shouldFailHeader:      map[uint64]bool{6: true},
+					failErr:               tc.failErr,
+					allowInitialInsertion: true,
+				},
+				refreshErr: tc.refreshErr,
+				rotation:   tc.rotation,
+			}
+
+			config := *params.TestChainConfig
+			config.Bor = &params.BorConfig{RioBlock: big.NewInt(0)}
+			genesis := &Genesis{Config: &config, BaseFee: big.NewInt(params.InitialBaseFee)}
+
+			_, blocks, _ := GenerateChainWithGenesis(genesis, engine.Ethash, 8, nil)
+
+			db := rawdb.NewMemoryDatabase()
+
+			// The fetcher is set after construction so the background loop never
+			// starts: the call below is the only verification pass.
+			chain, err := NewBlockChain(db, genesis, engine, DefaultConfig())
+			if err != nil {
+				t.Fatalf("failed to create blockchain: %v", err)
+			}
+			defer chain.Stop()
+
+			if _, err := chain.InsertChain(blocks, false); err != nil {
+				t.Fatalf("failed to insert chain: %v", err)
+			}
+
+			if tc.missing != 0 {
+				rawdb.DeleteCanonicalHash(db, tc.missing)
+			}
+
+			chain.milestoneFetcher = func(context.Context) (uint64, error) { return 3, nil }
+			engine.markInsertionComplete()
+
+			rewinds := blockReorgMeter.Snapshot().Count()
+
+			chain.verifyPendingHeaders()
+
+			if head := chain.CurrentBlock().Number.Uint64(); head != tc.wantHead {
+				t.Fatalf("head %d, want %d", head, tc.wantHead)
+			}
+
+			if got := engine.refreshes.Load(); got != tc.wantRefreshes {
+				t.Errorf("authorization refreshes %d, want %d", got, tc.wantRefreshes)
+			}
+
+			if got := blockReorgMeter.Snapshot().Count() - rewinds; got != tc.wantRewinds {
+				t.Errorf("reorgs marked %d, want %d", got, tc.wantRewinds)
+			}
+		})
+	}
+}
+
+// The pending headers are read one height at a time without the chain lock, so
+// a reorg committed during the read leaves an old-chain prefix in front of a
+// new-chain suffix. The first new header then fails for a parent missing from
+// the batch, which says nothing about it: the reorged-in chain must stay.
+func TestVerifyPendingHeadersKeepsChainReorgedDuringRead(t *testing.T) {
+	engine := ethash.NewFaker()
+
+	config := *params.TestChainConfig
+	config.Bor = &params.BorConfig{RioBlock: big.NewInt(0)}
+	genesis := &Genesis{Config: &config, BaseFee: big.NewInt(params.InitialBaseFee)}
+
+	genDB, common5, _ := GenerateChainWithGenesis(genesis, engine, 5, nil)
+	oldFork, _ := GenerateChain(&config, common5[4], engine, genDB, 5, func(_ int, gen *BlockGen) { gen.SetExtra([]byte("old")) })
+	newFork, _ := GenerateChain(&config, common5[4], engine, genDB, 7, func(_ int, gen *BlockGen) { gen.SetExtra([]byte("new")) })
+	newTip := newFork[len(newFork)-1]
+
+	// The canonical hash of #7: "h" + number + "n".
+	hashKey := append(binary.BigEndian.AppendUint64([]byte("h"), 7), 'n')
+
+	var (
+		chain   *BlockChain
+		armed   atomic.Bool
+		reorged atomic.Bool
+	)
+
+	db := &afterGetDB{Database: rawdb.NewMemoryDatabase(), afterGet: func(key []byte) {
+		if bytes.Equal(key, hashKey) && armed.CompareAndSwap(true, false) {
+			if _, err := chain.InsertChain(newFork, false); err != nil {
+				t.Errorf("reorg onto the new fork: %v", err)
+			}
+			reorged.Store(true)
+		}
+	}}
+
+	chain, err := NewBlockChain(db, genesis, engine, DefaultConfig())
+	if err != nil {
+		t.Fatalf("failed to create blockchain: %v", err)
+	}
+	defer chain.Stop()
+
+	if _, err := chain.InsertChain(append(append([]*types.Block{}, common5...), oldFork...), false); err != nil {
+		t.Fatalf("insert the old fork: %v", err)
+	}
+
+	// Armed by the fetcher, the reorg lands between the reads of #7 and #8.
+	chain.milestoneFetcher = func(context.Context) (uint64, error) {
+		armed.Store(true)
+		return 3, nil
+	}
+
+	chain.verifyPendingHeaders()
+
+	if !reorged.Load() {
+		t.Fatal("setup: the reorg did not land while the headers were read")
+	}
+
+	if head := chain.CurrentBlock(); head.Hash() != newTip.Hash() {
+		t.Fatalf("head #%d %x, want the reorged-in tip #%d %x", head.Number, head.Hash(), newTip.NumberU64(), newTip.Hash())
 	}
 }
 
@@ -6123,6 +6271,7 @@ func TestVerifyPendingHeadersReorgMetrics(t *testing.T) {
 	engine := &mockFailingEngine{
 		Ethash:                ethash.NewFaker(),
 		shouldFailHeader:      failingHeaders,
+		failErr:               fmt.Errorf("verify: %w", consensus.ErrUnauthorizedSigner),
 		allowInitialInsertion: true,
 	}
 
