@@ -23,6 +23,7 @@ import (
 	"io"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-verkle"
@@ -137,6 +138,13 @@ type Database struct {
 
 	stateFreezer ethdb.ResettableAncientStore // Freezer for storing state histories, nil possible in tests
 	stateIndexer *historyIndexer              // History indexer historical state data, nil possible
+
+	// historyEpoch is a sequence counter of state history rewrites (truncation
+	// from the head or reset). It is bumped before and after each rewrite, so
+	// it is odd while one is in progress. Historical readers refuse to open on
+	// an odd value and fail on any change since they were opened, as their
+	// state ID may have been reused by another state.
+	historyEpoch atomic.Uint64
 
 	lock sync.RWMutex // Lock to prevent mutations from happening at the same time
 }
@@ -437,6 +445,8 @@ func (db *Database) Enable(root common.Hash) error {
 	// mappings can be huge and might take a while to clear
 	// them, just leave them in disk and wait for overwriting.
 	if db.stateFreezer != nil {
+		defer db.beginHistoryRewrite()()
+
 		// Purge all state history indexing data first
 		batch.Reset()
 		rawdb.DeleteStateHistoryIndexMetadata(batch)
@@ -469,6 +479,16 @@ func (db *Database) Enable(root common.Hash) error {
 	return nil
 }
 
+// beginHistoryRewrite marks the start of a state history rewrite, invalidating
+// the open historical readers, and returns the function marking its end. While
+// a rewrite is in progress, historical readers can't be opened: their canonical
+// check could pass against histories about to be truncated. The end must also
+// be marked if the rewrite fails, or no historical reader could be opened.
+func (db *Database) beginHistoryRewrite() (end func()) {
+	db.historyEpoch.Add(1)
+	return func() { db.historyEpoch.Add(1) }
+}
+
 // Recover rollbacks the database to a specified historical point.
 // The state is supported as the rollback destination only if it's
 // canonical state and the corresponding trie histories are existent.
@@ -489,6 +509,8 @@ func (db *Database) Recover(root common.Hash) error {
 	if !db.Recoverable(root) {
 		return errStateUnrecoverable
 	}
+	defer db.beginHistoryRewrite()()
+
 	// Apply the state histories upon the disk layer in order
 	var (
 		start = time.Now()
@@ -677,6 +699,12 @@ func (db *Database) StorageHistory(address common.Address, slot common.Hash, sta
 // state history in the local store.
 func (db *Database) HistoryRange() (uint64, uint64, error) {
 	return historyRange(db.stateFreezer)
+}
+
+// StateHistoryEnabled reports whether historical states can be served from the
+// indexed state history, i.e. whether HistoricReader can succeed at all.
+func (db *Database) StateHistoryEnabled() bool {
+	return db.stateIndexer != nil && db.stateFreezer != nil
 }
 
 // IndexProgress returns the indexing progress made so far. It provides the
