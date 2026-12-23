@@ -907,7 +907,7 @@ func (c *Bor) performSpanCheck(chain consensus.ChainHeaderReader, targetHeader *
 	if parentHeader == nil {
 		log.Info("Parent header is nil", "targetHeader", targetHeader.Number.Uint64(), "parentHeaderHash", targetHeader.ParentHash)
 		log.Info("Waiting for new span", "target block", targetHeader.Number.Uint64(), "targetHeaderAuthor", targetHeaderAuthor)
-		_, err := c.spanStore.waitForNewSpan(targetHeader.Number.Uint64(), targetHeaderAuthor, veblopBlockTimeout*2)
+		_, err := c.spanStore.waitForNewSpan(c.ctx, targetHeader.Number.Uint64(), targetHeaderAuthor, veblopBlockTimeout*2)
 		if err != nil {
 			log.Warn("Error while waiting for new span", "error", err)
 			return err
@@ -925,7 +925,7 @@ func (c *Bor) performSpanCheck(chain consensus.ChainHeaderReader, targetHeader *
 		log.Info("Starting span check due to longer than expected block time", "target block", targetHeader.Number.Uint64(), "parentHeader", targetHeader.ParentHash, "parentHeaderAuthor", parentHeaderAuthor, "targetHeaderAuthor", targetHeaderAuthor)
 
 		// Keep getting the latest span until we get a new span or a new milestone
-		foundNewSpan, err := c.spanStore.waitForNewSpan(targetHeader.Number.Uint64(), targetHeaderAuthor, veblopBlockTimeout*2)
+		foundNewSpan, err := c.spanStore.waitForNewSpan(c.ctx, targetHeader.Number.Uint64(), targetHeaderAuthor, veblopBlockTimeout*2)
 		if err != nil {
 			log.Warn("Error while waiting for new span", "error", err)
 			return err

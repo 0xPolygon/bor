@@ -962,7 +962,7 @@ func TestSpanStore_WaitForNewSpan(t *testing.T) {
 		store := NewSpanStore(client, nil, "1337", nil)
 		defer store.Close()
 
-		found, err := store.waitForNewSpan(150, author1Address, 1*time.Second)
+		found, err := store.waitForNewSpan(t.Context(), 150, author1Address, 1*time.Second)
 		require.NoError(t, err)
 		require.True(t, found)
 	})
@@ -981,7 +981,7 @@ func TestSpanStore_WaitForNewSpan(t *testing.T) {
 			client.setSpans(map[uint64]*types.Span{0: span0, 1: span1, 2: span2}, span2)
 		}()
 
-		found, err := store.waitForNewSpan(150, author1Address, 1*time.Second)
+		found, err := store.waitForNewSpan(t.Context(), 150, author1Address, 1*time.Second)
 		require.NoError(t, err)
 		require.True(t, found)
 	})
@@ -995,7 +995,7 @@ func TestSpanStore_WaitForNewSpan(t *testing.T) {
 		defer store.Close()
 
 		// Use a short timeout to ensure the test doesn't run for too long
-		found, err := store.waitForNewSpan(150, author1Address, 250*time.Millisecond)
+		found, err := store.waitForNewSpan(t.Context(), 150, author1Address, 250*time.Millisecond)
 		require.NoError(t, err)
 		require.False(t, found)
 	})
@@ -1008,7 +1008,7 @@ func TestSpanStore_WaitForNewSpan(t *testing.T) {
 		store := NewSpanStore(client, nil, "1337", nil)
 		defer store.Close()
 
-		found, err := store.waitForNewSpan(150, author1Address, 1*time.Second)
+		found, err := store.waitForNewSpan(t.Context(), 150, author1Address, 1*time.Second)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), expectedErr.Error())
 		require.False(t, found)
@@ -1023,7 +1023,7 @@ func TestSpanStore_WaitForNewSpan(t *testing.T) {
 		store := NewSpanStore(client, nil, "1337", nil)
 		defer store.Close()
 
-		found, err := store.waitForNewSpan(150, author1Address, 1*time.Second)
+		found, err := store.waitForNewSpan(t.Context(), 150, author1Address, 1*time.Second)
 		require.Error(t, err)
 		require.False(t, found)
 	})
@@ -1042,7 +1042,7 @@ func TestSpanStore_WaitForNewSpan(t *testing.T) {
 			client.setSpans(map[uint64]*types.Span{0: span0, 1: span1, 2: span2}, span2)
 		}()
 
-		found, err := store.waitForNewSpan(150, author1Address, 1*time.Second)
+		found, err := store.waitForNewSpan(t.Context(), 150, author1Address, 1*time.Second)
 		require.NoError(t, err)
 		require.True(t, found)
 	})
