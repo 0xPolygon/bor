@@ -327,6 +327,40 @@ func TestStartRPC(t *testing.T) {
 	}
 }
 
+// admin_setMaxPeers must reject a negative limit and leave the current one in
+// place.
+func TestAdminSetMaxPeers(t *testing.T) {
+	tests := []struct {
+		name     string
+		maxPeers int
+		wantErr  bool
+		wantMax  int
+	}{
+		{"negative", -1, true, 10},
+		{"zero", 0, false, 0},
+		{"positive", 25, false, 25},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			config := testNodeConfig()
+			config.P2P.MaxPeers = 10
+			stack, err := New(config)
+			if err != nil {
+				t.Fatal("can't create node:", err)
+			}
+			defer stack.Close()
+			if err := stack.Start(); err != nil {
+				t.Fatal("can't start node:", err)
+			}
+
+			ok, err := (&adminAPI{stack}).SetMaxPeers(tt.maxPeers)
+			assert.Equal(t, tt.wantErr, err != nil, "error: %v", err)
+			assert.Equal(t, !tt.wantErr, ok)
+			assert.Equal(t, tt.wantMax, stack.Server().GetMaxPeers())
+		})
+	}
+}
+
 // checkReachable checks if the TCP endpoint in rawurl is open.
 func checkReachable(rawurl string) bool {
 	u, err := url.Parse(rawurl)
