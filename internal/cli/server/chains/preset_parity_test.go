@@ -2,6 +2,7 @@ package chains
 
 import (
 	"encoding/json"
+	"math"
 	"math/big"
 	"os"
 	"reflect"
@@ -94,4 +95,30 @@ func sameBlock(a, b *big.Int) bool {
 		return a == nil && b == nil
 	}
 	return a.Cmp(b) == 0
+}
+
+// A node restarting on any of these surfaces, with the config stored by any
+// other, must start without a configuration rewind.
+func TestPresetsAreMutuallyCompatible(t *testing.T) {
+	t.Parallel()
+
+	for name, p := range networkPresets() {
+		raw, err := json.Marshal(p.runtime)
+		require.NoError(t, err)
+		var stored params.ChainConfig
+		require.NoError(t, json.Unmarshal(raw, &stored))
+
+		surfaces := map[string]*params.ChainConfig{
+			"params":  p.params,
+			"runtime": p.runtime,
+			"genesis": loadPackagedGenesis(t, p.genesis),
+			"stored":  &stored,
+		}
+		for an, a := range surfaces {
+			for bn, b := range surfaces {
+				err := a.CheckCompatible(b, math.MaxUint64, math.MaxUint64)
+				require.Nil(t, err, "%s: %s -> %s", name, an, bn)
+			}
+		}
+	}
 }
