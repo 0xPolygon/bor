@@ -134,6 +134,62 @@ func TestFreezerModifyRollback(t *testing.T) {
 	checkAncientCount(t, f2, "test", 0)
 }
 
+// This checks that a freezer opened with a non-zero offset, as left behind by
+// block pruning, is addressed by absolute item number in every read method.
+func TestFreezerReadWithOffset(t *testing.T) {
+	t.Parallel()
+
+	f, err := NewFreezer(t.TempDir(), "", false, 100, 2049, freezerTestTableDef)
+	require.NoError(t, err)
+	defer f.Close()
+
+	_, err = f.ModifyAncients(func(op ethdb.AncientWriteOp) error {
+		for i := uint64(100); i < 110; i++ {
+			if err := op.AppendRaw("test", i, []byte{0xff, byte(i)}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	require.NoError(t, err)
+
+	tests := []struct {
+		name         string
+		start, count uint64
+		want         int // number of items returned, zero if out of bounds
+	}{
+		{"first item", 100, 1, 1},
+		{"last item", 109, 1, 1},
+		{"middle", 103, 4, 4},
+		{"all items", 100, 10, 10},
+		{"count capped at head", 108, 5, 2},
+		{"above head", 110, 1, 0},
+		{"pruned item", 99, 1, 0},
+		{"range starting at pruned item", 95, 10, 0},
+		{"pruned item below table length", 5, 1, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			items, err := f.AncientRange("test", tt.start, tt.count, 0)
+			blob, bytesErr := f.AncientBytes("test", tt.start, 1, 1)
+
+			if tt.want == 0 {
+				require.ErrorIs(t, err, errOutOfBounds)
+				require.ErrorIs(t, bytesErr, errOutOfBounds)
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, bytesErr)
+			require.Len(t, items, tt.want)
+
+			for i, item := range items {
+				require.Equal(t, []byte{0xff, byte(tt.start) + byte(i)}, item)
+			}
+			require.Equal(t, []byte{byte(tt.start)}, blob)
+		})
+	}
+}
+
 // This test runs ModifyAncients and Ancient concurrently with each other.
 func TestFreezerConcurrentModifyRetrieve(t *testing.T) {
 	t.Parallel()

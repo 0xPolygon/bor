@@ -51,8 +51,8 @@ func InitDatabaseFromFreezer(db ethdb.Database) {
 	for i := uint64(0) + offset; i < frozen+offset; {
 		// We read 100K hashes at a time, for a total of 3.2M
 		count := uint64(100_000)
-		if i+count > frozen {
-			count = frozen - i
+		if i+count > frozen+offset {
+			count = frozen + offset - i
 		}
 
 		data, err := db.AncientRange(ChainFreezerHashTable, i, count, 32*count)
