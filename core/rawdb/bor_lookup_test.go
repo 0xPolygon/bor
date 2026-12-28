@@ -1,9 +1,10 @@
 package rawdb
 
 import (
+	"testing"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
-	"testing"
 )
 
 func TestBorTransactionBlockSelection(t *testing.T) {
