@@ -1074,21 +1074,13 @@ func BenchmarkDecodeRLPLogs(b *testing.B) {
 	})
 }
 
-func TestHeadersRLPStorage(t *testing.T) {
-	// Have N headers in the freezer
-	frdir := t.TempDir()
-
-	db, err := Open(NewMemoryDatabase(), OpenOptions{Ancient: frdir})
-	if err != nil {
-		t.Fatalf("failed to create database with ancient backend")
-	}
-	defer db.Close()
-
-	// Create blocks
-	var chain []*types.Block
-
-	var pHash common.Hash
-	for i := 0; i < 100; i++ {
+// makeTestHeaderChain returns n linked empty blocks, starting at number zero.
+func makeTestHeaderChain(n int) []*types.Block {
+	var (
+		chain []*types.Block
+		pHash common.Hash
+	)
+	for i := 0; i < n; i++ {
 		block := types.NewBlockWithHeader(&types.Header{
 			Number:      big.NewInt(int64(i)),
 			Extra:       []byte("test block"),
@@ -1100,6 +1092,22 @@ func TestHeadersRLPStorage(t *testing.T) {
 		chain = append(chain, block)
 		pHash = block.Hash()
 	}
+
+	return chain
+}
+
+func TestHeadersRLPStorage(t *testing.T) {
+	// Have N headers in the freezer
+	frdir := t.TempDir()
+
+	db, err := Open(NewMemoryDatabase(), OpenOptions{Ancient: frdir})
+	if err != nil {
+		t.Fatalf("failed to create database with ancient backend")
+	}
+	defer db.Close()
+
+	// Create blocks
+	chain := makeTestHeaderChain(100)
 
 	var receipts []types.Receipts = make([]types.Receipts, 100)
 
@@ -1141,6 +1149,62 @@ func TestHeadersRLPStorage(t *testing.T) {
 	checkSequence(0, 1)    // Only genesis
 	checkSequence(1, 1)    // Only block 1
 	checkSequence(1, 2)    // Genesis + block 1
+}
+
+// TestHeadersRLPStorageWithOffset verifies that header ranges can be read from
+// a database whose older ancient blocks were removed by block pruning.
+func TestHeadersRLPStorageWithOffset(t *testing.T) {
+	// Blocks [0, 10) are pruned, [10, 50) are in ancients and [50, 100) in db.
+	kvdb := NewMemoryDatabase()
+	WriteOffsetOfCurrentAncientFreezer(kvdb, 10)
+
+	db, err := Open(kvdb, OpenOptions{Ancient: t.TempDir()})
+	if err != nil {
+		t.Fatalf("failed to create database with ancient backend: %v", err)
+	}
+	defer db.Close()
+
+	chain := makeTestHeaderChain(100)
+	receipts := types.EncodeBlockReceiptLists(make([]types.Receipts, 40))
+	if _, err := WriteAncientBlocks(db, chain[10:50], receipts, receipts, big.NewInt(100)); err != nil {
+		t.Fatalf("failed to write ancient blocks: %v", err)
+	}
+	for _, block := range chain[50:] {
+		WriteCanonicalHash(db, block.Hash(), block.NumberU64())
+		WriteBlock(db, block)
+	}
+
+	tests := []struct {
+		name         string
+		from, amount uint64
+		want         int
+	}{
+		{"all db blocks", 99, 50, 50},
+		{"across db and ancients", 99, 60, 60},
+		{"all retained blocks", 99, 90, 90},
+		{"last ancient", 49, 1, 1},
+		{"middle of ancients", 30, 5, 5},
+		{"all ancients", 49, 40, 40},
+		{"first ancient", 10, 1, 1},
+		{"pruned block", 9, 1, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			headers := ReadHeaderRange(db, tt.from, tt.amount)
+			if len(headers) != tt.want {
+				t.Fatalf("have %d headers, want %d", len(headers), tt.want)
+			}
+			for i, blob := range headers {
+				var header types.Header
+				if err := rlp.DecodeBytes(blob, &header); err != nil {
+					t.Fatal(err)
+				}
+				if have, want := header.Hash(), chain[tt.from-uint64(i)].Hash(); have != want {
+					t.Fatalf("wrong header at index %d, have number %d want %d", i, header.Number, tt.from-uint64(i))
+				}
+			}
+		})
+	}
 }
 
 // mockErrorDB is a mock database that always returns errors on Get operations

@@ -17,6 +17,7 @@
 package rawdb
 
 import (
+	"fmt"
 	"math/big"
 	"reflect"
 	"sort"
@@ -267,5 +268,44 @@ func TestPruneTransactionIndex(t *testing.T) {
 				t.Fatalf("wrong TxLookup entry after pruning: %x -> %v", tx.Hash(), num)
 			}
 		}
+	}
+}
+
+// TestInitDatabaseFromFreezerWithOffset verifies that the hash to number
+// mappings are rebuilt with the right numbers after block pruning, whether the
+// freezer holds more or fewer items than were removed from it.
+func TestInitDatabaseFromFreezerWithOffset(t *testing.T) {
+	for _, offset := range []uint64{0, 10, 90} {
+		t.Run(fmt.Sprintf("offset %d", offset), func(t *testing.T) {
+			kvdb := NewMemoryDatabase()
+			WriteOffsetOfCurrentAncientFreezer(kvdb, offset)
+
+			db, err := Open(kvdb, OpenOptions{Ancient: t.TempDir()})
+			if err != nil {
+				t.Fatalf("failed to create database with ancient backend: %v", err)
+			}
+			defer db.Close()
+
+			chain := makeTestHeaderChain(100)[offset:]
+			receipts := types.EncodeBlockReceiptLists(make([]types.Receipts, len(chain)))
+			if _, err := WriteAncientBlocks(db, chain, receipts, receipts, big.NewInt(100)); err != nil {
+				t.Fatalf("failed to write ancient blocks: %v", err)
+			}
+
+			InitDatabaseFromFreezer(db)
+
+			for _, block := range chain {
+				number, ok := ReadHeaderNumber(db, block.Hash())
+				if !ok {
+					t.Fatalf("missing number for block %d", block.NumberU64())
+				}
+				if number != block.NumberU64() {
+					t.Fatalf("wrong number, have %d want %d", number, block.NumberU64())
+				}
+			}
+			if have, want := ReadHeadHeaderHash(db), chain[len(chain)-1].Hash(); have != want {
+				t.Fatalf("wrong head header hash, have %x want %x", have, want)
+			}
+		})
 	}
 }

@@ -208,7 +208,7 @@ func (f *Freezer) Ancient(kind string, number uint64) ([]byte, error) {
 //   - if maxBytes is not specified, 'count' items will be returned if they are present.
 func (f *Freezer) AncientRange(kind string, start, count, maxBytes uint64) ([][]byte, error) {
 	if table := f.tables[kind]; table != nil {
-		return table.RetrieveItems(start, count, maxBytes)
+		return table.RetrieveItems(start-f.offset.Load(), count, maxBytes)
 	}
 	return nil, errUnknownTable
 }
@@ -217,7 +217,7 @@ func (f *Freezer) AncientRange(kind string, start, count, maxBytes uint64) ([][]
 // and value offsets.
 func (f *Freezer) AncientBytes(kind string, id, offset, length uint64) ([]byte, error) {
 	if table := f.tables[kind]; table != nil {
-		return table.RetrieveBytes(id, offset, length)
+		return table.RetrieveBytes(id-f.offset.Load(), offset, length)
 	}
 	return nil, errUnknownTable
 }
