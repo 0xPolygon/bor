@@ -42,25 +42,14 @@ func (b *EthAPIBackend) filterPoolContent(content map[common.Address][]*types.Tr
 // joinUntilClosed is like event.JoinSubscriptions, but also ends when a child
 // closes without an error, as the pool subscription does when the txpool
 // shuts down. Consumers waiting on Err then stop as they did before the join.
-func joinUntilClosed(subs ...event.Subscription) event.Subscription {
+func joinUntilClosed(pool, reannouncements event.Subscription) event.Subscription {
 	return event.NewSubscription(func(unsubbed <-chan struct{}) error {
-		defer func() {
-			for _, sub := range subs {
-				sub.Unsubscribe()
-			}
-		}()
-		errc := make(chan error, len(subs))
-		for _, sub := range subs {
-			go func() {
-				select {
-				case err := <-sub.Err():
-					errc <- err
-				case <-unsubbed:
-				}
-			}()
-		}
+		defer pool.Unsubscribe()
+		defer reannouncements.Unsubscribe()
 		select {
-		case err := <-errc:
+		case err := <-pool.Err():
+			return err
+		case err := <-reannouncements.Err():
 			return err
 		case <-unsubbed:
 			return nil

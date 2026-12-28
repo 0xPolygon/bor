@@ -242,6 +242,20 @@ func TestPrivateTxReannounceAfterPublicAdmission(t *testing.T) {
 
 // The joined new-transaction subscription must end when either child ends,
 // including a normal close such as the txpool shutting down, and release both.
+func TestJoinUntilClosedReannouncementError(t *testing.T) {
+	var pool event.Feed
+	want := errors.New("reannouncement feed closed")
+	second := event.NewSubscription(func(<-chan struct{}) error { return want })
+	joined := joinUntilClosed(pool.Subscribe(make(chan int)), second)
+	defer joined.Unsubscribe()
+	select {
+	case err := <-joined.Err():
+		require.ErrorIs(t, err, want)
+	case <-time.After(5 * time.Second):
+		t.Fatal("joined subscription did not end")
+	}
+}
+
 func TestJoinUntilClosed(t *testing.T) {
 	t.Parallel()
 
