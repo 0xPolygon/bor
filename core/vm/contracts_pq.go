@@ -69,10 +69,7 @@ func (c *mldsa65Verify) Run(input []byte) ([]byte, error) {
 		return false32Byte, nil
 	}
 	pk, err := mldsa.NewPublicKey(mldsa.MLDSA65(), input[:mldsa.MLDSA65PublicKeySize])
-	if err != nil {
-		return false32Byte, nil
-	}
-	if mldsa.Verify(pk, input[mldsa65InputPrefix:], input[mldsa.MLDSA65PublicKeySize:mldsa65InputPrefix], nil) != nil {
+	if err != nil || mldsa.Verify(pk, input[mldsa65InputPrefix:], input[mldsa.MLDSA65PublicKeySize:mldsa65InputPrefix], nil) != nil {
 		return false32Byte, nil
 	}
 	return true32Byte, nil
