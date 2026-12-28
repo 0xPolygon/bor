@@ -62,9 +62,12 @@ func Init(enablePreconf, enablePrivateTx, acceptPreconfTx, acceptPrivateTx bool,
 }
 
 func (s *RelayService) RecordPrivateTx(hash common.Hash) {
-	if s.privateTxStore != nil {
-		s.privateTxStore.Add(hash)
-	}
+	s.MarkPrivateTx(hash)
+}
+
+// MarkPrivateTx records a submission and reports whether it was already private.
+func (s *RelayService) MarkPrivateTx(hash common.Hash) bool {
+	return s.privateTxStore != nil && s.privateTxStore.mark(hash)
 }
 
 func (s *RelayService) PurgePrivateTx(hash common.Hash) {

@@ -67,15 +67,22 @@ func NewPrivateTxStore() *PrivateTxStore {
 }
 
 func (s *PrivateTxStore) Add(hash common.Hash) {
+	s.mark(hash)
+}
+
+// mark reports whether the marker existed at the instant of refresh.
+func (s *PrivateTxStore) mark(hash common.Hash) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	now := time.Now()
 	s.txs[hash] = now
-	if _, ok := s.firstSeen[hash]; !ok {
+	_, existed := s.firstSeen[hash]
+	if !existed {
 		s.firstSeen[hash] = now
 	}
 	s.txsAdded.Add(1)
+	return existed
 }
 
 func (s *PrivateTxStore) Purge(hash common.Hash) {

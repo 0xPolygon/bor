@@ -547,10 +547,12 @@ func (b testBackend) SubmitPrivateTx(tx *types.Transaction) error {
 	}
 	return nil
 }
-func (b testBackend) RecordPrivateTx(hash common.Hash) {
+func (b testBackend) MarkPrivateTx(hash common.Hash) bool {
+	existed := b.IsTxPrivate(hash)
 	if b.recordPrivateTxFn != nil {
 		b.recordPrivateTxFn(hash)
 	}
+	return existed
 }
 func (b testBackend) PurgePrivateTx(hash common.Hash) {
 	if b.purgePrivateTxFn != nil {

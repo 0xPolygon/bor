@@ -78,7 +78,7 @@ type Backend interface {
 	AcceptPrivateTxs() bool
 	IsTxPrivate(hash common.Hash) bool
 	IsTxTracked(hash common.Hash) bool
-	RecordPrivateTx(hash common.Hash)
+	MarkPrivateTx(hash common.Hash) bool
 	PurgePrivateTx(hash common.Hash)
 	// ReannounceTx publishes a pooled transaction to peers and pending-transaction
 	// subscribers again, after its original new-transaction event was withheld.

@@ -326,7 +326,7 @@ func (b *backendMock) PrivateTxEnabled() bool                            { retur
 func (b *backendMock) SubmitPrivateTx(tx *types.Transaction) error       { return nil }
 func (b *backendMock) AcceptPreconfTxs() bool                            { return false }
 func (b *backendMock) AcceptPrivateTxs() bool                            { return false }
-func (b *backendMock) RecordPrivateTx(hash common.Hash)                  {}
+func (b *backendMock) MarkPrivateTx(common.Hash) bool                    { return false }
 func (b *backendMock) ReannounceTx(*types.Transaction)                   {}
 func (b *backendMock) PurgePrivateTx(hash common.Hash)                   {}
 

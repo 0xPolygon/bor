@@ -67,6 +67,11 @@ func (b *EthAPIBackend) ReannounceTx(tx *types.Transaction) {
 	b.reannounceFeed.Send(core.NewTxsEvent{Txs: txs})
 }
 
+// MarkPrivateTx reports whether this submission refreshed an existing marker.
+func (b *EthAPIBackend) MarkPrivateTx(hash common.Hash) bool {
+	return b.relay.MarkPrivateTx(hash)
+}
+
 // IsTxTracked reports whether the local tracker may resubmit the transaction.
 func (b *EthAPIBackend) IsTxTracked(hash common.Hash) bool {
 	return b.eth.localTxTracker != nil && b.eth.localTxTracker.Has(hash)

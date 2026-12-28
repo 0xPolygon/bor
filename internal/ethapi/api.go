@@ -2517,31 +2517,34 @@ func (api *TransactionAPI) submitPrivateLocally(ctx context.Context, tx *types.T
 	api.privateSubmitMu.Lock()
 	defer api.privateSubmitMu.Unlock()
 
-	// A transaction in the pool or local tracker can be published again. Resending its
-	// bytes here must not mark it private and hide it from public responses.
-	wasPrivate := api.b.IsTxPrivate(tx.Hash())
-	if !wasPrivate && (api.b.TxStatus(tx.Hash()) != txpool.TxStatusUnknown || api.b.IsTxTracked(tx.Hash())) {
+	id := tx.Hash()
+	previous := api.b.IsTxPrivate(id)
+	if !previous && (api.b.TxStatus(id) != txpool.TxStatusUnknown || api.b.IsTxTracked(id)) {
 		return common.Hash{}, txpool.ErrAlreadyKnown
 	}
 
-	// Track the tx hash to ensure it is not gossiped in public
-	api.b.RecordPrivateTx(tx.Hash())
-
+	// Expiry can race the initial check. Only the atomic refresh determines
+	// ownership. Recheck the tracker after marking because a public submission
+	// can be retained there even when the pool rejects it temporarily.
+	wasPrivate := api.b.MarkPrivateTx(id)
+	if !wasPrivate && (api.b.IsTxTracked(id) || (previous && api.b.TxStatus(id) != txpool.TxStatusUnknown)) {
+		api.undoPrivateMark(tx)
+		return common.Hash{}, txpool.ErrAlreadyKnown
+	}
 	hash, err := SubmitTransaction(ctx, api.b, tx)
-	// On failure, roll back only a marker this call created. A marker that
-	// predates the call belongs to an earlier private submission that the pool
-	// or local tracker may still hold.
 	if err != nil && !wasPrivate {
-		api.b.PurgePrivateTx(tx.Hash())
-		// A pooled transaction here was added publicly while this call's
-		// marker existed, whatever rejected this call. If it went straight to
-		// pending, its new-transaction event was withheld, so publish it now;
-		// a queued one is announced when it is promoted.
-		if api.b.TxStatus(tx.Hash()) == txpool.TxStatusPending {
-			api.b.ReannounceTx(tx)
-		}
+		api.undoPrivateMark(tx)
 	}
 	return hash, err
+}
+
+func (api *TransactionAPI) undoPrivateMark(tx *types.Transaction) {
+	api.b.PurgePrivateTx(tx.Hash())
+	// A concurrent public admission may have had its pending event withheld.
+	// Queued transactions are announced when promoted.
+	if api.b.TxStatus(tx.Hash()) == txpool.TxStatusPending {
+		api.b.ReannounceTx(tx)
+	}
 }
 
 func (api *TransactionAPI) CheckPreconfStatus(ctx context.Context, hash common.Hash) (bool, error) {

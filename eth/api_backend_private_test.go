@@ -157,9 +157,10 @@ type publicAdmissionBackend struct {
 	admit func()
 }
 
-func (b *publicAdmissionBackend) RecordPrivateTx(hash common.Hash) {
-	b.EthAPIBackend.RecordPrivateTx(hash)
+func (b *publicAdmissionBackend) MarkPrivateTx(hash common.Hash) bool {
+	existed := b.EthAPIBackend.MarkPrivateTx(hash)
 	b.admit()
+	return existed
 }
 
 // startPrivateTestHandler runs a P2P handler over b's chain and txpool.
@@ -333,4 +334,47 @@ func TestPrivateTxResendTrackedTransaction(t *testing.T) {
 	require.ErrorIs(t, err, txpool.ErrAlreadyKnown)
 	require.False(t, b.IsTxPrivate(tx.Hash()))
 	require.Nil(t, b.GetPoolTransaction(tx.Hash()))
+}
+
+type beforePrivateMark struct {
+	*EthAPIBackend
+	before func()
+}
+
+func (b *beforePrivateMark) MarkPrivateTx(hash common.Hash) bool {
+	b.before()
+	return b.EthAPIBackend.MarkPrivateTx(hash)
+}
+
+func TestPrivateTxMarkerOwnership(t *testing.T) {
+	for _, expired := range []bool{false, true} {
+		name := "public tracker admission"
+		if expired {
+			name = "marker expires before refresh"
+		}
+		t.Run(name, func(t *testing.T) {
+			b := newPrivateAPIBackend(t)
+			tx := makeTx(0, nil, nil, key)
+			if expired {
+				b.RecordPrivateTx(tx.Hash())
+				require.True(t, b.eth.localTxTracker.Track(tx))
+			}
+			wrapped := &beforePrivateMark{EthAPIBackend: b, before: func() {
+				if expired {
+					b.PurgePrivateTx(tx.Hash())
+				} else {
+					// Temporary pool rejection leaves only the local tracker holding tx.
+					require.True(t, b.eth.localTxTracker.Track(tx))
+				}
+			}}
+			raw, err := tx.MarshalBinary()
+			require.NoError(t, err)
+			api := ethapi.NewTransactionAPI(wrapped, new(ethapi.AddrLocker))
+			_, err = api.SendRawTransactionPrivate(t.Context(), raw)
+			require.ErrorIs(t, err, txpool.ErrAlreadyKnown)
+			require.False(t, b.IsTxPrivate(tx.Hash()))
+			require.True(t, b.IsTxTracked(tx.Hash()))
+			require.Equal(t, txpool.TxStatusUnknown, b.TxStatus(tx.Hash()))
+		})
+	}
 }
