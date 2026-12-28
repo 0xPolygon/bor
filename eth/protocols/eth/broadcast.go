@@ -69,12 +69,17 @@ func retainTxPropagation(queue []common.Hash, batch *txPropagation, limit int, f
 	return queue
 }
 
-// broadcastBlocks is a write loop that multiplexes blocks and block announcements
-// to the remote peer. The goal is to have an async writer that does not lock up
-// node internals and at the same time rate limits queued data.
+// broadcastBlocks is a write loop that multiplexes blocks, block announcements
+// and block range updates to the remote peer. The goal is to have an async writer
+// that does not lock up node internals and at the same time rate limits queued data.
 func (p *Peer) broadcastBlocks() {
 	for {
 		select {
+		case <-p.blockRangeReady:
+			if err := p.sendQueuedBlockRange(); err != nil {
+				return
+			}
+
 		case prop := <-p.queuedBlocks:
 			if err := p.SendNewBlock(prop.block, prop.td); err != nil {
 				return

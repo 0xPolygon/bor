@@ -2458,3 +2458,33 @@ func BenchmarkMVReadOverhead(b *testing.B) {
 		}
 	})
 }
+
+func TestCopySharingPrefetcherKeepsRootsIndependent(t *testing.T) {
+	addr := common.HexToAddress("0xaffeaffeaffeaffeaffeaffeaffeaffeaffeaffe")
+	db := NewDatabaseForTesting()
+
+	base, _ := New(types.EmptyRootHash, db)
+	base.SetNonce(addr, 1, tracing.NonceChangeUnspecified)
+	base.SetState(addr, common.HexToHash("0x01"), common.HexToHash("0x01"))
+	root, err := base.Commit(0, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want, _ := New(root, db)
+	want.SetState(addr, common.HexToHash("0x02"), common.HexToHash("0x02"))
+	wantRoot := want.IntermediateRoot(true)
+
+	state, _ := New(root, db)
+	state.StartPrefetcher("test", nil, nil)
+	defer state.StopPrefetcher()
+	state.SetState(addr, common.HexToHash("0x02"), common.HexToHash("0x02"))
+
+	cpy := state.Copy()
+	cpy.SetState(addr, common.HexToHash("0x03"), common.HexToHash("0x03"))
+	cpy.IntermediateRoot(true)
+
+	if got := state.IntermediateRoot(true); got != wantRoot {
+		t.Fatalf("root changed by the copy's writes: got %x, want %x", got, wantRoot)
+	}
+}

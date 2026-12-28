@@ -816,11 +816,16 @@ func (w *worker) pending() (*types.Block, types.Receipts, *state.StateDB) {
 		return nil, nil, nil
 	}
 
-	statedb := w.snapshotState.Copy()
+	// The copy goes to RPC callers. Keep them off the miner's prefetcher,
+	// which they could otherwise terminate early or feed extra tasks; the
+	// miner still owns and stops it.
+	pending := w.snapshotState.Copy()
+	pending.DetachPrefetcher()
 	if !w.snapshotExtendsHead() {
 		return nil, nil, nil
 	}
-	return w.snapshotBlock, w.snapshotReceipts, statedb
+
+	return w.snapshotBlock, w.snapshotReceipts, pending
 }
 
 // pendingBlock returns pending block. The returned block can be nil in case the

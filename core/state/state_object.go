@@ -203,7 +203,7 @@ func (s *stateObject) getPrefetchedTrie() Trie {
 	// Use getPrefetchRoot() so the trieID matches the one used when scheduling
 	// the prefetch. For FlatDiff accounts this is the committed parent's storage
 	// root; for normal accounts it equals data.Root (unchanged behavior).
-	return s.db.prefetcher.trie(s.addrHash, root)
+	return s.db.prefetcher.trie(s.db, s.addrHash, root)
 }
 
 // GetState retrieves a value associated with the given storage key.
