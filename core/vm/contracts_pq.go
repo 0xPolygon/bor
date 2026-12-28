@@ -82,10 +82,7 @@ func (c *mldsa65Verify) Run(input []byte) ([]byte, error) {
 		return false32Byte, nil
 	}
 	pk, err := mldsa.NewPublicKey(mldsa.MLDSA65(), input[:mldsa.MLDSA65PublicKeySize])
-	if err != nil {
-		return false32Byte, nil
-	}
-	if mldsa.Verify(pk, input[mldsa65InputPrefix:], input[mldsa.MLDSA65PublicKeySize:mldsa65InputPrefix], nil) != nil {
+	if err != nil || mldsa.Verify(pk, input[mldsa65InputPrefix:], input[mldsa.MLDSA65PublicKeySize:mldsa65InputPrefix], nil) != nil {
 		return false32Byte, nil
 	}
 	return true32Byte, nil
@@ -109,11 +106,9 @@ func (c *slhdsaSha2128sVerify) Run(input []byte) ([]byte, error) {
 	}
 	// The ID must be set before unmarshalling: circl panics on an unknown one.
 	pk := slhdsa.PublicKey{ID: slhdsa.SHA2_128s}
-	if pk.UnmarshalBinary(input[:slhdsaSha2128sPublicKeySize]) != nil {
-		return false32Byte, nil
-	}
 	sig := input[slhdsaSha2128sPublicKeySize:slhdsaSha2128sInputPrefix]
-	if !slhdsa.Verify(&pk, slhdsa.NewMessage(input[slhdsaSha2128sInputPrefix:]), sig, nil) {
+	if pk.UnmarshalBinary(input[:slhdsaSha2128sPublicKeySize]) != nil ||
+		!slhdsa.Verify(&pk, slhdsa.NewMessage(input[slhdsaSha2128sInputPrefix:]), sig, nil) {
 		return false32Byte, nil
 	}
 	return true32Byte, nil
