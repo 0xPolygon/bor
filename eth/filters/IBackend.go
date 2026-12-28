@@ -775,20 +775,6 @@ func (mr *MockBackendMockRecorder) IsTxPrivate(hash any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IsTxPrivate", reflect.TypeOf((*MockBackend)(nil).IsTxPrivate), hash)
 }
 
-// MarkPrivateTx mocks base method.
-func (m *MockBackend) MarkPrivateTx(hash common.Hash) bool {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "MarkPrivateTx", hash)
-	ret0, _ := ret[0].(bool)
-	return ret0
-}
-
-// MarkPrivateTx indicates an expected call of MarkPrivateTx.
-func (mr *MockBackendMockRecorder) MarkPrivateTx(hash any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MarkPrivateTx", reflect.TypeOf((*MockBackend)(nil).MarkPrivateTx), hash)
-}
-
 // IsTxTracked mocks base method.
 func (m *MockBackend) IsTxTracked(hash common.Hash) bool {
 	m.ctrl.T.Helper()
@@ -801,6 +787,20 @@ func (m *MockBackend) IsTxTracked(hash common.Hash) bool {
 func (mr *MockBackendMockRecorder) IsTxTracked(hash any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IsTxTracked", reflect.TypeOf((*MockBackend)(nil).IsTxTracked), hash)
+}
+
+// MarkPrivateTx mocks base method.
+func (m *MockBackend) MarkPrivateTx(hash common.Hash) bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "MarkPrivateTx", hash)
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// MarkPrivateTx indicates an expected call of MarkPrivateTx.
+func (mr *MockBackendMockRecorder) MarkPrivateTx(hash any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MarkPrivateTx", reflect.TypeOf((*MockBackend)(nil).MarkPrivateTx), hash)
 }
 
 // Mining mocks base method.
