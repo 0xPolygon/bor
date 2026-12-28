@@ -345,7 +345,7 @@ func (api *BorAPI) GetBlockReceiptsByBlockHash(ctx context.Context, blockHash co
 		return nil, err
 	}
 	if stateSyncReceipt != nil {
-		tx, _, _, _ := rawdb.ReadBorTransaction(api.b.ChainDb(), stateSyncReceipt.TxHash)
+		tx, _, _, _ := rawdb.ReadBorTransactionWithBlockHash(api.b.ChainDb(), stateSyncReceipt.TxHash, blockHash)
 		if tx != nil {
 			result = append(result, marshalReceipt(stateSyncReceipt, blockHash, blockNumber, signer, tx, len(result), true))
 		}

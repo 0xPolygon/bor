@@ -793,8 +793,10 @@ func (api *BlockChainAPI) GetBlockReceipts(ctx context.Context, blockNrOrHash rp
 		return nil, err
 	}
 	if stateSyncReceipt != nil {
-		tx, _, _, _ := rawdb.ReadBorTransaction(api.b.ChainDb(), stateSyncReceipt.TxHash)
-		result = append(result, marshalReceipt(stateSyncReceipt, block.Hash(), block.NumberU64(), signer, tx, len(result), true))
+		tx, _, _, _ := rawdb.ReadBorTransactionWithBlockHash(api.b.ChainDb(), stateSyncReceipt.TxHash, block.Hash())
+		if tx != nil {
+			result = append(result, marshalReceipt(stateSyncReceipt, block.Hash(), block.NumberU64(), signer, tx, len(result), true))
+		}
 	}
 
 	return result, nil

@@ -139,14 +139,7 @@ func ReadBorTransactionWithBlockHash(db ethdb.Reader, txHash common.Hash, blockH
 		return nil, common.Hash{}, 0, 0
 	}
 
-	body := ReadBody(db, blockHash, *blockNumber)
-	if body == nil {
-		log.Error("Transaction referenced missing", "number", blockNumber, "hash", blockHash)
-		return nil, common.Hash{}, 0, 0
-	}
-
-	// fetch receipt and return it
-	return types.NewBorTransaction(), blockHash, *blockNumber, uint64(len(body.Transactions))
+	return readBorTransaction(db, txHash, blockHash, *blockNumber)
 }
 
 // ReadBorTransaction retrieves a specific bor (fake) transaction by hash, along with
@@ -162,14 +155,21 @@ func ReadBorTransaction(db ethdb.Reader, hash common.Hash) (*types.Transaction, 
 		return nil, common.Hash{}, 0, 0
 	}
 
-	body := ReadBody(db, blockHash, *blockNumber)
+	return readBorTransaction(db, hash, blockHash, *blockNumber)
+}
+
+func readBorTransaction(db ethdb.Reader, txHash, blockHash common.Hash, number uint64) (*types.Transaction, common.Hash, uint64, uint64) {
+	// The index stores only a height, which may now refer to a different block.
+	if types.GetDerivedBorTxHash(borReceiptKey(number, blockHash)) != txHash {
+		return nil, common.Hash{}, 0, 0
+	}
+	body := ReadBody(db, blockHash, number)
 	if body == nil {
-		log.Error("Transaction referenced missing", "number", blockNumber, "hash", blockHash)
+		log.Error("Transaction referenced missing", "number", number, "hash", blockHash)
 		return nil, common.Hash{}, 0, 0
 	}
 
-	// fetch receipt and return it
-	return types.NewBorTransaction(), blockHash, *blockNumber, uint64(len(body.Transactions))
+	return types.NewBorTransaction(), blockHash, number, uint64(len(body.Transactions))
 }
 
 //
