@@ -1162,7 +1162,6 @@ type DebugFileResponse struct {
 	unknownFields protoimpl.UnknownFields
 
 	// Types that are assignable to Event:
-	//
 	//	*DebugFileResponse_Open_
 	//	*DebugFileResponse_Input_
 	//	*DebugFileResponse_Eof
