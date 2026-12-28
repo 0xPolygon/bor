@@ -425,8 +425,11 @@ func (b *EthAPIBackend) SendTx(ctx context.Context, signedTx *types.Transaction)
 	// No error will be returned to user if the transaction fails with a temporary
 	// error and might be accepted later (e.g., the transaction pool is full).
 	// Locally submitted transactions will be resubmitted later via the local tracker.
-	b.eth.localTxTracker.Track(signedTx)
-	return nil
+	// A transaction the tracker declines won't be, so its pool error is returned.
+	if b.eth.localTxTracker.Track(signedTx) {
+		return nil
+	}
+	return err
 }
 
 func (b *EthAPIBackend) GetPoolTransactions() (types.Transactions, error) {
@@ -597,8 +600,16 @@ func (b *EthAPIBackend) RPCGasCap() uint64 {
 	return b.eth.config.RPCGasCap
 }
 
+func (b *EthAPIBackend) RPCVMTraceMemLimits() (uint64, uint64) {
+	return b.eth.config.RPCVMTraceMaxCallMem, b.eth.config.RPCVMTraceMaxMem
+}
+
 func (b *EthAPIBackend) RPCRpcReturnDataLimit() uint64 {
 	return b.eth.config.RPCReturnDataLimit
+}
+
+func (b *EthAPIBackend) RPCLogQueryLimit() int {
+	return b.eth.config.LogQueryLimit
 }
 
 func (b *EthAPIBackend) RPCEVMTimeout() time.Duration {

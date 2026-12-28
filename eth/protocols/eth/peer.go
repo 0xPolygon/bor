@@ -88,6 +88,9 @@ type Peer struct {
 	queuedBlocks    chan *blockPropagation // Queue of blocks to broadcast to the peer
 	queuedBlockAnns chan *types.Block      // Queue of blocks to announce to the peer
 
+	queuedBlockRange atomic.Pointer[BlockRangeUpdatePacket] // Latest block range update waiting to be sent to the peer
+	blockRangeReady  chan struct{}                          // Wakes the broadcaster when a block range update is waiting
+
 	txpool      TxPool              // Transaction pool used by the broadcasters for liveness checks
 	knownTxs    *knownCache         // Set of transaction hashes known to be known by this peer
 	txBroadcast chan *txPropagation // Channel used to queue transaction propagation requests
@@ -106,24 +109,29 @@ type Peer struct {
 // NewPeer create a wrapper for a network connection and negotiated  protocol
 // version.
 func NewPeer(version uint, p *p2p.Peer, rw p2p.MsgReadWriter, txpool TxPool) *Peer {
+	return newPeer(version, p, rw, txpool, peerpolicy.DefaultBurstLimits())
+}
+
+func newPeer(version uint, p *p2p.Peer, rw p2p.MsgReadWriter, txpool TxPool, bursts peerpolicy.BurstLimits) *Peer {
 	peer := &Peer{
 		id:              p.ID().String(),
 		Peer:            p,
 		rw:              rw,
 		version:         version,
-		limits:          newPeerLimits(),
+		limits:          newPeerLimits(bursts),
 		td:              new(big.Int),
 		knownTxs:        newKnownCache(maxKnownTxs),
 		knownBlocks:     newKnownCache(maxKnownBlocks),
 		queuedBlocks:    make(chan *blockPropagation, maxQueuedBlocks),
 		queuedBlockAnns: make(chan *types.Block, maxQueuedBlockAnns),
+		blockRangeReady: make(chan struct{}, 1),
 		txBroadcast:     make(chan *txPropagation),
 		txAnnounce:      make(chan *txPropagation),
 		reqDispatch:     make(chan *request),
 		reqCancel:       make(chan *cancel),
 		resDispatch:     make(chan *response),
-		blockReplies:    newPeerReplies(),
-		txReplies:       newPeerReplies(),
+		blockReplies:    newPeerReplies(bursts),
+		txReplies:       newPeerReplies(bursts),
 		txpool:          txpool,
 		term:            make(chan struct{}),
 	}
@@ -498,6 +506,26 @@ func (p *Peer) SendBlockRangeUpdate(msg BlockRangeUpdatePacket) error {
 		return nil
 	}
 	return p2p.Send(p.rw, BlockRangeUpdateMsg, &msg)
+}
+
+// AsyncSendBlockRangeUpdate queues a block range update for the peer. Only the
+// latest update is kept: a newer one replaces an update that is still waiting.
+func (p *Peer) AsyncSendBlockRangeUpdate(msg BlockRangeUpdatePacket) {
+	p.queuedBlockRange.Store(&msg)
+	select {
+	case p.blockRangeReady <- struct{}{}:
+	default:
+	}
+}
+
+// sendQueuedBlockRange writes the waiting block range update, if there is one.
+// There is none when an earlier wake-up already took it.
+func (p *Peer) sendQueuedBlockRange() error {
+	msg := p.queuedBlockRange.Swap(nil)
+	if msg == nil {
+		return nil
+	}
+	return p.SendBlockRangeUpdate(*msg)
 }
 
 // knownCache is a cache for known hashes.

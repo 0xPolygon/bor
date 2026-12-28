@@ -87,6 +87,12 @@ func (f *BorBlockLogsFilter) Logs(ctx context.Context) ([]*types.Log, error) {
 		return f.borBlockLogs(ctx, receipt)
 	}
 
+	// A chain without bor sprints (no bor config, or a dev config without a
+	// sprint schedule) has no bor block logs to scan.
+	if f.borConfig == nil || len(f.borConfig.Sprint) == 0 {
+		return nil, nil
+	}
+
 	// Figure out the limits of the filter range
 	header, _ := f.backend.HeaderByNumber(ctx, rpc.LatestBlockNumber)
 	if header == nil {
@@ -116,12 +122,12 @@ func (f *BorBlockLogsFilter) Logs(ctx context.Context) ([]*types.Log, error) {
 	f.begin = currentSprintEnd(f.borConfig.CalculateSprint(uint64(begin)), begin)
 
 	// begin already on PIP-74, no more need for bor logs
-	if f.borConfig != nil && f.borConfig.IsMadhugiri(big.NewInt(f.begin)) {
+	if f.borConfig.IsMadhugiri(big.NewInt(f.begin)) {
 		return nil, nil
 	}
 
 	// end on PIP-74, reduce to fit just on preHF blocks
-	if f.borConfig != nil && f.borConfig.IsMadhugiri(big.NewInt(end)) {
+	if f.borConfig.IsMadhugiri(big.NewInt(end)) {
 		end = f.borConfig.MadhugiriBlock.Int64() - 1
 	}
 
