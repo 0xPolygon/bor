@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -66,10 +67,28 @@ func (v *BlockValidator) ValidateBody(block *types.Block) error {
 		return ErrKnownBlock
 	}
 
-	// Header validity is known at this point. Here we verify that uncles, transactions
-	// and withdrawals given in the block body match the header.
+	if err := validateBodyAgainstHeader(v.bc.engine, v.bc, block); err != nil {
+		return err
+	}
+
+	// Ancestor block must be known.
+	if !v.bc.HasBlockAndState(block.ParentHash(), block.NumberU64()-1) {
+		if !v.bc.HasBlock(block.ParentHash(), block.NumberU64()-1) {
+			return consensus.ErrUnknownAncestor
+		}
+
+		return consensus.ErrPrunedAncestor
+	}
+
+	return nil
+}
+
+// validateBodyAgainstHeader checks that the uncles, transactions, withdrawals and
+// blob usage in the block body match its (already verified) header. It needs no
+// parent state, so stateless import runs it as well.
+func validateBodyAgainstHeader(engine consensus.Engine, chain consensus.ChainReader, block *types.Block) error {
 	header := block.Header()
-	if err := v.bc.engine.VerifyUncles(v.bc, block); err != nil {
+	if err := engine.VerifyUncles(chain, block); err != nil {
 		return err
 	}
 
@@ -96,9 +115,13 @@ func (v *BlockValidator) ValidateBody(block *types.Block) error {
 		return errors.New("withdrawals present in block body")
 	}
 
+	return validateBlobUsage(header, block.Transactions())
+}
+
+func validateBlobUsage(header *types.Header, txs types.Transactions) error {
 	// Blob transactions may be present after the Cancun fork.
 	var blobs int
-	for i, tx := range block.Transactions() {
+	for i, tx := range txs {
 		// Count the number of blobs to validate against the header's blobGasUsed
 		blobs += len(tx.BlobHashes())
 
@@ -120,15 +143,6 @@ func (v *BlockValidator) ValidateBody(block *types.Block) error {
 		if blobs > 0 {
 			return errors.New("data blobs present in block body")
 		}
-	}
-
-	// Ancestor block must be known.
-	if !v.bc.HasBlockAndState(block.ParentHash(), block.NumberU64()-1) {
-		if !v.bc.HasBlock(block.ParentHash(), block.NumberU64()-1) {
-			return consensus.ErrUnknownAncestor
-		}
-
-		return consensus.ErrPrunedAncestor
 	}
 
 	return nil
@@ -190,9 +204,18 @@ func (v *BlockValidator) ValidateState(block *types.Block, statedb *state.StateD
 	if stateless {
 		return nil
 	}
-	// The receipt Trie's root (R = (Tr [[H1, R1], ... [Hn, Rn]]))
-	receiptSha := types.DeriveSha(res.Receipts, trie.NewStackTrie(nil))
-	if receiptSha != header.ReceiptHash {
+	// The receipt Trie's root (R = (Tr [[H1, R1], ... [Hn, Rn]])) does not
+	// depend on the state, so derive it while the state root is being hashed.
+	receiptShaCh := make(chan common.Hash, 1)
+	go func() {
+		receiptShaCh <- types.DeriveSha(res.Receipts, trie.NewStackTrie(nil))
+	}()
+	irStart := time.Now()
+	root := statedb.IntermediateRoot(v.config.IsEIP158(header.Number))
+	intermediateRootTimer.UpdateSince(irStart)
+
+	// Check in the same order as before: receipts, requests, state root.
+	if receiptSha := <-receiptShaCh; receiptSha != header.ReceiptHash {
 		return fmt.Errorf("%w (remote: %x local: %x)", ErrReceiptRootMismatch, header.ReceiptHash, receiptSha)
 	}
 	// Validate the parsed requests match the expected header value.
@@ -206,9 +229,6 @@ func (v *BlockValidator) ValidateState(block *types.Block, statedb *state.StateD
 	}
 	// Validate the state root against the received state root and throw
 	// an error if they don't match.
-	irStart := time.Now()
-	root := statedb.IntermediateRoot(v.config.IsEIP158(header.Number))
-	intermediateRootTimer.UpdateSince(irStart)
 	if header.Root != root {
 		return fmt.Errorf("invalid merkle root (remote: %x local: %x) dberr: %w", header.Root, root, statedb.Error())
 	}

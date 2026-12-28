@@ -30,6 +30,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus/bor/heimdall/checkpoint"
 	"github.com/ethereum/go-ethereum/consensus/bor/heimdall/milestone"
+	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/state/snapshot"
@@ -42,6 +43,7 @@ import (
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
+	"github.com/ethereum/go-ethereum/trie"
 	"github.com/ethereum/go-ethereum/triedb"
 )
 
@@ -64,10 +66,12 @@ var (
 	fsHeaderContCheck = 3 * time.Second // Time interval to check for header continuations during state download
 	fsMinFullBlocks   = 64              // Number of blocks to retrieve fully even in snap sync
 
-	maxValidationThreshold = uint64(1024) // Number of block difference from remote peer to start validation
-
 	fastForwardTimeout = 30 * time.Second // Timeout for waiting for fast forward block
 )
+
+// DefaultMaxValidationThreshold is the block distance to a remote peer below
+// which the peer is validated against the local milestones.
+const DefaultMaxValidationThreshold uint64 = 1024
 
 var (
 	errBusy                    = errors.New("busy")
@@ -135,6 +139,7 @@ type Downloader struct {
 	// Status
 	synchroniseMock func(id string, hash common.Hash) error // Replacement for synchronise during testing
 	synchronising   atomic.Bool
+	syncProgress    *syncProgress
 	notified        atomic.Bool
 	committed       atomic.Bool
 	ancientLimit    uint64 // The maximum block number which can be regarded as ancient data.
@@ -224,6 +229,7 @@ type BlockChain interface {
 
 	// GetBlockByHash retrieves a block from the local chain.
 	GetBlockByHash(common.Hash) *types.Block
+	ValidatedSyncProgress(context.Context, common.Hash) (*big.Int, *big.Int, *big.Int, error)
 
 	// CurrentBlock retrieves the head block from the local chain.
 	CurrentBlock() *types.Header
@@ -255,9 +261,12 @@ type BlockChain interface {
 
 // New creates a new downloader to fetch hashes and blocks from remote peers.
 // nolint:staticcheck
-func New(stateDb ethdb.Database, mux *event.TypeMux, chain BlockChain, lightchain LightChain, dropPeer peerDropFn, success func(), whitelistService ethereum.ChainValidator, fastForwardThreshold uint64, syncAndProduceWitnesses bool) *Downloader {
+func New(stateDb ethdb.Database, mux *event.TypeMux, chain BlockChain, lightchain LightChain, dropPeer peerDropFn, success func(), whitelistService ethereum.ChainValidator, fastForwardThreshold uint64, syncAndProduceWitnesses bool, maxValidationThreshold uint64) *Downloader {
 	if lightchain == nil {
 		lightchain = chain
+	}
+	if maxValidationThreshold == 0 {
+		maxValidationThreshold = DefaultMaxValidationThreshold
 	}
 
 	dl := &Downloader{
@@ -459,15 +468,7 @@ func (d *Downloader) synchronise(id string, hash common.Hash, td, ttd *big.Int, 
 	// cancelled, the syncer needs to know if we reached the startup point (and
 	// inited the cancel channel) or not yet. Make sure that we'll signal even in
 	// case of a failure.
-	if beaconPing != nil {
-		defer func() {
-			select {
-			case <-beaconPing: // already notified
-			default:
-				close(beaconPing) // weird exit condition, notify that it's safe to cancel (the nothing)
-			}
-		}()
-	}
+	defer signalBeaconSync(beaconPing)
 	// Mock out the synchronisation if testing
 	if d.synchroniseMock != nil {
 		return d.synchroniseMock(id, hash)
@@ -477,6 +478,7 @@ func (d *Downloader) synchronise(id string, hash common.Hash, td, ttd *big.Int, 
 		return errBusy
 	}
 	defer d.synchronising.Store(false)
+	d.syncProgress = d.startSyncProgress(mode, td, beaconMode)
 
 	// Post a user notification of the sync (only once per session)
 	if d.notified.CompareAndSwap(false, true) {
@@ -504,20 +506,8 @@ func (d *Downloader) synchronise(id string, hash common.Hash, td, ttd *big.Int, 
 	d.queue.Reset(blockCacheMaxItems, blockCacheInitialItems)
 	d.peers.Reset()
 
-	for _, ch := range []chan bool{d.queue.blockWakeCh, d.queue.receiptWakeCh, d.queue.witnessWakeCh} {
-		select {
-		case <-ch:
-		default:
-		}
-	}
+	d.drainSyncChannels()
 
-	for empty := false; !empty; {
-		select {
-		case <-d.headerProcCh:
-		default:
-			empty = true
-		}
-	}
 	// Create cancel channel for aborting mid-flight and mark the master peer
 	d.cancelLock.Lock()
 	d.cancelCh = make(chan struct{})
@@ -541,9 +531,7 @@ func (d *Downloader) synchronise(id string, hash common.Hash, td, ttd *big.Int, 
 		}
 	}
 
-	if beaconPing != nil {
-		close(beaconPing)
-	}
+	signalBeaconSync(beaconPing)
 
 	return d.syncWithPeer(p, hash, td, ttd, beaconMode)
 }
@@ -854,33 +842,25 @@ func (d *Downloader) syncWithPeer(p *peerConnection, hash common.Hash, td, ttd *
 // spawnSync runs d.process and all given fetcher functions to completion in
 // separate goroutines, returning the first error that appears.
 func (d *Downloader) spawnSync(fetchers []func() error) error {
-	errc := make(chan error, len(fetchers))
-	d.cancelWg.Add(len(fetchers))
-
-	for _, fn := range fetchers {
-		go func() { defer d.cancelWg.Done(); errc <- fn() }()
+	defer d.Cancel()
+	progress := d.syncProgress
+	if err := d.runSyncFetchers(fetchers); err != nil {
+		return err
 	}
-	// Wait for the first error, then terminate the others.
-	var err error
-
-	for i := 0; i < len(fetchers); i++ {
-		if i == len(fetchers)-1 {
-			// Close the queue when all fetchers have exited.
-			// This will cause the block processor to end when
-			// it has processed the queue.
-			d.queue.Close()
-		}
-		if got := <-errc; got != nil {
-			err = got
-			if got != errCanceled {
-				break // receive a meaningful error, bubble it up
-			}
-		}
+	if d.stopping() {
+		return errCanceled
 	}
-	d.queue.Close()
-	d.Cancel()
-
-	return err
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := make(chan struct{})
+	go func() {
+		d.cancelOnStop(ctx, cancel)
+		close(stopped)
+	}()
+	defer func() {
+		cancel()
+		<-stopped
+	}()
+	return d.checkSyncProgress(ctx, progress)
 }
 
 // spawnSyncDominant runs d.process and all given fetcher functions to completion in
@@ -1126,7 +1106,7 @@ func (d *Downloader) findAncestor(p *peerConnection, remoteHeader *types.Header)
 		if errors.Is(err, whitelist.ErrNoRemote) {
 			// Don't validate the peer against whitelisted milestones until the different of
 			// our local height and remote peer's height is less than `maxValidationThreshold`
-			if localHeight >= remoteHeight-d.maxValidationThreshold {
+			if remoteHeight <= localHeight || remoteHeight-localHeight <= d.maxValidationThreshold {
 				log.Info("Remote peer didn't respond", "id", p.id, "local", localHeight, "remote", remoteHeight, "err", err)
 				return 0, err
 			}
@@ -2019,6 +1999,15 @@ func (d *Downloader) processSnapSyncContent(processResults bool) error {
 				return errCanceled
 			default:
 			}
+			if oldPivot == nil {
+				// Queue closed before a pivot block was held. A real state-sync
+				// failure closed it via closeOnErr; a bare shutdown is cancellation
+				// so spawnSync can still report the fetcher error.
+				if err := sync.Cancel(); err != nil && !isSyncCancellation(err) {
+					return err
+				}
+				return errCanceled
+			}
 		}
 
 		if d.chainInsertHook != nil {
@@ -2424,10 +2413,23 @@ func (d *Downloader) importBlockResultsStateless(results []*fetchResult) error {
 		default:
 		}
 		log.Warn("Stateless block import failed", "index", index, "hash", blocks[index].Hash(), "err", err)
+		if errors.Is(err, core.ErrStateSyncProcessing) && !witnessCausedStatelessFailure(err) {
+			return err
+		}
 		return errInvalidBody
 	}
 
 	return nil
+}
+
+func witnessCausedStatelessFailure(err error) bool {
+	var missingCode *state.MissingCodeError
+	if errors.As(err, &missingCode) {
+		return false
+	}
+	var missingNode *trie.MissingNodeError
+
+	return errors.As(err, &missingNode) || errors.Is(err, stateless.ErrInvalidWitness)
 }
 
 // insertStatelessWithHeal imports the batch and, on a recoverable missing-code

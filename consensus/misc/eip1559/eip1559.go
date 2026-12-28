@@ -53,6 +53,11 @@ func VerifyEIP1559Header(config *params.ChainConfig, parent, header *types.Heade
 	if header.BaseFee == nil {
 		return errors.New("header is missing baseFee")
 	}
+	// Post-Lisovo bounds only the per-block change, so the magnitude is checked
+	// here for every import path, matching Header.SanityCheck.
+	if bitLen := header.BaseFee.BitLen(); bitLen > 256 {
+		return fmt.Errorf("invalid baseFee: bitlen %d exceeds 256", bitLen)
+	}
 	// Verify the parent header is not malformed
 	if config.IsLondon(parent.Number) && parent.BaseFee == nil {
 		return errors.New("parent header is missing baseFee")
@@ -107,8 +112,43 @@ func verifyBaseFeeWithinBoundaries(parent, header *types.Header) error {
 	return nil
 }
 
-// CalcBaseFee calculates the basefee of the header.
-func CalcBaseFee(config *params.ChainConfig, parent *types.Header) *big.Int {
+// applyBaseFeeFloor keeps the base fee at or above the producer's floor
+// (miner.targetBaseFee with miner.baseFeeFloor set). At the floor the fee stays
+// exactly equal block after block, which is what nodes without the producer
+// config detect as the floor. Below it, the fee walks up by the largest step
+// validators accept, so switching the floor on or raising it stays valid.
+func applyBaseFeeFloor(config *params.ChainConfig, parent *types.Header, baseFee *big.Int) *big.Int {
+	if config.Bor == nil || parent.BaseFee == nil {
+		return baseFee
+	}
+	floor := config.Bor.GetBaseFeeFloor(parent.Number)
+	if floor == nil || baseFee.Cmp(floor) >= 0 {
+		return baseFee
+	}
+	ceiling := new(big.Int).Add(parent.BaseFee, maxBaseFeeStep(parent.BaseFee))
+	if floor.Cmp(ceiling) < 0 {
+		return floor
+	}
+	return ceiling
+}
+
+// maxBaseFeeStep returns the largest base fee change validators accept after
+// Lisovo: MaxBaseFeeChangePercent of the parent base fee, at least 1 wei.
+func maxBaseFeeStep(parentBaseFee *big.Int) *big.Int {
+	step := new(big.Int).Mul(parentBaseFee, big.NewInt(MaxBaseFeeChangePercent))
+	step.Div(step, big.NewInt(100))
+	// The step is never negative, so only a zero step needs the 1 wei minimum.
+	if step.Sign() == 0 {
+		step.SetUint64(1)
+	}
+	return step
+}
+
+// CalcBaseFee calculates the basefee of the header. With a producer floor
+// configured, the result never goes below it (see applyBaseFeeFloor).
+func CalcBaseFee(config *params.ChainConfig, parent *types.Header) (result *big.Int) {
+	defer func() { result = applyBaseFeeFloor(config, parent, result) }()
+
 	// If the current block is the first EIP-1559 block, return the InitialBaseFee.
 	if !config.IsLondon(parent.Number) || parent.BaseFee == nil {
 		return new(big.Int).SetUint64(params.InitialBaseFee)
@@ -117,7 +157,10 @@ func CalcBaseFee(config *params.ChainConfig, parent *types.Header) *big.Int {
 	// Modified for bor to derive gas target by percentage instead of using elasticity multiplier post dandeli HF
 	parentGasTarget := calcParentGasTarget(config, parent)
 	// If the parent gasUsed is the same as the target, the baseFee remains unchanged.
-	if parent.GasUsed == parentGasTarget {
+	// A zero target (a tiny gas limit, or a wrapped product) used to panic in the
+	// division below whenever gasUsed > 0, so keeping the parent fee changes no
+	// result that previously validated.
+	if parent.GasUsed == parentGasTarget || parentGasTarget == 0 {
 		return new(big.Int).Set(parent.BaseFee)
 	}
 
@@ -188,6 +231,9 @@ func calcParentGasTarget(config *params.ChainConfig, parent *types.Header) uint6
 	if config.Bor != nil && config.Bor.IsDandeli(parent.Number) {
 		// Use dynamic helper which falls back to static GetTargetGasPercentage when feature is disabled
 		targetPercentage := config.Bor.GetDynamicTargetGasPercentage(parent.BaseFee, parent.Number)
+		// The product wraps for gas limits no real chain reaches. That wrapped target
+		// is historical consensus behaviour, so it is kept; only a zero target is
+		// special-cased in CalcBaseFee.
 		return parent.GasLimit * targetPercentage / 100
 	}
 	return parent.GasLimit / config.ElasticityMultiplier()

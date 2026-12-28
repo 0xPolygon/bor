@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -324,6 +325,65 @@ func TestBatchTimeoutWhileWaitingForSlot(t *testing.T) {
 	}
 }
 
+func TestQueuedCallTimesOutAtRequestDeadline(t *testing.T) {
+	t.Parallel()
+
+	server := NewServer("test", 1, 0)
+	defer server.Stop()
+
+	svc := &parkingService{
+		parked:  make(chan struct{}),
+		unblock: make(chan struct{}),
+		keep:    true,
+	}
+	if err := server.RegisterName("test", svc); err != nil {
+		t.Fatal(err)
+	}
+
+	httpServer := httptest.NewUnstartedServer(server)
+	httpServer.Config.WriteTimeout = time.Second
+	httpServer.Start()
+	defer httpServer.Close()
+
+	unblock := park(t, httpServer.URL, svc)
+	defer unblock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, httpServer.URL,
+		strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"test_mark","params":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		unblock()
+		t.Fatalf("queued call got no response by its deadline: %v", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unblock()
+
+	if want := fmt.Sprintf(`"error":{"code":%d`, errcodeTimeout); !strings.Contains(string(body), want) {
+		t.Fatalf("queued call got no timeout response: %s", body)
+	}
+
+	// The call must not run once the slot frees up after its deadline.
+	time.Sleep(300 * time.Millisecond)
+
+	if svc.marked.Load() != 0 {
+		t.Fatal("queued call ran after its deadline")
+	}
+}
+
 func newParkingServer(t *testing.T, keepSlot bool) (*parkingService, string, func()) {
 	t.Helper()
 
@@ -362,7 +422,9 @@ func park(t *testing.T, url string, svc *parkingService) func() {
 		t.Fatal("park handler never ran")
 	}
 
-	return func() { close(svc.unblock) }
+	var once sync.Once
+
+	return func() { once.Do(func() { close(svc.unblock) }) }
 }
 
 func callQuick(url string, timeout time.Duration) error {
@@ -398,6 +460,32 @@ type parkingService struct {
 	unblock chan struct{}
 	keep    bool // hold the slot across the park instead of releasing it
 	marked  atomic.Int32
+	waiting atomic.Bool
+	waitErr atomic.Value // the error that ended Wait
+}
+
+// Wait returns as soon as ctx is cancelled. The child contexts keep whoever
+// cancels it busy cancelling them after ctx itself is done, so Wait's caller gets
+// a head start on anything the canceller does next. They're released off the
+// return path: releasing one waits for the canceller to finish.
+func (s *parkingService) Wait(ctx context.Context) error {
+	cancels := make([]context.CancelFunc, 20000)
+	for i := range cancels {
+		_, cancels[i] = context.WithCancel(ctx)
+	}
+	defer func() {
+		go func() {
+			for _, cancel := range cancels {
+				cancel()
+			}
+		}()
+	}()
+
+	s.waiting.Store(true)
+	<-ctx.Done()
+	s.waitErr.Store(ctx.Err())
+
+	return ctx.Err()
 }
 
 func (s *parkingService) Park(ctx context.Context) (string, error) {

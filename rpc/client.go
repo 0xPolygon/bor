@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"reflect"
@@ -88,6 +89,8 @@ type Client struct {
 	// config fields
 	batchItemLimit       int
 	batchResponseMaxSize int
+	responseBudget       *responseBudget // set when serving, nil for a dialed client
+	connWriteLimits      connWriteLimits // set when serving
 
 	// writeConn is used for writing to the connection on the caller's goroutine. It should
 	// only be accessed outside of dispatch, with the write lock held. The write lock is
@@ -120,6 +123,7 @@ func (c *Client) newClientConn(conn ServerCodec) *clientConn {
 	ctx = context.WithValue(ctx, clientContextKey{}, c)
 	ctx = context.WithValue(ctx, peerInfoContextKey{}, conn.peerInfo())
 	handler := newHandler(ctx, conn, c.idgen, c.services, NewExecutionPool(100, 0, "rpcclient", true), c.batchItemLimit, c.batchResponseMaxSize)
+	handler.setResponseLimits(c.responseBudget, c.connWriteLimits)
 	return &clientConn{conn, handler}
 }
 
@@ -127,6 +131,14 @@ func (cc *clientConn) close(err error, inflightReq *requestOp) {
 	// The client-side pool is per-connection (created in newClientConn), so it
 	// is owned here and must be stopped to release its metric goroutine.
 	cc.handler.executionPool.Stop()
+	// The connection is gone, so there is no point in finishing calls that are
+	// still being served on it. Cancel them before waiting for them to return.
+	// A plain EOF can be a half-close of a stream socket (IPC): the peer may
+	// still read the answers, so those calls are left to finish. WebSocket
+	// disconnects never surface as a plain EOF.
+	if !errors.Is(err, io.EOF) {
+		cc.handler.cancelRoot()
+	}
 	cc.handler.close(err, inflightReq)
 	cc.codec.close()
 }
@@ -254,6 +266,8 @@ func initClient(conn ServerCodec, services *serviceRegistry, cfg *clientConfig) 
 		idgen:                cfg.idgen,
 		batchItemLimit:       cfg.batchItemLimit,
 		batchResponseMaxSize: cfg.batchResponseLimit,
+		responseBudget:       cfg.responseBudget,
+		connWriteLimits:      cfg.connWriteLimits,
 		writeConn:            conn,
 		close:                make(chan struct{}),
 		closing:              make(chan struct{}),

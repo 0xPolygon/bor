@@ -43,6 +43,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
+	"github.com/ethereum/go-ethereum/eth/downloader/whitelist"
 	"github.com/ethereum/go-ethereum/event"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/metrics"
@@ -310,6 +311,9 @@ type environment struct {
 	makeHeaderDuration time.Duration // primarily includes call to bor.Prepare
 	// Track time taken to fetch pending transactions during block building
 	pendingDuration time.Duration
+
+	// fill accumulates the builder's busy time across fill passes (see fill_stats.go).
+	fill fillStats
 }
 
 type buildInterruptState struct {
@@ -359,6 +363,7 @@ func (env *environment) copy() *environment {
 		makeEnvDuration:    env.makeEnvDuration,
 		makeHeaderDuration: env.makeHeaderDuration,
 		pendingDuration:    env.pendingDuration,
+		fill:               env.fill.clone(),
 	}
 
 	if env.gasPool != nil {
@@ -394,6 +399,8 @@ type task struct {
 	announceStart        time.Time     // when the producer was first allowed to build this block (see buildToAnnounceStart); worker/build_to_announce runs from here to mux.Post
 	productionElapsed    time.Duration // elapsed from after prepareWork to task submission (excludes sealing wait); used for workerMgaspsTimer and workerBlockExecutionTimer
 	intermediateRootTime time.Duration // time spent in IntermediateRoot inside FinalizeAndAssemble; subtracted when computing workerBlockExecutionTimer
+	finalizeElapsed      time.Duration // FinalizeAndAssemble wall time; part of the busy time for worker/chain/mgasps_active
+	fill                 fillStats     // builder busy time across fill passes, from the environment copy
 	pipelined            bool          // If true, state was already committed by SRC goroutine — skip CommitWithUpdate in writeBlockWithState
 	witnessBytes         []byte        // RLP-encoded witness from SRC goroutine (for pipelined blocks)
 }
@@ -483,6 +490,9 @@ type worker struct {
 	engine      consensus.Engine
 	eth         Backend
 	chain       *core.BlockChain
+
+	// authorizedSigner overrides the engine's signer check (tests only).
+	authorizedSigner func(header *types.Header) bool
 
 	// sequencer, when set, receives block-production progress (open, per-tx,
 	// seal) for the sequence store. Set before the worker starts; nil when
@@ -806,7 +816,13 @@ func (w *worker) pending() (*types.Block, types.Receipts, *state.StateDB) {
 		return nil, nil, nil
 	}
 
-	return w.snapshotBlock, w.snapshotReceipts, w.snapshotState.Copy()
+	// The copy goes to RPC callers. Keep them off the miner's prefetcher,
+	// which they could otherwise terminate early or feed extra tasks; the
+	// miner still owns and stops it.
+	pending := w.snapshotState.Copy()
+	pending.DetachPrefetcher()
+
+	return w.snapshotBlock, w.snapshotReceipts, pending
 }
 
 // pendingBlock returns pending block. The returned block can be nil in case the
@@ -1286,8 +1302,7 @@ func (w *worker) mainLoop() {
 				}
 
 				timeoutInterrupt, _ := w.interruptStateForEnv(w.current)
-				plainTxs := newTransactionsByPriceAndNonce(w.current.signer, txs, w.current.header.BaseFee, timeoutInterrupt) // Mixed bag of everrything, yolo
-				blobTxs := newTransactionsByPriceAndNonce(w.current.signer, nil, w.current.header.BaseFee, timeoutInterrupt)  // Empty bag, don't bother optimising
+				plainTxs, blobTxs := pendingTxSets(w.current.signer, txs, w.current.header.BaseFee, timeoutInterrupt)
 
 				tcount := w.current.tcount
 
@@ -1461,6 +1476,13 @@ func (w *worker) resultLoop() {
 				continue
 			}
 
+			// Check before the seal reaches the sequence store, so a block the
+			// chain will refuse is never elected there.
+			if err := w.chain.ValidateLocalBlock(block); err != nil {
+				w.dropUnwrittenTask(block, sealhash, err)
+				continue
+			}
+
 			if !w.sealAndGate(block) {
 				// The refused block never reaches the chain, so nothing ever
 				// advances past it to age this task out via clearPending — and
@@ -1516,10 +1538,7 @@ func (w *worker) resultLoop() {
 			writeElapsed := time.Since(writeStart)
 			writeBlockAndSetHeadTimer.Update(writeElapsed)
 			if err != nil {
-				log.Error("Failed writing block to chain", "err", err)
-				w.pendingMu.Lock()
-				delete(w.pendingTasks, sealhash)
-				w.pendingMu.Unlock()
+				w.dropUnwrittenTask(block, sealhash, err)
 				continue
 			}
 
@@ -1543,6 +1562,24 @@ func (w *worker) resultLoop() {
 		case <-w.exitCh:
 			return
 		}
+	}
+}
+
+// dropUnwrittenTask discards the task of a sealed block the chain refused to
+// write.
+func (w *worker) dropUnwrittenTask(block *types.Block, sealhash common.Hash, err error) {
+	log.Error("Failed writing block to chain", "number", block.Number(), "hash", block.Hash(), "err", err)
+	w.pendingMu.Lock()
+	delete(w.pendingTasks, sealhash)
+	w.pendingMu.Unlock()
+
+	// The task was built on a parent that a whitelisted milestone or checkpoint
+	// has since ruled out. A refused write emits no head event, so rebuild on
+	// the current head now instead of waiting for the stall fallback. If the
+	// head is still that parent, a rebuild would be refused the same way, so
+	// leave recovery to the rate-limited stall fallback.
+	if errors.Is(err, whitelist.ErrMismatch) && w.chain.CurrentBlock().Hash() != block.ParentHash() {
+		w.schedulePipelineRetry()
 	}
 }
 
@@ -1608,6 +1645,7 @@ func emitCommitMetrics(task *task, block *types.Block, writeElapsed time.Duratio
 	}
 	workerGasUsedPerBlockHistogram.Update(int64(block.GasUsed()))
 	workerTxsPerBlockHistogram.Update(int64(block.Transactions().Len()))
+	emitFillMetrics(task, block, writeElapsed)
 }
 
 // announceTaskBlock broadcasts the sealed block to peers and updates the
@@ -1659,6 +1697,13 @@ func (w *worker) makeEnv(header *types.Header, coinbase common.Address, witness 
 		state.StartPrefetcher("miner", nil, nil)
 	}
 
+	// Apply the per-building-cycle shared VM result caches to the sealing EVM's
+	// config so it shares one goroutine-safe cache set with the build prefetcher.
+	vmCfg := w.vmConfig()
+	if genParams.vmCaches != nil {
+		genParams.vmCaches.ApplyTo(&vmCfg, vm.CacheConsumerBuildSeal)
+	}
+
 	// Note the passed coinbase may be different with header.Coinbase.
 	env := &environment{
 		signer:             types.MakeSigner(w.chainConfig, header.Number, header.Time),
@@ -1668,7 +1713,7 @@ func (w *worker) makeEnv(header *types.Header, coinbase common.Address, witness 
 		buildInterrupt:     newBuildInterruptState(),
 		header:             header,
 		witness:            state.Witness(),
-		evm:                vm.NewEVM(core.NewEVMBlockContext(header, w.chain, &coinbase), state, w.chainConfig, w.vmConfigWith(genParams)),
+		evm:                vm.NewEVM(core.NewEVMBlockContext(header, w.chain, &coinbase), state, w.chainConfig, vmCfg),
 		prefetchReader:     genParams.prefetchReader,
 		processReader:      genParams.processReader,
 		prefetchedTxHashes: genParams.prefetchedTxHashes,
@@ -1875,31 +1920,6 @@ mainloop:
 		// during transaction acceptance in the transaction pool.
 		from, _ := types.Sender(env.signer, tx)
 
-		// not prioritising conditional transaction, yet.
-		//nolint:nestif
-		if options := tx.GetOptions(); options != nil {
-			if err := env.header.ValidateBlockNumberOptionsPIP15(options.BlockNumberMin, options.BlockNumberMax); err != nil {
-				log.Trace("Dropping conditional transaction", "from", from, "hash", tx.Hash(), "reason", err)
-				txs.Pop()
-
-				continue
-			}
-
-			if err := env.header.ValidateTimestampOptionsPIP15(options.TimestampMin, options.TimestampMax); err != nil {
-				log.Trace("Dropping conditional transaction", "from", from, "hash", tx.Hash(), "reason", err)
-				txs.Pop()
-
-				continue
-			}
-
-			if err := env.state.ValidateKnownAccounts(options.KnownAccounts); err != nil {
-				log.Trace("Dropping conditional transaction", "from", from, "hash", tx.Hash(), "reason", err)
-				txs.Pop()
-
-				continue
-			}
-		}
-
 		// Check whether the tx is replay protected. If we're not in the EIP155 hf
 		// phase, start ignoring the sender until we do.
 		if tx.Protected() && !w.chainConfig.IsEIP155(env.header.Number) {
@@ -2029,7 +2049,6 @@ type generateParams struct {
 	processReader             state.ReaderWithStats   // The process reader to use for statistics
 	prefetchedTxHashes        *sync.Map               // Map of successfully prefetched transaction hashes
 	builderPrefetchedTxHashes *sync.Map               // Subset of prefetchedTxHashes populated only during the builder phase; used to measure builder-phase contribution
-	pqVerifyCache             *vm.PQVerifyCache       // Post-quantum verify results shared by the prefetcher and the block's EVM; nil without prefetch
 	productionStart           time.Time               // Start of full-block building (after optional empty pre-seal); used for productionElapsed
 	buildStart                time.Time               // Entry to commitWork, before state acquisition and prepareWork; used for worker/build_to_announce
 	preBuildDuration          time.Duration           // Duration of pre block build phase
@@ -2040,6 +2059,7 @@ type generateParams struct {
 	adoption                  *AdoptedWindow          // Dangling store window this build inherits and seeds
 	production                bool                    // Set only by commitWork: payload-building (generateWork) must never touch the sequencer
 	sequencerMuted            bool                    // Signer cannot seal (Seal would refuse): build locally, publish nothing to the store
+	vmCaches                  *vm.SharedResultCaches  // per-building-cycle shared VM result caches; nil unless EnablePrecompileCache
 }
 
 // makeHeader creates a new block header for sealing. The caller must hold w.mu
@@ -2093,6 +2113,10 @@ func (w *worker) makeHeader(genParams *generateParams, waitOnPrepare bool) (*typ
 	// Set baseFee and GasLimit if we are on an EIP-1559 chain
 	if w.chainConfig.IsLondon(header.Number) {
 		header.BaseFee = eip1559.CalcBaseFee(w.chainConfig, parent)
+		// Verifiers reject a base fee wider than 256 bits, so don't build on it.
+		if _, err := headerBaseFee(header.BaseFee); err != nil {
+			return nil, common.Address{}, err
+		}
 		if !w.chainConfig.IsLondon(parent.Number) {
 			parentGasLimit := parent.GasLimit * w.chainConfig.ElasticityMultiplier()
 			header.GasLimit = core.CalcGasLimit(parentGasLimit, desiredGasLimit)
@@ -2173,18 +2197,19 @@ func (w *worker) prepareWork(genParams *generateParams, witness bool) (*environm
 
 // buildDefaultFilter creates a pending transaction filter based on chain configuration
 // and current tip/base fee settings.
-func (w *worker) buildDefaultFilter(BaseFee *big.Int, Number *big.Int) txpool.PendingFilter {
+func (w *worker) buildDefaultFilter(BaseFee *big.Int, Number *big.Int) (txpool.PendingFilter, error) {
 	w.mu.RLock()
 	tip := w.tip
 	w.mu.RUnlock()
 
+	baseFee, err := headerBaseFee(BaseFee)
+	if err != nil {
+		return txpool.PendingFilter{}, err
+	}
 	// Retrieve the pending transactions pre-filtered by the 1559/4844 dynamic fees
 	filter := txpool.PendingFilter{
-		MinTip: uint256.MustFromBig(tip.ToBig()),
-	}
-
-	if BaseFee != nil {
-		filter.BaseFee = uint256.MustFromBig(BaseFee)
+		MinTip:  uint256.MustFromBig(tip.ToBig()),
+		BaseFee: baseFee,
 	}
 
 	isOsaka := w.chainConfig.IsOsaka(Number)
@@ -2194,7 +2219,27 @@ func (w *worker) buildDefaultFilter(BaseFee *big.Int, Number *big.Int) txpool.Pe
 		filter.GasLimitCap = params.MaxTxGas
 	}
 
-	return filter
+	return filter, nil
+}
+
+// headerBaseFee converts a header base fee, which is unbounded on the wire.
+func headerBaseFee(baseFee *big.Int) (*uint256.Int, error) {
+	fee, overflow := uint256.FromBig(baseFee)
+	if overflow {
+		return nil, fmt.Errorf("base fee does not fit in 256 bits: bitlen %d", baseFee.BitLen())
+	}
+	return fee, nil
+}
+
+// pendingTxSets orders txs for the pending block. A base fee that doesn't fit
+// in 256 bits yields empty sets, so nothing is added.
+func pendingTxSets(signer types.Signer, txs map[common.Address][]*txpool.LazyTransaction, baseFee *big.Int, interrupt *atomic.Bool) (*transactionsByPriceAndNonce, *transactionsByPriceAndNonce) {
+	fee, err := headerBaseFee(baseFee)
+	if err != nil {
+		log.Error("Skipping pending block transactions", "err", err)
+		txs = nil
+	}
+	return newTransactionsByPriceAndNonce(signer, txs, fee, interrupt), newTransactionsByPriceAndNonce(signer, nil, fee, interrupt)
 }
 
 // buildTxPlan greedily scans h (which is consumed) and returns the ordered list of
@@ -2335,6 +2380,15 @@ func scanOverflow(
 //
 //nolint:gocognit
 func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, genParams *generateParams) error {
+	passStart, gasBefore, txsBefore := time.Now(), env.header.GasUsed, env.tcount
+	defer func() {
+		env.fill.recordPass(fillPass{
+			active: time.Since(passStart),
+			gas:    env.header.GasUsed - gasBefore,
+			txs:    env.tcount - txsBefore,
+		})
+	}()
+
 	if w.interruptBlockBuilding.Load() {
 		return nil
 	}
@@ -2345,7 +2399,10 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, gen
 
 	pendingStart := time.Now()
 
-	filter := w.buildDefaultFilter(env.header.BaseFee, env.header.Number)
+	filter, err := w.buildDefaultFilter(env.header.BaseFee, env.header.Number)
+	if err != nil {
+		return err
+	}
 	timeoutInterrupt, _ := w.interruptStateForEnv(env)
 
 	filter.BlobTxs = false
@@ -2360,6 +2417,7 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, gen
 	pendingBlobTxs := w.eth.TxPool().Pending(filter, timeoutInterrupt)
 
 	env.pendingDuration = time.Since(pendingStart)
+	env.fill.pending += env.pendingDuration
 	pendingTimer.Update(env.pendingDuration)
 
 	// Split the pending transactions into locals and remotes.
@@ -2399,8 +2457,8 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, gen
 
 	// Fill the block with all available pending transactions.
 	if len(prioPlainTxs) > 0 || len(prioBlobTxs) > 0 {
-		plainTxs := newTransactionsByPriceAndNonce(env.signer, prioPlainTxs, env.header.BaseFee, timeoutInterrupt)
-		blobTxs := newTransactionsByPriceAndNonce(env.signer, prioBlobTxs, env.header.BaseFee, timeoutInterrupt)
+		plainTxs := newTransactionsByPriceAndNonce(env.signer, prioPlainTxs, filter.BaseFee, timeoutInterrupt)
+		blobTxs := newTransactionsByPriceAndNonce(env.signer, prioBlobTxs, filter.BaseFee, timeoutInterrupt)
 		sendPlan(builderPlanCh, genParams, plainTxs, remainingGas())
 		if err := w.commitTransactions(env, plainTxs, blobTxs, interrupt, builderGasFreedCh); err != nil {
 			return err
@@ -2408,8 +2466,8 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, gen
 	}
 	if len(normalPlainTxs) > 0 || len(normalBlobTxs) > 0 {
 		heapInitTime := time.Now()
-		plainTxs := newTransactionsByPriceAndNonce(env.signer, normalPlainTxs, env.header.BaseFee, timeoutInterrupt)
-		blobTxs := newTransactionsByPriceAndNonce(env.signer, normalBlobTxs, env.header.BaseFee, timeoutInterrupt)
+		plainTxs := newTransactionsByPriceAndNonce(env.signer, normalPlainTxs, filter.BaseFee, timeoutInterrupt)
+		blobTxs := newTransactionsByPriceAndNonce(env.signer, normalBlobTxs, filter.BaseFee, timeoutInterrupt)
 		txHeapInitTimer.Update(time.Since(heapInitTime))
 		sendPlan(builderPlanCh, genParams, plainTxs, remainingGas())
 		if err := w.commitTransactions(env, plainTxs, blobTxs, interrupt, builderGasFreedCh); err != nil {
@@ -2483,6 +2541,24 @@ func (w *worker) generateWork(params *generateParams, witness bool) *newPayloadR
 		receipts: work.receipts,
 		requests: requests,
 	}
+}
+
+// newBuildVMCaches returns the per-building-cycle shared VM result caches when
+// --precompile-cache is enabled, else nil. The caller must attach the result to
+// genParams before launching the prefetch goroutine: the prefetcher
+// (runPrefetcher) and the sealing EVM (makeEnv) both read &genParams by
+// pointer, so a cache set created after the goroutine starts would leave the
+// prefetcher without it.
+//
+// Only the sealing EVM (makeEnv) and the build prefetcher (runPrefetcher →
+// PrefetchStream) are wired. The pre-tx and system EVMs, FinalizeAndAssemble,
+// and Bor state-sync / system processing are not wired: they are not on the
+// hot path and may run under different rules.
+func (w *worker) newBuildVMCaches() *vm.SharedResultCaches {
+	if !w.chain.GetVMConfig().EnablePrecompileCache {
+		return nil
+	}
+	return vm.NewSharedResultCaches(true, vm.CacheScopeBuild)
 }
 
 // commitWork generates several new sealing tasks based on the parent block
@@ -2574,6 +2650,10 @@ func (w *worker) buildAttempt(interrupt *atomic.Int32, noempty bool, timestamp i
 		production:         true,
 	}
 
+	// Attach the per-building-cycle shared VM result caches before the prefetch
+	// goroutine launches below (see newBuildVMCaches for why the ordering matters).
+	genParams.vmCaches = w.newBuildVMCaches()
+
 	var interruptPrefetch atomic.Bool
 	w.maybeStartPrefetch(parent, throwaway, &genParams, &interruptPrefetch)
 	w.buildAndCommitBlock(interrupt, noempty, &genParams, &interruptPrefetch)
@@ -2593,7 +2673,6 @@ func (w *worker) maybeStartPrefetch(parent *types.Header, throwaway *state.State
 	// it nil means zero overhead when prefetch is disabled.
 	genParams.builderStarted = new(atomic.Bool)
 	genParams.builderPrefetchedTxHashes = &sync.Map{}
-	genParams.pqVerifyCache = vm.NewPQVerifyCache()
 	w.prefetchWg.Add(1)
 	go func() {
 		defer w.prefetchWg.Done()
@@ -2905,7 +2984,8 @@ func (w *worker) adoptionReject(a *AdoptedWindow, header *types.Header) string {
 // resurfaces at the next height as a displaced preconfirmation. An
 // inapplicable transaction (nonce consumed, balance moved) is skipped — the
 // publisher's expectation matching turns that divergence into a
-// partial-adoption supersede.
+// partial-adoption supersede, and its seal barrier turns a recovery missing
+// one into the over-sealed fallback.
 func (w *worker) seedAdopted(work *environment, adoption *AdoptedWindow) {
 	if work.gasPool == nil {
 		work.gasPool = new(core.GasPool).AddGas(work.header.GasLimit)
@@ -2984,7 +3064,13 @@ func (w *worker) runPrefetcher(parent *types.Header, throwaway *state.StateDB, g
 		// pebble's block cache, which under realistic clean-cache sizes is already
 		// resident. Upstream go-ethereum's prefetcher does not compute intermediate
 		// roots either.
-		prefetcher.PrefetchStream(header, throwaway, w.vmConfigWith(genParams), false,
+		// Apply the per-building-cycle shared VM result caches so the prefetcher
+		// shares one goroutine-safe cache set with the sealing EVM (makeEnv).
+		vmCfg := w.vmConfig()
+		if genParams.vmCaches != nil {
+			genParams.vmCaches.ApplyTo(&vmCfg, vm.CacheConsumerBuildPrefetch)
+		}
+		prefetcher.PrefetchStream(header, throwaway, vmCfg, false,
 			hardKill, evmAbort, txsCh, onSuccess)
 	}()
 
@@ -3053,7 +3139,11 @@ func drainTxChan(ch <-chan *types.Transaction) {
 // since the budget only bounds speculative work, not correctness.
 func (w *worker) runIdleTxProvider(txsCh chan<- *types.Transaction, header *types.Header, genParams *generateParams, interrupt *atomic.Bool) {
 	signer := types.MakeSigner(w.chainConfig, header.Number, header.Time)
-	filter := w.buildDefaultFilter(header.BaseFee, header.Number)
+	filter, err := w.buildDefaultFilter(header.BaseFee, header.Number)
+	if err != nil {
+		log.Error("Skipping idle prefetch", "err", err)
+		return
+	}
 	filter.BlobTxs = false
 
 	totalGasPool := new(core.GasPool).AddGas(header.GasLimit * idleGasLimitPercent(w.config) / 100)
@@ -3069,7 +3159,7 @@ func (w *worker) runIdleTxProvider(txsCh chan<- *types.Transaction, header *type
 		loopStart := time.Now()
 
 		pendingTxs := w.eth.TxPool().Pending(filter, interrupt)
-		txs := newTransactionsByPriceAndNonce(signer, pendingTxs, header.BaseFee, interrupt)
+		txs := newTransactionsByPriceAndNonce(signer, pendingTxs, filter.BaseFee, interrupt)
 		w.streamIdleBatch(txsCh, txs, totalGasPool, localPrefetched, header.GasLimit)
 
 		waitUntilNextLoop(loopStart, prefetchIdleLoopInterval, shouldExit)
@@ -3189,7 +3279,11 @@ func (w *worker) runBuilderTxProvider(txsCh chan<- *types.Transaction, header *t
 		return
 	}
 
-	overflowHeap := w.buildOverflowHeap(header, interrupt)
+	overflowHeap, err := w.buildOverflowHeap(header, interrupt)
+	if err != nil {
+		log.Error("Skipping builder prefetch", "err", err)
+		return
+	}
 
 	var extendedBudget uint64
 	var gasFreedCh <-chan uint64 = genParams.builderGasFreedCh
@@ -3248,12 +3342,15 @@ func forwardTxs(ch chan<- *types.Transaction, txs []*types.Transaction, inFlight
 // The prefetcher uses it to warm bonus txs that fit in the block due to freed gas
 // (declared > actual usage). It reuses the same filter as fillTransactions so the
 // view is consistent with what the builder sees.
-func (w *worker) buildOverflowHeap(header *types.Header, interrupt *atomic.Bool) *transactionsByPriceAndNonce {
-	filter := w.buildDefaultFilter(header.BaseFee, header.Number)
+func (w *worker) buildOverflowHeap(header *types.Header, interrupt *atomic.Bool) (*transactionsByPriceAndNonce, error) {
+	filter, err := w.buildDefaultFilter(header.BaseFee, header.Number)
+	if err != nil {
+		return nil, err
+	}
 	filter.BlobTxs = false
 	signer := types.MakeSigner(w.chainConfig, header.Number, header.Time)
 	pending := w.eth.TxPool().Pending(filter, interrupt)
-	return newTransactionsByPriceAndNonce(signer, pending, header.BaseFee, interrupt)
+	return newTransactionsByPriceAndNonce(signer, pending, filter.BaseFee, interrupt), nil
 }
 
 // collectPlanBatch runs a single batch-collection window. It reads from the plan
@@ -3441,7 +3538,7 @@ func (w *worker) commit(env *environment, interval func(), update bool, start ti
 		announceStart := w.buildToAnnounceStart(block.Header(), firstNonZeroTime(buildStartFrom(genParams), productionStart))
 
 		select {
-		case w.taskCh <- &task{receipts: env.receipts, state: env.state, block: block, createdAt: time.Now(), announceStart: announceStart, productionElapsed: time.Since(productionStart), intermediateRootTime: commitTime}:
+		case w.taskCh <- &task{receipts: env.receipts, state: env.state, block: block, createdAt: time.Now(), announceStart: announceStart, productionElapsed: time.Since(productionStart), intermediateRootTime: commitTime, finalizeElapsed: finalizeDuration, fill: env.fill}:
 			fees := totalFees(block, env.receipts)
 			feesInEther := new(big.Float).Quo(new(big.Float).SetInt(fees), big.NewFloat(params.Ether))
 			log.Info("Commit new sealing work",
@@ -3558,16 +3655,6 @@ func (w *worker) vmConfig() vm.Config {
 	// conflicting with live tracing.
 	cfg.Tracer = nil
 
-	return cfg
-}
-
-// vmConfigWith returns the VM config with the per-build caches shared between
-// the prefetcher and the block's EVM.
-func (w *worker) vmConfigWith(genParams *generateParams) vm.Config {
-	cfg := w.vmConfig()
-	if genParams != nil {
-		cfg.PQVerifyCache = genParams.pqVerifyCache
-	}
 	return cfg
 }
 

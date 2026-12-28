@@ -17,7 +17,9 @@
 package eth
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"math/big"
 	"testing"
 	"testing/synctest"
@@ -43,10 +45,8 @@ func TestSyncTransactionsFiltersNonGossipable(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				pool := newTestTxPool()
 				public := types.NewTx(&types.LegacyTx{})
-				conditional := types.NewTx(&types.LegacyTx{Nonce: 1})
-				private := types.NewTx(&types.LegacyTx{Nonce: 2})
-				conditional.PutOptions(new(types.OptionsPIP15))
-				pool.pool[conditional.Hash()], pool.pool[private.Hash()] = conditional, private
+				private := types.NewTx(&types.LegacyTx{Nonce: 1})
+				pool.pool[private.Hash()] = private
 				if includePublic {
 					pool.pool[public.Hash()] = public
 				}
@@ -60,7 +60,7 @@ func TestSyncTransactionsFiltersNonGossipable(t *testing.T) {
 				defer peer.Close()
 				h.syncTransactions(peer)
 				synctest.Wait()
-				if peer.KnownTransaction(conditional.Hash()) || peer.KnownTransaction(private.Hash()) {
+				if peer.KnownTransaction(private.Hash()) {
 					t.Fatal("initial sync marked a non-gossipable transaction known")
 				}
 				if peer.KnownTransaction(public.Hash()) != includePublic {
@@ -501,13 +501,18 @@ func TestChainSyncerShutdownReturnsWithoutPendingSync(t *testing.T) {
 
 func newChainSyncerTestHandler(t *testing.T) (*handler, func()) {
 	t.Helper()
+	return newChainSyncerTestHandlerWithConfig(t, nil)
+}
+
+func newChainSyncerTestHandlerWithConfig(t *testing.T, config *core.BlockChainConfig) (*handler, func()) {
+	t.Helper()
 
 	db := rawdb.NewMemoryDatabase()
 	genesis := &core.Genesis{
 		Config: params.TestChainConfig,
 		Alloc:  types.GenesisAlloc{testAddr: {Balance: big.NewInt(1000000)}},
 	}
-	chain, err := core.NewBlockChain(db, genesis, ethash.NewFaker(), nil)
+	chain, err := core.NewBlockChain(db, genesis, ethash.NewFaker(), config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -610,5 +615,50 @@ func testSnapSyncDisabling(t *testing.T, ethVer uint, snapVer uint) {
 				return
 			}
 		}
+	}
+}
+
+func TestChainSyncerStateSyncRetry(t *testing.T) {
+	for _, failure := range []error{
+		fmt.Errorf("import: %w: %w", core.ErrStateSyncProcessing, context.DeadlineExceeded),
+		fmt.Errorf("fetch: %w", downloader.ErrWitnessUnavailable),
+	} {
+		t.Run(failure.Error(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h, cleanup := newChainSyncerTestHandler(t)
+				defer cleanup()
+				cs := newChainSyncer(h)
+				cs.force = time.NewTimer(forceSyncCycle)
+				defer cs.force.Stop()
+				peer := registerPeerWithTD(t, h.peers, 1_000_000)
+				if err := h.downloader.RegisterPeer(peer.ID(), eth.ETH68, &ethPeer{Peer: peer}); err != nil {
+					t.Fatal(err)
+				}
+				cs.onPeerEvent()
+				cs.onSyncDone(failure)
+				if op, wait := cs.nextSyncOp(); op != nil || wait != forceSyncCycle {
+					t.Fatalf("operational failure: op=%v wait=%v, want nil/%v", op, wait, forceSyncCycle)
+				}
+				registerPeerWithTD(t, h.peers, 100)
+				cs.onPeerEvent()
+				time.Sleep(forceSyncCycle - time.Nanosecond)
+				if op, wait := cs.nextSyncOp(); op != nil || wait != time.Nanosecond {
+					t.Fatalf("peer event bypassed retry delay: op=%v wait=%v", op, wait)
+				}
+				time.Sleep(time.Nanosecond)
+				if op, wait := cs.nextSyncOp(); op == nil || op.peer.ID() != peer.ID() || wait != 0 {
+					t.Fatalf("retry did not resume with the original peer: op=%v wait=%v", op, wait)
+				}
+				cs.onSyncDone(failure)
+				cs.onSyncDone(nil)
+				if op, wait := cs.nextSyncOp(); op == nil || wait != 0 {
+					t.Fatalf("successful sync retained retry delay: op=%v wait=%v", op, wait)
+				}
+				cs.onSyncDone(fmt.Errorf("import: %w", core.ErrStateSyncMismatch))
+				if op, wait := cs.nextSyncOp(); op == nil || wait != 0 {
+					t.Fatalf("invalid data received an operational retry delay: op=%v wait=%v", op, wait)
+				}
+			})
+		})
 	}
 }

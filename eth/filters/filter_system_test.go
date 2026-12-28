@@ -22,6 +22,7 @@ import (
 	"math/big"
 	"reflect"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -53,6 +54,7 @@ type testBackend struct {
 	pendingError    error
 
 	stateSyncFeed event.Feed
+	chainConfig   *params.ChainConfig
 }
 
 func (b *testBackend) SubscribeStateSyncEvent(ch chan<- core.StateSyncEvent) event.Subscription {
@@ -60,6 +62,10 @@ func (b *testBackend) SubscribeStateSyncEvent(ch chan<- core.StateSyncEvent) eve
 }
 
 func (b *testBackend) ChainConfig() *params.ChainConfig {
+	if b.chainConfig != nil {
+		return b.chainConfig
+	}
+
 	return params.TestChainConfig
 }
 
@@ -526,13 +532,13 @@ func TestInvalidGetLogsRequest(t *testing.T) {
 			BaseFee: big.NewInt(params.InitialBaseFee),
 		}
 		db, blocks, _    = core.GenerateChainWithGenesis(genesis, ethash.NewFaker(), 10, func(i int, gen *core.BlockGen) {})
-		_, sys           = newTestFilterSystem(db, Config{LogQueryLimit: 10})
+		backend, sys     = newTestFilterSystem(db, Config{LogQueryLimit: 10})
 		api              = NewFilterAPI(sys, true)
 		blockHash        = blocks[0].Hash()
 		unknownBlockHash = common.HexToHash("0x1111111111111111111111111111111111111111111111111111111111111111")
 	)
 
-	api.SetChainConfig(params.BorUnittestChainConfig)
+	backend.chainConfig = params.BorUnittestChainConfig
 
 	// Insert the blocks into the chain so filter can look them up
 	blockchain, err := core.NewBlockChain(db, genesis, ethash.NewFaker(), nil)
@@ -584,6 +590,16 @@ func TestInvalidGetLogsRequest(t *testing.T) {
 			t.Errorf("case %d: wrong error: %q\nwant: %q", i, err, test.err)
 		}
 	}
+
+	// eth_getBorBlockLogs applies the same LogQueryLimit.
+	for i, f := range []FilterCriteria{
+		{Addresses: make([]common.Address, api.logQueryLimit+1)},
+		{Topics: [][]common.Hash{nil, make([]common.Hash, api.logQueryLimit+1)}},
+	} {
+		if _, err := api.GetBorBlockLogs(t.Context(), f); !errors.Is(err, errExceedLogQueryLimit) {
+			t.Errorf("bor case %d: wrong error: %q\nwant: %q", i, err, errExceedLogQueryLimit)
+		}
+	}
 }
 
 // TestInvalidGetRangeLogsRequest tests getLogs with invalid block range
@@ -591,12 +607,12 @@ func TestInvalidGetRangeLogsRequest(t *testing.T) {
 	t.Parallel()
 
 	var (
-		db     = rawdb.NewMemoryDatabase()
-		_, sys = newTestFilterSystem(db, Config{})
-		api    = NewFilterAPI(sys, true)
+		db           = rawdb.NewMemoryDatabase()
+		backend, sys = newTestFilterSystem(db, Config{})
+		api          = NewFilterAPI(sys, true)
 	)
 
-	api.SetChainConfig(params.BorTestChainConfig)
+	backend.chainConfig = params.BorTestChainConfig
 
 	if _, err := api.GetLogs(t.Context(), FilterCriteria{FromBlock: big.NewInt(2), ToBlock: big.NewInt(1)}); err != errInvalidBlockRange {
 		t.Errorf("Expected Logs for invalid range return error, but got: %v", err)
@@ -1047,7 +1063,7 @@ func TestRangeLimit(t *testing.T) {
 
 	backend, sys := newTestFilterSystem(db, Config{RangeLimit: limit})
 	api := NewFilterAPI(sys, true)
-	api.SetChainConfig(params.BorUnittestChainConfig)
+	backend.chainConfig = params.BorUnittestChainConfig
 
 	backend.startFilterMaps(0, false, filtermaps.RangeTestParams)
 	defer backend.stopFilterMaps()
@@ -1117,7 +1133,7 @@ func TestRangeLimit(t *testing.T) {
 
 	backend2, sys2 := newTestFilterSystem(db2, Config{RangeLimit: 0})
 	api2 := NewFilterAPI(sys2, true)
-	api2.SetChainConfig(params.BorUnittestChainConfig)
+	backend2.chainConfig = params.BorUnittestChainConfig
 
 	backend2.startFilterMaps(0, false, filtermaps.RangeTestParams)
 	defer backend2.stopFilterMaps()
@@ -1133,4 +1149,91 @@ func TestRangeLimit(t *testing.T) {
 	// Suppress unused variable warnings.
 	_ = bc
 	_ = bc2
+}
+
+// TestLogMatcherAgreesWithFilterLogs checks that the set-based matcher used by
+// the event loop selects exactly the logs filterLogs selects.
+func TestLogMatcherAgreesWithFilterLogs(t *testing.T) {
+	t.Parallel()
+
+	var (
+		addr1, addr2 = common.Address{1}, common.Address{2}
+		t1, t2, t3   = common.Hash{1}, common.Hash{2}, common.Hash{3}
+		from, to     = big.NewInt(2), big.NewInt(3)
+	)
+
+	// Criteria above logMatcherSetThreshold take the set path.
+	var (
+		manyAddrs  = []common.Address{addr2}
+		manyTopics = []common.Hash{t1}
+	)
+	for i := range logMatcherSetThreshold {
+		manyAddrs = append(manyAddrs, common.Address{byte(100 + i)})
+		manyTopics = append(manyTopics, common.Hash{byte(100 + i)})
+	}
+
+	logs := []*types.Log{
+		{Address: addr1, BlockNumber: 1, Topics: []common.Hash{t1}},
+		{Address: addr1, BlockNumber: 2},
+		{Address: addr1, BlockNumber: 2, Topics: []common.Hash{t1}},
+		{Address: addr1, BlockNumber: 3, Topics: []common.Hash{t1, t2}},
+		{Address: addr2, BlockNumber: 3, Topics: []common.Hash{t2, t1}},
+		{Address: addr2, BlockNumber: 3, Topics: []common.Hash{t3, t2, t1}},
+		{Address: addr2, BlockNumber: 4, Topics: []common.Hash{t1, t2}},
+	}
+
+	for name, crit := range map[string]struct {
+		addresses []common.Address
+		topics    [][]common.Hash
+	}{
+		"no criteria":           {},
+		"one address":           {addresses: []common.Address{addr1}},
+		"two addresses":         {addresses: []common.Address{addr1, addr2}},
+		"unknown address":       {addresses: []common.Address{{9}}},
+		"one topic":             {topics: [][]common.Hash{{t1}}},
+		"topic alternatives":    {topics: [][]common.Hash{{t1, t3}}},
+		"wildcard then topic":   {topics: [][]common.Hash{nil, {t2}}},
+		"empty then topic":      {topics: [][]common.Hash{{}, {t1}}},
+		"all wildcards":         {topics: [][]common.Hash{nil, nil, nil}},
+		"address and topics":    {addresses: []common.Address{addr2}, topics: [][]common.Hash{{t2, t3}, {t1, t2}}},
+		"more topics than logs": {topics: [][]common.Hash{{t1}, {t2}, {t3}, {t1}}},
+		"many addresses":        {addresses: manyAddrs},
+		"many topics":           {topics: [][]common.Hash{nil, manyTopics}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			want := filterLogs(logs, from, to, crit.addresses, crit.topics)
+			got := filterLogsFunc(logs, from, to, newLogMatcher(crit.addresses, crit.topics).matches)
+
+			if !slices.Equal(got, want) {
+				t.Fatalf("matched %d logs, want %d", len(got), len(want))
+			}
+		})
+	}
+}
+
+// TestFilterAPIHasNoChainConfigSetter ensures the filter API exposes no RPC
+// method that lets a caller replace the chain config.
+func TestFilterAPIHasNoChainConfigSetter(t *testing.T) {
+	t.Parallel()
+
+	_, sys := newTestFilterSystem(rawdb.NewMemoryDatabase(), Config{})
+
+	server := rpc.NewServer("test", 0, 0)
+	defer server.Stop()
+
+	if err := server.RegisterName("eth", NewFilterAPI(sys, true)); err != nil {
+		t.Fatal(err)
+	}
+
+	client := rpc.DialInProc(server)
+	defer client.Close()
+
+	err := client.Call(nil, "eth_setChainConfig", params.BorUnittestChainConfig)
+
+	var rpcErr rpc.Error
+	if !errors.As(err, &rpcErr) || rpcErr.ErrorCode() != -32601 {
+		t.Fatalf("eth_setChainConfig: got %v, want method not found", err)
+	}
 }

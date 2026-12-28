@@ -14,10 +14,12 @@ import (
 )
 
 const (
-	windowWidth = 10 * time.Second
-	windowCount = 6
-	maxPeers    = 1024
-	maxHashes   = 128
+	windowWidth                 = 10 * time.Second
+	windowCount                 = 6
+	maxPeers                    = 1024
+	maxHashes                   = 128
+	retentionBaseScore          = 50
+	retentionContributionCredit = 30
 	// Bound per-packet history work under the shared tracker lock.
 	maxSampledHashes = 4096
 )
@@ -49,22 +51,27 @@ type peerRecord struct {
 }
 
 type Tracker struct {
-	mu             sync.Mutex
-	transitions    transitionBudget
-	clock          mclock.Clock
-	peers          lru.BasicLRU[string, *peerRecord]
-	metrics        *observationMetrics
-	ready          bool
-	readyStarted   bool
-	readyAt        mclock.AbsTime
-	pausedFor      mclock.AbsTime
-	resetAt        mclock.AbsTime
-	resetPausedFor mclock.AbsTime
-	classResolver  func(string) (bool, bool)
+	allowances       [familyCount]allowance
+	mu               sync.Mutex
+	transitions      transitionBudget
+	clock            mclock.Clock
+	peers            lru.BasicLRU[string, *peerRecord]
+	metrics          *observationMetrics
+	ready            bool
+	readyStarted     bool
+	readyAt          mclock.AbsTime
+	pausedFor        mclock.AbsTime
+	resetAt          mclock.AbsTime
+	resetPausedFor   mclock.AbsTime
+	classResolver    func(string) (bool, bool)
+	idleGraceSeconds uint64
 }
 
 func New(clock mclock.Clock) *Tracker {
-	return &Tracker{clock: clock, peers: lru.NewBasicLRU[string, *peerRecord](maxPeers), metrics: newObservationMetrics()}
+	return &Tracker{
+		allowances: allowances, clock: clock, peers: lru.NewBasicLRU[string, *peerRecord](maxPeers), metrics: newObservationMetrics(),
+		idleGraceSeconds: uint64(IdleTimeout / time.Second),
+	}
 }
 
 // Observe retains no payloads and performs no I/O. Records survive reconnects
@@ -215,13 +222,13 @@ func (t *Tracker) canAdmit() bool {
 	return false
 }
 
-func (p *peerRecord) traffic(b *bucket, tick int64, event Evidence) uint32 {
+func (p *peerRecord) traffic(b *bucket, tick int64, event Evidence, profiles *[familyCount]allowance) uint32 {
 	// Completed replies already passed native serving admission. Their volume
 	// remains in traffic metrics, but only peer-specific refusals establish abuse.
 	if event.Family == Other || event.Family == BodyReplies {
 		return 0
 	}
-	a := allowances[event.Family]
+	a := profiles[event.Family]
 	u := &b.usage[event.Family]
 	u.items = saturatingAdd(u.items, event.Items, a.items+1)
 	if a.bytes != 0 {
@@ -286,7 +293,7 @@ func actionFor(risk uint64) string {
 func (t *Tracker) Snapshot(id string) Snapshot {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	result := Snapshot{Mode: "observe", Action: "none", Windows: make(map[string]uint64)}
+	result := Snapshot{Mode: "observe", Action: "none", RetentionScore: retentionBaseScore, Windows: make(map[string]uint64)}
 	result.Contribution = contributionSnapshot()
 	if p, ok := t.peers.Peek(id); ok {
 		result, _ = t.snapshotPeer(id, p, t.clock.Now(), result.Windows)
@@ -315,7 +322,7 @@ func (t *Tracker) evidenceReasons(p *peerRecord, b *bucket, tick int64, event Ev
 		return 1 << event.Reason
 	}
 	if !event.Refused {
-		return p.traffic(b, tick, event)
+		return p.traffic(b, tick, event, &t.allowances)
 	}
 	reason := p.refused(b, tick, event)
 	if reason != ServingRefused {
@@ -334,13 +341,36 @@ func (t *Tracker) snapshotPeer(id string, p *peerRecord, now mclock.AbsTime, win
 		}
 	}
 	t.prepareActivity(&p.activity, now)
-	contribution := p.activity.snapshot(now, t.ready && connected, p.exempt)
-	abuse := p.risk(int64(now)/int64(windowWidth), windows)
-	risk := max(abuse, contribution.Risk)
+	contribution := p.activity.snapshot(now, t.ready && connected, p.exempt, t.idleGraceSeconds)
+	risk := p.risk(int64(now)/int64(windowWidth), windows)
 	return Snapshot{
-		Mode: "observe", Risk: risk, AbuseRisk: abuse, Action: actionFor(risk),
-		Windows: windows, Contribution: contribution,
+		Mode: "observe", Risk: risk, AbuseRisk: risk, Action: actionFor(risk),
+		Windows: windows, Contribution: contribution, RetentionScore: retentionScore(risk, contribution),
 	}, connected
+}
+
+func retentionScore(abuse uint64, contribution *ContributionSnapshot) uint64 {
+	score := retentionBaseScore
+	if contribution.recentlyContributed() {
+		score += retentionContributionCredit
+	}
+	return uint64(max(0, score-int(abuse)-int(contribution.Risk)))
+}
+
+func (t *Tracker) RotationScore(id string, connection *ConnectionActivity) (uint64, bool) {
+	if !t.mu.TryLock() {
+		return 0, false
+	}
+	defer t.mu.Unlock()
+	p, ok := t.peers.Peek(id)
+	if !ok || connection == nil || p.activity.connection != connection {
+		return 0, false
+	}
+	now := t.clock.Now()
+	t.prepareActivity(&p.activity, now)
+	contribution := p.activity.snapshot(now, t.ready, p.exempt, t.idleGraceSeconds)
+	risk := p.risk(int64(now)/int64(windowWidth), nil)
+	return retentionScore(risk, contribution), true
 }
 
 // SetExempt is called with the authenticated connection class before observation.

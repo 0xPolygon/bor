@@ -29,9 +29,7 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/log"
 )
 
 // nonceHeap is a heap.Interface implementation over 64bit unsigned integers for
@@ -442,44 +440,6 @@ func (l *list) Filter(costLimit *uint256.Int, gasLimit uint64) (types.Transactio
 	l.subTotalCost(invalids)
 	l.txs.reheap()
 	return removed, invalids
-}
-
-// FilterTxConditional returns the conditional transactions with invalid PIP15 options
-func (l *list) FilterTxConditional(state *state.StateDB, header *types.Header) types.Transactions {
-	if state == nil || header == nil {
-		return nil
-	}
-
-	removed := l.txs.filter(func(tx *types.Transaction) bool {
-		if options := tx.GetOptions(); options != nil {
-			if err := state.ValidateKnownAccounts(options.KnownAccounts); err != nil {
-				log.Debug("Error while Filtering Tx Conditional's known accounts", "err", err)
-				return true
-			}
-
-			if err := header.ValidateBlockNumberOptionsPIP15(options.BlockNumberMin, options.BlockNumberMax); err != nil {
-				log.Debug("Error while Filtering Tx Conditional's block number options", "err", err)
-				return true
-			}
-
-			if err := header.ValidateTimestampOptionsPIP15(options.TimestampMin, options.TimestampMax); err != nil {
-				log.Debug("Error while Filtering Tx Conditional's timestamp options", "err", err)
-				return true
-			}
-
-			return false
-		}
-
-		return false
-	})
-
-	if len(removed) == 0 {
-		return nil
-	}
-
-	l.txs.reheap()
-
-	return removed
 }
 
 // Cap places a hard limit on the number of items, returning all transactions

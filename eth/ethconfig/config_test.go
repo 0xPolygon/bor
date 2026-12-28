@@ -3,6 +3,7 @@ package ethconfig
 import (
 	"context"
 	"math/big"
+	"reflect"
 	"testing"
 
 	borTypes "github.com/0xPolygon/heimdall-v2/x/bor/types"
@@ -17,6 +18,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/naoina/toml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -286,4 +288,34 @@ func TestParseURLs(t *testing.T) {
 			assert.Equal(t, tt.expected, result)
 		})
 	}
+}
+
+// TestConfigTOMLDecodePrecompileCache checks that the generated TOML decoder
+// (gen_config.go) knows EnablePrecompileCache. Without the generated entry the
+// decoder rejects the key as an unknown field.
+func TestConfigTOMLDecodePrecompileCache(t *testing.T) {
+	var out Config
+	if err := toml.Unmarshal([]byte("enable_precompile_cache = true\n"), &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if !out.EnablePrecompileCache {
+		t.Fatal("EnablePrecompileCache not decoded")
+	}
+}
+
+// The witness pending limits go through the generated TOML codec; a stale
+// codec rejects the keys on decode and drops the values on encode.
+func TestConfigTOMLWitnessPendingLimits(t *testing.T) {
+	var decoded Config
+	require.NoError(t, toml.Unmarshal([]byte("witness_pending_peer_limit = 4\nwitness_pending_max_mb = 64\nwitness_pending_max_entries = 100\n"), &decoded))
+	require.Equal(t, uint64(4), decoded.WitnessPendingPeerLimit)
+	require.Equal(t, uint64(64), decoded.WitnessPendingMaxMB)
+	require.Equal(t, uint64(100), decoded.WitnessPendingMaxEntries)
+
+	encoded, err := Config{WitnessPendingPeerLimit: 8, WitnessPendingMaxMB: 128, WitnessPendingMaxEntries: 200}.MarshalTOML()
+	require.NoError(t, err)
+	enc := reflect.Indirect(reflect.ValueOf(encoded))
+	require.Equal(t, uint64(8), enc.FieldByName("WitnessPendingPeerLimit").Uint())
+	require.Equal(t, uint64(128), enc.FieldByName("WitnessPendingMaxMB").Uint())
+	require.Equal(t, uint64(200), enc.FieldByName("WitnessPendingMaxEntries").Uint())
 }

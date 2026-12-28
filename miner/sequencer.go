@@ -51,8 +51,17 @@ func (w *worker) sequencerOpen(work *environment) {
 // to the sequence store as they arrive instead of waiting for the next
 // slot (continuous building). An adopted window seeds the block first.
 func (w *worker) fillBlock(interrupt *atomic.Int32, work *environment, genParams *generateParams) error {
+	fillStart := time.Now()
+	defer func() { work.fill.window = time.Since(fillStart) }()
+
 	if genParams.adoption != nil {
+		seedStart := time.Now()
 		w.seedAdopted(work, genParams.adoption)
+		work.fill.seed += time.Since(seedStart)
+
+		if genParams.adoption.Complete {
+			return nil
+		}
 
 		// Past the announce time already — a rebuild that inherited a
 		// window late. The sequenced transactions are committed, which is
@@ -105,11 +114,31 @@ func sequencerActive(bor *params.BorConfig, number *big.Int) bool {
 // confirmed there. Two blocks at one height is precisely what leaves
 // consumers holding revoked preconfirmations.
 func (w *worker) sealBarrier(work *environment) bool {
+	if !w.sequencingActive(work.header.Number) {
+		return true
+	}
+
 	// A muted build published nothing, so the store holds no window of ours
-	// to confirm — and Seal refuses its block regardless.
-	if work.sequencerMuted || !w.sequencingActive(work.header.Number) ||
-		w.sequencer.AwaitSequenced(sequenceBarrierTimeout,
-			work.header.Number.Uint64(), work.txs) {
+	// to confirm, and Seal refuses its block while the signer stays
+	// unauthorized. A span update can authorize it mid-build, though; the
+	// block then never read the store, so rebuild and let the next
+	// build-start read follow it.
+	if work.sequencerMuted {
+		if !w.signerAuthorized(work.header) {
+			return true
+		}
+
+		log.Warn("Not sealing: the signer was authorized after this build started",
+			"number", work.header.Number)
+
+		return false
+	}
+
+	waitStart := time.Now()
+	sequenced := w.sequencer.AwaitSequenced(sequenceBarrierTimeout, work.header.Number.Uint64(), work.txs)
+	sealBarrierTimer.UpdateSince(waitStart)
+
+	if sequenced {
 		return true
 	}
 
@@ -147,12 +176,19 @@ func (w *worker) sequencerMutedBuild(genParams *generateParams, header *types.He
 		return false
 	}
 
-	engine, ok := w.engine.(*bor.Bor)
-	if !ok {
-		return false
+	return !w.signerAuthorized(header)
+}
+
+// signerAuthorized reports whether our signer may seal header. Only Bor
+// restricts who seals a height.
+func (w *worker) signerAuthorized(header *types.Header) bool {
+	if w.authorizedSigner != nil {
+		return w.authorizedSigner(header)
 	}
 
-	return !engine.IsAuthorizedSigner(w.chain, header)
+	engine, ok := w.engine.(*bor.Bor)
+
+	return !ok || engine.IsAuthorizedSigner(w.chain, header)
 }
 
 func (w *worker) applyAdoption(genParams *generateParams, header *types.Header) {
@@ -234,7 +270,9 @@ func (w *worker) fillUntilAnnounce(interrupt *atomic.Int32, work *environment, g
 			return nil
 		}
 
+		sleepStart := time.Now()
 		time.Sleep(min(remaining, poll))
+		work.fill.idle += time.Since(sleepStart)
 
 		if err := w.haltFill(interrupt, work.header.Number); err != nil {
 			return err

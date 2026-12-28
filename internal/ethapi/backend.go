@@ -60,6 +60,7 @@ type Backend interface {
 	RPCRpcReturnDataLimit() uint64 // Maximum size (in bytes) a result of an rpc request could have
 	RPCEVMTimeout() time.Duration  // global timeout for eth_call over rpc: DoS protection
 	RPCTxFeeCap() float64          // global tx fee cap for all transaction related APIs
+	RPCLogQueryLimit() int         // max addresses or topics per position in a log filter (0 = no limit)
 	UnprotectedAllowed() bool      // allows only for EIP155 transactions.
 	RPCTxSyncDefaultTimeout() time.Duration
 	RPCTxSyncMaxTimeout() time.Duration

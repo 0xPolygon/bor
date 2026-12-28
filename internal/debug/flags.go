@@ -17,12 +17,13 @@
 package debug
 
 import (
+	"expvar"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
-	_ "net/http/pprof"
+	"net/http/pprof"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -36,6 +37,7 @@ import (
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/metrics"
 	"github.com/ethereum/go-ethereum/metrics/exp"
+	"github.com/ethereum/go-ethereum/metrics/prometheus"
 )
 
 var (
@@ -305,15 +307,73 @@ func Setup(ctx *cli.Context) error {
 	return nil
 }
 
-func StartPProf(address string, withMetrics bool) {
-	// Hook go-metrics into expvar on any /debug/metrics request, load all vars
-	// from the registry into expvar, and execute regular expvar handler.
+// PProfHandler returns a mux serving the pprof endpoints, optionally with the
+// metrics endpoints. It deliberately leaves out /debug/pprof/cmdline and the
+// cmdline expvar, which would expose the process arguments to anyone who can
+// reach the port.
+func PProfHandler(withMetrics bool) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	mux.HandleFunc("/debug/vars", expvarHandler)
 	if withMetrics {
-		exp.Exp(metrics.DefaultRegistry)
+		mux.Handle("/debug/metrics", exp.ExpHandler(metrics.DefaultRegistry))
+		mux.Handle("/debug/metrics/prometheus", prometheus.Handler(metrics.DefaultRegistry))
 	}
+	return mux
+}
+
+// expvarHandler serves the expvar JSON like the standard /debug/vars handler,
+// minus the "cmdline" var, which holds the process arguments.
+func expvarHandler(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	fmt.Fprintf(w, "{\n")
+	first := true
+	expvar.Do(func(kv expvar.KeyValue) {
+		if kv.Key == "cmdline" {
+			return
+		}
+		if !first {
+			fmt.Fprintf(w, ",\n")
+		}
+		first = false
+		fmt.Fprintf(w, "%q: %s", kv.Key, kv.Value)
+	})
+	fmt.Fprintf(w, "\n}\n")
+}
+
+// IsLoopbackAddress reports whether a host:port address only accepts local
+// connections.
+func IsLoopbackAddress(address string) bool {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return false
+	}
+
+	if host == "localhost" {
+		return true
+	}
+
+	ip := net.ParseIP(host)
+
+	return ip != nil && ip.IsLoopback()
+}
+
+// WarnIfNonLoopback logs a warning when the pprof server is bound to an
+// address that is reachable from other hosts.
+func WarnIfNonLoopback(address string) {
+	if !IsLoopbackAddress(address) {
+		log.Warn("pprof server is bound to a non-loopback address, profiling data is exposed without authentication", "addr", address)
+	}
+}
+
+func StartPProf(address string, withMetrics bool) {
+	WarnIfNonLoopback(address)
 	log.Info("Starting pprof server", "addr", fmt.Sprintf("http://%s/debug/pprof", address))
 	go func() {
-		if err := http.ListenAndServe(address, nil); err != nil {
+		if err := http.ListenAndServe(address, PProfHandler(withMetrics)); err != nil {
 			log.Error("Failure in running pprof server", "err", err)
 		}
 	}()

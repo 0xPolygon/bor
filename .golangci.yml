@@ -1,22 +1,21 @@
 # This file configures github.com/golangci/golangci-lint.
 version: '2'
 run:
-  go: '1.27.3'
+  go: '1.27.5'
   tests: true
+  timeout: 10m
 linters:
   default: none
   enable:
     - bidichk
-    - durationcheck
     - copyloopvar # replacement to exportloopref after go 1.22+
-    - whitespace
-    - revive # only certain checks enabled
     - durationcheck
     - gocheckcompilerdirectives
     - govet
     - ineffassign
     - mirror
     - misspell
+    - noctx # Polygon-specific packages only, see exclusions
     - reassign
     - revive # only certain checks enabled
     - staticcheck
@@ -38,7 +37,7 @@ linters:
     govet:
       disable:
         - buildtag
-        - inline # go1.27 analyzer: refactor suggestions only (like staticcheck QF*)
+        - inline # new in golangci-lint 2.15; only suggests modernizing old code
     staticcheck:
       checks:
         # disable Quickfixes
@@ -61,6 +60,9 @@ linters:
       - legacy
       - std-error-handling
     rules:
+      - linters:
+          - noctx
+        path-except: ^(consensus/bor/|eth/ethconfig/)
       - linters:
           - staticcheck
         path: crypto/bn256/cloudflare/optate.go

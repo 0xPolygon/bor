@@ -19,13 +19,15 @@ package fetcher
 
 import (
 	"errors"
-	"math/rand"
+	"fmt"
+	"math"
 	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/prque"
 	"github.com/ethereum/go-ethereum/consensus"
+	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/stateless"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/eth/protocols/eth"
@@ -47,10 +49,7 @@ const (
 	// maxQueueDist is increased for bor to allow storing more block announcements
 	// near chain tip
 	maxQueueDist = 32 * 6 // Maximum allowed distance from the chain head to queue
-	hashLimit    = 256    // Maximum number of unique blocks or headers a peer may have announced
-
-	// blockLimit is increased for bor to allow storing more unique blocks near chain tip
-	blockLimit = 64 * 3 // Maximum number of unique blocks a peer may have delivered
+	hashLimit    = 256    // Default maximum number of hashes a peer may have in the fetcher (Limits.AnnouncesPerPeer)
 )
 
 var (
@@ -128,6 +127,9 @@ type blockAnnounce struct {
 
 	origin string // Identifier of the peer originating the notification
 
+	countCharged bool   // Counted in announces[origin]; cleared when released
+	headerBytes  uint64 // Header bytes charged to origin while header is held; 0 when none
+
 	fetchHeader  headerRequesterFn  // Fetcher function to retrieve the header of an announced block
 	fetchBodies  bodyRequesterFn    // Fetcher function to retrieve the body of an announced block
 	fetchWitness witnessRequesterFn // Fetcher function to retrieve the witness of an announced block
@@ -135,6 +137,7 @@ type blockAnnounce struct {
 
 // headerFilterTask represents a batch of headers needing fetcher filtering.
 type headerFilterTask struct {
+	supplier      *eth.Peer
 	peer          string          // The source peer of block headers
 	headers       []*types.Header // Collection of headers to filter
 	time          time.Time       // Arrival time of the headers
@@ -144,6 +147,7 @@ type headerFilterTask struct {
 // bodyFilterTask represents a batch of block bodies (transactions and uncles)
 // needing fetcher filtering.
 type bodyFilterTask struct {
+	supplier      *eth.Peer
 	peer          string                 // The source peer of block bodies
 	transactions  [][]*types.Transaction // Collection of transactions per block bodies
 	uncles        [][]*types.Header      // Collection of uncles per block bodies
@@ -165,9 +169,16 @@ type blockOrHeaderInject struct {
 	// from another source when the witness was accepted on the size oracle
 	// alone (hash differs from the BP-signed one).
 	witnessPeer           string             // Peer that served or pushed the witness; empty when local.
-	witnessDiverged       bool               // Witness accepted on size alone: hash differs from the BP-signed hash.
+	witnessDiverged       bool               // Bytes not proven to be the BP's (WitnessProvenance.diverged).
+	witnessNotProducer    bool               // Bytes contradict the verified BP commitment (WitnessNotProducer).
+	witnessQuarantined    bool               // The block's signed size was quarantined when it was handed to import.
 	witnessImportFailures int                // Import attempts of this block that already failed with a diverged witness.
+	headerVerified        bool               // verifyHeader returned nil for this block in runBlockImport (not just ErrFutureBlock).
 	fetchWitness          witnessRequesterFn // Fetch closure to re-request the witness after an import failure.
+
+	// Import queue bookkeeping, owned by the fetcher under f.mu.
+	queueIndex int    // Position in f.queue, -1 once popped (set by the queue)
+	retained   uint64 // Memory charged against Limits.QueuedBytes (retainedSize)
 }
 
 // number returns the block number of the injected object.
@@ -199,10 +210,17 @@ type injectBlockNeedWitnessMsg struct {
 
 // injectedWitnessMsg is used to inject a witness received externally via broadcast.
 type injectedWitnessMsg struct {
-	peer     string
-	witness  *stateless.Witness
-	diverged bool      // Accepted on the WIT2 size oracle alone: hash differs from the BP-signed one.
-	time     time.Time // Arrival time
+	peer       string
+	witness    *stateless.Witness
+	provenance WitnessProvenance // Who chose the pushed bytes (see InjectWitness).
+	time       time.Time         // Arrival time
+}
+
+// bodyRequestDone reports that a body request has ended, whatever the outcome,
+// so the loop can release the hashes it did not deliver.
+type bodyRequestDone struct {
+	peer   string
+	hashes []common.Hash
 }
 
 // enqueueRequest is used to shuttle fully assembled blocks (with witness)
@@ -226,22 +244,37 @@ type BlockFetcher struct {
 
 	done         chan common.Hash
 	witnessRetry chan *blockOrHeaderInject // Import failed with a size-oracle-accepted witness: forget, then re-fetch the witness
+	bodyDone     chan *bodyRequestDone     // A body request ended: release what it did not deliver
+	drop         chan string               // A peer disconnected: release what it holds
+	inspect      chan func()               // Runs a function on the loop goroutine (tests)
 	quit         chan struct{}
 
 	// Protect concurrent map access from goroutines
 	mu sync.RWMutex
 
-	// Announce states
-	announces  map[string]int                   // Per peer blockAnnounce counts to prevent memory exhaustion
-	announced  map[common.Hash][]*blockAnnounce // Announced blocks, scheduled for fetching
-	fetching   map[common.Hash]*blockAnnounce   // Announced blocks, currently fetching
-	fetched    map[common.Hash][]*blockAnnounce // Blocks with headers fetched, scheduled for body retrieval
-	completing map[common.Hash]*blockAnnounce   // Blocks with headers, currently body-completing
+	// Limits on what peers can make the fetcher hold
+	limits         Limits
+	fetchExpiry    time.Duration // Age at which a header fetch is given up (fetchTimeout outside tests)
+	completeExpiry time.Duration // Age at which a body fetch is given up (completeTimeout outside tests)
+	expiryTick     time.Duration // Interval of the expiry sweep when no event wakes the loop
+
+	// Announce states. A peer's count in announces covers every entry it owns
+	// in announced, fetching, fetched and completing, from Notify until the
+	// entry is dropped; moving between these maps does not release it.
+	announces map[string]int // Per peer blockAnnounce counts to prevent memory exhaustion
+
+	headerBytes     uint64                           // Bytes of fetched headers held, charged on their announces
+	peerHeaderBytes map[string]uint64                // Per peer share of headerBytes
+	announced       map[common.Hash][]*blockAnnounce // Announced blocks, scheduled for fetching
+	fetching        map[common.Hash]*blockAnnounce   // Announced blocks, currently fetching
+	fetched         map[common.Hash][]*blockAnnounce // Blocks with headers fetched, scheduled for body retrieval
+	completing      map[common.Hash]*blockAnnounce   // Blocks with headers, currently body-completing
 
 	// Block cache
-	queue  *prque.Prque[int64, *blockOrHeaderInject] // Queue containing the import operations (block number sorted)
-	queues map[string]int                            // Per peer block counts to prevent memory exhaustion
-	queued map[common.Hash]*blockOrHeaderInject      // Set of already queued blocks (to dedup imports)
+	queue       *prque.Prque[int64, *blockOrHeaderInject] // Queue containing the import operations (block number sorted)
+	queues      map[string]int                            // Per peer block counts to prevent memory exhaustion
+	queued      map[common.Hash]*blockOrHeaderInject      // Set of already queued blocks (to dedup imports)
+	queuedBytes uint64                                    // Sum of retained sizes in queued
 
 	// Witness Manager
 	wm *witnessManager // Handles all witness-related logic
@@ -282,13 +315,21 @@ func NewBlockFetcher(light bool, getHeader HeaderRetrievalFn, getBlock blockRetr
 		bodyFilter:          make(chan chan *bodyFilterTask),
 		done:                make(chan common.Hash),
 		witnessRetry:        make(chan *blockOrHeaderInject),
+		bodyDone:            make(chan *bodyRequestDone),
+		drop:                make(chan string, dropQueueSize),
+		inspect:             make(chan func()),
 		quit:                make(chan struct{}),
+		limits:              DefaultLimits(),
+		fetchExpiry:         fetchTimeout,
+		completeExpiry:      completeTimeout,
+		expiryTick:          expiryInterval,
 		announces:           make(map[string]int),
+		peerHeaderBytes:     make(map[string]uint64),
 		announced:           make(map[common.Hash][]*blockAnnounce),
 		fetching:            make(map[common.Hash]*blockAnnounce),
 		fetched:             make(map[common.Hash][]*blockAnnounce),
 		completing:          make(map[common.Hash]*blockAnnounce),
-		queue:               prque.New[int64, *blockOrHeaderInject](nil),
+		queue:               prque.New[int64, *blockOrHeaderInject](func(op *blockOrHeaderInject, i int) { op.queueIndex = i }),
 		queues:              make(map[string]int),
 		queued:              make(map[common.Hash]*blockOrHeaderInject),
 		getHeader:           getHeader,
@@ -319,6 +360,42 @@ func NewBlockFetcher(light bool, getHeader HeaderRetrievalFn, getBlock blockRetr
 	)
 
 	return f
+}
+
+// ForgetWitnessPeer drops the references that blocks waiting for witnesses
+// hold to a disconnected peer. The blocks stay pending, still charged to it.
+func (f *BlockFetcher) ForgetWitnessPeer(peer string) {
+	f.wm.forgetPeer(peer)
+}
+
+// SetWitnessPendingLimits sets how many blocks one peer may have waiting for
+// witnesses, how many MiB all of them may retain, and how many there may be in
+// total. A zero value keeps the
+// default (maxPendingWitnessPerPeer, maxPendingWitnessBytes). Values too large
+// to represent saturate instead of wrapping to a small limit.
+func (f *BlockFetcher) SetWitnessPendingLimits(perPeer uint64, maxMB uint64, maxEntries uint64) {
+	maxBytes := uint64(math.MaxUint64)
+	if maxMB <= math.MaxUint64>>20 {
+		maxBytes = maxMB << 20
+	}
+	f.wm.setPendingLimits(saturatingInt(perPeer), maxBytes, saturatingInt(maxEntries))
+}
+
+// saturatingInt converts v to int, capping it at math.MaxInt.
+func saturatingInt(v uint64) int {
+	if v < uint64(math.MaxInt) {
+		return int(v)
+	}
+	return math.MaxInt
+}
+
+// WitnessPendingLimits returns the per-peer entry cap, the byte budget and the
+// total entry cap in effect for blocks waiting for witnesses.
+func (f *BlockFetcher) WitnessPendingLimits() (perPeer int, maxBytes uint64, maxEntries int) {
+	f.wm.mu.Lock()
+	defer f.wm.mu.Unlock()
+
+	return f.wm.pendingPeerLimit, f.wm.pendingBytesLimit, f.wm.pendingEntriesLimit
 }
 
 // Start boots up the announcement based synchroniser, accepting and processing
@@ -415,6 +492,18 @@ func sendOrQuit[T any](quit <-chan struct{}, ch chan<- T, msg T) error {
 	}
 }
 
+// Drop releases the announcements and header and body requests of a
+// disconnected peer; blocks it delivered stay queued. It never blocks: if the
+// loop is busy, the peer's entries expire on their own.
+func (f *BlockFetcher) Drop(peer string) {
+	select {
+	case f.drop <- peer:
+	default:
+		blockDropSkipMeter.Mark(1)
+		log.Debug("Block fetcher busy, peer state left to expire", "peer", peer)
+	}
+}
+
 // InjectBlockWithWitnessRequirement tries to inject a block that requires witness fetching.
 // This is used when a block is received directly (e.g., NewBlockMsg) in stateless mode.
 // It bypasses the initial header/body fetch stages but ensures witness fetching is triggered.
@@ -436,18 +525,17 @@ func (f *BlockFetcher) InjectBlockWithWitnessRequirement(origin string, block *t
 }
 
 // InjectWitness injects a witness received via broadcast into the fetcher.
-// diverged reports that the pushed bytes were accepted on the WIT2 size oracle
-// alone (their hash differs from the BP-signed one). The witness manager records
-// it, with peer, as the witness's provenance, so an import failure is charged to
-// the pusher exactly as it is to a serving peer on the paged-fetch path
+// provenance records who chose the pushed bytes. The witness manager records
+// it, with peer, on the import op, so an import failure is charged to the pusher
+// exactly as it is to a serving peer on the paged-fetch path
 // (chargeDivergedWitnessImportFailure) — a push must not be the free way to
-// deliver unusable within-band bytes.
-func (f *BlockFetcher) InjectWitness(peer string, witness *stateless.Witness, diverged bool) error {
+// deliver unusable bytes.
+func (f *BlockFetcher) InjectWitness(peer string, witness *stateless.Witness, provenance WitnessProvenance) error {
 	msg := &injectedWitnessMsg{
-		peer:     peer,
-		witness:  witness,
-		diverged: diverged,
-		time:     time.Now(),
+		peer:       peer,
+		witness:    witness,
+		provenance: provenance,
+		time:       time.Now(),
 	}
 	log.Debug("Injecting witness from broadcast", "peer", peer, "hash", witness.Header().Hash())
 	// Send to witness manager's channel
@@ -456,7 +544,7 @@ func (f *BlockFetcher) InjectWitness(peer string, witness *stateless.Witness, di
 
 // FilterHeaders extracts all the headers that were explicitly requested by the fetcher,
 // returning those that should be handled differently.
-func (f *BlockFetcher) FilterHeaders(peer string, headers []*types.Header, time time.Time, announcedAt time.Time) []*types.Header {
+func (f *BlockFetcher) FilterHeaders(peer string, headers []*types.Header, time time.Time, announcedAt time.Time, supplier *eth.Peer) []*types.Header {
 	log.Debug("Filtering headers", "peer", peer, "headers", len(headers))
 
 	// Send the filter channel to the fetcher
@@ -469,7 +557,7 @@ func (f *BlockFetcher) FilterHeaders(peer string, headers []*types.Header, time 
 	}
 	// Request the filtering of the header list
 	select {
-	case filter <- &headerFilterTask{peer: peer, headers: headers, time: time, announcedTime: announcedAt}:
+	case filter <- &headerFilterTask{peer: peer, headers: headers, time: time, announcedTime: announcedAt, supplier: supplier}:
 	case <-f.quit:
 		return nil
 	}
@@ -484,7 +572,7 @@ func (f *BlockFetcher) FilterHeaders(peer string, headers []*types.Header, time 
 
 // FilterBodies extracts all the block bodies that were explicitly requested by
 // the fetcher, returning those that should be handled differently.
-func (f *BlockFetcher) FilterBodies(peer string, transactions [][]*types.Transaction, uncles [][]*types.Header, time time.Time, announcedAt time.Time) ([][]*types.Transaction, [][]*types.Header) {
+func (f *BlockFetcher) FilterBodies(peer string, transactions [][]*types.Transaction, uncles [][]*types.Header, time time.Time, announcedAt time.Time, supplier *eth.Peer) ([][]*types.Transaction, [][]*types.Header) {
 	log.Debug("Filtering bodies", "peer", peer, "txs", len(transactions), "uncles", len(uncles))
 
 	// Send the filter channel to the fetcher
@@ -497,7 +585,7 @@ func (f *BlockFetcher) FilterBodies(peer string, transactions [][]*types.Transac
 	}
 	// Request the filtering of the body list
 	select {
-	case filter <- &bodyFilterTask{peer: peer, transactions: transactions, uncles: uncles, time: time, announcedTime: announcedAt}:
+	case filter <- &bodyFilterTask{peer: peer, transactions: transactions, uncles: uncles, time: time, announcedTime: announcedAt, supplier: supplier}:
 	case <-f.quit:
 		return nil, nil
 	}
@@ -530,20 +618,14 @@ func (f *BlockFetcher) loop() {
 	defer fetchTimer.Stop()
 	defer completeTimer.Stop()
 
-	for {
-		// Clean up any expired block fetches
-		f.mu.RLock()
-		expiredHashes := make([]common.Hash, 0)
-		for hash, announce := range f.fetching {
-			if time.Since(announce.time) > fetchTimeout {
-				expiredHashes = append(expiredHashes, hash)
-			}
-		}
-		f.mu.RUnlock()
+	// Wake up regularly so requests expire even when no other event arrives.
+	expiryTicker := time.NewTicker(f.expiryTick)
+	defer expiryTicker.Stop()
 
-		for _, hash := range expiredHashes {
-			f.forgetHash(hash)
-		}
+	for {
+		// Clean up any expired header and body fetches
+		f.expireRequests()
+
 		// Import any queued blocks that could potentially fit
 		height := f.chainHeight()
 
@@ -579,14 +661,18 @@ func (f *BlockFetcher) loop() {
 			// Otherwise if fresh and still unknown, try and import
 			// Also check if witness manager is handling it
 			if (number+maxUncleDist < height) || (f.light && f.getHeader(hash) != nil) || (!f.light && f.getBlock(hash) != nil) {
-				// If known, forget about it
+				// If known, forget about it, and release its body fetch
+				// state now rather than at its expiry.
 				f.forgetBlock(hash)
+				f.releaseCompleting(hash, "")
 				continue
 			}
 			if f.wm.isPending(hash) {
 				// If witness manager is handling it, re-queue for later
 				// The witness manager will enqueue it when ready
+				f.mu.Lock()
 				f.queue.Push(op, -int64(number))
+				f.mu.Unlock()
 				if f.queueChangeHook != nil {
 					f.queueChangeHook(hash, true)
 				}
@@ -612,8 +698,8 @@ func (f *BlockFetcher) loop() {
 			blockAnnounceInMeter.Mark(1)
 
 			count := f.announces[notification.origin] + 1
-			if count > hashLimit {
-				log.Debug("Peer exceeded outstanding announces", "peer", notification.origin, "limit", hashLimit)
+			if count > f.limits.AnnouncesPerPeer {
+				log.Debug("Peer exceeded outstanding announces", "peer", notification.origin, "limit", f.limits.AnnouncesPerPeer)
 				blockAnnounceDOSMeter.Mark(1)
 				break
 			}
@@ -639,8 +725,7 @@ func (f *BlockFetcher) loop() {
 				break // Witness manager is already handling this hash
 			}
 
-			f.announces[notification.origin] = count
-			f.announced[notification.hash] = append(f.announced[notification.hash], notification)
+			f.chargeAnnounce(notification, count)
 
 			if f.announceChangeHook != nil && len(f.announced[notification.hash]) == 1 {
 				f.announceChangeHook(notification.hash, true)
@@ -676,11 +761,23 @@ func (f *BlockFetcher) loop() {
 			f.forgetHash(hash)  // This calls wm.forget
 			f.forgetBlock(hash) // This calls wm.forget
 
+		case <-expiryTicker.C:
+			// Nothing to do here: the expiry sweep runs at the top of the loop.
+
+		case req := <-f.bodyDone:
+			f.releaseUndelivered(req)
+
+		case peer := <-f.drop:
+			f.dropPeerAnnounces(peer)
+
+		case fn := <-f.inspect:
+			fn()
+
 		case op := <-f.witnessRetry:
-			// An import failed with a witness accepted on the WIT2 size oracle
-			// alone. Forget the attempt exactly as `done` does, THEN hand the
-			// block back to the witness manager for a fresh fetch — sequenced
-			// on this loop so the forget cannot race the re-registration.
+			// An import failed with a witness not proven to be the BP's.
+			// Forget the attempt exactly as `done` does, THEN hand the block
+			// back to the witness manager for a fresh fetch — sequenced on
+			// this loop so the forget cannot race the re-registration.
 			hash := op.hash()
 			f.forgetHash(hash)
 			f.forgetBlock(hash)
@@ -707,22 +804,10 @@ func (f *BlockFetcher) loop() {
 						((f.light && f.getHeader(hash) == nil) || (!f.light && f.getBlock(hash) == nil)) // Not in DB
 
 					if shouldScheduleFetch {
-						announceToUse := announces[rand.Intn(len(announces))]
-						f.forgetHash(hash) // This also removes from f.announced
-
-						request[announceToUse.origin] = append(request[announceToUse.origin], hash)
-						f.fetching[hash] = announceToUse
+						announce := f.startHeaderFetch(hash, announces)
+						request[announce.origin] = append(request[announce.origin], hash)
 					} else {
-						for _, annItem := range announces { // 'announces' is f.announced[hash]
-							f.announces[annItem.origin]--
-							if f.announces[annItem.origin] <= 0 {
-								delete(f.announces, annItem.origin)
-							}
-						}
-						delete(f.announced, hash)
-						if f.announceChangeHook != nil {
-							f.announceChangeHook(hash, false)
-						}
+						f.dropAnnounced(hash, announces)
 					}
 				}
 			}
@@ -771,7 +856,7 @@ func (f *BlockFetcher) loop() {
 								} // Invalid response type
 								headers := *headersResponse
 								metrics.RecordPerItemDuration(blockHeaderItemDownloadTimer, res.Time, len(headers))
-								f.FilterHeaders(p, headers, time.Now(), announcedAt)
+								f.FilterHeaders(p, headers, time.Now(), announcedAt, res.SupplyingPeer())
 
 							case <-timeout.C:
 								log.Debug("BlockFetcher: header fetch timed out, dropping peer", "peer", p, "hash", h, "timeout", 2*fetchTimeout)
@@ -792,15 +877,8 @@ func (f *BlockFetcher) loop() {
 
 			for hash, announces := range f.fetched {
 				// Pick a random peer to retrieve from, reset all others
-				announce := announces[rand.Intn(len(announces))]
-
-				f.forgetHash(hash) // Removes from f.fetched
-
-				// If the block still didn't arrive, queue for completion
-				// Also check if witness manager is already handling it
-				if !f.wm.isPending(hash) && f.getBlock(hash) == nil {
+				if announce := f.startBodyFetch(hash, announces); announce != nil {
 					request[announce.origin] = append(request[announce.origin], hash)
-					f.completing[hash] = announce
 				}
 			}
 			// Send out all block body requests
@@ -812,6 +890,7 @@ func (f *BlockFetcher) loop() {
 
 				announceCopy := *f.completing[hashes[0]] // Copy announce data for goroutine
 				go func(p string, hs []common.Hash, ann blockAnnounce) {
+					defer f.bodyRequestEnded(p, hs)
 					if f.completingHook != nil {
 						f.completingHook(hs)
 					}
@@ -846,7 +925,7 @@ func (f *BlockFetcher) loop() {
 						// Ignoring withdrawals here, since the block fetcher is not used post-merge.
 						txs, uncles, _ := bodyResponse.Unpack()
 						metrics.RecordPerItemDuration(blockBodyItemDownloadTimer, res.Time, len(txs))
-						f.FilterBodies(p, txs, uncles, time.Now(), announcedAt)
+						f.FilterBodies(p, txs, uncles, time.Now(), announcedAt, res.SupplyingPeer())
 
 					case <-timeout.C:
 						log.Debug("BlockFetcher: body fetch timed out, dropping peer", "peer", p, "hashes", hs, "timeout", 2*fetchTimeout)
@@ -880,9 +959,8 @@ func (f *BlockFetcher) loop() {
 
 				// Filter fetcher-requested headers from other synchronisation algorithms
 				if announce := f.fetching[hash]; announce != nil && announce.origin == task.peer && f.fetched[hash] == nil && f.completing[hash] == nil && f.queued[hash] == nil && !f.wm.isPending(hash) {
-					// If the delivered header does not match the promised number, drop the announcer
-					if header.Number.Uint64() != announce.number {
-						log.Debug("Invalid block number fetched", "peer", announce.origin, "hash", header.Hash(), "announced", announce.number, "provided", header.Number)
+					// If the delivered header is invalid or not the promised number, drop the announcer
+					if !validFetchedHeader(header, announce) {
 						f.dropPeer(announce.origin)
 						f.forgetHash(hash)
 						continue
@@ -908,13 +986,13 @@ func (f *BlockFetcher) loop() {
 
 							block := types.NewBlockWithHeader(header)
 							block.ReceivedAt = task.time
+							block.ReceivedFrom = task.supplier
 							block.AnnouncedAt = &task.announcedTime
 
 							// Check if a witness is required for this empty block
 							if f.requireWitness && announce.fetchWitness != nil {
 								log.Debug("Empty block requires witness, notifying witness manager", "peer", announce.origin, "number", header.Number, "hash", header.Hash())
-								f.wm.handleFilterResult(announce, block)
-								delete(f.fetching, hash) // Remove from fetching state as WM is now responsible
+								f.handOffEmptyBlock(hash, announce, block)
 								// === End Witness Manager Interaction ===
 							} else {
 								// Witness not required: Add to complete list for immediate enqueueing.
@@ -926,7 +1004,14 @@ func (f *BlockFetcher) loop() {
 							}
 							continue // Move to the next header in the loop
 						}
-						// Otherwise (block not empty) add to the list of blocks needing completion (body fetch)
+						// Otherwise (block not empty) the header is held until
+						// the body arrives, so its bytes are charged to the
+						// peer first. A repeat of the same header in this
+						// response is charged once.
+						if announce.headerBytes == 0 && !f.admitHeader(hash, announce, header) {
+							continue
+						}
+						// Add to the list of blocks needing completion (body fetch)
 						incomplete = append(incomplete, announce)
 					} else {
 						log.Debug("Block already imported, discarding header", "peer", announce.origin, "number", header.Number, "hash", header.Hash())
@@ -946,16 +1031,11 @@ func (f *BlockFetcher) loop() {
 			}
 			// Schedule the retrieved headers for body completion
 			for _, announce := range incomplete {
-				hash := announce.header.Hash()
-				if _, ok := f.completing[hash]; ok {
-					continue
-				}
 				// Move announce from fetching to fetched state
-				f.fetched[hash] = append(f.fetched[hash], announce)
-				delete(f.fetching, hash)
-				if len(f.fetched) == 1 {
-					f.rescheduleComplete(completeTimer)
-				}
+				f.moveToFetched(announce)
+			}
+			if len(incomplete) > 0 {
+				f.rescheduleComplete(completeTimer)
 			}
 			// Schedule the header for light fetcher import
 			for _, announce := range lightHeaders {
@@ -1035,14 +1115,13 @@ func (f *BlockFetcher) loop() {
 								Uncles:       task.uncles[i],
 							})
 							block.ReceivedAt = task.time
+							block.ReceivedFrom = task.supplier
 							block.AnnouncedAt = &task.announcedTime
 
 							// If witness is needed, delegate to witness manager, otherwise add to enqueue list
 							if f.requireWitness && matchAnnounce.fetchWitness != nil {
 								log.Debug("Block body received, checking witness requirement with manager", "peer", announce.origin, "number", block.NumberU64(), "hash", blockHash)
-								f.wm.checkCompleting(matchAnnounce, block)
-								// Remove from completing state as WM is now responsible
-								delete(f.completing, blockHash)
+								f.handOffCompleting(blockHash, matchAnnounce, block)
 							} else {
 								log.Debug("Block body received, queuing for import (no witness needed)", "peer", announce.origin, "number", block.NumberU64(), "hash", blockHash)
 								blocks = append(blocks, block)
@@ -1162,15 +1241,6 @@ func (f *BlockFetcher) enqueueOp(op *blockOrHeaderInject) {
 
 	f.mu.Lock()
 
-	// Ensure the peer isn't DOSing us
-	count := f.queues[peer] + 1
-	if count > blockLimit {
-		log.Debug("Discarded delivered header or block, exceeded allowance", "peer", peer, "number", number, "hash", hash, "limit", blockLimit)
-		blockBroadcastDOSMeter.Mark(1)
-		f.mu.Unlock()
-		f.forgetHash(hash) // Calls wm.forget
-		return
-	}
 	// Discard any past or too distant blocks
 	if dist := int64(number) - int64(f.chainHeight()); dist < -maxUncleDist || dist > maxQueueDist {
 		log.Debug("Discarded delivered header or block, too far away", "peer", peer, "number", number, "hash", hash, "distance", dist)
@@ -1179,7 +1249,8 @@ func (f *BlockFetcher) enqueueOp(op *blockOrHeaderInject) {
 		f.forgetHash(hash) // Calls wm.forget
 		return
 	}
-	// Discard if already queued or pending witness
+	// Discard if already queued or pending witness. Checked before the
+	// limits, so a duplicate is neither charged nor counted as abuse.
 	if _, ok := f.queued[hash]; ok {
 		f.mu.Unlock()
 		return
@@ -1189,10 +1260,23 @@ func (f *BlockFetcher) enqueueOp(op *blockOrHeaderInject) {
 		f.mu.Unlock()
 		return
 	}
+	// Ensure the peer isn't DOSing us and make room in the byte budget
+	victims, fits := f.admitToQueueLocked(op)
+	if !fits {
+		f.mu.Unlock()
+		// Only this peer's copy is turned away: release its own body fetch
+		// and leave other peers' fetches of the hash, and the witness
+		// manager, alone, so they can still deliver it.
+		f.releaseCompleting(hash, peer)
+		return
+	}
 
 	// Schedule the block for future importing
-	f.queues[peer] = count
+	f.queues[peer]++
 	f.queued[hash] = op
+	f.queuedBytes += op.retained
+	f.releaseQueuedHeadersLocked(hash)
+	blockQueueBytesGauge.Update(int64(f.queuedBytes))
 	f.queue.Push(op, -int64(number))
 
 	if f.queueChangeHook != nil {
@@ -1202,6 +1286,10 @@ func (f *BlockFetcher) enqueueOp(op *blockOrHeaderInject) {
 	log.Debug("Queued delivered header or block", "peer", peer, "number", number, "hash", hash, "queued", f.queue.Size())
 	f.mu.Unlock()
 
+	// Evicted blocks leave the fetcher entirely, like a finished import.
+	for _, victim := range victims {
+		f.forgetHash(victim.hash())
+	}
 	// Notify witness manager to forget any pending state for this hash,
 	// as the block has now been successfully queued for import.
 	f.wm.forget(hash)
@@ -1246,16 +1334,17 @@ func (f *BlockFetcher) importHeaders(peer string, header *types.Header) {
 // block's number is at the same height as the current import phase, it updates
 // the phase states accordingly.
 //
-// WIT2: when the block's witness was fetched and accepted on the size oracle
-// alone (op.witnessDiverged — its hash differs from the BP-signed one, so the
-// serving peer, not the BP, chose these bytes) and the import fails, the
-// failure is charged to that peer: it is struck and excluded as a source for
+// WIT2: when the block's witness is not proven to be the BP's (op.witnessDiverged:
+// it differs from the verified BP commitment, or there is no verified one) and
+// the import fails in a way the witness could have caused, the failure is
+// charged to the peer that served or pushed it: it is excluded as a source for
 // this block, and the block is handed back to the witness manager to fetch the
-// witness again from someone else (bounded by maxWitnessImportRetries). Without
-// this, a peer that relays the valid BP announce could serve up to the size
-// band in unusable bytes per block at no cost, and the block would simply be
-// forgotten. A BP-identical witness (hash match) that fails import is the BP's
-// fault and is handled as before: logged and forgotten.
+// witness again from someone else (bounded by maxWitnessImportRetries). The
+// peer is also struck only when its bytes contradict the verified BP commitment
+// and the witness alone decides the failure (chargeDivergedWitnessImportFailure).
+// Without this, one peer could make the node drop a valid block at no cost. A
+// BP-identical witness (hash match) that fails import is the BP's fault and is
+// handled as before: logged and forgotten.
 func (f *BlockFetcher) importBlocks(op *blockOrHeaderInject) {
 	block := op.block
 	hash := block.Hash()
@@ -1273,7 +1362,10 @@ func (f *BlockFetcher) importBlocks(op *blockOrHeaderInject) {
 			}
 			return
 		}
-		f.done <- hash
+		select {
+		case f.done <- hash:
+		case <-f.quit:
+		}
 	}()
 }
 
@@ -1295,6 +1387,11 @@ func (f *BlockFetcher) runBlockImport(op *blockOrHeaderInject) (retryWitness boo
 	// Quickly validate the header and propagate the block if it passes
 	switch err := f.verifyHeader(block.Header()); err {
 	case nil:
+		// A retry after a witness import failure trusts this block only when
+		// the full check passed: ErrFutureBlock comes back before the seal is
+		// verified.
+		op.headerVerified = true
+
 		// All ok, quickly propagate to our peers
 		blockBroadcastOutTimer.UpdateSince(block.ReceivedAt)
 
@@ -1312,11 +1409,14 @@ func (f *BlockFetcher) runBlockImport(op *blockOrHeaderInject) (retryWitness boo
 		return false
 	}
 	// Run the actual import and log any issues
-	// Pass the witness along with the block to the insertion function.
-	// Create slices even for a single block/witness to match the expected signature.
-	if _, err := f.insertChain(types.Blocks{block}, []*stateless.Witness{witness}); err != nil {
+	supplier, _ := block.ReceivedFrom.(*eth.Peer)
+	credit := supplier != nil && supplier.ID() == peer && f.getBlock(hash) == nil
+	if err := f.insertBlockWithRetry(op); err != nil {
 		log.Debug("Propagated block import failed", "peer", peer, "number", block.Number(), "hash", hash, "err", err)
 		return f.chargeDivergedWitnessImportFailure(op, err)
+	}
+	if credit && f.getBlock(hash) != nil {
+		supplier.ObserveUsefulBlock()
 	}
 
 	if f.enableBlockTracking {
@@ -1369,10 +1469,7 @@ func (f *BlockFetcher) forgetHash(hash common.Hash) {
 	// Remove all pending announces and decrement DOS counters
 	if announceMap, ok := f.announced[hash]; ok {
 		for _, announce := range announceMap {
-			f.announces[announce.origin]--
-			if f.announces[announce.origin] <= 0 {
-				delete(f.announces, announce.origin)
-			}
+			f.releaseAnnounceLocked(announce)
 		}
 		delete(f.announced, hash)
 		if f.announceChangeHook != nil {
@@ -1381,28 +1478,19 @@ func (f *BlockFetcher) forgetHash(hash common.Hash) {
 	}
 	// Remove any pending fetches and decrement the DOS counters
 	if announce := f.fetching[hash]; announce != nil {
-		f.announces[announce.origin]--
-		if f.announces[announce.origin] <= 0 {
-			delete(f.announces, announce.origin)
-		}
+		f.releaseAnnounceLocked(announce)
 		delete(f.fetching, hash)
 	}
 
 	// Remove any pending completion requests and decrement the DOS counters
 	for _, announce := range f.fetched[hash] {
-		f.announces[announce.origin]--
-		if f.announces[announce.origin] <= 0 {
-			delete(f.announces, announce.origin)
-		}
+		f.releaseAnnounceLocked(announce)
 	}
 	delete(f.fetched, hash)
 
 	// Remove any pending completions and decrement the DOS counters
 	if announce := f.completing[hash]; announce != nil {
-		f.announces[announce.origin]--
-		if f.announces[announce.origin] <= 0 {
-			delete(f.announces, announce.origin)
-		}
+		f.releaseAnnounceLocked(announce)
 		delete(f.completing, hash)
 	}
 
@@ -1414,14 +1502,7 @@ func (f *BlockFetcher) forgetHash(hash common.Hash) {
 // state.
 func (f *BlockFetcher) forgetBlock(hash common.Hash) {
 	f.mu.Lock()
-	insert := f.queued[hash]
-	if insert != nil {
-		f.queues[insert.origin]--
-		if f.queues[insert.origin] == 0 {
-			delete(f.queues, insert.origin)
-		}
-		delete(f.queued, hash)
-	}
+	insert := f.removeQueuedLocked(hash)
 	f.mu.Unlock()
 
 	if insert != nil {
@@ -1435,4 +1516,26 @@ func (f *BlockFetcher) forgetBlock(hash common.Hash) {
 // GetWitnessManager returns the witness manager for external access
 func (f *BlockFetcher) GetWitnessManager() *witnessManager {
 	return f.wm
+}
+
+const (
+	stateSyncImportRetryDelay = 10 * time.Second
+	maxStateSyncImportRetries = 2
+)
+
+func (f *BlockFetcher) insertBlockWithRetry(op *blockOrHeaderInject) error {
+	for attempt := 0; ; attempt++ {
+		_, err := f.insertChain(types.Blocks{op.block}, []*stateless.Witness{op.witness})
+		if !errors.Is(err, core.ErrStateSyncProcessing) || isWitnessAttributableImportError(err) || attempt >= maxStateSyncImportRetries {
+			return err
+		}
+		log.Warn("Retrying block import after state-sync processing failure", "number", op.number(), "hash", op.hash(), "delay", stateSyncImportRetryDelay, "err", err)
+		timer := time.NewTimer(stateSyncImportRetryDelay)
+		select {
+		case <-timer.C:
+		case <-f.quit:
+			timer.Stop()
+			return fmt.Errorf("%w: %w", errTerminated, err)
+		}
+	}
 }

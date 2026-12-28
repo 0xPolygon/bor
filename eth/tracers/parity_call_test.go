@@ -414,3 +414,246 @@ func TestTraceCallManyParity_UnknownTraceType(t *testing.T) {
 		t.Errorf("results must be nil on error, got %v", results)
 	}
 }
+
+// loopCallerCode makes calldata[0:32] STATICCALLs with a 256 KiB output region,
+// so a vmTrace of n runs records about n*256 KiB of call memory.
+var loopCallerCode = common.FromHex("6000355b8015602057" + // n; loop: dup, iszero, jumpi end
+	"62040000" + "6000" + "6000" + "6000" + "61dead" + "5a" + "fa" + "50" + // staticcall, pop
+	"600190" + "03" + "6003" + "56" + // n-1; jump loop
+	"5b00") // end: stop
+
+// loopCallerStop is how a completed loopCallerCode run shows in a vmTrace: the
+// final STOP at pc 0x21. A run that faults before it has no such op.
+const loopCallerStop = `"pc":33,"cost":0,"op":"STOP"`
+
+// requireLoopsCompleted asserts res holds n vmTraces of completed loop runs.
+func requireLoopsCompleted(t *testing.T, res any, n int) {
+	t.Helper()
+
+	raw, err := json.Marshal(res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(raw), loopCallerStop); got != n {
+		t.Fatalf("completed loop runs = %d, want %d", got, n)
+	}
+}
+
+func newLoopCallerAPI(t *testing.T) (*TraceAPI, common.Address, common.Address) {
+	t.Helper()
+
+	accounts := newAccounts(1)
+	contract := common.HexToAddress("0xc0de")
+	genesis := &core.Genesis{
+		Config: params.TestChainConfig,
+		Alloc: types.GenesisAlloc{
+			accounts[0].addr: {Balance: big.NewInt(params.Ether)},
+			contract:         {Code: loopCallerCode},
+		},
+	}
+	backend := newTestBackend(t, 1, genesis, func(i int, b *core.BlockGen) {})
+	t.Cleanup(backend.teardown)
+	return &TraceAPI{API: NewAPI(backend)}, accounts[0].addr, contract
+}
+
+func loopCallItem(from, to common.Address, n uint64) traceCallManyItem {
+	gas := hexutil.Uint64(40_000_000)
+	data := hexutil.Bytes(common.LeftPadBytes(new(big.Int).SetUint64(n).Bytes(), 32))
+	return traceCallManyItem{
+		args:       ethapi.TransactionArgs{From: &from, To: &to, Gas: &gas, Data: &data},
+		traceTypes: []string{"vmTrace"},
+	}
+}
+
+func TestTraceCallVMTraceBoundsRetainedMemory(t *testing.T) {
+	t.Parallel()
+
+	api, from, contract := newLoopCallerAPI(t)
+	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+
+	within := loopCallItem(from, contract, 40)
+	res, err := api.Call(t.Context(), within.args, within.traceTypes, latest)
+	if err != nil {
+		t.Fatalf("10 MiB of call regions: %v", err)
+	}
+	requireLoopsCompleted(t, res, 1)
+	over := loopCallItem(from, contract, 80)
+	if _, err := api.Call(t.Context(), over.args, over.traceTypes, latest); err == nil || !strings.Contains(err.Error(), errVMTraceMemLimit.Error()) {
+		t.Fatalf("20 MiB of call regions: error = %v, want %v", err, errVMTraceMemLimit)
+	}
+}
+
+func TestTraceCallManyVMTraceBudgetIsPerRequest(t *testing.T) {
+	t.Parallel()
+
+	api, from, contract := newLoopCallerAPI(t)
+	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+
+	// Each entry retains about 60% of the call budget; together they exceed it.
+	calls := []traceCallManyItem{loopCallItem(from, contract, 40), loopCallItem(from, contract, 40)}
+	_, err := api.CallMany(t.Context(), calls, latest)
+	if err == nil || !strings.Contains(err.Error(), "entry 1") || !strings.Contains(err.Error(), errVMTraceMemLimit.Error()) {
+		t.Fatalf("CallMany error = %v, want entry 1: %v", err, errVMTraceMemLimit)
+	}
+	res, err := api.CallMany(t.Context(), calls[:1], latest)
+	if err != nil {
+		t.Fatalf("single entry within budget: %v", err)
+	}
+	requireLoopsCompleted(t, res, 1)
+}
+
+func TestTraceCallManyDebugVMTraceBudgetIsPerRequest(t *testing.T) {
+	t.Parallel()
+
+	api, from, contract := newLoopCallerAPI(t)
+	name := vmTraceName
+	cfg := &TraceCallConfig{TraceConfig: TraceConfig{Tracer: &name}}
+	sim := StateContext{BlockNumber: rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)}
+	one := loopCallItem(from, contract, 40).args
+
+	bundles := []Bundle{{Transactions: []ethapi.TransactionArgs{one}}, {Transactions: []ethapi.TransactionArgs{one}}}
+	res, err := api.TraceCallMany(t.Context(), bundles[:1], sim, cfg)
+	if err != nil {
+		t.Fatalf("single bundle within budget: %v", err)
+	}
+	requireLoopsCompleted(t, res, 1)
+	if _, err = api.TraceCallMany(t.Context(), bundles, sim, cfg); err == nil || !strings.Contains(err.Error(), errVMTraceMemLimit.Error()) {
+		t.Fatalf("two bundles: error = %v, want %v", err, errVMTraceMemLimit)
+	}
+}
+
+// newLoopCallerBlockAPI builds a one-block chain whose block holds two
+// transactions that each run loopCallerCode n times.
+func newLoopCallerBlockAPI(t *testing.T, n uint64) *TraceAPI {
+	t.Helper()
+
+	accounts := newAccounts(1)
+	contract := common.HexToAddress("0xc0de")
+	genesis := &core.Genesis{
+		Config: params.TestChainConfig,
+		Alloc: types.GenesisAlloc{
+			accounts[0].addr: {Balance: big.NewInt(params.Ether)},
+			contract:         {Code: loopCallerCode},
+		},
+	}
+	data := common.LeftPadBytes(new(big.Int).SetUint64(n).Bytes(), 32)
+	backend := newTestBackend(t, 1, genesis, func(i int, b *core.BlockGen) {
+		for nonce := uint64(0); nonce < 2; nonce++ {
+			tx, _ := types.SignTx(types.NewTx(&types.LegacyTx{
+				Nonce: nonce, To: &contract, Gas: 1_000_000, GasPrice: b.BaseFee(), Data: data,
+			}), types.HomesteadSigner{}, accounts[0].key)
+			b.AddTx(tx)
+		}
+	})
+	t.Cleanup(backend.teardown)
+
+	block := backend.chain.GetBlockByNumber(1)
+	for i, r := range backend.chain.GetReceiptsByHash(block.Hash()) {
+		if r.Status != types.ReceiptStatusSuccessful {
+			t.Fatalf("loop tx %d failed", i)
+		}
+	}
+	return &TraceAPI{API: NewAPI(backend)}
+}
+
+func TestReplayBlockTransactionsVMTraceBudgetIsPerBlock(t *testing.T) {
+	t.Parallel()
+
+	api := newLoopCallerBlockAPI(t, 40)
+	_, err := api.ReplayBlockTransactions(t.Context(), rpc.BlockNumberOrHashWithNumber(1), []string{"vmTrace"})
+	if err == nil || !strings.Contains(err.Error(), "failed to trace tx 1") || !strings.Contains(err.Error(), errVMTraceMemLimit.Error()) {
+		t.Fatalf("error = %v, want failed to trace tx 1: %v", err, errVMTraceMemLimit)
+	}
+}
+
+func TestTraceBlockDebugVMTraceBudgetIsPerBlock(t *testing.T) {
+	t.Parallel()
+
+	api := newLoopCallerBlockAPI(t, 40)
+	name := vmTraceName
+	_, err := api.TraceBlockByNumber(t.Context(), 1, &TraceConfig{Tracer: &name})
+	if err == nil || !strings.Contains(err.Error(), errVMTraceMemLimit.Error()) {
+		t.Fatalf("TraceBlockByNumber error = %v, want %v", err, errVMTraceMemLimit)
+	}
+}
+
+func TestTraceCallManyDebugMuxVMTraceBudgetIsPerRequest(t *testing.T) {
+	t.Parallel()
+
+	api, from, contract := newLoopCallerAPI(t)
+	name := "muxTracer"
+	cfg := &TraceCallConfig{TraceConfig: TraceConfig{
+		Tracer:       &name,
+		TracerConfig: json.RawMessage(`{"` + vmTraceName + `":{}}`),
+	}}
+	sim := StateContext{BlockNumber: rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)}
+	one := loopCallItem(from, contract, 40).args
+
+	bundles := []Bundle{{Transactions: []ethapi.TransactionArgs{one}}, {Transactions: []ethapi.TransactionArgs{one}}}
+	res, err := api.TraceCallMany(t.Context(), bundles[:1], sim, cfg)
+	if err != nil {
+		t.Fatalf("single bundle within budget: %v", err)
+	}
+	requireLoopsCompleted(t, res, 1)
+	if _, err = api.TraceCallMany(t.Context(), bundles, sim, cfg); err == nil || !strings.Contains(err.Error(), errVMTraceMemLimit.Error()) {
+		t.Fatalf("two bundles: error = %v, want %v", err, errVMTraceMemLimit)
+	}
+}
+
+func TestTraceCallDebugNestedMuxVMTraceSharesBudget(t *testing.T) {
+	t.Parallel()
+
+	api, from, contract := newLoopCallerAPI(t)
+	name := "muxTracer"
+	nested := func(tracerConfig string) *TraceCallConfig {
+		return &TraceCallConfig{TraceConfig: TraceConfig{Tracer: &name, TracerConfig: json.RawMessage(tracerConfig)}}
+	}
+	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	one := loopCallItem(from, contract, 40).args
+
+	// One vmTrace child retains about 60% of the call budget.
+	res, err := api.TraceCall(t.Context(), one, latest, nested(`{"`+vmTraceName+`":{}}`))
+	if err != nil {
+		t.Fatalf("one vmTrace child within budget: %v", err)
+	}
+	requireLoopsCompleted(t, res, 1)
+	// Two children of the same single call must share it.
+	two := `{"` + vmTraceName + `":{},"muxTracer":{"` + vmTraceName + `":{}}}`
+	if _, err = api.TraceCall(t.Context(), one, latest, nested(two)); err == nil || !strings.Contains(err.Error(), errVMTraceMemLimit.Error()) {
+		t.Fatalf("two vmTrace children: error = %v, want %v", err, errVMTraceMemLimit)
+	}
+}
+
+func TestTraceChainTaskBudgetIsPerBlock(t *testing.T) {
+	t.Parallel()
+
+	api := newLoopCallerBlockAPI(t, 40)
+	genesis, err := api.blockByNumber(t.Context(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := api.blockByNumber(t.Context(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := vmTraceName
+	config := &TraceConfig{Tracer: &name}
+	for i := 0; i < 2; i++ {
+		statedb, release, err := api.backend.StateAtBlock(t.Context(), genesis, defaultTraceReexec, nil, true, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		task := &blockTraceTask{statedb: statedb, block: block, results: make([]*txTraceResult, 2)}
+		api.traceChainTask(t.Context(), task, config)
+		release()
+
+		// Each tx retains about 60% of the call budget: the block's second tx is
+		// over, on every pass, since each block starts from a fresh budget.
+		if task.results[0] == nil || task.results[0].Error != "" {
+			t.Fatalf("pass %d tx 0: %+v", i, task.results[0])
+		}
+		if task.results[1] == nil || !strings.Contains(task.results[1].Error, errVMTraceMemLimit.Error()) {
+			t.Fatalf("pass %d tx 1: %+v", i, task.results[1])
+		}
+	}
+}

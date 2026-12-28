@@ -31,7 +31,7 @@ import (
 // return 32 bytes: 1 for a valid signature, 0 for anything else, including
 // malformed or short input. They never return an error.
 //
-// Reviewed implementations: Go's crypto/mldsa (FIPS 204, Go 1.27.3) and
+// Reviewed implementations: Go's crypto/mldsa (FIPS 204, Go 1.27.5) and
 // cloudflare/circl v1.6.5 sign/slhdsa (FIPS 205). Bumping either needs the
 // verify path re-reviewed and the vector, mutation and differential tests rerun.
 // crypto/mldsa comes from the toolchain that builds bor, so a Go upgrade is a
