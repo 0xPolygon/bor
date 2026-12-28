@@ -1,10 +1,27 @@
 package types
 
-import "github.com/ethereum/go-ethereum/common"
+import (
+	"slices"
+
+	"github.com/ethereum/go-ethereum/common"
+)
 
 // SetCodeAuthorities returns a list of unique authorities from the
-// authorization list. The returned slice must not be modified.
+// authorization list. The caller owns the returned slice.
 func (tx *Transaction) SetCodeAuthorities() []common.Address {
+	return slices.Clone(tx.setCodeAuthorities())
+}
+
+// RangeSetCodeAuthorities yields unique authorities without copying the cached slice.
+func (tx *Transaction) RangeSetCodeAuthorities(yield func(common.Address) bool) {
+	for _, addr := range tx.setCodeAuthorities() {
+		if !yield(addr) {
+			return
+		}
+	}
+}
+
+func (tx *Transaction) setCodeAuthorities() []common.Address {
 	setcodetx, ok := tx.inner.(*SetCodeTx)
 	if !ok {
 		return nil

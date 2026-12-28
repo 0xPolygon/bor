@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -519,7 +520,7 @@ func (tx *Transaction) SetCodeAuthorizations() []SetCodeAuthorization {
 	if !ok {
 		return nil
 	}
-	return setcodetx.AuthList
+	return slices.Clone(setcodetx.AuthList)
 }
 
 // SetTime sets the decoding time of a transaction. This is used by tests to set

@@ -35,7 +35,18 @@ func TestTransactionAuthoritiesCache(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	require.Zero(t, testing.AllocsPerRun(10, func() { tx.SetCodeAuthorities() }))
+	require.Zero(t, testing.AllocsPerRun(10, func() {
+		for got := range tx.RangeSetCodeAuthorities {
+			if got != address {
+				t.Fatal("unexpected cached authority")
+			}
+		}
+	}))
+	tx.SetCodeAuthorities()[0] = common.Address{}
+	auths := tx.SetCodeAuthorizations()
+	auths[0].V = 2
+	require.Equal(t, want, tx.SetCodeAuthorities())
+	require.NotEqual(t, auths[0], tx.SetCodeAuthorizations()[0])
 	require.Nil(t, NewTx(&LegacyTx{}).SetCodeAuthorities())
 	empty := NewTx(&SetCodeTx{AuthList: []SetCodeAuthorization{{V: 2}}})
 	require.Empty(t, empty.SetCodeAuthorities())
@@ -87,6 +98,7 @@ func BenchmarkTransactionAuthoritiesCached(b *testing.B) {
 	tx.SetCodeAuthorities()
 	b.ResetTimer()
 	for b.Loop() {
-		tx.SetCodeAuthorities()
+		for range tx.RangeSetCodeAuthorities {
+		}
 	}
 }
