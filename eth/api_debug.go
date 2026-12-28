@@ -54,12 +54,9 @@ func (api *DebugAPI) DumpBlock(blockNr rpc.BlockNumber) (state.Dump, error) {
 		Max:               AccountRangeMaxResults, // Sanity limit over RPC
 	}
 	if blockNr == rpc.PendingBlockNumber {
-		// If we're dumping the pending state, we need to request
-		// both the pending block as well as the pending state from
-		// the miner and operate on those
-		_, _, stateDb := api.eth.miner.Pending()
-		if stateDb == nil {
-			return state.Dump{}, errors.New("pending state is not available")
+		_, _, stateDb, err := api.eth.APIBackend.PendingSnapshot(context.Background())
+		if err != nil {
+			return state.Dump{}, err
 		}
 		return stateDb.RawDump(opts), nil
 	}
@@ -140,12 +137,9 @@ func (api *DebugAPI) AccountRange(blockNrOrHash rpc.BlockNumberOrHash, start hex
 
 	if number, ok := blockNrOrHash.Number(); ok {
 		if number == rpc.PendingBlockNumber {
-			// If we're dumping the pending state, we need to request
-			// both the pending block as well as the pending state from
-			// the miner and operate on those
-			_, _, stateDb = api.eth.miner.Pending()
-			if stateDb == nil {
-				return state.Dump{}, errors.New("pending state is not available")
+			_, _, stateDb, err = api.eth.APIBackend.PendingSnapshot(context.Background())
+			if err != nil {
+				return state.Dump{}, err
 			}
 		} else {
 			var header *types.Header

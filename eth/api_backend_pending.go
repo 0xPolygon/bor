@@ -50,14 +50,14 @@ func (b *EthAPIBackend) PendingBlockAndReceipts() (*types.Block, types.Receipts)
 	return b.headPendingBlock()
 }
 
-// Producers can briefly lack a fresh miner snapshot after importing a head.
+// Nodes can briefly lack a fresh miner snapshot after importing a head.
 // Use the same empty child as consumers, provided the head is still current.
 func (b *EthAPIBackend) headPendingView() (*types.Block, types.Receipts, *state.StateDB, error) {
 	if b.eth.seqConsumer != nil {
 		return b.eth.seqConsumer.HeadPendingView()
 	}
 	chain := b.eth.blockchain
-	if b.eth.seqPublisher == nil || chain == nil {
+	if chain == nil || (b.eth.miner == nil && b.eth.seqPublisher == nil) {
 		return nil, nil, nil, nil
 	}
 	head := chain.CurrentBlock()
