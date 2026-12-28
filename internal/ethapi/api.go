@@ -2517,10 +2517,10 @@ func (api *TransactionAPI) submitPrivateLocally(ctx context.Context, tx *types.T
 	api.privateSubmitMu.Lock()
 	defer api.privateSubmitMu.Unlock()
 
-	// A pooled transaction without a private marker is public. Resending its
+	// A transaction in the pool or local tracker can be published again. Resending its
 	// bytes here must not mark it private and hide it from public responses.
 	wasPrivate := api.b.IsTxPrivate(tx.Hash())
-	if !wasPrivate && api.b.TxStatus(tx.Hash()) != txpool.TxStatusUnknown {
+	if !wasPrivate && (api.b.TxStatus(tx.Hash()) != txpool.TxStatusUnknown || api.b.IsTxTracked(tx.Hash())) {
 		return common.Hash{}, txpool.ErrAlreadyKnown
 	}
 

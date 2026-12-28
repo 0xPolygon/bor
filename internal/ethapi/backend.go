@@ -79,6 +79,7 @@ type Backend interface {
 	AcceptPreconfTxs() bool
 	AcceptPrivateTxs() bool
 	IsTxPrivate(hash common.Hash) bool
+	IsTxTracked(hash common.Hash) bool
 	RecordPrivateTx(hash common.Hash)
 	PurgePrivateTx(hash common.Hash)
 	// ReannounceTx publishes a pooled transaction to peers and pending-transaction

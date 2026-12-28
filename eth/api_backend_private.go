@@ -77,3 +77,8 @@ func (b *EthAPIBackend) ReannounceTx(tx *types.Transaction) {
 	}
 	b.reannounceFeed.Send(core.NewTxsEvent{Txs: txs})
 }
+
+// IsTxTracked reports whether the local tracker may resubmit the transaction.
+func (b *EthAPIBackend) IsTxTracked(hash common.Hash) bool {
+	return b.eth.localTxTracker != nil && b.eth.localTxTracker.Has(hash)
+}

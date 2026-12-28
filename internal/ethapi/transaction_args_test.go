@@ -542,3 +542,5 @@ func (b *backendMock) IsParallelImportActive() bool {
 }
 
 func (b *backendMock) IsTxPrivate(common.Hash) bool { return false }
+
+func (b *backendMock) IsTxTracked(common.Hash) bool { return false }

@@ -6136,3 +6136,5 @@ func TestPendingTransactionsSkipsPrivate(t *testing.T) {
 	require.Len(t, txs, 1)
 	require.Equal(t, public.Hash(), txs[0].Hash)
 }
+
+func (b testBackend) IsTxTracked(common.Hash) bool { return false }

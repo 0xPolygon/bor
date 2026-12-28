@@ -306,3 +306,17 @@ func TestJoinUntilClosed(t *testing.T) {
 		require.Zero(t, b.Send(1))
 	})
 }
+
+func TestPrivateTxResendTrackedTransaction(t *testing.T) {
+	b := newPrivateAPIBackend(t)
+	api := ethapi.NewTransactionAPI(b, new(ethapi.AddrLocker))
+	tx := makeTx(0, nil, nil, key)
+	b.eth.localTxTracker.Track(tx)
+	require.Equal(t, txpool.TxStatusUnknown, b.TxStatus(tx.Hash()))
+	raw, err := tx.MarshalBinary()
+	require.NoError(t, err)
+	_, err = api.SendRawTransactionPrivate(t.Context(), raw)
+	require.ErrorIs(t, err, txpool.ErrAlreadyKnown)
+	require.False(t, b.IsTxPrivate(tx.Hash()))
+	require.Nil(t, b.GetPoolTransaction(tx.Hash()))
+}
