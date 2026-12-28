@@ -98,7 +98,7 @@ func TestLocalNodeEndpoint(t *testing.T) {
 	var (
 		rng       = rand.New(rand.NewSource(4))
 		fallback  = &net.UDPAddr{IP: net.IP{127, 0, 0, 1}, Port: 80}
-		predicted = &net.UDPAddr{IP: net.IP{127, 0, 1, 2}, Port: 81}
+		predicted = &net.UDPAddr{IP: net.IP{1, 1, 1, 1}, Port: 81}
 		staticIP  = net.IP{127, 0, 1, 2}
 	)
 

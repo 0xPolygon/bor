@@ -220,13 +220,23 @@ func (ln *LocalNode) SetFallbackUDP(port int) {
 	ln.updateEndpoints()
 }
 
+func validEndpointReport(sender netip.Addr, endpoint netip.AddrPort) bool {
+	addr := endpoint.Addr().Unmap()
+	sender = sender.Unmap()
+	return endpoint.Port() != 0 && sender.IsValid() && sender.Is4() == addr.Is4() && netutil.CheckRelayAddr(sender, addr) == nil
+}
+
 // UDPEndpointStatement should be called whenever a statement about the local node's
 // UDP endpoint is received. It feeds the local endpoint predictor.
 func (ln *LocalNode) UDPEndpointStatement(fromaddr, endpoint netip.AddrPort) {
+	if !validEndpointReport(fromaddr.Addr(), endpoint) {
+		return
+	}
+	endpoint = netip.AddrPortFrom(endpoint.Addr().Unmap(), endpoint.Port())
 	ln.mu.Lock()
 	defer ln.mu.Unlock()
 
-	ln.endpointForIP(endpoint.Addr()).track.AddStatement(fromaddr.Addr(), endpoint)
+	ln.endpointForIP(endpoint.Addr()).track.AddStatement(fromaddr.Addr().Unmap(), endpoint)
 	ln.updateEndpoints()
 }
 
