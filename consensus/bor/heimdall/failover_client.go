@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync/atomic"
 	"time"
 
 	"github.com/0xPolygon/heimdall-v2/x/bor/types"
@@ -51,6 +52,10 @@ type MultiHeimdallClient struct {
 	probeTimeout   time.Duration
 	probeCtx       context.Context // cancelled on Close to abort in-flight probes
 	probeCancel    context.CancelFunc
+
+	// latestSeen is the newest block time, in unix seconds, that any endpoint
+	// has reported for a state-sync check.
+	latestSeen atomic.Int64
 }
 
 func NewMultiHeimdallClient(clients ...Endpoint) (*MultiHeimdallClient, error) {
@@ -103,10 +108,126 @@ func (f *MultiHeimdallClient) ensureHealthRegistry() {
 	}
 }
 
+// errStateSyncUnconfirmed marks an endpoint that couldn't show it has a block
+// past a state-sync cutoff.
+var errStateSyncUnconfirmed = errors.New("heimdall endpoint has no block past the state-sync cutoff")
+
+// stateSyncCutoffMargin is how far past the cutoff an endpoint's latest block
+// has to be. CometBFT reports a block before the application has committed it,
+// and queries read committed state, so a block only just past the cutoff may
+// not be visible to them yet. On mainnet and Amoy a current Heimdall is about
+// the state-sync delay past the cutoff, well clear of the margin. A network
+// with a shorter delay relies on the freshest-endpoint path in StateSyncEvents.
+const stateSyncCutoffMargin = 10 * time.Second
+
+// StateSyncEvents only takes an answer from an endpoint whose latest block is
+// past the cutoff. Heimdall settles which records a cutoff covers once it has
+// such a block and returns an empty list until then, so a lagging endpoint's
+// empty list differs from a current one's answer and from the block other
+// nodes build.
 func (f *MultiHeimdallClient) StateSyncEvents(ctx context.Context, fromID uint64, to int64) ([]*clerk.EventRecordWithTime, error) {
-	return callWithFailover(f, ctx, func(ctx context.Context, c Endpoint) ([]*clerk.EventRecordWithTime, error) {
+	query := func(ctx context.Context, c Endpoint) ([]*clerk.EventRecordWithTime, error) {
 		return c.StateSyncEvents(ctx, fromID, to)
+	}
+
+	threshold := to + int64(stateSyncCutoffMargin/time.Second)
+
+	var (
+		confirmed, behind bool
+		freshest          Endpoint // newest endpoint past the cutoff but inside the margin
+		freshestTime      int64
+	)
+
+	events, err := callWithFailover(f, ctx, func(ctx context.Context, c Endpoint) ([]*clerk.EventRecordWithTime, error) {
+		latest, err := latestBlockTime(ctx, c)
+		if err != nil {
+			return nil, fmt.Errorf("%w: status: %w", errStateSyncUnconfirmed, err)
+		}
+
+		t := latest.Unix()
+		f.noteLatestSeen(t)
+
+		if t <= threshold {
+			behind = true
+			if t > to && t > freshestTime {
+				freshest, freshestTime = c, t
+			}
+
+			return nil, fmt.Errorf("%w: latest block time %d, cutoff %d", errStateSyncUnconfirmed, t, to)
+		}
+
+		confirmed = true
+
+		return query(ctx, c)
 	})
+
+	if err == nil || confirmed || ctx.Err() != nil {
+		return events, err
+	}
+
+	// Every endpoint past the cutoff is still inside the margin, which is the
+	// normal case when the state-sync delay is shorter than the margin. Ask the
+	// freshest of them rather than fail every block.
+	if freshest != nil {
+		log.Warn("Heimdall failover: no endpoint clear of the state-sync cutoff margin, querying the freshest", "fromID", fromID, "to", to, "latest", freshestTime)
+
+		subCtx, cancel := context.WithTimeout(ctx, f.attemptTimeout)
+		defer cancel()
+
+		return freshest.StateSyncEvents(subCtx, fromID, to)
+	}
+
+	// No endpoint has ever reported a block past the cutoff itself, so none can
+	// give more than an empty list. Query without the check instead of failing
+	// the block. Once one has, for an earlier page of the same block, a lagging
+	// endpoint's empty list would cut the block's state syncs short. The error
+	// stands then, as it does when no endpoint answered at all, and the block is
+	// retried.
+	if behind && f.latestSeen.Load() <= to {
+		log.Warn("Heimdall failover: no endpoint past the state-sync cutoff, querying unchecked", "fromID", fromID, "to", to, "err", err)
+
+		events, err = callWithFailover(f, ctx, query)
+		// Heimdall only returns records for a cutoff it has a block past, so the
+		// endpoint that answered is past it even if its status call failed.
+		if len(events) > 0 {
+			f.noteLatestSeen(to + 1)
+		}
+
+		return events, err
+	}
+
+	return events, err
+}
+
+// noteLatestSeen raises latestSeen to t if t is newer.
+func (f *MultiHeimdallClient) noteLatestSeen(t int64) {
+	for {
+		seen := f.latestSeen.Load()
+		if t <= seen || f.latestSeen.CompareAndSwap(seen, t) {
+			return
+		}
+	}
+}
+
+// LatestBlockTimer is implemented by endpoints whose FetchStatus can come from
+// a different node than the one serving their queries.
+type LatestBlockTimer interface {
+	LatestBlockTime(ctx context.Context) (time.Time, error)
+}
+
+// latestBlockTime returns the latest block time of the node that serves c's
+// queries.
+func latestBlockTime(ctx context.Context, c Endpoint) (time.Time, error) {
+	if t, ok := c.(LatestBlockTimer); ok {
+		return t.LatestBlockTime(ctx)
+	}
+
+	status, err := c.FetchStatus(ctx)
+	if err != nil {
+		return time.Time{}, err
+	}
+
+	return status.LatestBlockTime, nil
 }
 
 func (f *MultiHeimdallClient) GetSpan(ctx context.Context, spanID uint64) (*types.Span, error) {
@@ -273,6 +394,10 @@ func isFailoverError(err error, callerCtx context.Context) bool {
 	// Shutdown detected - not a transport error
 	if errors.Is(err, ErrShutdownDetected) {
 		return false
+	}
+
+	if errors.Is(err, errStateSyncUnconfirmed) {
+		return true
 	}
 
 	// 503 is a Heimdall feature-gate, not a transport issue
