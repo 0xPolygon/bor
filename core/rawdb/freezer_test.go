@@ -134,6 +134,44 @@ func TestFreezerModifyRollback(t *testing.T) {
 	checkAncientCount(t, f2, "test", 0)
 }
 
+// This checks that a failed write is rolled back if the freezer has a non-zero offset,
+// as left behind by block pruning.
+func TestFreezerModifyRollbackWithOffset(t *testing.T) {
+	t.Parallel()
+
+	f, err := NewFreezer(t.TempDir(), "", false, 100, 2049, freezerTestTableDef)
+	require.NoError(t, err)
+	defer f.Close()
+
+	// Each item fills a file, so it is written to the table before the function returns.
+	appendItems := func(op ethdb.AncientWriteOp, start uint64) {
+		for i := start; i < start+3; i++ {
+			require.NoError(t, op.AppendRaw("test", i, make([]byte, 2048)))
+		}
+	}
+	_, err = f.ModifyAncients(func(op ethdb.AncientWriteOp) error {
+		appendItems(op, 100)
+		return nil
+	})
+	require.NoError(t, err)
+
+	theError := errors.New("oops")
+	_, err = f.ModifyAncients(func(op ethdb.AncientWriteOp) error {
+		appendItems(op, 103)
+		return theError
+	})
+	require.ErrorIs(t, err, theError)
+	require.Equal(t, uint64(3), f.tables["test"].items.Load())
+
+	// The same items can be written again.
+	_, err = f.ModifyAncients(func(op ethdb.AncientWriteOp) error {
+		appendItems(op, 103)
+		return nil
+	})
+	require.NoError(t, err)
+	checkAncientCount(t, f, "test", 106)
+}
+
 // This test runs ModifyAncients and Ancient concurrently with each other.
 func TestFreezerConcurrentModifyRetrieve(t *testing.T) {
 	t.Parallel()

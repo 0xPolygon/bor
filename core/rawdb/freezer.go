@@ -273,7 +273,7 @@ func (f *Freezer) ModifyAncients(fn func(ethdb.AncientWriteOp) error) (writeSize
 	defer f.writeLock.Unlock()
 
 	// Roll back all tables to the starting position in case of error.
-	prevItem := f.frozen.Load()
+	prevItem := f.frozen.Load() - f.offset.Load()
 	defer func() {
 		if err != nil {
 			// The write operation has failed. Go back to the previous item position.
