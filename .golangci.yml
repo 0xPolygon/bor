@@ -1,7 +1,7 @@
 # This file configures github.com/golangci/golangci-lint.
 version: '2'
 run:
-  go: '1.26.12'
+  go: '1.27.5'
   tests: true
   timeout: 10m
 linters:
@@ -37,6 +37,7 @@ linters:
     govet:
       disable:
         - buildtag
+        - inline # new in golangci-lint 2.15; only suggests modernizing old code
     staticcheck:
       checks:
         # disable Quickfixes

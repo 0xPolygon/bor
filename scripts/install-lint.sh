@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-version=2.11.4
+version=2.15.0
 if [[ "$(build/bin/golangci-lint version 2>/dev/null)" == *"version $version "* ]]; then
   exit 0
 fi
@@ -11,10 +11,10 @@ trap 'rm -rf "$tmp"' EXIT
 curl -fsSL "https://github.com/golangci/golangci-lint/releases/download/v$version/$archive.tar.gz" -o "$tmp/$archive.tar.gz"
 if command -v sha256sum >/dev/null; then verify=(sha256sum -c -); else verify=(shasum -a 256 -c -); fi
 (cd "$tmp" && grep -F "  $archive.tar.gz" - | "${verify[@]}") <<'SUMS'
-c900d4048db75d1edfd550fd11cf6a9b3008e7caa8e119fcddbc700412d63e60  golangci-lint-2.11.4-darwin-amd64.tar.gz
-02db2a2dae8b26812e53b0688a6f617e3ef1f489790e829ea22862cf76945675  golangci-lint-2.11.4-darwin-arm64.tar.gz
-200c5b7503f67b59a6743ccf32133026c174e272b930ee79aa2aa6f37aca7ef1  golangci-lint-2.11.4-linux-amd64.tar.gz
-3bcfa2e6f3d32b2bf5cd75eaa876447507025e0303698633f722a05331988db4  golangci-lint-2.11.4-linux-arm64.tar.gz
+767b899a28285e88ded2823d5dcc4bc5ef681173eb2d80f029a7b17ee4ece3b8  golangci-lint-2.15.0-darwin-amd64.tar.gz
+d1e409481a8ca846c4bc97e781eb5cb1bd5c23353a0b3977a1cbda1b1b6447d5  golangci-lint-2.15.0-darwin-arm64.tar.gz
+9b7fe6a6bf6334b98decf8d86b11415ea7889afdabdd1959fdce23af2a9ebcea  golangci-lint-2.15.0-linux-amd64.tar.gz
+b4d8f17068b35ee6060cc2f69a16fb48740d706fbba81661c318649c114a6998  golangci-lint-2.15.0-linux-arm64.tar.gz
 SUMS
 tar -xzf "$tmp/$archive.tar.gz" -C "$tmp" "$archive/golangci-lint"
 mkdir -p build/bin

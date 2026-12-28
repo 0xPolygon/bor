@@ -25,7 +25,7 @@ The releases supports both the networks i.e. Polygon Mainnet, and Amoy (Testnet)
 
 ### Building from source
 
-- Install Go 1.26.12 or later (see `go.mod`), Make and a C compiler.
+- Install Go 1.27.5 or later (see `go.mod`), Make and a C compiler.
 - Clone the repository and build the binary using the following commands:
     ```shell
     make bor

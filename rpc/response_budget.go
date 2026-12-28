@@ -118,8 +118,9 @@ func errorDataSize(data any) int {
 }
 
 // jsonStringSize is the encoded size of s without its quotes. The encoder
-// escapes HTML characters, control characters, U+2028/U+2029 and invalid UTF-8
-// to six bytes each, so error strings taken from contracts can't be undercounted.
+// escapes HTML characters, control characters and U+2028/U+2029 to six bytes
+// each, and since Go 1.27 replaces each invalid UTF-8 byte with a three-byte
+// U+FFFD, so error strings taken from contracts can't be undercounted.
 func jsonStringSize(s string) int {
 	n := 0
 	for i := 0; i < len(s); {
@@ -130,9 +131,12 @@ func jsonStringSize(s string) int {
 			continue
 		}
 		r, size := utf8.DecodeRuneInString(s[i:])
-		if r == utf8.RuneError && size == 1 || r == '\u2028' || r == '\u2029' {
+		switch {
+		case r == utf8.RuneError && size == 1:
+			n += utf8.RuneLen(utf8.RuneError)
+		case r == '\u2028' || r == '\u2029':
 			n += 6
-		} else {
+		default:
 			n += size
 		}
 		i += size

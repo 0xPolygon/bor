@@ -21,6 +21,9 @@ func TestSharedResultCaches_ApplyTo(t *testing.T) {
 	if cfg.Keccak256Cache == nil || cfg.EcrecoverCache == nil || cfg.SharedJumpDestCache == nil {
 		t.Fatal("legacy caches must always be wired by ApplyTo")
 	}
+	if cfg.PQVerifyCache == nil {
+		t.Fatal("post-quantum verify cache must always be wired by ApplyTo")
+	}
 	if cfg.keccakCache != nil {
 		t.Fatal("widened store must be nil when extended is off")
 	}

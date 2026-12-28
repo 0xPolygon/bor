@@ -263,12 +263,15 @@ func (s *keccakResultCache) markFullIfExhausted() {
 
 // SharedResultCaches owns the VM-level result caches shared by the executors
 // of one block. The legacy caches (jumpDests, 64-byte keccak, ecrecover) are
-// always present and always wired, as before this flag existed. The widened
-// keccak store exists only when the precompile cache flag is on.
+// always present and always wired, as before this flag existed. So is the
+// post-quantum verify cache, which stays empty until a fork activates those
+// precompiles. The widened keccak store exists only when the precompile cache
+// flag is on.
 type SharedResultCaches struct {
 	jumpDests JumpDestCache
 	keccak    *Keccak256Cache
 	ecrecover *EcrecoverCache
+	pqVerify  *PQVerifyCache
 	keccakEx  *keccakResultCache // nil unless the flag is on
 }
 
@@ -280,6 +283,7 @@ func NewSharedResultCaches(enableExtended bool, scope CacheScope) *SharedResultC
 		jumpDests: NewSyncJumpDestCache(),
 		keccak:    NewKeccak256Cache(),
 		ecrecover: NewEcrecoverCache(),
+		pqVerify:  NewPQVerifyCache(),
 	}
 	if enableExtended {
 		c.keccakEx = newKeccakResultCache(defaultKeccakMaxEntries, defaultKeccakMaxBytes, scope)
@@ -294,6 +298,7 @@ func (c *SharedResultCaches) ApplyTo(cfg *Config, consumer CacheConsumer) {
 	cfg.SharedJumpDestCache = c.jumpDests
 	cfg.Keccak256Cache = c.keccak
 	cfg.EcrecoverCache = c.ecrecover
+	cfg.PQVerifyCache = c.pqVerify
 	cfg.ResultCacheConsumer = consumer
 	if c.keccakEx != nil {
 		cfg.keccakCache = c.keccakEx
