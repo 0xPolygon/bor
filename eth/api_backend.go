@@ -419,15 +419,17 @@ func (b *EthAPIBackend) SendTx(ctx context.Context, signedTx *types.Transaction)
 	// very little chance it will be accepted later (e.g., the gas price is below the
 	// configured minimum, or the sender has insufficient funds to cover the cost),
 	// propagate the error to the user.
-	// Conditional txs are not tracked, so a temporary reject is final for them.
-	if err != nil && (!locals.IsTemporaryReject(err) || signedTx.GetOptions() != nil) {
+	if err != nil && !locals.IsTemporaryReject(err) {
 		return err
 	}
 	// No error will be returned to user if the transaction fails with a temporary
 	// error and might be accepted later (e.g., the transaction pool is full).
 	// Locally submitted transactions will be resubmitted later via the local tracker.
-	b.eth.localTxTracker.Track(signedTx)
-	return nil
+	// A transaction the tracker declines won't be, so its pool error is returned.
+	if b.eth.localTxTracker.Track(signedTx) {
+		return nil
+	}
+	return err
 }
 
 func (b *EthAPIBackend) GetPoolTransactions() (types.Transactions, error) {
@@ -598,8 +600,16 @@ func (b *EthAPIBackend) RPCGasCap() uint64 {
 	return b.eth.config.RPCGasCap
 }
 
+func (b *EthAPIBackend) RPCVMTraceMemLimits() (uint64, uint64) {
+	return b.eth.config.RPCVMTraceMaxCallMem, b.eth.config.RPCVMTraceMaxMem
+}
+
 func (b *EthAPIBackend) RPCRpcReturnDataLimit() uint64 {
 	return b.eth.config.RPCReturnDataLimit
+}
+
+func (b *EthAPIBackend) RPCLogQueryLimit() int {
+	return b.eth.config.LogQueryLimit
 }
 
 func (b *EthAPIBackend) RPCEVMTimeout() time.Duration {
@@ -869,10 +879,6 @@ func (b *EthAPIBackend) CheckPreconfStatus(hash common.Hash) (bool, error) {
 
 func (b *EthAPIBackend) PrivateTxEnabled() bool {
 	return b.relay.PrivateTxEnabled()
-}
-
-func (b *EthAPIBackend) ConditionalTxsEnabled() bool {
-	return b.eth.config.TxPool.ConditionalTxs
 }
 
 func (b *EthAPIBackend) SubmitPrivateTx(tx *types.Transaction) error {

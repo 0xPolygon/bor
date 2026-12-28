@@ -29,7 +29,7 @@ import (
 // return 32 bytes: 1 for a valid signature, 0 for anything else, including
 // malformed or short input. They never return an error.
 //
-// Reviewed implementation: Go's crypto/mldsa (FIPS 204, Go 1.27.3). It comes
+// Reviewed implementation: Go's crypto/mldsa (FIPS 204, Go 1.27.5). It comes
 // from the toolchain that builds bor, so a Go upgrade is a consensus change for
 // ML-DSA: every node must build with a reviewed Go, and each bump needs the
 // verify path re-reviewed and the vector, mutation and differential tests rerun.

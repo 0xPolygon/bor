@@ -323,7 +323,6 @@ func (b *backendMock) PreconfEnabled() bool                              { retur
 func (b *backendMock) SubmitTxForPreconf(tx *types.Transaction) error    { return nil }
 func (b *backendMock) CheckPreconfStatus(hash common.Hash) (bool, error) { return false, nil }
 func (b *backendMock) PrivateTxEnabled() bool                            { return false }
-func (b *backendMock) ConditionalTxsEnabled() bool                       { return false }
 func (b *backendMock) SubmitPrivateTx(tx *types.Transaction) error       { return nil }
 func (b *backendMock) AcceptPreconfTxs() bool                            { return false }
 func (b *backendMock) AcceptPrivateTxs() bool                            { return false }
@@ -452,6 +451,10 @@ func (b *backendMock) SubscribeRemovedLogsEvent(ch chan<- core.RemovedLogsEvent)
 }
 
 func (b *backendMock) Engine() consensus.Engine { return nil }
+
+func (b *backendMock) RPCLogQueryLimit() int {
+	return 0
+}
 
 func (b *backendMock) RPCRpcReturnDataLimit() uint64 {
 	return 0

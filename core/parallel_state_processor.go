@@ -995,10 +995,14 @@ func newV2SettleFn(tasks []V2Task, env *v2Env, finalDB *state.StateDB,
 			env.Recycle(st)
 			return
 		}
-		if pdb.ExecErr != nil {
+		txErr := pdb.ExecErr
+		if txErr == nil {
+			txErr = checkBlockGasLeft(blockCtx.GasLimit-*totalUsedGas, tasks[txIdx].Msg.GasLimit)
+		}
+		if txErr != nil {
 			if *execErrIdx < 0 {
 				*execErrIdx = txIdx
-				*execErr = pdb.ExecErr
+				*execErr = txErr
 			}
 			env.Recycle(st)
 			return
@@ -1032,6 +1036,16 @@ func newV2SettleFn(tasks []V2Task, env *v2Env, finalDB *state.StateDB,
 		// Return PDB to pool for reuse by subsequent txs.
 		env.Recycle(st)
 	}
+}
+
+// checkBlockGasLeft rejects a tx whose gas limit exceeds the gas left in the
+// block, as serial does in buyGas. Workers run each tx against a full-block
+// gas pool, so the gas left is only known at settle time, in tx order.
+func checkBlockGasLeft(left, txGas uint64) error {
+	if txGas > left {
+		return fmt.Errorf("%w: have %d, want %d", ErrGasLimitReached, left, txGas)
+	}
+	return nil
 }
 
 // buildV2Receipt constructs the Receipt for a settled tx.
@@ -1257,7 +1271,7 @@ func (p *V2StateProcessor) finalizeV2Block(block *types.Block, statedb *state.St
 	allLogs := result.Logs
 	if config.Bor != nil && config.Bor.IsMadhugiri(block.Number()) {
 		if len(block.Transactions()) != len(receipts) {
-			return nil, fmt.Errorf("err in bor.Finalize: %w", ErrStateSyncProcessing)
+			return nil, fmt.Errorf("%w: receipt count mismatch, txs=%d receipts=%d", ErrStateSyncMismatch, len(block.Transactions()), len(receipts))
 		}
 		if receiptsCountBeforeFinalize+1 == len(receipts) {
 			allLogs = append(allLogs, receipts[len(receipts)-1].Logs...)

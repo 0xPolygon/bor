@@ -164,3 +164,23 @@ func TestPQVerifyCacheSkipsLongMessages(t *testing.T) {
 		t.Errorf("%d cache entries for a %d-byte message, want 1", n, len(short.msg))
 	}
 }
+
+// TestPQVerifyCacheSkipsOverriddenPrecompiles checks that an EVM with a custom
+// precompile set neither reads nor fills the cache: the key doesn't identify
+// the implementation behind the address.
+func TestPQVerifyCacheSkipsOverriddenPrecompiles(t *testing.T) {
+	f := newMLDSAFixture(t, []byte("override"))
+	cache := NewPQVerifyCache()
+	key := pqVerifyCacheKey{addr: mldsa65VerifyAddr, input: sha256.Sum256(f.input())}
+
+	evm := &EVM{precompilesOverridden: true}
+	evm.Config.PQVerifyCache = cache
+	evm.runPrecompile(mldsa65Precompile, mldsa65VerifyAddr, f.input(), 1<<20)
+	if n := cache.count.Load(); n != 0 {
+		t.Fatalf("overridden EVM stored %d entries, want 0", n)
+	}
+	cache.Store(key, false32Byte) // a wrong entry the overridden EVM must not read
+	if ret, _, err := evm.runPrecompile(mldsa65Precompile, mldsa65VerifyAddr, f.input(), 1<<20); err != nil || !bytes.Equal(ret, true32Byte) {
+		t.Fatalf("overridden EVM read the cache: got (%x, %v)", ret, err)
+	}
+}

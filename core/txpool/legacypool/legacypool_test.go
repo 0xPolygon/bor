@@ -5789,3 +5789,43 @@ func TestRebroadcastLoopIntegration(t *testing.T) {
 		t.Error("transaction should be tracked in lastRebroadcast after rebroadcast")
 	}
 }
+
+// The pending gauge must fall by every transaction demoteUnexecutables takes
+// out of pending: stale nonces, unpayable ones and the ones queued behind them.
+// Not parallel: the gauge is global, and parallel tests only start once the
+// sequential ones are done.
+func TestDemoteUnexecutablesPendingGauge(t *testing.T) {
+	pool, key := setupPool()
+	defer pool.Close()
+
+	account := crypto.PubkeyToAddress(key.PublicKey)
+	testAddBalance(pool, account, big.NewInt(1000))
+
+	txs := []*types.Transaction{
+		transaction(0, 100, key),  // stale once the nonce moves to 1
+		transaction(1, 100, key),  // stays pending
+		transaction(2, 1000, key), // costs 1100, more than the balance
+		transaction(3, 100, key),  // queued again behind the dropped tx
+	}
+	for _, tx := range txs {
+		pool.all.Add(tx)
+		pool.priced.Put(tx, pool.priced.reheaps.Load())
+		pool.promoteTx(account, tx.Hash(), tx)
+	}
+	testSetNonce(pool, account, 1)
+
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	before := pendingGauge.Snapshot().Value()
+	pool.demoteUnexecutables()
+
+	if got := before - pendingGauge.Snapshot().Value(); got != 3 {
+		t.Fatalf("pending gauge dropped by %d, want 3", got)
+	}
+	if pending := pool.pending[account].Len(); pending != 1 {
+		t.Fatalf("pending transactions = %d, want 1", pending)
+	}
+	if list, _ := pool.queue.get(account); list == nil || list.Len() != 1 {
+		t.Fatal("transaction behind the dropped one was not queued again")
+	}
+}

@@ -1635,8 +1635,9 @@ func setupBlockBroadcastTest(t *testing.T, statelessSync bool, syncWithWitnesses
 	peer.SetHead(common.Hash{0x01}, big.NewInt(1000))
 
 	// Create a test block
-	block := chain.GetBlock(chain.CurrentBlock().Hash(), chain.CurrentBlock().Number.Uint64())
-	td := big.NewInt(1000)
+	blocks, _ := core.GenerateChain(chain.Config(), chain.Genesis(), ethash.NewFaker(), chain.TrieDB().Disk(), 1, nil)
+	block := blocks[0]
+	td := new(big.Int).Add(chain.Genesis().Difficulty(), block.Difficulty())
 
 	return &blockBroadcastTestSetup{
 		handler: handler,

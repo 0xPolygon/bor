@@ -13,6 +13,9 @@ datadir = "/var/lib/bor/data"
 # "state.scheme" = "path"
 # keystore = "/var/lib/bor/keystore"
 # "rpc.batch-request-limit" = 1000
+# "rpc.unwritten-response-max-size" = 268435456
+# "rpc.conn-pending-write-limit" = 64
+# "rpc.conn-pending-write-max-size" = 33554432
 # "rpc.returndatalimit" = 100000
 syncmode = "full"
 # gcmode = "full"
@@ -35,6 +38,11 @@ syncmode = "full"
   # enable-block-tracking = false
 
 [p2p]
+  peer-idle-eviction = true
+  peer-idle-occupancy-threshold = 75
+  peer-idle-grace-period = "10m"
+  peer-idle-max-removals = 1
+  peer-idle-reconnect-cooldown = "5m"
   # maxpeers = 1
   # nodiscover = true
   # maxpendpeers = 50

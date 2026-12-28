@@ -36,7 +36,7 @@ func (pool *LegacyPool) SetPrivateTxChecker(checker func(common.Hash) bool) {
 }
 
 func (pool *LegacyPool) canRebroadcast(tx *types.Transaction) bool {
-	return tx.GetOptions() == nil && (pool.isTxPrivate == nil || !pool.isTxPrivate(tx.Hash()))
+	return pool.isTxPrivate == nil || !pool.isTxPrivate(tx.Hash())
 }
 
 func (pool *LegacyPool) publishRebroadcastTransactions(txs []*types.Transaction) {

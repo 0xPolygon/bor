@@ -39,28 +39,37 @@ func (h *capturingHandler) Handle(_ stdcontext.Context, r slog.Record) error {
 	return nil
 }
 
-// attr returns the value of key on the first record whose message is msg.
-func (h *capturingHandler) attr(msg, key string) (slog.Value, bool) {
+// attr returns the value of key on the first record whose message is msg and
+// whose scopeKey attribute equals scope.
+func (h *capturingHandler) attr(msg, key, scopeKey, scope string) (slog.Value, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, r := range h.records {
 		if r.Message != msg {
 			continue
 		}
-		var (
-			val   slog.Value
-			found bool
-		)
-		r.Attrs(func(a slog.Attr) bool {
-			if a.Key == key {
-				val, found = a.Value, true
-				return false
-			}
-			return true
-		})
-		return val, found
+		if owner, ok := recordAttr(r, scopeKey); !ok || owner.String() != scope {
+			continue
+		}
+		return recordAttr(r, key)
 	}
 	return slog.Value{}, false
+}
+
+// recordAttr returns the value of the attribute named key on r.
+func recordAttr(r slog.Record, key string) (slog.Value, bool) {
+	var (
+		val   slog.Value
+		found bool
+	)
+	r.Attrs(func(a slog.Attr) bool {
+		if a.Key == key {
+			val, found = a.Value, true
+			return false
+		}
+		return true
+	})
+	return val, found
 }
 
 func (h *capturingHandler) Enabled(stdcontext.Context, slog.Level) bool { return true }
@@ -188,6 +197,7 @@ func TestAddressBiasedCache_RouteCache(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create cache: %v", err)
 	}
+	defer cache.Close(false)
 
 	// Test routing for preloaded address
 	accountHash1 := crypto.Keccak256Hash(addr1.Bytes())
@@ -236,6 +246,7 @@ func TestAddressBiasedCache_GetSet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create cache: %v", err)
 	}
+	defer cache.Close(false)
 
 	accountHash := crypto.Keccak256Hash(addr.Bytes())
 	key := append(accountHash.Bytes(), []byte{0x01, 0x02}...)
@@ -276,6 +287,7 @@ func TestAddressBiasedCache_Has(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create cache: %v", err)
 	}
+	defer cache.Close(false)
 
 	accountHash := crypto.Keccak256Hash(addr.Bytes())
 	key := append(accountHash.Bytes(), []byte{0x01, 0x02}...)
@@ -304,6 +316,7 @@ func TestAddressBiasedCache_Del(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create cache: %v", err)
 	}
+	defer cache.Close(false)
 
 	accountHash := crypto.Keccak256Hash(addr.Bytes())
 	key := append(accountHash.Bytes(), []byte{0x01, 0x02}...)
@@ -339,6 +352,7 @@ func TestAddressBiasedCache_Reset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create cache: %v", err)
 	}
+	defer cache.Close(false)
 
 	// Add data to both address-specific and common caches
 	accountHash := crypto.Keccak256Hash(addr.Bytes())
@@ -377,6 +391,7 @@ func TestAddressBiasedCache_MultipleAddresses(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create cache: %v", err)
 	}
+	defer cache.Close(false)
 
 	// Verify correct number of address caches
 	var count int
@@ -444,6 +459,7 @@ func TestAddressBiasedCache_PreloadWithData(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create cache: %v", err)
 	}
+	defer cache.Close(false)
 
 	// Wait for async preloading to complete
 	cache.wg.Wait()
@@ -767,10 +783,11 @@ func TestAddressBiasedCache_EmptyDatabase(t *testing.T) {
 	}
 
 	db := rawdb.NewMemoryDatabase()
-	_, err := NewAddressBiasedCache(db, addressCacheSizes, 512*1024, 0, "")
+	cache, err := NewAddressBiasedCache(db, addressCacheSizes, 512*1024, 0, "")
 	if err != nil {
 		t.Fatalf("Failed to create cache: %v", err)
 	}
+	defer cache.Close(false)
 
 	// Wait for async preloading to complete
 	time.Sleep(50 * time.Millisecond)
@@ -805,6 +822,7 @@ func TestAddressBiasedCache_AsyncPreloadWithConcurrentWrites(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create cache: %v", err)
 	}
+	defer cache.Close(false)
 
 	// Immediately start writing to the cache while preloading is happening
 	// Use a key that doesn't exist in the database
@@ -834,6 +852,7 @@ func TestAddressBiasedCache_ConcurrentAccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create cache: %v", err)
 	}
+	defer cache.Close(false)
 
 	accountHash := crypto.Keccak256Hash(addr.Bytes())
 
@@ -1883,6 +1902,11 @@ func TestPreloadLogsMaxDepth(t *testing.T) {
 	rawdb.WriteStorageTrieNode(db, accountHash, []byte{1, 2, 3},
 		encodeShortNode(t, nibblesToCompact([]byte{0xd}, true), []byte("v123")))
 
+	// A preload started by another test can finish after the handler above is
+	// installed, so its completion record must not be mistaken for this one.
+	otherHash := crypto.Keccak256Hash(common.HexToAddress("0x01").Bytes())
+	log.Info("Completed storage trie preload", "account hash", otherHash.Hex(), "entries", 0, "max depth", 0)
+
 	cache, err := NewAddressBiasedCache(db, map[common.Address]int{addr: 1024 * 1024}, 512*1024, 0, "")
 	if err != nil {
 		t.Fatal(err)
@@ -1890,9 +1914,9 @@ func TestPreloadLogsMaxDepth(t *testing.T) {
 	defer cache.Close(false)
 	cache.wg.Wait()
 
-	got, ok := h.attr("Completed storage trie preload", "max depth")
+	got, ok := h.attr("Completed storage trie preload", "max depth", "account hash", accountHash.Hex())
 	if !ok {
-		t.Fatal("expected the completion log to carry a \"max depth\" attribute")
+		t.Fatalf("expected the completion log for %s to carry a \"max depth\" attribute", accountHash.Hex())
 	}
 	if got.Int64() != 2 {
 		t.Fatalf("expected max depth 2, got %v", got)

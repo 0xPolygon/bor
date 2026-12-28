@@ -521,6 +521,7 @@ func Open(db ethdb.KeyValueStore, opts OpenOptions) (ethdb.Database, error) {
 	}
 
 	if opts.WitnessPruneEnabled || opts.Stateless {
+		rewindWitnessCursor(ethDb, ethDb.witnessStore)
 		ethDb.witPruner = NewPruner(ethDb, NewWitnessStrategy(ethDb.witnessStore))
 		ethDb.witPruner.Start()
 	}

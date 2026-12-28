@@ -132,6 +132,11 @@ var (
 	blockExecutionSerialTimer          = metrics.NewRegisteredTimer("chain/execution/serial/timer", nil)
 	blockMgaspsMeter                   = metrics.NewRegisteredHistogram("chain/execution/mgasps", nil, metrics.NewUniformSample(10240))
 
+	// Serial re-executions without shared VM result caches (precompile cache
+	// flag on, cached serial run failed), and how many of them then passed.
+	blockSerialNoCacheRetryCounter         = metrics.NewRegisteredCounter("chain/execution/serial/nocache_retry", nil)
+	blockSerialNoCacheRetryAcceptedCounter = metrics.NewRegisteredCounter("chain/execution/serial/nocache_retry/accepted", nil)
+
 	statelessParallelImportTimer           = metrics.NewRegisteredTimer("chain/imports/stateless/parallel", nil)
 	statelessSequentialImportTimer         = metrics.NewRegisteredTimer("chain/imports/stateless/sequential", nil)
 	statelessParallelImportBlocksCounter   = metrics.NewRegisteredCounter("chain/imports/stateless/parallel/blocks", nil)
@@ -696,6 +701,10 @@ type BlockChain struct {
 	lastFlatDiffParentRoot common.Hash // committed root that the FlatDiff is based on
 	lastFlatDiffBlockRoot  common.Hash // the block's own state root (from header)
 	lastFlatDiffMu         sync.RWMutex
+
+	// resultCachesHook, if set, is called on each block's shared VM result
+	// caches right after they are created. Tests only.
+	resultCachesHook func(*vm.SharedResultCaches)
 }
 
 // NewBlockChain returns a fully initialised block chain using information
@@ -1266,47 +1275,39 @@ func reportReaderStats(prefetch, process, parallel state.ReaderWithStats) {
 	accountHitFromPrefetchUniqueMeter.Mark(procPF.AccountHitFromPrefetchUnique + parPF.AccountHitFromPrefetchUnique)
 }
 
-// sharedBlockCaches holds VM-level caches that are shared between the
-// prefetcher goroutine and the V2 BlockSTM workers for a single block.
-type sharedBlockCaches struct {
-	jumpDests vm.JumpDestCache
-	keccak    *vm.Keccak256Cache
-	ecrecover *vm.EcrecoverCache
-	pqVerify  *vm.PQVerifyCache
-}
-
-func newSharedBlockCaches() *sharedBlockCaches {
-	return &sharedBlockCaches{
-		jumpDests: vm.NewSyncJumpDestCache(),
-		keccak:    vm.NewKeccak256Cache(),
-		ecrecover: vm.NewEcrecoverCache(),
-		pqVerify:  vm.NewPQVerifyCache(),
+// newSharedBlockCaches returns the VM result caches for one imported block.
+// The legacy caches are always on. The widened keccak store exists only when
+// EnablePrecompileCache is set in the chain's VM config.
+func (bc *BlockChain) newSharedBlockCaches() *vm.SharedResultCaches {
+	caches := vm.NewSharedResultCaches(bc.cfg.VmConfig.EnablePrecompileCache, vm.CacheScopeImport)
+	if bc.resultCachesHook != nil {
+		bc.resultCachesHook(caches)
 	}
-}
-
-// applyTo populates a vm.Config with the shared caches.
-func (c *sharedBlockCaches) applyTo(cfg *vm.Config) {
-	cfg.SharedJumpDestCache = c.jumpDests
-	cfg.Keccak256Cache = c.keccak
-	cfg.EcrecoverCache = c.ecrecover
-	cfg.PQVerifyCache = c.pqVerify
+	return caches
 }
 
 // startPrefetchGoroutine launches the throwaway-statedb prefetcher in
 // the background. It runs the block with tracing disabled to warm caches
 // for the real processors.
 func (bc *BlockChain) startPrefetchGoroutine(block *types.Block, throwaway *state.StateDB,
-	caches *sharedBlockCaches, followupInterrupt *atomic.Bool) {
-	go func(start time.Time) {
-		vmCfg := bc.cfg.VmConfig
-		vmCfg.Tracer = nil
-		caches.applyTo(&vmCfg)
-		bc.prefetcher.Prefetch(block, throwaway, vmCfg, false, followupInterrupt)
-		blockPrefetchExecuteTimer.Update(time.Since(start))
-		if followupInterrupt.Load() {
-			blockPrefetchInterruptMeter.Mark(1)
-		}
-	}(time.Now())
+	caches *vm.SharedResultCaches, followupInterrupt *atomic.Bool) {
+	go bc.prefetchBlock(block, throwaway, caches, followupInterrupt)
+}
+
+// prefetchBlock runs the block on the throwaway statedb with tracing disabled,
+// filling the shared VM result caches and the state caches. It returns when
+// the block is done or followupInterrupt is set.
+func (bc *BlockChain) prefetchBlock(block *types.Block, throwaway *state.StateDB,
+	caches *vm.SharedResultCaches, followupInterrupt *atomic.Bool) {
+	start := time.Now()
+	vmCfg := bc.cfg.VmConfig
+	vmCfg.Tracer = nil
+	caches.ApplyTo(&vmCfg, vm.CacheConsumerImportPrefetch)
+	bc.prefetcher.Prefetch(block, throwaway, vmCfg, false, followupInterrupt)
+	blockPrefetchExecuteTimer.Update(time.Since(start))
+	if followupInterrupt.Load() {
+		blockPrefetchInterruptMeter.Mark(1)
+	}
 }
 
 func (bc *BlockChain) ProcessBlock(block *types.Block, parent *types.Header, witness *stateless.Witness, followupInterrupt *atomic.Bool, pipeOpts *PipelineImportOpts) (_ types.Receipts, _ []*types.Log, _ uint64, _ *state.StateDB, vtime time.Duration, blockEndErr error) {
@@ -1329,7 +1330,7 @@ func (bc *BlockChain) ProcessBlock(block *types.Block, parent *types.Header, wit
 	defer reportReaderStats(prefetch, process, parallel)
 
 	// Shared caches for this block — used by both prefetcher and V2 workers.
-	sharedCaches := newSharedBlockCaches()
+	sharedCaches := bc.newSharedBlockCaches()
 	bc.startPrefetchGoroutine(block, throwaway, sharedCaches, followupInterrupt)
 
 	var resultChanLen int = 2
@@ -1349,7 +1350,7 @@ func (bc *BlockChain) ProcessBlock(block *types.Block, parent *types.Header, wit
 			pstart := time.Now()
 			parallelStatedb.StartPrefetcher("chain", witness, nil)
 			v2VmCfg := bc.cfg.VmConfig
-			sharedCaches.applyTo(&v2VmCfg)
+			sharedCaches.ApplyTo(&v2VmCfg, vm.CacheConsumerImportParallel)
 			res, err := bc.parallelProcessor.Process(block, parallelStatedb, v2VmCfg, nil, ctx)
 			pend := time.Now()
 			blockExecutionParallelTimer.Update(pend.Sub(pstart))
@@ -1390,7 +1391,7 @@ func (bc *BlockChain) ProcessBlock(block *types.Block, parent *types.Header, wit
 		processorCount++
 
 		go func() {
-			resultChan <- bc.runSerialProcessor(ctx, block, statedb, witness, pipeOpts)
+			resultChan <- bc.runSerialProcessor(ctx, block, statedb, witness, pipeOpts, sharedCaches)
 		}()
 	}
 
@@ -1423,9 +1424,16 @@ func (bc *BlockChain) ProcessBlock(block *types.Block, parent *types.Header, wit
 		} else if errors.Is(result.err, errV2WriteBudgetExhausted) && bc.processor != nil {
 			// Says nothing about the block's validity, so even with the
 			// parallel processor enforced the serial result decides.
-			result = bc.runSerialProcessor(ctx, block, statedb, witness, pipeOpts)
+			result = bc.runSerialProcessor(ctx, block, statedb, witness, pipeOpts, sharedCaches)
 			result.statedb.StopPrefetcher()
 		}
+	}
+	// With EnablePrecompileCache, the failed run (serial, or V2 when the
+	// parallel processor is enforced) read the shared caches, so its failure
+	// is not an independent check. Before rejecting the block, run the serial
+	// processor once more without them.
+	if result.err != nil && bc.cfg.VmConfig.EnablePrecompileCache && bc.processor != nil && ctx.Err() == nil {
+		result = bc.retrySerialWithoutSharedCaches(ctx, block, parent, witness, pipeOpts, result)
 	}
 	if result.err == nil {
 		recordPipelinedImportExecutionMetrics(pipeOpts, result.execFrom, result.execTo)
@@ -1486,13 +1494,58 @@ type processorResult struct {
 	execTo   time.Time
 }
 
+// retrySerialWithoutSharedCaches re-executes block with the serial processor
+// on a fresh statedb, with no shared VM result caches and no tracer. It is
+// used only when the precompile cache flag is on and the cached run failed. If the retry
+// succeeds, a shared cache entry was wrong: the block is accepted and the
+// event is logged and counted. If it fails too, the block is invalid and the
+// retry's error is returned. On a setup error the original result is kept.
+func (bc *BlockChain) retrySerialWithoutSharedCaches(ctx context.Context, block *types.Block, parent *types.Header,
+	witness *stateless.Witness, pipeOpts *PipelineImportOpts, failed processorResult) processorResult {
+	blockSerialNoCacheRetryCounter.Inc(1)
+	statedb, err := state.New(pipelineReaderRoot(parent, pipeOpts), bc.statedb)
+	if err != nil {
+		log.Error("Failed to open state for serial retry without shared caches", "number", block.NumberU64(), "hash", block.Hash(), "err", err)
+		return failed
+	}
+	applyFlatDiffOverlayToAll(pipeOpts, statedb)
+	// No tracer on the retry: the failed run already sent this block's
+	// transactions to the tracer inside the same OnBlockStart/OnBlockEnd, and
+	// sending them again would duplicate them.
+	vmCfg := bc.cfg.VmConfig
+	vmCfg.Tracer = nil
+	retry := bc.runSerialProcessorWithConfig(ctx, block, statedb, witness, pipeOpts, nil, vmCfg)
+	if retry.err == nil {
+		blockSerialNoCacheRetryAcceptedCounter.Inc(1)
+		log.Error("Block valid only without shared VM result caches, a cache entry was wrong",
+			"number", block.NumberU64(), "hash", block.Hash(), "cachedErr", failed.err)
+		if bc.cfg.VmConfig.Tracer != nil {
+			log.Warn("Tracer output for this block comes from the failed cached run", "number", block.NumberU64(), "hash", block.Hash())
+		}
+	}
+	return retry
+}
+
 // runSerialProcessor executes and validates block with the serial processor
 // on statedb.
 func (bc *BlockChain) runSerialProcessor(ctx context.Context, block *types.Block, statedb *state.StateDB,
-	witness *stateless.Witness, pipeOpts *PipelineImportOpts) processorResult {
+	witness *stateless.Witness, pipeOpts *PipelineImportOpts, caches *vm.SharedResultCaches) processorResult {
+	return bc.runSerialProcessorWithConfig(ctx, block, statedb, witness, pipeOpts, caches, bc.cfg.VmConfig)
+}
+
+// runSerialProcessorWithConfig is runSerialProcessor with an explicit VM
+// config.
+func (bc *BlockChain) runSerialProcessorWithConfig(ctx context.Context, block *types.Block, statedb *state.StateDB,
+	witness *stateless.Witness, pipeOpts *PipelineImportOpts, caches *vm.SharedResultCaches, vmCfg vm.Config) processorResult {
 	pstart := time.Now()
 	statedb.StartPrefetcher("chain", witness, nil)
-	res, err := bc.processor.Process(block, statedb, bc.cfg.VmConfig, nil, ctx)
+	// With EnablePrecompileCache, the serial processor reads the per-block VM
+	// result caches that the prefetcher and V2 workers fill. Without the flag
+	// (the default), or with caches == nil, it computes every result itself.
+	if vmCfg.EnablePrecompileCache && caches != nil {
+		caches.ApplyTo(&vmCfg, vm.CacheConsumerImportSerial)
+	}
+	res, err := bc.processor.Process(block, statedb, vmCfg, nil, ctx)
 	pend := time.Now()
 	blockExecutionSerialTimer.Update(pend.Sub(pstart))
 	var localVtime time.Duration
@@ -1521,15 +1574,13 @@ func (bc *BlockChain) runSerialProcessor(ctx context.Context, block *types.Block
 	}
 }
 
-func (bc *BlockChain) claimPreconf(block *types.Block, requireWitness bool, compatible, allowPrefix bool) (*PreconfExecution, time.Duration, bool) {
+func (bc *BlockChain) claimPreconf(block *types.Block, parent *types.Header, requireWitness bool, compatible, allowPrefix bool) (*PreconfExecution, time.Duration, bool) {
 	if bc.preconfProvider == nil || bc.logger != nil || !compatible || !bc.canClaimPreconf(requireWitness) {
 		return nil, 0, false
 	}
 	cached, ok := bc.preconfProvider.ClaimPreconf(block)
 	if !ok && allowPrefix {
-		if provider, supported := bc.preconfProvider.(PreconfPrefixProvider); supported {
-			cached, ok = provider.ClaimPreconfPrefix(block)
-		}
+		cached, ok = bc.claimPreconfPrefix(block, parent)
 	}
 	if !ok || cached == nil || cached.StateDB == nil || cached.Result == nil {
 		if ok {
@@ -1545,6 +1596,39 @@ func (bc *BlockChain) claimPreconf(block *types.Block, requireWitness bool, comp
 		return nil, elapsed, true
 	}
 	return cached, elapsed, true
+}
+
+func (bc *BlockChain) claimPreconfPrefix(block *types.Block, parent *types.Header) (*PreconfExecution, bool) {
+	provider, supported := bc.preconfProvider.(PreconfPrefixProvider)
+	if !supported {
+		return nil, false
+	}
+	stop := bc.startPrefixPrefetch(block, parent)
+	defer stop()
+	return provider.ClaimPreconfPrefix(block)
+}
+
+// startPrefixPrefetch warms the state and trie nodes block touches while the
+// provider completes a preconfirmation prefix. The completion runs the
+// remaining transactions and the state root on one thread, with none of the
+// prefetching ProcessBlock does. The prefetch ends when the block is done or
+// stop is called.
+func (bc *BlockChain) startPrefixPrefetch(block *types.Block, parent *types.Header) (stop func()) {
+	interrupt := new(atomic.Bool)
+	if parent != nil {
+		go bc.prefetchPrefixBlock(block, parent, interrupt)
+	}
+	return func() { interrupt.Store(true) }
+}
+
+func (bc *BlockChain) prefetchPrefixBlock(block *types.Block, parent *types.Header, interrupt *atomic.Bool) {
+	throwaway, err := state.New(parent.Root, bc.statedb)
+	if err != nil {
+		log.Debug("Skipping preconfirmation prefix prefetch", "number", block.NumberU64(), "err", err)
+		return
+	}
+	// The completed prefix has no trie prefetcher, so load trie nodes here too.
+	bc.prefetcher.Prefetch(block, throwaway, bc.cfg.VmConfig, true, interrupt)
 }
 
 func (bc *BlockChain) canClaimPreconf(requireWitness bool) bool {
@@ -1589,7 +1673,7 @@ func (bc *BlockChain) resolveWrittenPreconf(outstanding map[common.Hash]*types.B
 }
 
 func (bc *BlockChain) processBlockForImport(block *types.Block, parent *types.Header, witness *stateless.Witness, interrupt *atomic.Bool, pipeOpts *PipelineImportOpts, requireWitness, preconfCompatible bool, outstanding map[common.Hash]*types.Block) (types.Receipts, []*types.Log, uint64, *state.StateDB, time.Duration, error) {
-	cached, validationTime, claimed := bc.claimPreconf(block, requireWitness, pipeOpts == nil && preconfCompatible, witness == nil)
+	cached, validationTime, claimed := bc.claimPreconf(block, parent, requireWitness, pipeOpts == nil && preconfCompatible, witness == nil)
 	if claimed {
 		outstanding[block.Hash()] = block
 	}
@@ -3289,6 +3373,20 @@ func (bc *BlockChain) prepareHeaderVerification(headers []*types.Header) (stop f
 	return stop, errChans
 }
 
+// awaitHeaderResults waits for every header verification result and returns
+// them with the index of the first failure (len(errChans) if none failed).
+func awaitHeaderResults(errChans []chan error) ([]error, int) {
+	errs := make([]error, len(errChans))
+	firstBad := len(errChans)
+	for i, ch := range errChans {
+		errs[i] = <-ch
+		if errs[i] != nil && firstBad == len(errChans) {
+			firstBad = i
+		}
+	}
+	return errs, firstBad
+}
+
 func (bc *BlockChain) handleHeaderVerificationError(block *types.Block, index int, hErr error) error {
 	if hErr == consensus.ErrUnknownAncestor {
 		parentNum := block.NumberU64() - 1
@@ -3347,6 +3445,11 @@ func (bc *BlockChain) insertChainStatelessParallel(chain types.Blocks, witnesses
 		}
 	}()
 
+	// Execution must not start on a block before its header has been verified,
+	// so collect all verification results up front and leave every block from
+	// the first failure onward to the sequential writer below.
+	hdrErrs, firstBad := awaitHeaderResults(errChans)
+
 	workCh := make(chan int, len(chain))
 	var snapDiffItems, snapBufItems common.StorageSize
 	var wg sync.WaitGroup
@@ -3367,6 +3470,10 @@ func (bc *BlockChain) insertChainStatelessParallel(chain types.Blocks, witnesses
 				}
 				if bc.insertStopped() {
 					results[idx].err = errInsertionInterrupted
+					continue
+				}
+				if idx >= firstBad {
+					results[idx].needsRetry = true
 					continue
 				}
 				var witness *stateless.Witness
@@ -3411,11 +3518,9 @@ func (bc *BlockChain) insertChainStatelessParallel(chain types.Blocks, witnesses
 		if bc.HasBlock(block.Hash(), block.NumberU64()) {
 			processed.Add(1)
 			log.Trace("Skipping known block in InsertChainStateless", "number", block.NumberU64(), "hash", block.Hash())
-			if i < len(errChans) {
-				if err := <-errChans[i]; err != nil {
-					stopHeaders()
-					return int(processed.Load() - 1), fmt.Errorf("header verification failed for known block %d (%s): %w", block.NumberU64(), block.Hash(), err)
-				}
+			if err := hdrErrs[i]; err != nil {
+				stopHeaders()
+				return int(processed.Load() - 1), fmt.Errorf("header verification failed for known block %d (%s): %w", block.NumberU64(), block.Hash(), err)
 			}
 			stats.processed = int(processed.Load())
 			stats.usedGas += block.GasUsed()
@@ -3433,11 +3538,7 @@ func (bc *BlockChain) insertChainStatelessParallel(chain types.Blocks, witnesses
 			return int(processed.Load()), resErr
 		}
 
-		var hErr error
-		if i < len(errChans) {
-			hErr = <-errChans[i]
-		}
-		if hErr != nil {
+		if hErr := hdrErrs[i]; hErr != nil {
 			if err := bc.handleHeaderVerificationError(block, i, hErr); err != nil {
 				stopHeaders()
 				return int(processed.Load()), err
@@ -3578,6 +3679,11 @@ func (bc *BlockChain) insertChainStatelessSequential(chain types.Blocks, witness
 		if bc.insertStopped() {
 			return int(processed.Load()), errInsertionInterrupted
 		}
+		if hErr := <-errChans[i]; hErr != nil {
+			if err := bc.handleHeaderVerificationError(block, i, hErr); err != nil {
+				return int(processed.Load()), err
+			}
+		}
 		var witness *stateless.Witness
 		if i < len(witnesses) {
 			witness = witnesses[i]
@@ -3587,12 +3693,6 @@ func (bc *BlockChain) insertChainStatelessSequential(chain types.Blocks, witness
 			return int(processed.Load()), perr
 		}
 		statedb.SetWitness(witness)
-		hErr := <-errChans[i]
-		if hErr != nil {
-			if err := bc.handleHeaderVerificationError(block, i, hErr); err != nil {
-				return int(processed.Load()), err
-			}
-		}
 
 		if _, werr := bc.writeBlockAndSetHead(block, nil, nil, statedb, true, true); werr != nil {
 			return int(processed.Load()), werr
@@ -5043,6 +5143,10 @@ func (bc *BlockChain) SetBlockValidatorAndProcessorForTesting(v Validator, p Pro
 	bc.processor = p
 }
 
+func (bc *BlockChain) SetSRCHookForTesting(hook func(uint64)) {
+	bc.srcHoldForTesting = hook
+}
+
 // SetTrieFlushInterval configures how often in-memory tries are persisted to disk.
 // The interval is in terms of block processing time, not wall clock.
 // It is thread-safe and can be called repeatedly without side effects.
@@ -6469,6 +6573,9 @@ func (bc *BlockChain) StateAtWithFlatDiff(baseRoot common.Hash, flatDiff *state.
 func (bc *BlockChain) ProcessBlockWithWitnesses(block *types.Block, witness *stateless.Witness) (*state.StateDB, *ProcessResult, error) {
 	if witness == nil {
 		return nil, nil, errors.New("nil witness")
+	}
+	if err := validateBodyAgainstHeader(bc.engine, bc, block); err != nil {
+		return nil, nil, fmt.Errorf("invalid block body: %w", err)
 	}
 
 	// Validate witness.

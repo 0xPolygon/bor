@@ -78,7 +78,7 @@ func (api *adminAPI) GetMaxPeers() (int, error) {
 		return 0, ErrNodeStopped
 	}
 
-	return server.MaxPeers, nil
+	return server.GetMaxPeers(), nil
 }
 
 // AddPeer requests connecting to a remote node, and also maintaining the new
@@ -220,6 +220,7 @@ func (api *adminAPI) StartHTTP(host *string, port *int, cors *string, apis *stri
 		rpcEndpointConfig: rpcEndpointConfig{
 			batchItemLimit:         api.node.config.BatchRequestLimit,
 			batchResponseSizeLimit: api.node.config.BatchResponseMaxSize,
+			responseLimits:         api.node.config.responseLimits(),
 		},
 	}
 	if cors != nil {
@@ -305,6 +306,7 @@ func (api *adminAPI) StartWS(host *string, port *int, allowedOrigins *string, ap
 		rpcEndpointConfig: rpcEndpointConfig{
 			batchItemLimit:         api.node.config.BatchRequestLimit,
 			batchResponseSizeLimit: api.node.config.BatchResponseMaxSize,
+			responseLimits:         api.node.config.responseLimits(),
 		},
 	}
 	if apis != nil {
