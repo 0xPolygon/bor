@@ -866,10 +866,6 @@ func (t *UDPv5) Nodes() [][]BucketNode {
 	return t.tab.Nodes()
 }
 
-func validEndpointReport(sender netip.Addr, endpoint netip.AddrPort) bool {
-	return endpoint.Port() != 0 && netutil.CheckRelayAddr(sender.Unmap(), endpoint.Addr()) == nil
-}
-
 // handle processes incoming packets according to their message type.
 func (t *UDPv5) handle(p v5wire.Packet, fromID enode.ID, fromAddr netip.AddrPort) {
 	switch p := p.(type) {
@@ -882,9 +878,7 @@ func (t *UDPv5) handle(p v5wire.Packet, fromID enode.ID, fromAddr netip.AddrPort
 	case *v5wire.Pong:
 		if t.handleCallResponse(fromID, fromAddr, p) {
 			toAddr := netip.AddrPortFrom(netutil.IPToAddr(p.ToIP), p.ToPort)
-			if validEndpointReport(fromAddr.Addr(), toAddr) {
-				t.localNode.UDPEndpointStatement(fromAddr, toAddr)
-			}
+			t.localNode.UDPEndpointStatement(fromAddr, toAddr)
 		}
 	case *v5wire.Findnode:
 		t.handleFindnode(p, fromID, fromAddr)
