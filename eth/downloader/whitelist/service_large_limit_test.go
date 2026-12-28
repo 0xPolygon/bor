@@ -29,7 +29,7 @@ func TestCheckForkCorrectnessLargeLimit(t *testing.T) {
 
 	var valid bool
 	require.NotPanics(t, func() {
-		valid = service.checkForkCorrectness(chain)
+		valid = checkFork(service, chain)
 	})
 	require.True(t, valid)
 }
