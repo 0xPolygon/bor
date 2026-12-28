@@ -41,6 +41,8 @@ type clientConfig struct {
 	idgen              func() ID
 	batchItemLimit     int
 	batchResponseLimit int
+	responseBudget     *responseBudget // server-side only
+	connWriteLimits    connWriteLimits // server-side only
 }
 
 func (cfg *clientConfig) initHeaders() {

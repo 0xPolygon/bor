@@ -117,29 +117,35 @@ type txPool interface {
 // handlerConfig is the collection of initialization parameters to create a full
 // node network handler.
 type handlerConfig struct {
-	peerReputation          bool
-	peerReputationMetrics   bool
-	NodeID                  enode.ID            // P2P node ID used for tx propagation topology
-	Database                ethdb.Database      // Database for direct sync insertions
-	Chain                   *core.BlockChain    // Blockchain to serve data from
-	TxPool                  txPool              // Transaction pool to propagate from
-	Network                 uint64              // Network identifier to advertise
-	Sync                    downloader.SyncMode // Whether to snap or full sync
-	BloomCache              uint64              // Megabytes to alloc for snap sync bloom
-	EventMux                *event.TypeMux      // Legacy event mux, deprecate for `feed`
-	checker                 ethereum.ChainValidator
-	RequiredBlocks          map[uint64]common.Hash // Hard coded map of required block hashes for sync challenges
-	EthAPI                  *ethapi.BlockChainAPI  // EthAPI to interact
-	enableBlockTracking     bool                   // Whether to log information collected while tracking block lifecycle
-	txAnnouncementOnly      bool                   // Whether to only announce txs to peers
-	disableTxPropagation    bool                   // Whether to disable broadcasting and announcement of txs to peers
-	witnessProtocol         bool                   // Whether to enable witness protocol
-	syncWithWitnesses       bool                   // Whether to sync blocks with witnesses
-	syncAndProduceWitnesses bool                   // Whether to sync blocks and produce witnesses simultaneously
-	fastForwardThreshold    uint64                 // Minimum necessary distance between local header and peer to fast forward
-	gasCeil                 uint64                 // Gas ceiling for dynamic witness page threshold calculation
-	p2pServer               *p2p.Server            // P2P server for jailing peers
-	privateTxGetter         relay.PrivateTxGetter  // privateTxGetter to check if a transaction needs to be treated as private or not
+	peerBurstLimits          peerpolicy.BurstLimits
+	peerReputation           bool
+	peerReputationMetrics    bool
+	NodeID                   enode.ID            // P2P node ID used for tx propagation topology
+	Database                 ethdb.Database      // Database for direct sync insertions
+	Chain                    *core.BlockChain    // Blockchain to serve data from
+	TxPool                   txPool              // Transaction pool to propagate from
+	Network                  uint64              // Network identifier to advertise
+	Sync                     downloader.SyncMode // Whether to snap or full sync
+	BloomCache               uint64              // Megabytes to alloc for snap sync bloom
+	EventMux                 *event.TypeMux      // Legacy event mux, deprecate for `feed`
+	checker                  ethereum.ChainValidator
+	RequiredBlocks           map[uint64]common.Hash // Hard coded map of required block hashes for sync challenges
+	EthAPI                   *ethapi.BlockChainAPI  // EthAPI to interact
+	enableBlockTracking      bool                   // Whether to log information collected while tracking block lifecycle
+	txAnnouncementOnly       bool                   // Whether to only announce txs to peers
+	disableTxPropagation     bool                   // Whether to disable broadcasting and announcement of txs to peers
+	witnessProtocol          bool                   // Whether to enable witness protocol
+	syncWithWitnesses        bool                   // Whether to sync blocks with witnesses
+	syncAndProduceWitnesses  bool                   // Whether to sync blocks and produce witnesses simultaneously
+	witnessPendingPeerLimit  uint64                 // Blocks one peer may have waiting for witnesses (0: fetcher default)
+	witnessPendingMaxMB      uint64                 // MiB all blocks waiting for witnesses may retain (0: fetcher default)
+	witnessPendingMaxEntries uint64                 // Blocks that may wait for witnesses in total (0: fetcher default)
+	fastForwardThreshold     uint64                 // Minimum necessary distance between local header and peer to fast forward
+	maxValidationThreshold   uint64                 // Block distance from a remote peer below which it must pass milestone validation
+	gasCeil                  uint64                 // Gas ceiling for dynamic witness page threshold calculation
+	blockFetcherLimits       fetcher.Limits         // Bounds on what peers can make the block fetcher hold
+	p2pServer                *p2p.Server            // P2P server for jailing peers
+	privateTxGetter          relay.PrivateTxGetter  // privateTxGetter to check if a transaction needs to be treated as private or not
 }
 
 type handler struct {
@@ -271,12 +277,17 @@ type handler struct {
 
 // newHandler returns a handler for all Ethereum chain management protocol.
 func newHandler(config *handlerConfig) (*handler, error) {
+	tracker, err := newHandlerPeerPolicy(config)
+	if err != nil {
+		return nil, err
+	}
 	// Create the protocol manager with the base fields
 	if config.EventMux == nil {
 		config.EventMux = new(event.TypeMux) // Nicety initialization for tests
 	}
 
 	h := &handler{
+		peerPolicy:              tracker,
 		nodeID:                  config.NodeID,
 		networkID:               config.Network,
 		forkFilter:              forkid.NewFilter(config.Chain),
@@ -350,7 +361,7 @@ func newHandler(config *handlerConfig) (*handler, error) {
 	}
 
 	// Construct the downloader (long sync)
-	h.downloader = downloader.New(config.Database, h.eventMux, h.chain, nil, h.removePeer, h.enableSyncedFeatures, config.checker, config.fastForwardThreshold, config.syncAndProduceWitnesses)
+	h.downloader = downloader.New(config.Database, h.eventMux, h.chain, nil, h.removePeer, h.enableSyncedFeatures, config.checker, config.fastForwardThreshold, config.syncAndProduceWitnesses, config.maxValidationThreshold)
 	if ttd := h.chain.Config().TerminalTotalDifficulty; ttd != nil {
 		head := h.chain.CurrentBlock()
 		if td := h.chain.GetTd(head.Hash(), head.Number.Uint64()); td.Cmp(ttd) >= 0 {
@@ -390,6 +401,8 @@ func newHandler(config *handlerConfig) (*handler, error) {
 	}
 
 	h.blockFetcher = fetcher.NewBlockFetcher(false, nil, h.chain.GetBlockByHash, validator, h.BroadcastBlock, heighter, h.chain.CurrentHeader, nil, inserter, h.dropFetcherPeer, h.enableBlockTracking, h.statelessSync.Load() || h.syncWithWitnesses, config.gasCeil, h.lookupSignedWitnessHash, h.cacheVerifiedWitnessForServing)
+	h.blockFetcher.SetLimits(config.blockFetcherLimits)
+	h.blockFetcher.SetWitnessPendingLimits(config.witnessPendingPeerLimit, config.witnessPendingMaxMB, config.witnessPendingMaxEntries)
 	// WIT2: penalize a peer that serves a non-empty witness whose bytes mismatch
 	// the BP-signed commitment (strike, not drop — see strikeWit2PeerByID).
 	h.blockFetcher.SetWitnessServerStriker(h.strikeWit2PeerByID)
@@ -414,7 +427,7 @@ func newHandler(config *handlerConfig) (*handler, error) {
 	}
 	h.txFetcher = fetcher.NewTxFetcher(h.txpool.Has, addTxs, fetchTx, h.dropFetcherPeer)
 	h.chainSync = newChainSyncer(h)
-	h.initPeerPolicy(config.peerReputation, config.peerReputationMetrics)
+	h.initPeerPolicy(config.peerReputationMetrics)
 
 	return h, nil
 }
@@ -714,6 +727,12 @@ func (h *handler) unregisterPeer(id string) {
 	if h.witnessWaiters != nil {
 		h.witnessWaiters.forget(id)
 	}
+	// And drop the references its pending witness blocks hold to it, so the
+	// departed peer isn't kept alive. The blocks stay pending and charged to
+	// this ID until they expire.
+	if h.blockFetcher != nil {
+		h.blockFetcher.ForgetWitnessPeer(id)
+	}
 	// Abort if the peer does not exist
 	peer := h.peers.peer(id)
 	if peer == nil {
@@ -730,6 +749,9 @@ func (h *handler) unregisterPeer(id string) {
 
 	h.downloader.UnregisterPeer(id)
 	h.txFetcher.Drop(id)
+	if h.blockFetcher != nil {
+		h.blockFetcher.Drop(id)
+	}
 
 	if h.peerPolicy != nil {
 		h.peerPolicy.RefreshClass(id)
@@ -946,9 +968,8 @@ func (h *handler) BroadcastTransactions(txs types.Transactions) {
 
 func (h *handler) broadcastTransactions(txs types.Transactions, onBroadcast func([]common.Hash), onAttempt ...func([]common.Hash)) bool {
 	var (
-		blobTxs        int // Number of blob transactions to announce only
-		largeTxs       int // Number of large transactions to announce only
-		conditionalTxs int
+		blobTxs  int // Number of blob transactions to announce only
+		largeTxs int // Number of large transactions to announce only
 
 		txset = make(map[*ethPeer][]common.Hash) // Set peer->hash to transfer directly
 		annos = make(map[*ethPeer][]common.Hash) // Set peer->hash to announce
@@ -959,10 +980,6 @@ func (h *handler) broadcastTransactions(txs types.Transactions, onBroadcast func
 	)
 
 	for _, tx := range txs {
-		if tx.GetOptions() != nil {
-			conditionalTxs++
-			continue
-		}
 		// Skip gossip if transaction is marked as private
 		if h.privateTxGetter != nil && h.privateTxGetter.IsTxPrivate(tx.Hash()) {
 			log.Debug("[tx-relay] skip tx broadcast for private tx", "hash", tx.Hash())
@@ -990,8 +1007,7 @@ func (h *handler) broadcastTransactions(txs types.Transactions, onBroadcast func
 
 	directCount := queueTransactions(txset, false, onBroadcast, onAttempt...)
 	annCount := queueTransactions(annos, true, onBroadcast, onAttempt...)
-	log.Debug("Distributed transactions", "plaintxs", len(txs)-blobTxs-largeTxs-conditionalTxs, "blobtxs", blobTxs, "largetxs", largeTxs,
-		"conditionaltxs", conditionalTxs,
+	log.Debug("Distributed transactions", "plaintxs", len(txs)-blobTxs-largeTxs, "blobtxs", blobTxs, "largetxs", largeTxs,
 		"bcastcount", directCount, "anncount", annCount)
 	return directCount+annCount > 0
 }
@@ -1279,8 +1295,10 @@ func (h *handler) broadcastBlockRange(state *blockRangeState) {
 	}
 	msg := state.currentRange()
 	log.Debug("Sending BlockRangeUpdate", "peers", len(peerlist), "earliest", msg.EarliestBlock, "latest", msg.LatestBlock)
+	// This runs on the chain head loop, which has to keep taking head events, so
+	// the update is queued per peer and written by the peer's own broadcaster.
 	for _, p := range peerlist {
-		p.SendBlockRangeUpdate(msg)
+		p.AsyncSendBlockRangeUpdate(msg)
 	}
 	state.prev = *state.next.Load()
 }

@@ -37,7 +37,6 @@ import (
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/stateless"
-	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/internal/ethapi/override"
@@ -3507,6 +3506,105 @@ func TestGetLatestLogsRespectsContextCancellationDuringScan(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 }
 
+// TestGetLatestLogsZeroCountsScanOneBlock verifies that explicit zero counts
+// fall back to the single-block default instead of lifting both caps.
+func TestGetLatestLogsZeroCountsScanOneBlock(t *testing.T) {
+	t.Parallel()
+
+	zero := uint64(0)
+
+	for name, opts := range map[string]LogFilterOptions{
+		"log_count":   {LogCount: &zero},
+		"block_count": {BlockCount: &zero},
+		"both":        {LogCount: &zero, BlockCount: &zero},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			// newTestBackend writes to the genesis alloc, so each subtest needs its own.
+			genesis := &core.Genesis{
+				Config: params.AllEthashProtocolChanges,
+				Alloc:  types.GenesisAlloc{},
+			}
+			base := newTestBackend(t, 10, genesis, ethash.NewFaker(), nil)
+			backend := &testBackendWithCancelAfterFirstBlockLookup{testBackend: base, cancel: func() {}}
+
+			_, err := NewBorAPI(backend).GetLatestLogs(context.Background(), FilterCriteria{}, opts)
+			require.NoError(t, err)
+			require.Equal(t, 1, backend.lookupCount)
+		})
+	}
+}
+
+// TestGetLatestLogsNonZeroCountsScanBeyondOneBlock verifies that non-zero
+// counts replace the single-block default.
+func TestGetLatestLogsNonZeroCountsScanBeyondOneBlock(t *testing.T) {
+	t.Parallel()
+
+	three := uint64(3)
+
+	for name, opts := range map[string]LogFilterOptions{
+		"log_count":   {LogCount: &three},
+		"block_count": {BlockCount: &three},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			genesis := &core.Genesis{
+				Config: params.AllEthashProtocolChanges,
+				Alloc:  types.GenesisAlloc{},
+			}
+			base := newTestBackend(t, 10, genesis, ethash.NewFaker(), nil)
+			backend := &testBackendWithCancelAfterFirstBlockLookup{testBackend: base, cancel: func() {}}
+
+			_, err := NewBorAPI(backend).GetLatestLogs(context.Background(), FilterCriteria{}, opts)
+			require.NoError(t, err)
+			require.Greater(t, backend.lookupCount, 1)
+		})
+	}
+}
+
+type testBackendWithLogQueryLimit struct {
+	Backend
+	limit int
+}
+
+func (b testBackendWithLogQueryLimit) RPCLogQueryLimit() int { return b.limit }
+
+// TestBorLogsApplyLogQueryLimit verifies that bor_getLogs and bor_getLatestLogs
+// cap addresses and topics per position at the configured LogQueryLimit.
+func TestBorLogsApplyLogQueryLimit(t *testing.T) {
+	t.Parallel()
+
+	api := NewBorAPI(testBackendWithLogQueryLimit{limit: 2})
+	terms := []common.Hash{{1}, {2}, {3}}
+
+	for name, crit := range map[string]FilterCriteria{
+		"addresses":       {Addresses: []common.Address{{1}, {2}, {3}}},
+		"topics":          {Topics: [][]common.Hash{terms}},
+		"second position": {Topics: [][]common.Hash{nil, terms}},
+	} {
+		_, err := api.GetLogs(context.Background(), crit)
+		require.ErrorIs(t, err, errExceedLogQueryLimit, "bor_getLogs %s", name)
+
+		_, err = api.GetLatestLogs(context.Background(), crit, LogFilterOptions{})
+		require.ErrorIs(t, err, errExceedLogQueryLimit, "bor_getLatestLogs %s", name)
+	}
+}
+
+// TestBorLogQueryLimitBoundary verifies that criteria exactly at the limit are
+// accepted and that a limit of 0 disables the check.
+func TestBorLogQueryLimitBoundary(t *testing.T) {
+	t.Parallel()
+
+	terms := []common.Hash{{1}, {2}, {3}}
+	crit := FilterCriteria{Addresses: []common.Address{{1}, {2}, {3}}, Topics: [][]common.Hash{terms}}
+
+	for limit, wantErr := range map[int]error{3: nil, 0: nil, 2: errExceedLogQueryLimit} {
+		require.ErrorIs(t, NewBorAPI(testBackendWithLogQueryLimit{limit: limit}).checkLogQueryLimit(crit), wantErr, "limit %d", limit)
+	}
+}
+
 // TestGetLogsLogCopySafety verifies that returned logs are copies,
 // not shared pointers to cached receipt data.
 func TestGetLogsLogCopySafety(t *testing.T) {
@@ -3925,6 +4023,12 @@ func TestGetLatestLogsLogCopySafety(t *testing.T) {
 func TestFilterCriteriaUnmarshalJSON(t *testing.T) {
 	t.Parallel()
 
+	const testFilterTopic = `"0x1111111111111111111111111111111111111111111111111111111111111111"`
+
+	list := func(item string, n int) string {
+		return strings.TrimSuffix(strings.Repeat(item+",", n), ",")
+	}
+
 	tests := []struct {
 		name    string
 		input   string
@@ -3942,6 +4046,34 @@ func TestFilterCriteriaUnmarshalJSON(t *testing.T) {
 					t.Errorf("ToBlock = %v, want 10", fc.ToBlock)
 				}
 			},
+		},
+		{
+			name:  "max topic positions",
+			input: `{"topics":[null,null,null,null]}`,
+			check: func(t *testing.T, fc FilterCriteria) {
+				if len(fc.Topics) != maxFilterTopics {
+					t.Errorf("Topics length = %d, want %d", len(fc.Topics), maxFilterTopics)
+				}
+			},
+		},
+		{
+			name:    "too many topic positions",
+			input:   `{"topics":[[],[],[],[],[]]}`,
+			wantErr: errExceedMaxTopics.Error(),
+		},
+		{
+			name:  "max topics in one position",
+			input: `{"topics":[[` + list(testFilterTopic, maxFilterSubTopics) + `]]}`,
+			check: func(t *testing.T, fc FilterCriteria) {
+				if len(fc.Topics[0]) != maxFilterSubTopics {
+					t.Errorf("Topics[0] length = %d, want %d", len(fc.Topics[0]), maxFilterSubTopics)
+				}
+			},
+		},
+		{
+			name:    "too many topics in one position",
+			input:   `{"topics":[null,[` + list(testFilterTopic, maxFilterSubTopics+1) + `]]}`,
+			wantErr: errExceedMaxTopics.Error(),
 		},
 		{
 			name:  "pending flag",
@@ -4591,30 +4723,4 @@ func TestSystemTxGasCapBypass(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestSendRawTransactionConditionalFlag(t *testing.T) {
-	backend := newTestBackend(t, 1, &core.Genesis{Config: params.TestChainConfig, Alloc: types.GenesisAlloc{}}, ethash.NewFaker(), nil)
-
-	key, _ := crypto.GenerateKey()
-	tx, err := types.SignNewTx(key, types.LatestSigner(params.TestChainConfig), &types.LegacyTx{
-		Gas:      21000,
-		GasPrice: big.NewInt(params.GWei),
-		To:       &common.Address{0x1},
-	})
-	require.NoError(t, err)
-	raw, err := tx.MarshalBinary()
-	require.NoError(t, err)
-	options := types.OptionsPIP15{KnownAccounts: types.KnownAccounts{common.Address{0xaa}: {Storage: map[common.Hash]common.Hash{}}}}
-
-	// Off by default: refused before decoding, nothing reaches the pool.
-	_, err = NewBorAPI(backend).SendRawTransactionConditional(context.Background(), hexutil.Bytes{0xde, 0xad}, options)
-	require.ErrorIs(t, err, txpool.ErrConditionalTxsDisabled)
-	require.Nil(t, backend.sentTx)
-
-	backend.conditionalTxsEnabled = true
-	hash, err := NewBorAPI(backend).SendRawTransactionConditional(context.Background(), raw, options)
-	require.NoError(t, err)
-	require.Equal(t, tx.Hash(), hash)
-	require.NotNil(t, backend.sentTx.GetOptions())
 }

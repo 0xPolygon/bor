@@ -42,7 +42,7 @@ func TestPrivateTxTrackedResubmission(t *testing.T) {
 	pool, tx := newPrivateRetryPool(t)
 	store := NewPrivateTxStore()
 	defer store.Close()
-	tracker := locals.New("", time.Minute, params.TestChainConfig, pool)
+	tracker := locals.New("", time.Minute, locals.Limits{}, params.TestChainConfig, pool)
 	store.Add(tx.Hash())
 	require.NoError(t, pool.Add([]*types.Transaction{tx}, true)[0])
 	tracker.Track(tx)

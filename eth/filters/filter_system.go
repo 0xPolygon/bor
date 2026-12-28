@@ -207,6 +207,7 @@ type subscription struct {
 	typ           Type
 	created       time.Time
 	logsCrit      ethereum.FilterQuery
+	logsMatcher   *logMatcher
 	logs          chan []*types.Log
 	txs           chan []*types.Transaction
 	headers       chan *types.Header
@@ -381,16 +382,17 @@ func (es *EventSystem) SubscribeLogs(crit ethereum.FilterQuery, logs chan []*typ
 // given criteria to the given logs channel.
 func (es *EventSystem) subscribeLogs(crit ethereum.FilterQuery, logs chan []*types.Log) *Subscription {
 	sub := &subscription{
-		id:        rpc.NewID(),
-		typ:       LogsSubscription,
-		logsCrit:  crit,
-		created:   time.Now(),
-		logs:      logs,
-		txs:       make(chan []*types.Transaction),
-		headers:   make(chan *types.Header),
-		receipts:  make(chan []*ReceiptWithTx),
-		installed: make(chan struct{}),
-		err:       make(chan error),
+		id:          rpc.NewID(),
+		typ:         LogsSubscription,
+		logsCrit:    crit,
+		logsMatcher: newLogMatcher(crit.Addresses, crit.Topics),
+		created:     time.Now(),
+		logs:        logs,
+		txs:         make(chan []*types.Transaction),
+		headers:     make(chan *types.Header),
+		receipts:    make(chan []*ReceiptWithTx),
+		installed:   make(chan struct{}),
+		err:         make(chan error),
 	}
 
 	return es.subscribe(sub)
@@ -463,7 +465,7 @@ func (es *EventSystem) handleLogs(filters filterIndex, ev []*types.Log) {
 	}
 
 	for _, f := range filters[LogsSubscription] {
-		matchedLogs := filterLogs(ev, f.logsCrit.FromBlock, f.logsCrit.ToBlock, f.logsCrit.Addresses, f.logsCrit.Topics)
+		matchedLogs := filterLogsFunc(ev, f.logsCrit.FromBlock, f.logsCrit.ToBlock, f.logsMatcher.matches)
 		if len(matchedLogs) > 0 {
 			f.logs <- matchedLogs
 		}
@@ -476,7 +478,7 @@ func (es *EventSystem) handlePendingLogs(filters filterIndex, ev []*types.Log) {
 	}
 
 	for _, f := range filters[PendingLogsSubscription] {
-		matchedLogs := filterLogs(ev, nil, f.logsCrit.ToBlock, f.logsCrit.Addresses, f.logsCrit.Topics)
+		matchedLogs := filterLogsFunc(ev, nil, f.logsCrit.ToBlock, f.logsMatcher.matches)
 		if len(matchedLogs) > 0 {
 			f.logs <- matchedLogs
 		}

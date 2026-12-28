@@ -5790,44 +5790,42 @@ func TestRebroadcastLoopIntegration(t *testing.T) {
 	}
 }
 
-// TestDroppedConditionalTxDemotesFollowers: when a conditional (PIP-15) tx is
-// dropped from the middle of the pending list because its options no longer
-// hold, the account's higher-nonce transactions behind it are no longer
-// executable and must be moved back to the queue, exactly as Filter does for
-// unpayable transactions. Leaving them in pending strands them behind a nonce
-// gap that only the front-of-list check would catch.
-func TestDroppedConditionalTxDemotesFollowers(t *testing.T) {
-	t.Parallel()
+// The pending gauge must fall by every transaction demoteUnexecutables takes
+// out of pending: stale nonces, unpayable ones and the ones queued behind them.
+// Not parallel: the gauge is global, and parallel tests only start once the
+// sequential ones are done.
+func TestDemoteUnexecutablesPendingGauge(t *testing.T) {
+	pool, key := setupPool()
+	defer pool.Close()
 
-	pool, key := setupConditionalPool(t, true, DefaultConfig.ConditionalSlots)
+	account := crypto.PubkeyToAddress(key.PublicKey)
+	testAddBalance(pool, account, big.NewInt(1000))
 
-	// The test chain's head has Time == 0, so a TimestampMin of 1 is a
-	// condition that never holds once the pool re-validates the options.
-	first := transaction(0, 100000, key)
-	conditional := transaction(1, 100000, key)
-	minTs := uint64(1)
-	conditional.PutOptions(&types.OptionsPIP15{TimestampMin: &minTs})
-	follower := transaction(2, 100000, key)
+	txs := []*types.Transaction{
+		transaction(0, 100, key),  // stale once the nonce moves to 1
+		transaction(1, 100, key),  // stays pending
+		transaction(2, 1000, key), // costs 1100, more than the balance
+		transaction(3, 100, key),  // queued again behind the dropped tx
+	}
+	for _, tx := range txs {
+		pool.all.Add(tx)
+		pool.priced.Put(tx, pool.priced.reheaps.Load())
+		pool.promoteTx(account, tx.Hash(), tx)
+	}
+	testSetNonce(pool, account, 1)
 
-	if errs := pool.addRemotesSync([]*types.Transaction{first, conditional, follower}); errs[0] != nil || errs[1] != nil || errs[2] != nil {
-		t.Fatalf("failed to add transactions: %v", errs)
-	}
-	if pending, queued := pool.Stats(); pending != 3 || queued != 0 {
-		t.Fatalf("before reset: pending %d, queued %d, want 3 pending", pending, queued)
-	}
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	before := pendingGauge.Snapshot().Value()
+	pool.demoteUnexecutables()
 
-	<-pool.requestReset(nil, nil)
-
-	if pool.all.Get(conditional.Hash()) != nil {
-		t.Fatalf("conditional transaction with an unsatisfiable option should have been dropped")
+	if got := before - pendingGauge.Snapshot().Value(); got != 3 {
+		t.Fatalf("pending gauge dropped by %d, want 3", got)
 	}
-	if pool.all.Get(follower.Hash()) == nil {
-		t.Fatalf("follower transaction should still be in the pool")
+	if pending := pool.pending[account].Len(); pending != 1 {
+		t.Fatalf("pending transactions = %d, want 1", pending)
 	}
-	if pending, queued := pool.Stats(); pending != 1 || queued != 1 {
-		t.Fatalf("after reset: pending %d, queued %d, want nonce 0 pending and the follower demoted to the queue", pending, queued)
-	}
-	if err := validatePoolInternals(pool); err != nil {
-		t.Fatalf("pool internal state corrupted: %v", err)
+	if list, _ := pool.queue.get(account); list == nil || list.Len() != 1 {
+		t.Fatal("transaction behind the dropped one was not queued again")
 	}
 }

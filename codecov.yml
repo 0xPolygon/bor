@@ -17,7 +17,11 @@ comment:
   require_changes: false
 
 ignore:
-  - "consensus/bor/genesis_contract_mock.go"
-  - "consensus/bor/span_mock.go"
-  - "eth/peer_mock.go"
-
+  - "**/*_mock.go"
+  - "**/mocks/**"
+  - "**/*.pb.go"
+  - "**/gen_*.go"
+  - "eth/filters/IBackend.go"
+  - "eth/filters/IBatch.go"
+  - "eth/filters/IDatabase.go"
+  - "eth/filters/IIterator.go"

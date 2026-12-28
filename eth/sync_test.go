@@ -45,10 +45,8 @@ func TestSyncTransactionsFiltersNonGossipable(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				pool := newTestTxPool()
 				public := types.NewTx(&types.LegacyTx{})
-				conditional := types.NewTx(&types.LegacyTx{Nonce: 1})
-				private := types.NewTx(&types.LegacyTx{Nonce: 2})
-				conditional.PutOptions(new(types.OptionsPIP15))
-				pool.pool[conditional.Hash()], pool.pool[private.Hash()] = conditional, private
+				private := types.NewTx(&types.LegacyTx{Nonce: 1})
+				pool.pool[private.Hash()] = private
 				if includePublic {
 					pool.pool[public.Hash()] = public
 				}
@@ -62,7 +60,7 @@ func TestSyncTransactionsFiltersNonGossipable(t *testing.T) {
 				defer peer.Close()
 				h.syncTransactions(peer)
 				synctest.Wait()
-				if peer.KnownTransaction(conditional.Hash()) || peer.KnownTransaction(private.Hash()) {
+				if peer.KnownTransaction(private.Hash()) {
 					t.Fatal("initial sync marked a non-gossipable transaction known")
 				}
 				if peer.KnownTransaction(public.Hash()) != includePublic {
@@ -503,13 +501,18 @@ func TestChainSyncerShutdownReturnsWithoutPendingSync(t *testing.T) {
 
 func newChainSyncerTestHandler(t *testing.T) (*handler, func()) {
 	t.Helper()
+	return newChainSyncerTestHandlerWithConfig(t, nil)
+}
+
+func newChainSyncerTestHandlerWithConfig(t *testing.T, config *core.BlockChainConfig) (*handler, func()) {
+	t.Helper()
 
 	db := rawdb.NewMemoryDatabase()
 	genesis := &core.Genesis{
 		Config: params.TestChainConfig,
 		Alloc:  types.GenesisAlloc{testAddr: {Balance: big.NewInt(1000000)}},
 	}
-	chain, err := core.NewBlockChain(db, genesis, ethash.NewFaker(), nil)
+	chain, err := core.NewBlockChain(db, genesis, ethash.NewFaker(), config)
 	if err != nil {
 		t.Fatal(err)
 	}

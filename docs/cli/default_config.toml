@@ -13,6 +13,9 @@ ancient = ""
 keystore = ""
 "rpc.batch-request-limit" = 1000
 "rpc.batch-response-max-size" = 25000000
+"rpc.unwritten-response-max-size" = 268435456
+"rpc.conn-pending-write-limit" = 64
+"rpc.conn-pending-write-max-size" = 33554432
 "rpc.returndatalimit" = 100000
 syncmode = "full"
 gcmode = "full"
@@ -22,6 +25,7 @@ snapshot = true
 ethstats = ""
 disable-blind-fork-validation = false
 max-blind-fork-validation-limit = 256
+max-validation-threshold = 1024
 devfakeauthor = false
 
 ["eth.requiredblocks"]
@@ -34,11 +38,17 @@ devfakeauthor = false
   enable-block-tracking = false
 
 [p2p]
+  peer-request-burst = 128
+  peer-gossip-burst = 64
+  peer-hash-burst = 256
+  peer-byte-burst = 67108864
+  peer-reputation = true
+  peer-reputation-per-peer-metrics = false
   peer-idle-eviction = true
-  peer-idle-occupancy-threshold = 75
-  peer-idle-grace-period = "10m"
+  peer-idle-grace-period = "10m0s"
   peer-idle-max-removals = 1
-  peer-idle-reconnect-cooldown = "5m"
+  peer-idle-reconnect-cooldown = "5m0s"
+  peer-idle-occupancy-threshold = 75
   maxpeers = 50
   maxpendpeers = 50
   bind = "0.0.0.0"
@@ -61,10 +71,19 @@ devfakeauthor = false
     static-nodes = []
     trusted-nodes = []
     dns = []
+  [p2p.blockfetcher]
+    witness-peer-limit = 16
+    witness-max-mb = 256
+    witness-max-entries = 1024
+    announce-peer-limit = 256
+    queue-peer-limit = 192
+    queue-max-mb = 256
+    header-peer-max-kb = 1024
+    header-max-mb = 64
 
 [heimdall]
   url = "http://localhost:1317"
-  timeout = "5s"
+  timeout = "30s"
   "bor.without" = false
   grpc-address = ""
   ws-address = ""
@@ -77,6 +96,8 @@ devfakeauthor = false
   nolocals = false
   journal = "transactions.rlp"
   rejournal = "1h0m0s"
+  accountlocals = 1024
+  globallocals = 16384
   pricelimit = 25000000000
   pricebump = 10
   accountslots = 16
@@ -85,9 +106,7 @@ devfakeauthor = false
   globalqueue = 131072
   lifetime = "3h0m0s"
   strandedlifetime = "3h0m0s"
-  conditional = false
-  conditionallifetime = "5m0s"
-  conditionalslots = 10000
+  basefeefloor = false
   filtered-addresses = ""
   filter-reload = "1m0s"
   rebroadcast = true
@@ -128,6 +147,8 @@ devfakeauthor = false
   txfeecap = 1.0
   logquerylimit = 1000
   rangelimit = 0
+  "vmtrace.maxcallmem" = 16777216
+  "vmtrace.maxmem" = 1073741824
   allow-unprotected-txs = false
   enabledeprecatedpersonal = false
   enabletrace = false
@@ -276,6 +297,8 @@ devfakeauthor = false
   warn_goroutine_threshold = 0
   min_peer_threshold = 0
   warn_peer_threshold = 0
+  max_head_age = "0s"
+  critical_returns_503 = false
 
 [relay]
   enable-preconfs = false

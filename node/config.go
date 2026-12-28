@@ -209,6 +209,17 @@ type Config struct {
 	// BatchResponseMaxSize is the maximum number of bytes returned from a batched rpc call.
 	BatchResponseMaxSize int `toml:",omitempty"`
 
+	// UnwrittenResponseMaxSize is the number of response bytes each RPC server may
+	// be writing after their calls handed back their execution slots. A response
+	// that doesn't fit keeps its slot until written; 0 keeps it for every write.
+	UnwrittenResponseMaxSize int `toml:",omitempty"`
+
+	// ConnPendingWriteLimit and ConnPendingWriteMaxSize bound the answers, and
+	// their bytes, a WebSocket or IPC connection may have waiting to be written
+	// before the server stops reading from it (0 for no limit).
+	ConnPendingWriteLimit   int `toml:",omitempty"`
+	ConnPendingWriteMaxSize int `toml:",omitempty"`
+
 	// JWTSecret is the path to the hex-encoded jwt secret.
 	JWTSecret string `toml:",omitempty"`
 
@@ -589,4 +600,12 @@ func (c *Config) warnOnce(w *bool, format string, args ...interface{}) {
 	l.Warn(fmt.Sprintf(format, args...))
 
 	*w = true
+}
+
+func (c *Config) responseLimits() responseLimits {
+	return responseLimits{
+		unwrittenMaxSize: c.UnwrittenResponseMaxSize,
+		connWrites:       c.ConnPendingWriteLimit,
+		connMaxSize:      c.ConnPendingWriteMaxSize,
+	}
 }

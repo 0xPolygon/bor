@@ -816,7 +816,13 @@ func (w *worker) pending() (*types.Block, types.Receipts, *state.StateDB) {
 		return nil, nil, nil
 	}
 
-	return w.snapshotBlock, w.snapshotReceipts, w.snapshotState.Copy()
+	// The copy goes to RPC callers. Keep them off the miner's prefetcher,
+	// which they could otherwise terminate early or feed extra tasks; the
+	// miner still owns and stops it.
+	pending := w.snapshotState.Copy()
+	pending.DetachPrefetcher()
+
+	return w.snapshotBlock, w.snapshotReceipts, pending
 }
 
 // pendingBlock returns pending block. The returned block can be nil in case the
@@ -1913,31 +1919,6 @@ mainloop:
 		// Error may be ignored here. The error has already been checked
 		// during transaction acceptance in the transaction pool.
 		from, _ := types.Sender(env.signer, tx)
-
-		// not prioritising conditional transaction, yet.
-		//nolint:nestif
-		if options := tx.GetOptions(); options != nil {
-			if err := env.header.ValidateBlockNumberOptionsPIP15(options.BlockNumberMin, options.BlockNumberMax); err != nil {
-				log.Trace("Dropping conditional transaction", "from", from, "hash", tx.Hash(), "reason", err)
-				txs.Pop()
-
-				continue
-			}
-
-			if err := env.header.ValidateTimestampOptionsPIP15(options.TimestampMin, options.TimestampMax); err != nil {
-				log.Trace("Dropping conditional transaction", "from", from, "hash", tx.Hash(), "reason", err)
-				txs.Pop()
-
-				continue
-			}
-
-			if err := env.state.ValidateKnownAccounts(options.KnownAccounts); err != nil {
-				log.Trace("Dropping conditional transaction", "from", from, "hash", tx.Hash(), "reason", err)
-				txs.Pop()
-
-				continue
-			}
-		}
 
 		// Check whether the tx is replay protected. If we're not in the EIP155 hf
 		// phase, start ignoring the sender until we do.

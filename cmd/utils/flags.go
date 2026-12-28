@@ -659,7 +659,7 @@ var (
 	}
 	RPCGlobalLogQueryLimit = &cli.IntFlag{
 		Name:     "rpc.logquerylimit",
-		Usage:    "Maximum number of alternative addresses or topics allowed per search position in eth_getLogs filter criteria (0 = no cap)",
+		Usage:    "Maximum number of alternative addresses or topics allowed per search position in eth_getLogs, bor_getLogs and bor_getLatestLogs filter criteria (0 = no cap)",
 		Value:    ethconfig.Defaults.LogQueryLimit,
 		Category: flags.APICategory,
 	}
@@ -2253,13 +2253,9 @@ func RegisterFilterAPI(stack *node.Node, backend ethapi.Backend, ethcfg *ethconf
 		RangeLimit:    ethcfg.RPCBlockRangeLimit,
 	})
 
-	filterAPI := filters.NewFilterAPI(filterSystem, ethcfg.BorLogs)
-	// avoiding constructor changed by introducing new method to set genesis
-	filterAPI.SetChainConfig(ethcfg.Genesis.Config)
-
 	stack.RegisterAPIs([]rpc.API{{
 		Namespace: "eth",
-		Service:   filterAPI,
+		Service:   filters.NewFilterAPI(filterSystem, ethcfg.BorLogs),
 	}})
 
 	return filterSystem

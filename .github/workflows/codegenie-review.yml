@@ -50,13 +50,18 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
-      - uses: 0xPolygon/codegenie@286f3c6645a423b3ab0cdd66f2713d68ed195928  # v0.8.0
+      - uses: 0xPolygon/codegenie@0eaf839c0f75fe3356f11ac0a2babde15185fea5 # v0.12.0
         with:
-          model: "anthropic/claude-opus-5:high"
+          model: "anthropic/claude-opus-5-5:high"
           llm-api-key: ${{ secrets.CLAUDE_API_KEY }}
           trigger-phrase: "codegenie review"
           post-inline-comments: "true"
+          # codegenie skips every bot commenter that isn't listed here.
+          # pos-pr-bot is the PoS team's PR-tracking GitHub App: it posts the
+          # trigger phrase on high-risk PRs and never approves or merges.
+          allowed-users: "pos-pr-bot[bot]"

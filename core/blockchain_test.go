@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	gomath "math"
@@ -5760,6 +5761,87 @@ func TestRewindRechecksStaleVerdict(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// afterGetDB runs a hook after each key read, so a test can hold a reader
+// between its database read and what it does with the result.
+type afterGetDB struct {
+	ethdb.Database
+	afterGet func(key []byte)
+}
+
+func (db *afterGetDB) Get(key []byte) ([]byte, error) {
+	val, err := db.Database.Get(key)
+	db.afterGet(key)
+
+	return val, err
+}
+
+// A block read from the database just before a rewind deletes it must not be
+// in the block cache once the rewind is done: the import would take it for a
+// known block and never write it again.
+func TestRewindLeavesNoDeletedBlockInCache(t *testing.T) {
+	engine := ethash.NewFaker()
+	genesis := &Genesis{Config: params.TestChainConfig, BaseFee: big.NewInt(params.InitialBaseFee)}
+
+	_, blocks, _ := GenerateChainWithGenesis(genesis, engine, 6, nil)
+	last := blocks[len(blocks)-1]
+	hash, number := last.Hash(), last.NumberU64()
+
+	// The body is the last thing GetBlock reads: "b" + number + hash.
+	bodyKey := append(binary.BigEndian.AppendUint64([]byte("b"), number), hash.Bytes()...)
+
+	var (
+		hold    atomic.Bool
+		read    = make(chan struct{})
+		release = make(chan struct{})
+	)
+
+	db := &afterGetDB{Database: rawdb.NewMemoryDatabase(), afterGet: func(key []byte) {
+		if bytes.Equal(key, bodyKey) && hold.CompareAndSwap(true, false) {
+			close(read)
+			<-release
+		}
+	}}
+
+	chain, err := NewBlockChain(db, genesis, engine, DefaultConfig())
+	if err != nil {
+		t.Fatalf("failed to create blockchain: %v", err)
+	}
+	defer chain.Stop()
+
+	if _, err := chain.InsertChain(blocks, false); err != nil {
+		t.Fatalf("insert chain: %v", err)
+	}
+
+	hold.Store(true)
+
+	fetched := make(chan *types.Block)
+	go func() { fetched <- chain.GetBlock(hash, number) }()
+
+	<-read
+
+	if err := chain.SetHead(number - 1); err != nil {
+		t.Fatalf("rewind: %v", err)
+	}
+
+	close(release)
+
+	if block := <-fetched; block == nil || block.Hash() != hash {
+		t.Fatal("the read that preceded the rewind must still return the block")
+	}
+
+	if chain.HasBlock(hash, number) {
+		t.Fatal("a block the rewind deleted must not be reported as present")
+	}
+
+	if _, err := chain.InsertChain([]*types.Block{last}, false); err != nil {
+		t.Fatalf("re-import after the rewind: %v", err)
+	}
+
+	if chain.GetBlock(hash, number) == nil || !chain.blockCache.Contains(hash) {
+		t.Fatal("a block read after the rewind must be cached")
 	}
 }
 

@@ -69,12 +69,17 @@ func retainTxPropagation(queue []common.Hash, batch *txPropagation, limit int, f
 	return queue
 }
 
-// broadcastBlocks is a write loop that multiplexes blocks and block announcements
-// to the remote peer. The goal is to have an async writer that does not lock up
-// node internals and at the same time rate limits queued data.
+// broadcastBlocks is a write loop that multiplexes blocks, block announcements
+// and block range updates to the remote peer. The goal is to have an async writer
+// that does not lock up node internals and at the same time rate limits queued data.
 func (p *Peer) broadcastBlocks() {
 	for {
 		select {
+		case <-p.blockRangeReady:
+			if err := p.sendQueuedBlockRange(); err != nil {
+				return
+			}
+
 		case prop := <-p.queuedBlocks:
 			if err := p.SendNewBlock(prop.block, prop.td); err != nil {
 				return
@@ -112,11 +117,7 @@ func (p *Peer) broadcastTransactions() {
 				size        common.StorageSize
 			)
 			for i := 0; i < len(queue) && size < maxTxPacketSize; i++ {
-				tx := p.txpool.Get(queue[i])
-
-				// BOR specific - DO NOT REMOVE
-				// Skip PIP-15 bundled transactions
-				if tx != nil && tx.GetOptions() == nil {
+				if tx := p.txpool.Get(queue[i]); tx != nil {
 					txs = append(txs, tx)
 					size += common.StorageSize(tx.Size())
 				}
@@ -175,11 +176,7 @@ func (p *Peer) announceTransactions() {
 				size         common.StorageSize
 			)
 			for count = 0; count < len(queue) && size < maxTxPacketSize; count++ {
-				tx := p.txpool.Get(queue[count])
-				meta := p.txpool.GetMetadata(queue[count])
-				// BOR specific - DO NOT REMOVE
-				// Skip PIP-15 bundled transactions
-				if tx != nil && meta != nil && tx.GetOptions() == nil {
+				if meta := p.txpool.GetMetadata(queue[count]); meta != nil {
 					pending = append(pending, queue[count])
 					pendingTypes = append(pendingTypes, meta.Type)
 					pendingSizes = append(pendingSizes, uint32(meta.Size))
