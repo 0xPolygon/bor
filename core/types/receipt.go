@@ -419,13 +419,15 @@ func (rs Receipts) DeriveFields(config *params.ChainConfig, blockHash common.Has
 		if i > 0 {
 			cumulativeGasUsed = rs[i-1].CumulativeGasUsed
 		}
+		// Stored receipts that weren't produced locally can carry a decreasing
+		// cumulative gas; report zero rather than a wrapped value.
 		rs[i].DeriveFields(signer, DeriveReceiptContext{
 			BlockHash:    blockHash,
 			BlockNumber:  blockNumber,
 			BlockTime:    blockTime,
 			BaseFee:      baseFee,
 			BlobGasPrice: blobGasPrice,
-			GasUsed:      rs[i].CumulativeGasUsed - cumulativeGasUsed,
+			GasUsed:      rs[i].CumulativeGasUsed - min(rs[i].CumulativeGasUsed, cumulativeGasUsed),
 			LogIndex:     logIndex,
 			Tx:           txs[i],
 			TxIndex:      uint(i),

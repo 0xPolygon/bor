@@ -34,6 +34,10 @@ var (
 
 	errSideChainReceipts = errors.New("side blocks can't be accepted as ancient chain data")
 
+	// errNonCanonicalBlock is returned when snap sync tries to commit a pivot
+	// block that the header chain's fork choice didn't select.
+	errNonCanonicalBlock = errors.New("block is not on the canonical header chain")
+
 	// ErrStatelessStateRootMismatch indicates a mismatch between locally computed
 	// state root and the cross-validated (remote) state root during stateless
 	// self-validation.

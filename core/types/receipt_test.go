@@ -576,3 +576,19 @@ func clearComputedFieldsOnLogs(logs []*Log) []*Log {
 
 	return l
 }
+
+func TestDeriveFieldsDecreasingCumulativeGas(t *testing.T) {
+	receipts := clearComputedFieldsOnReceipts(getTestReceipts())
+	receipts[1].CumulativeGasUsed = receipts[0].CumulativeGasUsed - 1
+
+	err := Receipts(receipts).DeriveFields(params.TestChainConfig, blockHash, blockNumber.Uint64(), blockTime, big.NewInt(1000), big.NewInt(920), txs)
+	if err != nil {
+		t.Fatalf("DeriveFields(...) = %v, want <nil>", err)
+	}
+	if receipts[1].GasUsed != 0 {
+		t.Fatalf("receipt 1 gas used = %d, want 0", receipts[1].GasUsed)
+	}
+	if want := receipts[2].CumulativeGasUsed - receipts[1].CumulativeGasUsed; receipts[2].GasUsed != want {
+		t.Fatalf("receipt 2 gas used = %d, want %d", receipts[2].GasUsed, want)
+	}
+}
