@@ -18,6 +18,7 @@ package eth
 
 import (
 	mrand "math/rand"
+	"net/netip"
 	"slices"
 	"sync"
 	"time"
@@ -27,6 +28,7 @@ import (
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/metrics"
 	"github.com/ethereum/go-ethereum/p2p"
+	"github.com/ethereum/go-ethereum/p2p/netutil"
 )
 
 const (
@@ -60,6 +62,8 @@ type dropper struct {
 	peersFunc       getPeersFunc
 	syncingFunc     getSyncingFunc
 
+	tempDisableInboundFunc func(remoteIP netip.Addr) error
+
 	// peerDropTimer introduces churn if we are close to limit capacity.
 	// We handle Dialed and Inbound connections separately
 	peerDropTimer *time.Timer
@@ -92,6 +96,7 @@ func newDropper(maxDialPeers, maxInboundPeers int) *dropper {
 func (cm *dropper) Start(srv *p2p.Server, syncingFunc getSyncingFunc) {
 	cm.peersFunc = srv.Peers
 	cm.syncingFunc = syncingFunc
+	cm.tempDisableInboundFunc = srv.TempDisableInbound
 	cm.wg.Add(1)
 	go cm.loop()
 }
@@ -120,6 +125,7 @@ func (cm *dropper) dropRandomPeer() bool {
 	if len(droppable) > 0 {
 		p := droppable[mrand.Intn(len(droppable))]
 		log.Debug("Dropper: dropping random peer", "peer", p.ID(), "inbound", p.Inbound(), "duration", common.PrettyDuration(p.Lifetime()), "peercountbefore", len(peers))
+		_ = cm.tempDisableInboundFunc(netutil.AddrAddr(p.RemoteAddr()))
 		p.Disconnect(p2p.DiscUselessPeer)
 		if p.Inbound() {
 			droppedInbound.Mark(1)
@@ -176,3 +182,4 @@ func (cm *dropper) loop() {
 		}
 	}
 }
+
