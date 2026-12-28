@@ -968,6 +968,39 @@ func (b testBackend) IsParallelImportActive() bool {
 	return false
 }
 
+func TestApplyMessageWithEVMPreservesCancellation(t *testing.T) {
+	statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+	if err != nil {
+		t.Fatal(err)
+	}
+	evm := vm.NewEVM(vm.BlockContext{
+		CanTransfer: core.CanTransfer,
+		Transfer:    core.Transfer,
+		BlockNumber: big.NewInt(1),
+		BaseFee:     new(big.Int),
+		BlobBaseFee: new(big.Int),
+	}, statedb, params.TestChainConfig, vm.Config{NoBaseFee: true})
+	to := common.Address{}
+	msg := &core.Message{
+		To:                    &to,
+		Value:                 new(big.Int),
+		GasLimit:              21000,
+		GasPrice:              new(big.Int),
+		GasFeeCap:             new(big.Int),
+		GasTipCap:             new(big.Int),
+		SkipNonceChecks:       true,
+		SkipTransactionChecks: true,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	evm.Cancel()
+
+	_, err = applyMessageWithEVM(ctx, evm, msg, 0, new(core.GasPool).AddGas(21000))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("EVM abort lost context cancellation: %v", err)
+	}
+}
+
 func TestEstimateGas(t *testing.T) {
 	t.Parallel()
 	// Initialize test accounts

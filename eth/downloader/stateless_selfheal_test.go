@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
@@ -461,6 +462,20 @@ func TestImportBlockResultsStateless(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("shutdown interrupt is not logged as import failure", func(t *testing.T) {
+		chain := &fakeStatelessChain{results: []error{consensus.NewEngineStoppedError(context.Canceled)}}
+		d, _ := newHealDownloader(t, chain, true)
+		var output bytes.Buffer
+		previousLogger := log.Root()
+		log.SetDefault(log.NewLogger(log.NewTerminalHandlerWithLevel(&output, log.LevelInfo, false)))
+		defer log.SetDefault(previousLogger)
+
+		_ = d.importBlockResultsStateless(results)
+		if bytes.Contains(output.Bytes(), []byte("Stateless block import failed")) {
+			t.Fatalf("shutdown interrupt logged as import failure: %s", output.String())
+		}
+	})
 
 	t.Run("failed", func(t *testing.T) {
 		chain := &fakeStatelessChain{results: []error{errors.New("boom")}}

@@ -125,6 +125,38 @@ func TestWitnessManagerCreation(t *testing.T) {
 	}
 }
 
+func TestWitnessCacheExpiresAtIndividualDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tw := newTestWitnessManager()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			tw.manager.runWitnessCache()
+		}()
+
+		tw.manager.witnessCache.Set(common.Hash{0}, &cachedWitness{}, witnessCacheTTL-time.Second)
+		time.Sleep(witnessCacheTTL + time.Nanosecond)
+		synctest.Wait()
+		if evictions := tw.manager.witnessCache.Metrics().Evictions; evictions != 1 {
+			tw.Close()
+			<-done
+			t.Fatalf("control witness evictions = %d, want 1", evictions)
+		}
+
+		tw.manager.witnessCache.Set(common.Hash{1}, &cachedWitness{}, 0)
+		time.Sleep(witnessCacheTTL - time.Nanosecond)
+		synctest.Wait()
+		time.Sleep(2 * time.Nanosecond)
+		synctest.Wait()
+
+		if evictions := tw.manager.witnessCache.Metrics().Evictions; evictions != 2 {
+			t.Errorf("expired witness evictions = %d, want 2", evictions)
+		}
+		tw.Close()
+		<-done
+	})
+}
+
 // TestWitnessManagerLifecycle tests start and stop functionality
 func TestWitnessManagerLifecycle(t *testing.T) {
 	tw := newTestWitnessManager()

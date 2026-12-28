@@ -430,9 +430,9 @@ func (s *SpanStore) Close() {
 }
 
 // Wait for a new span whose selected producers are different from the current header author
-func (s *SpanStore) waitForNewSpan(targetBlockNumber uint64, currentHeaderAuthor common.Address, timeout time.Duration) (bool, error) {
+func (s *SpanStore) waitForNewSpan(ctx context.Context, targetBlockNumber uint64, currentHeaderAuthor common.Address, timeout time.Duration) (bool, error) {
 	delay := 200 * time.Millisecond
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	currentSpan, err := s.spanByBlockNumber(ctx, targetBlockNumber)

@@ -3639,6 +3639,7 @@ func TestSnapshotApply_SprintEndValidatorChange(t *testing.T) {
 	b := &Bor{
 		chainConfig: chainCfg,
 		config:      borCfg,
+		ctx:         context.Background(),
 		spanStore:   NewSpanStore(nil, sp, "1", nil),
 	}
 	b.SetHeimdallClient(&mockHeimdallClient{
