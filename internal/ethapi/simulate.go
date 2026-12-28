@@ -328,13 +328,9 @@ func (sim *simulator) processBlock(ctx context.Context, block *simBlock, header,
 		// of the sender when translating the arguments into a transaction object.
 		senders = make(map[common.Hash]common.Address)
 	)
-	tracingStateDB := vm.StateDB(sim.state)
-	if hooks := tracer.Hooks(); hooks != nil {
-		tracingStateDB = state.NewHookedState(sim.state, hooks)
-	}
+	tracingStateDB := &simulationLogState{StateDB: sim.state, tracer: tracer}
 	evm := vm.NewEVM(blockContext, tracingStateDB, sim.chainConfig, *vmConfig)
-	tracer.logBudget = &sim.logBudget
-	tracer.stop = evm.Cancel
+	sim.logBudget.attach(evm, tracer)
 	// It is possible to override precompiles with EVM bytecode, or
 	// move them to another address.
 	if precompiles != nil {
@@ -342,10 +338,15 @@ func (sim *simulator) processBlock(ctx context.Context, block *simBlock, header,
 	}
 	if sim.chainConfig.IsPrague(header.Number) || sim.chainConfig.IsVerkle(header.Number) {
 		// EIP-2935
-		core.ProcessParentBlockHash(header.ParentHash, evm)
+		if err := sim.logBudget.result(core.ProcessParentBlockHashWithError(header.ParentHash, evm)); err != nil {
+			return nil, nil, nil, err
+		}
 	}
 	if header.ParentBeaconRoot != nil {
 		core.ProcessBeaconBlockRoot(*header.ParentBeaconRoot, evm)
+		if sim.logBudget.err != nil {
+			return nil, nil, nil, sim.logBudget.err
+		}
 	}
 	var allLogs []*types.Log
 	for i, call := range block.Calls {
@@ -426,11 +427,11 @@ func (sim *simulator) processBlock(ctx context.Context, block *simBlock, header,
 			return nil, nil, nil, err
 		}
 		// EIP-7002
-		if err := core.ProcessWithdrawalQueue(&requests, evm); err != nil {
+		if err := sim.logBudget.result(core.ProcessWithdrawalQueue(&requests, evm)); err != nil {
 			return nil, nil, nil, err
 		}
 		// EIP-7251
-		if err := core.ProcessConsolidationQueue(&requests, evm); err != nil {
+		if err := sim.logBudget.result(core.ProcessConsolidationQueue(&requests, evm)); err != nil {
 			return nil, nil, nil, err
 		}
 	}

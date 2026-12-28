@@ -12,6 +12,8 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/internal/ethapi/override"
@@ -105,6 +107,46 @@ func TestSimulateV1LogBudget(t *testing.T) {
 					}
 				}
 			}
+		})
+	}
+}
+
+func TestSimulationLogInterrupt(t *testing.T) {
+	db, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+	require.NoError(t, err)
+	code := []byte{byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.LOG0), byte(vm.STOP)}
+	db.SetCode(params.HistoryStorageAddress, code, tracing.CodeChangeUnspecified)
+	tr := newTracer(false, 1, 1, common.Hash{}, common.Hash{}, 0)
+	ctx := vm.BlockContext{BlockNumber: big.NewInt(1), Transfer: core.Transfer, CanTransfer: core.CanTransfer}
+	view := &simulationLogState{StateDB: db, tracer: tr}
+	evm := vm.NewEVM(ctx, view, params.TestChainConfig, vm.Config{Tracer: tr.Hooks()})
+	budget := simulationLogBudget{count: maxSimulateLogs}
+	budget.attach(evm, tr)
+	err = core.ProcessParentBlockHashWithError(common.Hash{}, evm)
+	require.ErrorIs(t, err, vm.ErrInterrupt)
+	var limit *clientLimitExceededError
+	require.ErrorAs(t, budget.result(err), &limit)
+	require.Empty(t, db.Logs())
+	require.Empty(t, tr.Logs())
+}
+
+func TestSimulationSystemLogLimit(t *testing.T) {
+	genesis := &core.Genesis{Config: params.TestChainConfig, GasLimit: 30000000, Alloc: types.GenesisAlloc{}}
+	backend := newTestBackend(t, 1, genesis, ethash.NewFaker(), func(int, *core.BlockGen) {})
+	config := *params.MergedTestChainConfig
+	config.Bor = nil
+	for _, addr := range []common.Address{params.HistoryStorageAddress, params.BeaconRootsAddress, params.WithdrawalQueueAddress, params.ConsolidationQueueAddress} {
+		t.Run(addr.Hex(), func(t *testing.T) {
+			db, base, err := backend.StateAndHeaderByNumber(t.Context(), rpc.LatestBlockNumber)
+			require.NoError(t, err)
+			sim := &simulator{b: backend, state: db, base: base, chainConfig: &config, budget: newGasBudget(backend.RPCGasCap())}
+			sim.logBudget.count = maxSimulateLogs
+			code := hexutil.Bytes{byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.LOG0), byte(vm.STOP)}
+			block := simBlock{StateOverrides: &override.StateOverride{addr: {Code: &code}}}
+			result, err := sim.execute(t.Context(), []simBlock{block})
+			var limit *clientLimitExceededError
+			require.ErrorAs(t, err, &limit)
+			require.Nil(t, result)
 		})
 	}
 }
