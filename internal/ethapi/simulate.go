@@ -336,17 +336,8 @@ func (sim *simulator) processBlock(ctx context.Context, block *simBlock, header,
 	if precompiles != nil {
 		evm.SetPrecompiles(precompiles)
 	}
-	if sim.chainConfig.IsPrague(header.Number) || sim.chainConfig.IsVerkle(header.Number) {
-		// EIP-2935
-		if err := sim.logBudget.result(core.ProcessParentBlockHashWithError(header.ParentHash, evm)); err != nil {
-			return nil, nil, nil, err
-		}
-	}
-	if header.ParentBeaconRoot != nil {
-		core.ProcessBeaconBlockRoot(*header.ParentBeaconRoot, evm)
-		if sim.logBudget.err != nil {
-			return nil, nil, nil, sim.logBudget.err
-		}
+	if err := sim.processSystemCalls(header, evm); err != nil {
+		return nil, nil, nil, err
 	}
 	var allLogs []*types.Log
 	for i, call := range block.Calls {
@@ -679,4 +670,17 @@ func (b *simBackend) HeaderByHash(ctx context.Context, hash common.Hash) (*types
 
 func (b *simBackend) CurrentHeader() *types.Header {
 	return b.b.CurrentHeader()
+}
+
+func (sim *simulator) processSystemCalls(header *types.Header, evm *vm.EVM) error {
+	if sim.chainConfig.IsPrague(header.Number) || sim.chainConfig.IsVerkle(header.Number) {
+		// EIP-2935
+		if err := sim.logBudget.result(core.ProcessParentBlockHashWithError(header.ParentHash, evm)); err != nil {
+			return err
+		}
+	}
+	if header.ParentBeaconRoot != nil {
+		core.ProcessBeaconBlockRoot(*header.ParentBeaconRoot, evm)
+	}
+	return sim.logBudget.err
 }

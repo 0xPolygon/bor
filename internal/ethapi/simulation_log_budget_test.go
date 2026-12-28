@@ -150,3 +150,21 @@ func TestSimulationSystemLogLimit(t *testing.T) {
 		})
 	}
 }
+
+func TestSimulationLogRetention(t *testing.T) {
+	db, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+	require.NoError(t, err)
+	tr := newTracer(false, 1, 1, common.Hash{}, common.Hash{}, 0)
+	budget := simulationLogBudget{count: maxSimulateLogs - 1}
+	tr.logBudget = &budget
+	tr.stop = func() {}
+	tr.onEnter(0, byte(vm.CALL), common.Address{}, common.Address{}, nil, 100000, nil)
+	view := &simulationLogState{StateDB: db, tracer: tr}
+	require.ErrorIs(t, budget.result(vm.ErrExecutionReverted), vm.ErrExecutionReverted)
+	view.AddLog(&types.Log{Address: common.Address{1}})
+	view.AddLog(&types.Log{Address: common.Address{2}})
+	require.Error(t, budget.err)
+	require.Len(t, db.Logs(), 1)
+	require.Equal(t, common.Address{1}, db.Logs()[0].Address)
+	require.Len(t, tr.Logs(), 1)
+}
