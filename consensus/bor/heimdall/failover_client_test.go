@@ -16,6 +16,8 @@ import (
 	ctypes "github.com/cometbft/cometbft/rpc/core/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/ethereum/go-ethereum/consensus/bor/clerk"
 	"github.com/ethereum/go-ethereum/consensus/bor/heimdall/checkpoint"
@@ -206,6 +208,26 @@ func TestFailover_SwitchOnPrimaryDown(t *testing.T) {
 	assert.Greater(t, failoverSwitchCounter.Snapshot().Count(), switchesBefore, "failover switch counter should increment")
 	_ = activeBefore // gauge is set, not incremented
 	assert.Equal(t, int64(1), failoverActiveGauge.Snapshot().Value(), "active gauge should reflect secondary index")
+}
+
+func TestFailover_SwitchOnGRPCDeadlineExceeded(t *testing.T) {
+	deadlineErr := status.Error(codes.DeadlineExceeded, "context deadline exceeded")
+	// Primary must fail FetchStatus too so the background probe cannot promote it back.
+	primary := &mockHeimdallClient{
+		getSpanFn:     func(_ context.Context, _ uint64) (*types.Span, error) { return nil, deadlineErr },
+		fetchStatusFn: func(_ context.Context) (*ctypes.SyncInfo, error) { return nil, deadlineErr },
+	}
+	secondary := &mockHeimdallClient{}
+
+	fc := newInstantMulti(primary, secondary)
+	defer fc.Close()
+
+	span, err := fc.GetSpan(context.Background(), 1)
+	require.NoError(t, err)
+	require.NotNil(t, span)
+
+	assert.GreaterOrEqual(t, primary.getSpanHits.Load(), int32(1), "primary should have been tried")
+	assert.GreaterOrEqual(t, secondary.getSpanHits.Load(), int32(1), "secondary should have been called")
 }
 
 func TestFailover_NoSwitchOnContextCanceled(t *testing.T) {
@@ -622,6 +644,10 @@ func TestIsFailoverError(t *testing.T) {
 
 	// DeadlineExceeded with live caller ctx should trigger failover
 	assert.True(t, isFailoverError(context.DeadlineExceeded, ctx), "DeadlineExceeded should trigger failover when caller ctx is alive")
+
+	// gRPC reports its own deadline as a status error, which does not match context.DeadlineExceeded
+	grpcDeadlineErr := status.Error(codes.DeadlineExceeded, "context deadline exceeded")
+	assert.True(t, isFailoverError(grpcDeadlineErr, ctx), "gRPC DeadlineExceeded should trigger failover when caller ctx is alive")
 
 	// Canceled with live caller ctx should trigger failover (sub-context was canceled, not the caller)
 	assert.True(t, isFailoverError(context.Canceled, ctx), "Canceled should trigger failover when caller ctx is alive")
