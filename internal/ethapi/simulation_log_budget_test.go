@@ -139,7 +139,12 @@ func TestSimulationSystemLogLimit(t *testing.T) {
 		t.Run(addr.Hex(), func(t *testing.T) {
 			db, base, err := backend.StateAndHeaderByNumber(t.Context(), rpc.LatestBlockNumber)
 			require.NoError(t, err)
-			sim := &simulator{b: backend, state: db, base: base, chainConfig: &config, budget: newGasBudget(backend.RPCGasCap())}
+			chain := config
+			// Isolate the beacon call so a later queue cannot mask a missed error.
+			if addr == params.BeaconRootsAddress {
+				chain.PragueBlock = nil
+			}
+			sim := &simulator{b: backend, state: db, base: base, chainConfig: &chain, budget: newGasBudget(backend.RPCGasCap())}
 			sim.logBudget.count = maxSimulateLogs
 			code := hexutil.Bytes{byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.LOG0), byte(vm.STOP)}
 			block := simBlock{StateOverrides: &override.StateOverride{addr: {Code: &code}}}
@@ -167,4 +172,23 @@ func TestSimulationLogRetention(t *testing.T) {
 	require.Len(t, db.Logs(), 1)
 	require.Equal(t, common.Address{1}, db.Logs()[0].Address)
 	require.Len(t, tr.Logs(), 1)
+}
+
+func TestSimulationSystemCallErrors(t *testing.T) {
+	genesis := &core.Genesis{Config: params.TestChainConfig, GasLimit: 30000000, Alloc: types.GenesisAlloc{}}
+	backend := newTestBackend(t, 1, genesis, ethash.NewFaker(), func(int, *core.BlockGen) {})
+	config := *params.MergedTestChainConfig
+	config.Bor = nil
+	for _, addr := range []common.Address{params.HistoryStorageAddress, params.WithdrawalQueueAddress, params.ConsolidationQueueAddress} {
+		t.Run(addr.Hex(), func(t *testing.T) {
+			db, base, err := backend.StateAndHeaderByNumber(t.Context(), rpc.LatestBlockNumber)
+			require.NoError(t, err)
+			sim := &simulator{b: backend, state: db, base: base, chainConfig: &config, budget: newGasBudget(backend.RPCGasCap())}
+			code := hexutil.Bytes{byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.REVERT)}
+			block := simBlock{StateOverrides: &override.StateOverride{addr: {Code: &code}}}
+			result, err := sim.execute(t.Context(), []simBlock{block})
+			require.ErrorContains(t, err, vm.ErrExecutionReverted.Error())
+			require.Nil(t, result)
+		})
+	}
 }
