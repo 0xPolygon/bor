@@ -2242,6 +2242,13 @@ func TestBorGetBalanceChangesInBlock(t *testing.T) {
 		}
 		// Block 3: No transactions
 	})
+	t.Run("side block state selection", func(t *testing.T) {
+		checkBalanceStateSelection(t, backend, false)
+	})
+	t.Run("canonical block state selection", func(t *testing.T) {
+		checkBalanceStateSelection(t, backend, true)
+	})
+
 	api := NewBorAPI(backend)
 
 	// Test 1: Block with a single transaction

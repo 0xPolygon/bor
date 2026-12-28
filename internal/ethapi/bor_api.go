@@ -766,7 +766,7 @@ func (api *BorAPI) GetBalanceChangesInBlock(ctx context.Context, blockNrOrHash r
 	}
 
 	// Get parent state and current state for comparison
-	parentState, _, err := api.b.StateAndHeaderByNumber(ctx, rpc.BlockNumber(block.NumberU64()-1))
+	parentState, _, err := api.b.StateAndHeaderByNumberOrHash(ctx, rpc.BlockNumberOrHashWithHash(block.ParentHash(), false))
 	if err != nil {
 		return nil, fmt.Errorf("failed to get parent state: %w", err)
 	}
@@ -774,7 +774,7 @@ func (api *BorAPI) GetBalanceChangesInBlock(ctx context.Context, blockNrOrHash r
 		return nil, fmt.Errorf("parent state not found")
 	}
 
-	currentState, _, err := api.b.StateAndHeaderByNumber(ctx, rpc.BlockNumber(block.NumberU64()))
+	currentState, _, err := api.b.StateAndHeaderByNumberOrHash(ctx, rpc.BlockNumberOrHashWithHash(block.Hash(), requireCanonical))
 	if err != nil {
 		return nil, fmt.Errorf("failed to get current state: %w", err)
 	}
