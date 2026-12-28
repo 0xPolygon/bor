@@ -32,3 +32,26 @@ func TestBorTransactionBlockSelection(t *testing.T) {
 		t.Fatal("missing canonical transaction")
 	}
 }
+
+func TestBorTransactionIncompleteLookup(t *testing.T) {
+	db := NewMemoryDatabase()
+	defer db.Close()
+	const height = 42
+	hash := common.Hash{3}
+	txHash := types.GetDerivedBorTxHash(borReceiptKey(height, hash))
+	checkMissing := func() {
+		t.Helper()
+		tx, h, n, index := ReadBorTransaction(db, txHash)
+		if tx != nil || h != (common.Hash{}) || n != 0 || index != 0 {
+			t.Fatalf("unexpected transaction metadata: %v %v %d %d", tx, h, n, index)
+		}
+	}
+	checkMissing()
+	if tx, _, _, _ := ReadBorTransactionWithBlockHash(db, txHash, hash); tx != nil {
+		t.Fatal("explicit block lookup without an index returned a transaction")
+	}
+	WriteBorTxLookupEntry(db, hash, height)
+	checkMissing()
+	WriteCanonicalHash(db, hash, height)
+	checkMissing()
+}
