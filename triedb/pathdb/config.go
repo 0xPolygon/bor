@@ -109,6 +109,11 @@ type Config struct {
 	// shutdown and reloads them on startup. Default: false
 	AddressCachePersist bool
 
+	// ManualCap makes Update keep every new diff layer. Update doesn't know
+	// fork choice; the caller caps with CapDiffLayers after selecting the
+	// canonical head.
+	ManualCap bool
+
 	// Testing configurations
 	SnapshotNoBuild   bool   // Flag Whether the state generation is disabled
 	NoAsyncFlush      bool   // Flag whether the background buffer flushing is disabled

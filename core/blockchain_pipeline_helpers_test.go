@@ -553,3 +553,78 @@ func TestPipelinedSRCReaderAndPreloadBranches(t *testing.T) {
 	chain.encodeAndCachePendingWitness(pending, &stateless.Witness{}, blocks[0])
 	require.NotEmpty(t, pending.witness)
 }
+
+func TestSerialHeadDropsForeignFlatDiff(t *testing.T) {
+	gspec := &Genesis{Config: params.AllEthashProtocolChanges, BaseFee: big.NewInt(params.InitialBaseFee)}
+	engine := ethash.NewFaker()
+	fork := func(coinbase string) *types.Block {
+		_, blocks, _ := GenerateChainWithGenesis(gspec, engine, 1, func(_ int, gen *BlockGen) {
+			gen.SetCoinbase(common.HexToAddress(coinbase))
+		})
+		return blocks[0]
+	}
+	own, peer := fork("0xaa"), fork("0xbb")
+	require.NotEqual(t, own.Root(), peer.Root())
+
+	address := common.HexToAddress("0x1234")
+	minerDiff := func() *state.FlatDiff {
+		return &state.FlatDiff{Accounts: map[common.Address]types.StateAccount{
+			address: {Nonce: 7, Balance: uint256.NewInt(11), Root: types.EmptyRootHash, CodeHash: types.EmptyCodeHash.Bytes()},
+		}}
+	}
+
+	tests := []struct {
+		name     string
+		peerSide bool
+		move     func(t *testing.T, chain *BlockChain)
+	}{
+		{"serial insert", false, func(t *testing.T, chain *BlockChain) {
+			_, err := chain.InsertChain(types.Blocks{peer}, false)
+			require.NoError(t, err)
+		}},
+		{"set canonical", true, func(t *testing.T, chain *BlockChain) {
+			_, err := chain.SetCanonical(peer)
+			require.NoError(t, err)
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), gspec, engine, nil)
+			require.NoError(t, err)
+			defer chain.Stop()
+
+			_, err = chain.InsertChain(types.Blocks{own}, false)
+			require.NoError(t, err)
+			if tt.peerSide {
+				_, err = chain.InsertBlockWithoutSetHead(peer, false)
+				require.NoError(t, err)
+			}
+			chain.SetLastFlatDiff(minerDiff(), 1, chain.Genesis().Root(), common.Hash{})
+
+			tt.move(t, chain)
+			require.Equal(t, peer.Hash(), chain.CurrentBlock().Hash())
+			require.Nil(t, chain.GetLastFlatDiff())
+
+			statedb, err := chain.PostExecState(peer.Header())
+			require.NoError(t, err)
+			require.Zero(t, statedb.GetNonce(address))
+		})
+	}
+}
+
+func TestDropForeignFlatDiffKeepsOwnBlock(t *testing.T) {
+	chain, _, blocks := newPipelineHelperChain(t)
+	genesis := chain.Genesis().Header()
+	diff := &state.FlatDiff{}
+
+	chain.SetLastFlatDiff(diff, 1, genesis.Root, blocks[0].Root())
+	chain.dropForeignFlatDiff(blocks[0].Header())
+	require.Same(t, diff, chain.GetLastFlatDiff())
+
+	chain.dropForeignFlatDiff(blocks[1].Header())
+	require.Nil(t, chain.GetLastFlatDiff())
+
+	chain.SetLastFlatDiff(diff, 1, genesis.Root, common.Hash{})
+	chain.dropForeignFlatDiff(&types.Header{Number: big.NewInt(1)})
+	require.Nil(t, chain.GetLastFlatDiff())
+}
