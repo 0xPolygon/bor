@@ -26,6 +26,17 @@ var (
 
 // GetRootHash returns root hash for given start and end block
 func (b *EthAPIBackend) GetRootHash(_ context.Context, starBlockNr uint64, endBlockNr uint64) (string, error) {
+	root, _, err := b.GetRootHashAt(starBlockNr, endBlockNr)
+	if err != nil {
+		return "", err
+	}
+
+	return root, nil
+}
+
+// GetRootHashAt returns the root hash for the given range together with the
+// hash of the end block it was computed over.
+func (b *EthAPIBackend) GetRootHashAt(startBlockNr uint64, endBlockNr uint64) (string, common.Hash, error) {
 	var api *bor.API
 
 	for _, _api := range b.eth.Engine().APIs(b.eth.BlockChain()) {
@@ -35,15 +46,10 @@ func (b *EthAPIBackend) GetRootHash(_ context.Context, starBlockNr uint64, endBl
 	}
 
 	if api == nil {
-		return "", errBorEngineNotAvailable
+		return "", common.Hash{}, errBorEngineNotAvailable
 	}
 
-	root, err := api.GetRootHash(starBlockNr, endBlockNr)
-	if err != nil {
-		return "", err
-	}
-
-	return root, nil
+	return bor.RootHashAt(api, startBlockNr, endBlockNr)
 }
 
 // GetVoteOnHash returns the vote on hash

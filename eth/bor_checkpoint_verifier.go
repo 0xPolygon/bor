@@ -71,15 +71,17 @@ func borVerify(ctx context.Context, eth *Ethereum, handler *ethHandler, start ui
 		return hash, errChainOutOfSync
 	}
 
-	var localHash string
+	var (
+		localHash string
+		endHash   common.Hash // checkpoint only: the end block the root covers
+	)
 
 	// verify the hash
 	if isCheckpoint {
 		var err error
 
 		// in case of checkpoint get the rootHash
-		localHash, err = handler.ethAPI.GetRootHash(ctx, start, end)
-
+		localHash, endHash, err = eth.APIBackend.GetRootHashAt(start, end)
 		if err != nil {
 			log.Debug("Failed to calculate root hash of given block range while whitelisting checkpoint", "start", start, "end", end, "err", err)
 			return hash, fmt.Errorf("%w: %v", errRootHash, err)
@@ -217,16 +219,13 @@ func borVerify(ctx context.Context, eth *Ethereum, handler *ethHandler, start ui
 		return hash, errHashMismatch
 	}
 
-	// fetch the end block hash
-	block, err := handler.ethAPI.GetBlockByNumber(ctx, rpc.BlockNumber(end), false, nil)
-	if err != nil {
-		log.Debug("Failed to get end block hash while whitelisting", "err", err)
-		return hash, fmt.Errorf("%w: %v", errEndBlock, err)
+	// Return the end hash the root was computed over, not a fresh lookup: the
+	// canonical block at end can change after the check.
+	if isCheckpoint {
+		return endHash.Hex(), nil
 	}
 
-	hash = fmt.Sprintf("%v", block["hash"])
-
-	return hash, nil
+	return "0x" + localHash, nil
 }
 
 // reorgToFinalized rewinds head to rewindTo and inserts canonicalChain. Returns
