@@ -878,6 +878,11 @@ func (s *Ethereum) Start() error {
 	// Regularly update shutdown marker
 	s.shutdownTracker.Start()
 
+	// Blocks can arrive as soon as the handler starts, so mark the head first
+	if borEngine, ok := s.engine.(*bor.Bor); ok {
+		borEngine.MarkHeadVerified(s.blockchain.CurrentBlock())
+	}
+
 	// Start the networking layer
 	s.handler.Start(s.p2pServer.GetMaxPeers())
 
