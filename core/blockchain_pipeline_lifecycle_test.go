@@ -75,11 +75,13 @@ func TestPipelineImportAutoCollectionFailures(t *testing.T) {
 			block:       blocks[0],
 			src:         &pendingSRCState{err: errors.New("src failed")},
 			collectedCh: collected,
+			verifiedCh:  make(chan struct{}),
 		}
 		chain.wg.Add(1)
 		chain.runImportAutoCollection(pending)
 		require.EqualError(t, pending.collectedErr, "src failed")
 		require.NotPanics(t, func() { <-collected })
+		require.NotPanics(t, func() { <-pending.verifiedCh })
 	})
 
 	t.Run("root mismatch", func(t *testing.T) {
@@ -88,11 +90,13 @@ func TestPipelineImportAutoCollectionFailures(t *testing.T) {
 			block:       blocks[0],
 			src:         &pendingSRCState{root: common.HexToHash("0xdead")},
 			collectedCh: collected,
+			verifiedCh:  make(chan struct{}),
 		}
 		chain.wg.Add(1)
 		chain.runImportAutoCollection(pending)
 		require.ErrorContains(t, pending.collectedErr, "root mismatch")
 		require.NotPanics(t, func() { <-collected })
+		require.NotPanics(t, func() { <-pending.verifiedCh })
 	})
 }
 

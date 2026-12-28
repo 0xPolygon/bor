@@ -255,15 +255,17 @@ func TestPipelinedHeadMarkerAndWait(t *testing.T) {
 
 	require.NoError(t, chain.WaitForPipelinedStateCommit(context.Background(), block.Root()))
 
-	collected := make(chan struct{})
-	chain.pendingImportSRC = &pendingImportSRCState{block: block, collectedCh: collected}
+	verified := make(chan struct{})
+	chain.pendingImportSRC = &pendingImportSRCState{block: block, collectedCh: make(chan struct{}), verifiedCh: verified}
 	require.NoError(t, chain.WaitForPipelinedStateCommit(context.Background(), blocks[1].Root()))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	require.ErrorIs(t, chain.WaitForPipelinedStateCommit(ctx, block.Root()), context.Canceled)
 
-	close(collected)
+	// Verification alone ends the wait; collection (witness, trie GC) may
+	// still be running.
+	close(verified)
 	require.NoError(t, chain.WaitForPipelinedStateCommit(context.Background(), block.Root()))
 
 	chain.pendingImportSRC = &pendingImportSRCState{
