@@ -33,7 +33,6 @@ func TestPQVerifyCacheParity(t *testing.T) {
 		addr common.Address
 	}{
 		{"mldsa65Verify", mldsa65VerifyAddr},
-		{"slhdsaSha2128sVerify", slhdsaSha2128sVerifyAddr},
 	} {
 		tests, err := loadJson(tc.file)
 		if err != nil {
@@ -94,11 +93,11 @@ func TestPQVerifyCacheHitChargesGas(t *testing.T) {
 // TestPQVerifyCacheOutOfGasNotStored checks that an out-of-gas call does no
 // verification and stores nothing.
 func TestPQVerifyCacheOutOfGasNotStored(t *testing.T) {
-	f := newSLHFixture(t, []byte("oog"))
+	f := newMLDSAFixture(t, []byte("oog"))
 	cache := NewPQVerifyCache()
 	evm := &EVM{}
 	evm.Config.PQVerifyCache = cache
-	if _, left, err := evm.runPrecompile(slhdsaPrecompile, slhdsaSha2128sVerifyAddr, f.input(), 100); err != ErrOutOfGas || left != 0 {
+	if _, left, err := evm.runPrecompile(mldsa65Precompile, mldsa65VerifyAddr, f.input(), 100); err != ErrOutOfGas || left != 0 {
 		t.Fatalf("got (%d, %v), want (0, ErrOutOfGas)", left, err)
 	}
 	if n := cache.count.Load(); n != 0 {
@@ -125,7 +124,7 @@ func TestPQVerifyCacheKey(t *testing.T) {
 		}
 	}
 	// Same input under another address is a different entry.
-	key := pqVerifyCacheKey{addr: slhdsaSha2128sVerifyAddr, input: sha256.Sum256(input)}
+	key := pqVerifyCacheKey{addr: ecrecoverAddr, input: sha256.Sum256(input)}
 	if _, ok := cache.Load(key); ok {
 		t.Error("entry stored under the wrong address")
 	}
@@ -163,37 +162,5 @@ func TestPQVerifyCacheSkipsLongMessages(t *testing.T) {
 	evm.runPrecompile(mldsa65Precompile, mldsa65VerifyAddr, short.input(), 1<<22)
 	if n := cache.count.Load(); n != 1 {
 		t.Errorf("%d cache entries for a %d-byte message, want 1", n, len(short.msg))
-	}
-}
-
-// TestPQVerifyCacheAddressSeparation sends an input that one precompile
-// accepts to the other one through the same cache: the cached 1 must not
-// leak across addresses.
-func TestPQVerifyCacheAddressSeparation(t *testing.T) {
-	f := newMLDSAFixture(t, []byte("separation"))
-	evm := &EVM{}
-	evm.Config.PQVerifyCache = NewPQVerifyCache()
-	if ret, _, _ := evm.runPrecompile(mldsa65Precompile, mldsa65VerifyAddr, f.input(), 1<<20); !bytes.Equal(ret, true32Byte) {
-		t.Fatal("valid ML-DSA-65 input rejected")
-	}
-	if ret, _, _ := evm.runPrecompile(slhdsaPrecompile, slhdsaSha2128sVerifyAddr, f.input(), 1<<20); !bytes.Equal(ret, false32Byte) {
-		t.Fatalf("SLH-DSA returned %x for an ML-DSA-65 input", ret)
-	}
-}
-
-// TestPQVerifyCacheStoresBoth checks that both precompiles use the cache.
-func TestPQVerifyCacheStoresBoth(t *testing.T) {
-	ml := newMLDSAFixture(t, []byte("both"))
-	slh := newSLHFixture(t, []byte("both"))
-	cache := NewPQVerifyCache()
-	evm := &EVM{}
-	evm.Config.PQVerifyCache = cache
-	evm.runPrecompile(mldsa65Precompile, mldsa65VerifyAddr, ml.input(), 1<<20)
-	if n := cache.count.Load(); n != 1 {
-		t.Fatalf("%d entries after ML-DSA-65, want 1", n)
-	}
-	evm.runPrecompile(slhdsaPrecompile, slhdsaSha2128sVerifyAddr, slh.input(), 1<<20)
-	if n := cache.count.Load(); n != 2 {
-		t.Fatalf("%d entries after SLH-DSA, want 2", n)
 	}
 }
