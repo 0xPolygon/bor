@@ -27,3 +27,14 @@ func FuzzMLDSA65(f *testing.F) {
 		fuzzMLDSA65(data)
 	})
 }
+
+func FuzzSLHDSA(f *testing.F) {
+	f.Add([]byte{}) // no seed index
+	for i := byte(0); i < 4; i++ {
+		f.Add([]byte{i})
+		f.Add([]byte{i, 0x00, 0x10, 0x01}) // R
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		fuzzSLHDSA(data)
+	})
+}

@@ -80,7 +80,8 @@ var allPrecompiles = map[common.Address]PrecompiledContract{
 
 	common.BytesToAddress([]byte{0x0b}): &p256Verify{},
 
-	mldsa65VerifyAddr: &mldsa65Verify{},
+	mldsa65VerifyAddr:        &mldsa65Verify{},
+	slhdsaSha2128sVerifyAddr: &slhdsaSha2128sVerify{},
 }
 
 // EIP-152 test vectors

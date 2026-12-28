@@ -20,28 +20,41 @@ import (
 	"crypto/mldsa"
 	"math"
 
+	"github.com/cloudflare/circl/sign/slhdsa"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/params"
 )
 
-// Post-quantum signature verification precompiles (bor). The input is
-// pk || sig || msg, verified in pure mode with the empty context. They always
+// Post-quantum signature verification precompiles (bor). Both take
+// pk || sig || msg, verify in pure mode with the empty context, and always
 // return 32 bytes: 1 for a valid signature, 0 for anything else, including
 // malformed or short input. They never return an error.
 //
-// Reviewed implementation: Go's crypto/mldsa (FIPS 204, Go 1.27.3). It comes
-// from the toolchain that builds bor, so a Go upgrade is a consensus change for
-// ML-DSA: every node must build with a reviewed Go, and each bump needs the
+// Reviewed implementations: Go's crypto/mldsa (FIPS 204, Go 1.27.3) and
+// cloudflare/circl v1.6.5 sign/slhdsa (FIPS 205). Bumping either needs the
 // verify path re-reviewed and the vector, mutation and differential tests rerun.
-var mldsa65VerifyAddr = common.BytesToAddress([]byte{0x01, 0x13})
+// crypto/mldsa comes from the toolchain that builds bor, so a Go upgrade is a
+// consensus change for ML-DSA: every node must build with a reviewed Go.
+var (
+	mldsa65VerifyAddr        = common.BytesToAddress([]byte{0x01, 0x13})
+	slhdsaSha2128sVerifyAddr = common.BytesToAddress([]byte{0x01, 0x15})
+)
 
 // PrecompiledContractsPQ contains the post-quantum verification precompiles.
 // They are not part of any fork yet; a hard fork must add them to its set.
 var PrecompiledContractsPQ = PrecompiledContracts{
-	mldsa65VerifyAddr: &mldsa65Verify{},
+	mldsa65VerifyAddr:        &mldsa65Verify{},
+	slhdsaSha2128sVerifyAddr: &slhdsaSha2128sVerify{},
 }
 
-const mldsa65InputPrefix = mldsa.MLDSA65PublicKeySize + mldsa.MLDSA65SignatureSize
+const (
+	mldsa65InputPrefix = mldsa.MLDSA65PublicKeySize + mldsa.MLDSA65SignatureSize
+
+	slhdsaSha2128sPublicKeySize = 32
+	slhdsaSha2128sSignatureSize = 7856
+	slhdsaSha2128sInputPrefix   = slhdsaSha2128sPublicKeySize + slhdsaSha2128sSignatureSize
+)
 
 // pqVerifyGas returns base plus perWord for every 32-byte word of message
 // after the fixed pk || sig prefix. It saturates instead of overflowing.
@@ -80,4 +93,32 @@ func (c *mldsa65Verify) Run(input []byte) ([]byte, error) {
 
 func (c *mldsa65Verify) Name() string {
 	return "MLDSA65VERIFY"
+}
+
+// slhdsaSha2128sVerify implements SLH-DSA-SHA2-128s verification (FIPS 205)
+// with the same input layout as mldsa65Verify.
+type slhdsaSha2128sVerify struct{}
+
+func (c *slhdsaSha2128sVerify) RequiredGas(input []byte) uint64 {
+	return pqVerifyGas(len(input), slhdsaSha2128sInputPrefix, params.SLHDSASha2128sVerifyBaseGas, params.SLHDSAVerifyPerWordGas)
+}
+
+func (c *slhdsaSha2128sVerify) Run(input []byte) ([]byte, error) {
+	if len(input) < slhdsaSha2128sInputPrefix {
+		return false32Byte, nil
+	}
+	// The ID must be set before unmarshalling: circl panics on an unknown one.
+	pk := slhdsa.PublicKey{ID: slhdsa.SHA2_128s}
+	if pk.UnmarshalBinary(input[:slhdsaSha2128sPublicKeySize]) != nil {
+		return false32Byte, nil
+	}
+	sig := input[slhdsaSha2128sPublicKeySize:slhdsaSha2128sInputPrefix]
+	if !slhdsa.Verify(&pk, slhdsa.NewMessage(input[slhdsaSha2128sInputPrefix:]), sig, nil) {
+		return false32Byte, nil
+	}
+	return true32Byte, nil
+}
+
+func (c *slhdsaSha2128sVerify) Name() string {
+	return "SLHDSASHA2128SVERIFY"
 }
