@@ -17,7 +17,8 @@ import (
 
 type receiptLookupBackend struct {
 	*testBackend
-	index ethdb.Database
+	index     ethdb.Database
+	onReceipt func()
 }
 
 func (b *receiptLookupBackend) ChainDb() ethdb.Database { return b.index }
@@ -27,6 +28,9 @@ func (b *receiptLookupBackend) GetReceipts(context.Context, common.Hash) (types.
 }
 
 func (b *receiptLookupBackend) GetBorBlockReceipt(_ context.Context, hash common.Hash) (*types.Receipt, error) {
+	if b.onReceipt != nil {
+		b.onReceipt()
+	}
 	return &types.Receipt{TxHash: types.GetDerivedBorTxHash(types.BorReceiptKey(1, hash))}, nil
 }
 
@@ -55,7 +59,10 @@ func TestBorReceiptBlockSelection(t *testing.T) {
 	require.Equal(t, types.GetDerivedBorTxHash(types.BorReceiptKey(1, hash)), result[0]["transactionHash"])
 
 	rawdb.WriteCanonicalHash(db, hash, 1)
+	// Reorganize after the Bor API checks canonicality but before it reads the transaction.
+	b.onReceipt = func() { rawdb.WriteCanonicalHash(db, common.Hash{1}, 1) }
 	byHash, err := NewBorAPI(b).GetBlockReceiptsByBlockHash(t.Context(), hash)
 	require.NoError(t, err)
+	require.Equal(t, common.Hash{1}, rawdb.ReadCanonicalHash(db, 1))
 	require.Equal(t, result, byHash)
 }
