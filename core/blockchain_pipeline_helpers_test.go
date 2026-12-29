@@ -549,7 +549,9 @@ func TestPipelinedSRCReaderAndPreloadBranches(t *testing.T) {
 	emitSRCStateDBMetrics(tmpDB)
 
 	pending := new(pendingSRCState)
-	chain.encodeAndCachePendingWitness(pending, nil, blocks[0])
-	chain.encodeAndCachePendingWitness(pending, &stateless.Witness{}, blocks[0])
+	chain.witnessCache.Purge()
+	chain.encodePendingWitness(pending, nil, blocks[0])
+	chain.encodePendingWitness(pending, &stateless.Witness{}, blocks[0])
 	require.NotEmpty(t, pending.witness)
+	require.False(t, chain.witnessCache.Contains(blocks[0].Hash()), "pre-seal hash should not enter witness cache")
 }
