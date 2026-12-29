@@ -821,6 +821,9 @@ func (w *worker) pending() (*types.Block, types.Receipts, *state.StateDB) {
 	// miner still owns and stops it.
 	pending := w.snapshotState.Copy()
 	pending.DetachPrefetcher()
+	if !w.snapshotExtendsHead() {
+		return nil, nil, nil
+	}
 
 	return w.snapshotBlock, w.snapshotReceipts, pending
 }
@@ -831,6 +834,9 @@ func (w *worker) pendingBlock() *types.Block {
 	w.snapshotMu.RLock()
 	defer w.snapshotMu.RUnlock()
 
+	if !w.snapshotExtendsHead() {
+		return nil
+	}
 	return w.snapshotBlock
 }
 

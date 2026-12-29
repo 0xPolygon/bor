@@ -1,6 +1,7 @@
 package miner
 
 import (
+	"math/big"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/core/state"
@@ -20,11 +21,16 @@ func TestPendingStateDoesNotShareThePrefetcher(t *testing.T) {
 	}
 	snapshot.StartPrefetcher("test", nil, nil)
 
+	head := b.chain.CurrentBlock()
+	child := &types.Header{ParentHash: head.Hash(), Number: new(big.Int).Add(head.Number, big.NewInt(1))}
 	w.snapshotMu.Lock()
-	w.snapshotBlock, w.snapshotState = types.NewBlockWithHeader(b.chain.CurrentBlock()), snapshot
+	w.snapshotBlock, w.snapshotState = types.NewBlockWithHeader(child), snapshot
 	w.snapshotMu.Unlock()
 
 	_, _, pending := w.pending()
+	if pending == nil {
+		t.Fatal("missing pending state")
+	}
 	if pending.DetachPrefetcher() != nil {
 		t.Fatal("pending state shares the miner's prefetcher")
 	}

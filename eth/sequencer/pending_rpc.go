@@ -6,6 +6,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
+	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 )
@@ -47,7 +48,7 @@ func (c *Consumer) HeadPendingView() (*types.Block, types.Receipts, *state.State
 	if !ok {
 		return nil, nil, nil, nil
 	}
-	block, receipts, statedb, err := c.headPendingView(anchor)
+	block, receipts, statedb, err := EmptyPendingView(c.chain, anchor)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -57,13 +58,13 @@ func (c *Consumer) HeadPendingView() (*types.Block, types.Receipts, *state.State
 	return block, receipts, statedb, nil
 }
 
-// headPendingView builds the empty head+1 block on the head state, or nil when
+// EmptyPendingView builds the empty head+1 block on the head state, or nil when
 // the head or its state is unavailable.
-func (c *Consumer) headPendingView(head *types.Header) (*types.Block, types.Receipts, *state.StateDB, error) {
-	if head == nil || c.chain == nil {
+func EmptyPendingView(chain *core.BlockChain, head *types.Header) (*types.Block, types.Receipts, *state.StateDB, error) {
+	if head == nil || chain == nil {
 		return nil, nil, nil, nil
 	}
-	statedb, err := c.chain.StateAt(head.Root)
+	statedb, err := chain.StateAt(head.Root)
 	if err != nil || statedb == nil {
 		return nil, nil, nil, nil
 	}
@@ -76,7 +77,7 @@ func (c *Consumer) headPendingView(head *types.Header) (*types.Block, types.Rece
 		Difficulty: big.NewInt(1),
 		Root:       head.Root,
 	}
-	if config := c.chain.Config(); config.IsLondon(number) {
+	if config := chain.Config(); config.IsLondon(number) {
 		header.BaseFee = eip1559.CalcBaseFee(config, head)
 	}
 	return types.NewBlockWithHeader(header), types.Receipts{}, statedb, nil

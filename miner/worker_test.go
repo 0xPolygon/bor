@@ -1080,10 +1080,14 @@ func TestCommitInterruptExperimentBor_NewTxFlow(t *testing.T) {
 
 	// Ensure that the last block was 3 and only 2/3 transactions are mined because
 	// of the 500ms timeout and 1s block time.
+	// Inspect the retained snapshot directly: an in-flight seal may have already
+	// advanced the head, so this snapshot is no longer eligible as pending.
 	require.Eventually(t, func() bool {
-		block := w.pendingBlock()
+		w.snapshotMu.RLock()
+		defer w.snapshotMu.RUnlock()
+		block := w.snapshotBlock
 		return block != nil && block.NumberU64() == 3 && block.Transactions().Len() == 2
-	}, 2*time.Second, 10*time.Millisecond, "expected pending block 3 with 2 transactions")
+	}, 2*time.Second, 10*time.Millisecond, "expected retained block 3 with 2 transactions")
 }
 
 // nolint:paralleltest

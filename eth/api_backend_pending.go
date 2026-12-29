@@ -6,6 +6,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/eth/sequencer"
 )
 
 func (b *EthAPIBackend) sequencerPendingBlock() *types.Block {
@@ -49,13 +50,28 @@ func (b *EthAPIBackend) PendingBlockAndReceipts() (*types.Block, types.Receipts)
 	return b.headPendingBlock()
 }
 
+// Nodes can briefly lack a fresh miner snapshot after importing a head.
+// Use the same empty child as consumers, provided the head is still current.
+func (b *EthAPIBackend) headPendingView() (*types.Block, types.Receipts, *state.StateDB, error) {
+	if b.eth.seqConsumer != nil {
+		return b.eth.seqConsumer.HeadPendingView()
+	}
+	chain := b.eth.blockchain
+	if chain == nil || (b.eth.miner == nil && b.eth.seqPublisher == nil) {
+		return nil, nil, nil, nil
+	}
+	head := chain.CurrentBlock()
+	block, receipts, db, err := sequencer.EmptyPendingView(chain, head)
+	if chain.CurrentBlock() != head {
+		return nil, nil, nil, nil
+	}
+	return block, receipts, db, err
+}
+
 // headPendingBlock is the block half of the head fallback, shared by the
 // pending block accessors.
 func (b *EthAPIBackend) headPendingBlock() (*types.Block, types.Receipts) {
-	if b.eth.seqConsumer == nil {
-		return nil, nil
-	}
-	block, receipts, statedb, err := b.eth.seqConsumer.HeadPendingView()
+	block, receipts, statedb, err := b.headPendingView()
 	if err != nil || block == nil || statedb == nil {
 		return nil, nil
 	}
@@ -103,14 +119,9 @@ func (b *EthAPIBackend) pendingFallback(ctx context.Context) (*types.Block, type
 			return block, receipts, statedb, nil
 		}
 	}
-	// Last resort for a non-mining sequencer RPC node in the import->next-open
-	// gap: an empty head block keeps pending state available instead of
-	// erroring for ~150ms every block.
-	if b.eth.seqConsumer != nil {
-		block, receipts, statedb, err := b.eth.seqConsumer.HeadPendingView()
-		if err == nil && block != nil && statedb != nil {
-			return block, receipts, statedb, nil
-		}
+	block, receipts, statedb, err := b.headPendingView()
+	if err == nil && block != nil && statedb != nil {
+		return block, receipts, statedb, nil
 	}
 	return nil, nil, nil, errors.New("pending state is not available")
 }
