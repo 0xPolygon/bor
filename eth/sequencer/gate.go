@@ -45,10 +45,13 @@ type sealGate struct {
 
 	// published means a flush in the journal carries this block; a refusal
 	// must drop it (a refused block is never canonical, so its flush could
-	// never resolve) and roll the sealed tip back to prevTip so the rebuild
-	// at this height can adopt instead of muting itself.
+	// never resolve).
 	published bool
-	prevTip   uint64
+
+	// prevTip is the sealed tip this block's seal raised. A refusal rolls
+	// the tip back to it, published or withheld, so the rebuild at this
+	// height can adopt or recover instead of muting itself.
+	prevTip uint64
 
 	// txs is the gated block's transaction sequence, kept for the last
 	// look a verdictless timeout takes before broadcasting.
@@ -69,6 +72,26 @@ type sealGate struct {
 type refusalStreak struct {
 	height uint64
 	count  int
+
+	// withheldSince is when the streak's first withheld seal was refused.
+	// Only the gate's streak sets it; see add.
+	withheldSince time.Time
+}
+
+// add records one gate refusal. A withheld seal is refused until the store's
+// grace for its height elapses, and the miner rebuilds often enough for more
+// refusals than the cap allows to fit inside that. They stay out of the
+// count for one grace period, measured on our own clock from the first of
+// them because the store's deadline hangs off a timestamp another producer
+// wrote. Past it they count, so the cap still bounds the wait.
+func (s *refusalStreak) add(withheld bool, now time.Time) {
+	if withheld && s.withheldSince.IsZero() {
+		s.withheldSince = now
+	}
+
+	if !withheld || now.Sub(s.withheldSince) >= recoverGrace {
+		s.count++
+	}
 }
 
 // maxGateRefusals bounds the refuse → rebuild cycle per height.
@@ -298,7 +321,7 @@ func (p *Publisher) refuseGated() miner.SealVerdict {
 		p.refusals = refusalStreak{height: p.gate.height}
 	}
 
-	p.refusals.count++
+	p.refusals.add(p.gate.refuseOnTimeout, time.Now())
 
 	if p.refusals.count > maxGateRefusals {
 		log.Warn("Sequencer gate refused this height repeatedly, broadcasting for liveness",
@@ -311,10 +334,10 @@ func (p *Publisher) refuseGated() miner.SealVerdict {
 
 	if p.gate.published {
 		p.dropRefusedFlushLocked(p.gate.height, p.gate.hash)
+	}
 
-		if p.sealedTip == p.gate.height {
-			p.sealedTip = p.gate.prevTip
-		}
+	if p.sealedTip == p.gate.height {
+		p.sealedTip = p.gate.prevTip
 	}
 
 	p.gate = sealGate{}

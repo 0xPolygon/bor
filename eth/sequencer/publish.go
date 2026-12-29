@@ -136,7 +136,7 @@ func (p *Publisher) SealBlock(block *types.Block) {
 
 	recovered := mode.kind == modeRecover && mode.height == n
 	if recovered || mode.kind == modeSealedWait {
-		p.sealWithoutPublishLocked(recovered, n, block.Hash())
+		p.sealWithoutPublishLocked(recovered, n, prevTip, block.Hash())
 
 		return
 	}
@@ -181,7 +181,7 @@ func (p *Publisher) publishSealLocked(block *types.Block, raw []byte, prevTip ui
 // Republishing it would open a second generation over a sealed height —
 // the displacement this whole design exists to prevent. Nothing publishes;
 // the block only needs to reach the chain.
-func (p *Publisher) sealWithoutPublishLocked(recovered bool, n uint64, hash common.Hash) {
+func (p *Publisher) sealWithoutPublishLocked(recovered bool, n, prevTip uint64, hash common.Hash) {
 	p.curHeight = 0
 	p.awaitOpen = false
 	p.hold = clearedHold()
@@ -197,7 +197,7 @@ func (p *Publisher) sealWithoutPublishLocked(recovered bool, n uint64, hash comm
 	// Broadcasting divergent content here is the displacement the gate
 	// exists to stop, so an undecided height refuses. The next build
 	// recovers the height properly once the grace has elapsed.
-	p.gate = sealGate{height: n, hash: hash, refuseOnTimeout: true}
+	p.gate = sealGate{height: n, hash: hash, refuseOnTimeout: true, prevTip: prevTip}
 }
 
 // collapseColdLocked bounds the undelivered flushes held in memory: past
