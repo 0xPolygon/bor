@@ -1057,7 +1057,7 @@ func (api *BorAPI) GetLogs(ctx context.Context, crit FilterCriteria) ([]*types.L
 			return nil, err
 		}
 
-		block, receipts, err := api.getBlockAndReceipts(ctx, blockNum)
+		block, receipts, err := api.getBlockAndReceipts(ctx, blockNum, filterQuery.BlockHash)
 		if err != nil {
 			return nil, err
 		}
@@ -1189,7 +1189,7 @@ func (api *BorAPI) GetLatestLogs(ctx context.Context, crit FilterCriteria, logOp
 		}
 		blocksScanned++
 
-		block, receipts, err := api.getBlockAndReceipts(ctx, blockNum)
+		block, receipts, err := api.getBlockAndReceipts(ctx, blockNum, filterQuery.BlockHash)
 		if err != nil {
 			return nil, err
 		}
@@ -1362,10 +1362,16 @@ func (api *BorAPI) determineBlockRange(ctx context.Context, crit ethereum.Filter
 	return begin, end, nil
 }
 
-// getBlockAndReceipts fetches a block and its receipts for the given block number.
+// getBlockAndReceipts preserves an explicit hash across a canonical reorg.
 // Returns nil block (without error) if the block is not available (e.g., reorg).
-func (api *BorAPI) getBlockAndReceipts(ctx context.Context, blockNum uint64) (*types.Block, types.Receipts, error) {
-	block, err := api.b.BlockByNumber(ctx, rpc.BlockNumber(blockNum))
+func (api *BorAPI) getBlockAndReceipts(ctx context.Context, blockNum uint64, blockHash *common.Hash) (*types.Block, types.Receipts, error) {
+	var block *types.Block
+	var err error
+	if blockHash != nil {
+		block, err = api.b.BlockByHash(ctx, *blockHash)
+	} else {
+		block, err = api.b.BlockByNumber(ctx, rpc.BlockNumber(blockNum))
+	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to get block %d: %w", blockNum, err)
 	}
