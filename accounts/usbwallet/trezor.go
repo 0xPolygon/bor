@@ -51,6 +51,10 @@ var ErrTrezorPassphraseNeeded = errors.New("trezor: passphrase needed")
 // is in browser mode.
 var errTrezorReplyInvalidHeader = errors.New("trezor: invalid reply header")
 
+// errTrezorTxType is returned for typed transactions: the driver sends the
+// legacy EthereumSignTx message, so the device would sign a different payload.
+var errTrezorTxType = errors.New("trezor: only legacy transactions are supported")
+
 // trezorDriver implements the communication with a Trezor hardware wallet.
 type trezorDriver struct {
 	device         io.ReadWriter // USB device connection to communicate through
@@ -223,6 +227,10 @@ func (w *trezorDriver) trezorDerive(derivationPath []uint32) (common.Address, er
 // trezorSign sends the transaction to the Trezor wallet, and waits for the user
 // to confirm or deny the transaction.
 func (w *trezorDriver) trezorSign(derivationPath []uint32, tx *types.Transaction, chainID *big.Int) (common.Address, *types.Transaction, error) {
+	if tx.Type() != types.LegacyTxType {
+		return common.Address{}, nil, errTrezorTxType
+	}
+
 	// Create the transaction initiation message
 	data := tx.Data()
 	length := uint32(len(data))
