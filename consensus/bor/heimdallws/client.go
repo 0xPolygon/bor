@@ -189,43 +189,7 @@ func (c *HeimdallWSClient) tryUntilSubscribeMilestoneEvents(ctx context.Context)
 		if err != nil {
 			log.Error("failed to dial websocket on heimdall ws subscription", "url", url, "err", err)
 
-			// Mark endpoint unhealthy in the registry.
-			c.registry.MarkUnhealthy(active, err)
-
-			// Find the best healthy alternative.
-			snap := c.registry.HealthSnapshot()
-			switched := false
-
-			for i := 0; i < len(c.urls); i++ {
-				if i == active {
-					continue
-				}
-
-				if snap[i].Healthy {
-					c.registry.SetActive(i)
-					switched = true
-
-					heimdall.FailoverWSSwitchCounter.Inc(1)
-
-					log.Warn("WS URL failed, switching to healthy endpoint",
-						"from", c.urls[active], "to", c.urls[i])
-
-					break
-				}
-			}
-
-			// If no healthy alternative, try next in round-robin fashion.
-			if !switched && len(c.urls) > 1 {
-				next := (active + 1) % len(c.urls)
-				if next != active {
-					c.registry.SetActive(next)
-
-					heimdall.FailoverWSSwitchCounter.Inc(1)
-
-					log.Warn("WS URL failed, switching to next endpoint",
-						"from", c.urls[active], "to", c.urls[next])
-				}
-			}
+			c.switchAfterDialFailure(active, err)
 
 			continue
 		}
@@ -403,4 +367,36 @@ func (c *HeimdallWSClient) Close() error {
 	}
 
 	return c.conn.Close()
+}
+
+// switchAfterDialFailure marks the endpoint that failed to dial unhealthy and
+// moves to the first healthy alternative, or the next endpoint if none is
+// healthy.
+func (c *HeimdallWSClient) switchAfterDialFailure(active int, err error) {
+	c.registry.MarkUnhealthy(active, err)
+
+	if len(c.urls) < 2 {
+		return
+	}
+
+	next := (active + 1) % len(c.urls)
+	reason := "WS URL failed, switching to next endpoint"
+
+	snap := c.registry.HealthSnapshot()
+	for i := range c.urls {
+		if i != active && snap[i].Healthy {
+			next = i
+			reason = "WS URL failed, switching to healthy endpoint"
+
+			break
+		}
+	}
+
+	// The dial can take long enough for the health registry to switch on its
+	// own; leave its choice in place if it did.
+	if c.registry.CompareAndSetActive(active, next) {
+		heimdall.FailoverWSSwitchCounter.Inc(1)
+
+		log.Warn(reason, "from", c.urls[active], "to", c.urls[next])
+	}
 }

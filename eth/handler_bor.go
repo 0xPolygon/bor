@@ -60,6 +60,13 @@ func (h *ethHandler) handleWhitelistCheckpoint(ctx context.Context, checkpoint *
 	blockNum := checkpoint.EndBlock
 	blockHash := common.HexToHash(hash)
 
+	// An older checkpoint, say from a Heimdall endpoint that is behind, must not
+	// move the whitelisted one back and weaken reorg protection.
+	if ok, current, _ := h.downloader.GetWhitelistedCheckpoint(); process && ok && blockNum < current {
+		log.Debug("Ignoring checkpoint older than the whitelisted one", "end", blockNum, "whitelisted", current)
+		return blockHash, nil
+	}
+
 	if process {
 		h.downloader.ProcessCheckpoint(blockNum, blockHash)
 	}
@@ -86,6 +93,14 @@ func (h *ethHandler) fetchWhitelistMilestone(ctx context.Context, bor *bor.Bor) 
 
 // handleMilestone verify and process the fetched milestone
 func (h *ethHandler) handleMilestone(ctx context.Context, eth *Ethereum, milestone *milestone.Milestone, verifier *borVerifier) error {
+	// An older milestone, say from a Heimdall endpoint that is behind, must not
+	// move the whitelisted one back and weaken reorg protection. The same
+	// milestone is handled again on every poll, so only older ones are skipped.
+	if ok, current, _ := h.downloader.GetWhitelistedMilestone(); ok && milestone.EndBlock < current {
+		log.Debug("Ignoring milestone older than the whitelisted one", "end", milestone.EndBlock, "whitelisted", current)
+		return nil
+	}
+
 	h.downloader.UpdateFastForwardBlockFromMilestone(h.chain.DB(), milestone)
 	// Verify if the milestone fetched can be added to the local whitelist entry or not. If verified,
 	// the hash of the end block of the milestone is returned else appropriate error is returned.

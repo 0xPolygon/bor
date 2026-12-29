@@ -465,6 +465,31 @@ func TestFailover_StateSyncEvents(t *testing.T) {
 	assert.Equal(t, uint64(42), events[0].ID)
 }
 
+func TestFailover_LateSuccessKeepsNewerActive(t *testing.T) {
+	var fc *MultiHeimdallClient
+
+	// The fallback answers only after the registry has moved to endpoint 2.
+	slow := &mockHeimdallClient{
+		getSpanFn: func(_ context.Context, spanID uint64) (*types.Span, error) {
+			fc.registry.SetActive(2)
+			return &types.Span{Id: spanID}, nil
+		},
+	}
+
+	fc, err := NewMultiHeimdallClient(newConnRefusedMock(), slow, &mockHeimdallClient{})
+	require.NoError(t, err)
+	// Stopping before the first call keeps background probes out of the test.
+	fc.registry.Stop()
+	defer fc.Close()
+
+	fc.registry.SetHealth(1, EndpointHealth{Healthy: true})
+
+	span, err := fc.GetSpan(context.Background(), 7)
+	require.NoError(t, err)
+	assert.Equal(t, uint64(7), span.Id)
+	assert.Equal(t, 2, fc.registry.Active())
+}
+
 func TestFailover_GetLatestSpan(t *testing.T) {
 	primary := &mockHeimdallClient{
 		getLatestSpanFn: func(_ context.Context) (*types.Span, error) {

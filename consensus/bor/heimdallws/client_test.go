@@ -3,6 +3,7 @@ package heimdallws
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +13,8 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/ethereum/go-ethereum/consensus/bor/heimdall"
 )
 
 var upgrader = websocket.Upgrader{
@@ -555,4 +558,42 @@ func TestWSClient_ProactiveSwitchSetsConnNil(t *testing.T) {
 	client.registry.SetActive(1)
 
 	require.NoError(t, client.Unsubscribe(ctx))
+}
+
+func TestWSClient_SwitchAfterDialFailure(t *testing.T) {
+	tests := []struct {
+		name         string
+		urls         int
+		healthy      int // -1 for none
+		movedTo      int // -1 if the registry didn't switch during the dial
+		wantActive   int
+		wantSwitches int64
+	}{
+		{"healthy alternative", 3, 2, -1, 2, 1},
+		{"no healthy alternative", 3, -1, -1, 1, 1},
+		{"registry switched during the dial", 3, 1, 2, 2, 0},
+		{"single endpoint", 1, -1, -1, 0, 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			urls := []string{"ws://a:1", "ws://b:2", "ws://c:3"}[:tt.urls]
+			client, err := NewHeimdallWSClient(urls...)
+			require.NoError(t, err)
+
+			if tt.healthy >= 0 {
+				client.registry.SetHealth(tt.healthy, heimdall.EndpointHealth{Healthy: true})
+			}
+			if tt.movedTo >= 0 {
+				client.registry.SetActive(tt.movedTo)
+			}
+
+			switches := heimdall.FailoverWSSwitchCounter.Snapshot().Count()
+			client.switchAfterDialFailure(0, errors.New("dial failed"))
+
+			assert.Equal(t, tt.wantSwitches, heimdall.FailoverWSSwitchCounter.Snapshot().Count()-switches)
+			assert.Equal(t, tt.wantActive, client.registry.Active())
+			assert.False(t, client.registry.HealthSnapshot()[0].Healthy)
+		})
+	}
 }
