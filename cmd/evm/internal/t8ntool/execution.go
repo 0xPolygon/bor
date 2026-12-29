@@ -183,6 +183,7 @@ func (pre *Prestate) Apply(vmConfig vm.Config, chainConfig *params.ChainConfig, 
 	if pre.Env.ExcessBlobGas != nil {
 		excessBlobGas = *pre.Env.ExcessBlobGas
 		header := &types.Header{
+			Number:        new(big.Int).SetUint64(pre.Env.Number),
 			Time:          pre.Env.Timestamp,
 			ExcessBlobGas: pre.Env.ExcessBlobGas,
 		}
@@ -192,14 +193,16 @@ func (pre *Prestate) Apply(vmConfig vm.Config, chainConfig *params.ChainConfig, 
 		// to calculate it ourselves.
 		parentExcessBlobGas := pre.Env.ParentExcessBlobGas
 		parentBlobGasUsed := pre.Env.ParentBlobGasUsed
-		if parentExcessBlobGas != nil && parentBlobGasUsed != nil {
+		if parentExcessBlobGas != nil && parentBlobGasUsed != nil && pre.Env.Number > 0 {
 			parent := &types.Header{
+				Number:        new(big.Int).SetUint64(pre.Env.Number - 1),
 				Time:          pre.Env.ParentTimestamp,
 				ExcessBlobGas: pre.Env.ParentExcessBlobGas,
 				BlobGasUsed:   pre.Env.ParentBlobGasUsed,
 				BaseFee:       pre.Env.ParentBaseFee,
 			}
 			header := &types.Header{
+				Number:        new(big.Int).SetUint64(pre.Env.Number),
 				Time:          pre.Env.Timestamp,
 				ExcessBlobGas: &excessBlobGas,
 			}
@@ -248,7 +251,7 @@ func (pre *Prestate) Apply(vmConfig vm.Config, chainConfig *params.ChainConfig, 
 		txBlobGas := uint64(0)
 		if tx.Type() == types.BlobTxType {
 			txBlobGas = uint64(params.BlobTxBlobGasPerBlob * len(tx.BlobHashes()))
-			max := eip4844.MaxBlobGasPerBlock(chainConfig, pre.Env.Timestamp)
+			max := eip4844.MaxBlobGasPerBlock(chainConfig, pre.Env.Number)
 			if used := blobGasUsed + txBlobGas; used > max {
 				err := fmt.Errorf("blob gas (%d) would exceed maximum allowance %d", used, max)
 				log.Warn("rejected tx", "index", i, "err", err)

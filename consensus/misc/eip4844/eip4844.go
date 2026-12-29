@@ -22,6 +22,7 @@ import (
 	"math"
 	"math/big"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/params"
 )
@@ -55,21 +56,22 @@ func (bc *BlobConfig) blobPrice(excessBlobGas uint64) *big.Int {
 	return new(big.Int).Mul(f, big.NewInt(params.BlobTxBlobGasPerBlob))
 }
 
-func latestBlobConfig(cfg *params.ChainConfig, _ uint64) *BlobConfig {
+// latestBlobConfig returns the blob schedule active at block number. Bor
+// activates blob forks by block number, not timestamp.
+func latestBlobConfig(cfg *params.ChainConfig, number *big.Int) *BlobConfig {
 	if cfg.BlobScheduleConfig == nil {
 		return nil
 	}
 	var (
-		london = cfg.LondonBlock
-		s      = cfg.BlobScheduleConfig
-		bc     *params.BlobConfig
+		s  = cfg.BlobScheduleConfig
+		bc *params.BlobConfig
 	)
 	switch {
-	case cfg.IsOsaka(london) && s.Osaka != nil:
+	case cfg.IsOsaka(number) && s.Osaka != nil:
 		bc = s.Osaka
-	case cfg.IsPrague(london) && s.Prague != nil:
+	case cfg.IsPrague(number) && s.Prague != nil:
 		bc = s.Prague
-	case cfg.IsCancun(london) && s.Cancun != nil:
+	case cfg.IsCancun(number) && s.Cancun != nil:
 		bc = s.Cancun
 	default:
 		return nil
@@ -90,7 +92,7 @@ func VerifyEIP4844Header(config *params.ChainConfig, parent, header *types.Heade
 		panic("bad header pair")
 	}
 
-	bcfg := latestBlobConfig(config, header.Time)
+	bcfg := latestBlobConfig(config, header.Number)
 	if bcfg == nil {
 		panic("called before EIP-4844 is active")
 	}
@@ -119,10 +121,12 @@ func VerifyEIP4844Header(config *params.ChainConfig, parent, header *types.Heade
 }
 
 // CalcExcessBlobGas calculates the excess blob gas after applying the set of
-// blobs on top of the excess blob gas.
-func CalcExcessBlobGas(config *params.ChainConfig, parent *types.Header, headTimestamp uint64) uint64 {
-	isOsaka := config.IsOsaka(config.LondonBlock)
-	bcfg := latestBlobConfig(config, headTimestamp)
+// blobs on top of the excess blob gas. The head's timestamp is unused: the
+// schedule is selected at the head's block number, parent.Number+1.
+func CalcExcessBlobGas(config *params.ChainConfig, parent *types.Header, _ uint64) uint64 {
+	head := new(big.Int).Add(parent.Number, common.Big1)
+	isOsaka := config.IsOsaka(head)
+	bcfg := latestBlobConfig(config, head)
 	if bcfg == nil {
 		return 0
 	}
@@ -150,31 +154,31 @@ func calcExcessBlobGas(isOsaka bool, bcfg *BlobConfig, parent *types.Header) uin
 
 // CalcBlobFee calculates the blobfee from the header's excess blob gas field.
 func CalcBlobFee(config *params.ChainConfig, header *types.Header) *big.Int {
-	blobConfig := latestBlobConfig(config, header.Time)
+	blobConfig := latestBlobConfig(config, header.Number)
 	if blobConfig == nil {
 		panic("calculating blob fee on unsupported fork")
 	}
 	return blobConfig.blobBaseFee(*header.ExcessBlobGas)
 }
 
-// MaxBlobsPerBlock returns the max blobs per block for a block at the given timestamp.
-func MaxBlobsPerBlock(cfg *params.ChainConfig, time uint64) int {
-	blobConfig := latestBlobConfig(cfg, time)
+// MaxBlobsPerBlock returns the max blobs per block for the block with the given number.
+func MaxBlobsPerBlock(cfg *params.ChainConfig, number uint64) int {
+	blobConfig := latestBlobConfig(cfg, new(big.Int).SetUint64(number))
 	if blobConfig == nil {
 		return 0
 	}
 	return blobConfig.Max
 }
 
-// MaxBlobGasPerBlock returns the maximum blob gas that can be spent in a block at the given timestamp.
-func MaxBlobGasPerBlock(cfg *params.ChainConfig, time uint64) uint64 {
-	return uint64(MaxBlobsPerBlock(cfg, time)) * params.BlobTxBlobGasPerBlob
+// MaxBlobGasPerBlock returns the maximum blob gas that can be spent in the block with the given number.
+func MaxBlobGasPerBlock(cfg *params.ChainConfig, number uint64) uint64 {
+	return uint64(MaxBlobsPerBlock(cfg, number)) * params.BlobTxBlobGasPerBlob
 }
 
 // LatestMaxBlobsPerBlock returns the latest max blobs per block defined by the
 // configuration, regardless of the currently active fork.
 func LatestMaxBlobsPerBlock(cfg *params.ChainConfig) int {
-	bcfg := latestBlobConfig(cfg, math.MaxUint64)
+	bcfg := latestBlobConfig(cfg, new(big.Int).SetUint64(math.MaxUint64))
 	if bcfg == nil {
 		return 0
 	}
