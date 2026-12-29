@@ -25,6 +25,12 @@ var (
 	biasedAddressCacheWriteMeter = metrics.NewRegisteredMeter("pathdb/biased/address/write", nil)
 )
 
+const (
+	preloadBurstBytes = 64 * 1024
+	// Two active walks retain disk parallelism without multiplying their BFS frontiers per address.
+	maxActivePreloads = 2
+)
+
 // AddressBiasedCache is a wrapper around fastcache that maintains separate
 // caches for specific addresses and a common cache for everything else.
 // It preloads storage trie nodes for specified addresses into dedicated caches.
@@ -43,8 +49,10 @@ type AddressBiasedCache struct {
 	cancel stdcontext.CancelFunc
 	wg     sync.WaitGroup // Wait for all preloads to finish
 
-	// Rate limiting for preload operations (bytes per second, 0 = unlimited)
-	rateLimitBPS int64
+	// Shared rate limiting and concurrency bounds for preload operations.
+	rateLimitBPS   int64
+	preloadLimiter *rate.Limiter
+	preloadSlots   chan struct{}
 
 	// Directory used to persist/reload per-address caches across restarts.
 	// Empty string disables persistence (in-memory-only, matches legacy behavior).
@@ -59,9 +67,9 @@ type AddressBiasedCache struct {
 // It scans the database for storage trie nodes of the specified addresses and
 // loads them into dedicated caches. The addressCacheSizes maps each address to
 // its desired cache size in bytes. The commonCacheSize specifies the size
-// of the cache for non-preloaded data. The rateLimitBPS limits preload I/O
-// in bytes per second (0 = unlimited).
-// Preloading happens asynchronously in the background.
+// of the cache for non-preloaded data. The rateLimitBPS limits aggregate
+// preload I/O in bytes per second (0 = unlimited). Preloading happens
+// asynchronously with at most maxActivePreloads active walks.
 func NewAddressBiasedCache(db ethdb.Database, addressCacheSizes map[common.Address]int, commonCacheSize int, rateLimitBPS int64, journalDir string) (*AddressBiasedCache, error) {
 	ctx, cancel := stdcontext.WithCancel(stdcontext.Background())
 	cache := &AddressBiasedCache{
@@ -69,8 +77,12 @@ func NewAddressBiasedCache(db ethdb.Database, addressCacheSizes map[common.Addre
 		ctx:          ctx,
 		cancel:       cancel,
 		rateLimitBPS: rateLimitBPS,
+		preloadSlots: make(chan struct{}, maxActivePreloads),
 		journalDir:   journalDir,
 		saveSnapshot: saveSnapshotConcurrent,
+	}
+	if rateLimitBPS > 0 {
+		cache.preloadLimiter = rate.NewLimiter(rate.Limit(rateLimitBPS), preloadBurstBytes)
 	}
 
 	if journalDir != "" {
@@ -136,6 +148,14 @@ func (c *AddressBiasedCache) initAddressCache(addr common.Address, cacheSize int
 // structurally impossible.
 func (c *AddressBiasedCache) preloadAddressAsync(db ethdb.Database, addr common.Address, cacheSize int) {
 	defer c.wg.Done()
+	if c.preloadSlots != nil {
+		select {
+		case c.preloadSlots <- struct{}{}:
+			defer func() { <-c.preloadSlots }()
+		case <-c.ctx.Done():
+			return
+		}
+	}
 	startTime := time.Now()
 
 	accountHash := crypto.Keccak256Hash(addr.Bytes())
@@ -147,12 +167,6 @@ func (c *AddressBiasedCache) preloadAddressAsync(db ethdb.Database, addr common.
 		return
 	}
 	addrCache := cacheValue.(*fastcache.Cache)
-
-	// Create rate limiter if configured (burst of 64KB for smoother throttling)
-	var limiter *rate.Limiter
-	if c.rateLimitBPS > 0 {
-		limiter = rate.NewLimiter(rate.Limit(c.rateLimitBPS), 64*1024)
-	}
 
 	// Local stats for logging progress. The byte count starts from what the
 	// cache already holds (e.g. a partial snapshot reloaded from disk), so a
@@ -240,8 +254,8 @@ func (c *AddressBiasedCache) preloadAddressAsync(db ethdb.Database, addr common.
 		}
 
 		// Apply rate limiting after reading, based on actual bytes read
-		if limiter != nil {
-			if err := limiter.WaitN(c.ctx, len(nodeData)); err != nil {
+		if c.preloadLimiter != nil {
+			if err := c.preloadLimiter.WaitN(c.ctx, len(nodeData)); err != nil {
 				if c.ctx.Err() != nil {
 					log.Info("Preload interrupted during shutdown",
 						"account hash", accountHash.Hex(),
@@ -255,7 +269,7 @@ func (c *AddressBiasedCache) preloadAddressAsync(db ethdb.Database, addr common.
 				log.Warn("Preload skipping oversized node",
 					"account hash", accountHash.Hex(),
 					"node size", len(nodeData),
-					"burst", limiter.Burst())
+					"burst", c.preloadLimiter.Burst())
 				continue
 			}
 		}
