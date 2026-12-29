@@ -66,7 +66,7 @@ test: test-shard-check test-build
 
 # An invalid shard selects no packages, and go test would then test only the root package.
 test-shard-check:
-	@test "$(TEST_SHARD)" -ge 0 \&\& test "$(TEST_SHARD)" -lt "$(TEST_SHARDS)" || { echo "invalid TEST_SHARD=$(TEST_SHARD) TEST_SHARDS=$(TEST_SHARDS)"; exit 1; }
+	@test "$(TEST_SHARD)" -ge 0 && test "$(TEST_SHARD)" -lt "$(TEST_SHARDS)" || { echo "invalid TEST_SHARD=$(TEST_SHARD) TEST_SHARDS=$(TEST_SHARDS)"; exit 1; }
 
 # Compile test binaries in parallel so the serial (-p 1) test run hits the build cache.
 test-build: test-shard-check
