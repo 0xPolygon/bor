@@ -1617,6 +1617,199 @@ func TestCommitWorkLeaksPendingWorkBlockWhenSyncing(t *testing.T) {
 	}
 }
 
+// TestNewWorkLoopRestartsBuildOnNewParent starts the build of the child of the
+// head and then delivers head events. newWorkLoop must interrupt that build and
+// request a new one unless the events only repeat the head it is built on. A
+// same-height sibling that replaces the head is a new parent: skipping its
+// event leaves the producer building, and sealing, on the orphaned block.
+func TestNewWorkLoopRestartsBuildOnNewParent(t *testing.T) {
+	tests := []struct {
+		name        string
+		deliver     func(f *newWorkLoopFixture)
+		wantRestart bool
+	}{
+		{
+			name:    "repeat of the head being built on",
+			deliver: func(f *newWorkLoopFixture) { f.announce(f.head.Header()) },
+		},
+		{
+			name:        "same-height sibling replaces the head",
+			deliver:     func(f *newWorkLoopFixture) { f.importBlock(f.sibling) },
+			wantRestart: true,
+		},
+		{
+			name: "repeat of the sibling after the restart",
+			deliver: func(f *newWorkLoopFixture) {
+				f.importBlock(f.sibling)
+				f.announce(f.sibling.Header())
+			},
+			wantRestart: true,
+		},
+		{
+			name:        "child of the head being built on",
+			deliver:     func(f *newWorkLoopFixture) { f.announce(f.childOfHead()) },
+			wantRestart: true,
+		},
+		{
+			// The pipeline claims the block after next before it seals next,
+			// so there is no parent hash to compare.
+			name: "child the pipeline already builds on",
+			deliver: func(f *newWorkLoopFixture) {
+				f.w.pendingWorkBlock.Store(f.head.NumberU64() + 2)
+				f.announce(f.childOfHead())
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			startNewWorkLoop(t).requireRestart(tt.deliver, tt.wantRestart)
+		})
+	}
+}
+
+// TestNewWorkLoopRestartsRetriedBuildOnNewParent covers the build the pipeline
+// retry claims, which a local write refused by a milestone also schedules: a
+// same-height sibling that replaces the head it was claimed on must still get
+// a build requested on it.
+func TestNewWorkLoopRestartsRetriedBuildOnNewParent(t *testing.T) {
+	f := startNewWorkLoop(t)
+
+	f.w.schedulePipelineRetry()
+	select {
+	case <-f.w.newWorkCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("pipeline retry requested no build")
+	}
+
+	f.announce(f.head.Header())
+	require.Empty(t, f.requestedWork(), "repeat of the head restarted the retried build")
+
+	f.importBlock(f.sibling)
+	require.Len(t, f.requestedWork(), 1, "expected exactly one build on the new head")
+}
+
+// newWorkLoopFixture runs newWorkLoop alone over a chain whose head is the
+// lower-hash one of two equal-TD siblings, so importing the other one replaces
+// the head at the same height.
+type newWorkLoopFixture struct {
+	t       *testing.T
+	w       *worker
+	chain   *core.BlockChain
+	head    *types.Block
+	sibling *types.Block
+}
+
+func startNewWorkLoop(t *testing.T) *newWorkLoopFixture {
+	t.Helper()
+
+	chainConfig := localWriteChainConfig()
+	engine, ctrl := getFakeBorFromConfig(t, chainConfig)
+	t.Cleanup(ctrl.Finish)
+	t.Cleanup(func() { require.NoError(t, engine.Close()) })
+
+	now := uint64(time.Now().Unix())
+	genesis := &core.Genesis{
+		Config:    chainConfig,
+		Timestamp: now,
+		GasLimit:  params.GenesisGasLimit,
+		BaseFee:   big.NewInt(params.InitialBaseFee),
+	}
+	head, sibling := makeEqualTDSiblings(t, chainConfig, genesis.ToBlock(), now+1)
+
+	chain, _ := newLocalWriteChain(t, genesis, engine)
+	t.Cleanup(chain.Stop)
+	_, err := chain.InsertChain(types.Blocks{head}, false)
+	require.NoError(t, err)
+
+	// The loop's input channels are unbuffered, so a send returns once the
+	// loop has taken it. newWorkCh is buffered as no mainLoop drains it, and
+	// the block time keeps the veblop fallback from firing.
+	w := &worker{
+		chain:              chain,
+		chainConfig:        chainConfig,
+		engine:             engine,
+		chainHeadCh:        make(chan core.ChainHeadEvent),
+		startCh:            make(chan struct{}),
+		resubmitIntervalCh: make(chan time.Duration),
+		newWorkCh:          make(chan *newWorkReq, 2),
+		exitCh:             make(chan struct{}),
+		pendingTasks:       make(map[common.Hash]*task),
+		blockTime:          time.Hour,
+	}
+	w.chainHeadSub = chain.SubscribeChainHeadEvent(w.chainHeadCh)
+	w.wg.Add(1)
+	go w.newWorkLoop(time.Hour)
+	t.Cleanup(func() {
+		w.chainHeadSub.Unsubscribe()
+		close(w.exitCh)
+		w.wg.Wait()
+	})
+
+	return &newWorkLoopFixture{t: t, w: w, chain: chain, head: head, sibling: sibling}
+}
+
+// requireRestart starts the build of the child of the head, runs deliver and
+// checks whether newWorkLoop replaced that build with exactly one new build.
+func (f *newWorkLoopFixture) requireRestart(deliver func(*newWorkLoopFixture), want bool) {
+	f.t.Helper()
+
+	f.w.startCh <- struct{}{}
+	started := f.requestedWork()
+	require.Len(f.t, started, 1)
+
+	deliver(f)
+	restarted := f.requestedWork()
+
+	if !want {
+		require.Empty(f.t, restarted, "head event restarted a build that already covers it")
+		require.Equal(f.t, commitInterruptNone, started[0].interrupt.Load())
+
+		return
+	}
+	require.Len(f.t, restarted, 1, "expected exactly one build on the new head")
+	require.Equal(f.t, commitInterruptNewHead, started[0].interrupt.Load(), "build on the old head was not interrupted")
+	require.Equal(f.t, commitInterruptNone, restarted[0].interrupt.Load(), "build on the new head was interrupted")
+}
+
+// requestedWork returns the builds newWorkLoop requested for the events sent
+// so far. The loop takes from the unbuffered resubmitIntervalCh only between
+// events, so once that send returns it has handled all of them.
+func (f *newWorkLoopFixture) requestedWork() []*newWorkReq {
+	f.t.Helper()
+
+	select {
+	case f.w.resubmitIntervalCh <- time.Hour:
+	case <-time.After(5 * time.Second):
+		f.t.Fatal("newWorkLoop stopped taking events")
+	}
+
+	var reqs []*newWorkReq
+	for len(f.w.newWorkCh) > 0 {
+		reqs = append(reqs, <-f.w.newWorkCh)
+	}
+
+	return reqs
+}
+
+// announce delivers a head event for header, as the chain does on a new head.
+func (f *newWorkLoopFixture) announce(header *types.Header) {
+	f.w.chainHeadCh <- core.ChainHeadEvent{Header: header}
+}
+
+// importBlock inserts block, which the chain then announces as its new head.
+func (f *newWorkLoopFixture) importBlock(block *types.Block) {
+	f.t.Helper()
+
+	_, err := f.chain.InsertChain(types.Blocks{block}, false)
+	require.NoError(f.t, err)
+	require.Equal(f.t, block.Hash(), f.chain.CurrentBlock().Hash())
+}
+
+func (f *newWorkLoopFixture) childOfHead() *types.Header {
+	return &types.Header{ParentHash: f.head.Hash(), Number: new(big.Int).Add(f.head.Number(), common.Big1)}
+}
+
 // TestTaskLoopInterruptPreservesPendingTasks verifies taskLoop's interrupt()
 // does NOT touch pendingTasks. Cleanup belongs to Bor.Seal's onStopExit
 // hook so success-branch results aren't dropped when resultLoop is slow.
