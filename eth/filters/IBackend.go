@@ -761,6 +761,48 @@ func (mr *MockBackendMockRecorder) IsParallelImportActive() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IsParallelImportActive", reflect.TypeOf((*MockBackend)(nil).IsParallelImportActive))
 }
 
+// IsTxPrivate mocks base method.
+func (m *MockBackend) IsTxPrivate(hash common.Hash) bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "IsTxPrivate", hash)
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// IsTxPrivate indicates an expected call of IsTxPrivate.
+func (mr *MockBackendMockRecorder) IsTxPrivate(hash any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IsTxPrivate", reflect.TypeOf((*MockBackend)(nil).IsTxPrivate), hash)
+}
+
+// IsTxTracked mocks base method.
+func (m *MockBackend) IsTxTracked(hash common.Hash) bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "IsTxTracked", hash)
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// IsTxTracked indicates an expected call of IsTxTracked.
+func (mr *MockBackendMockRecorder) IsTxTracked(hash any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IsTxTracked", reflect.TypeOf((*MockBackend)(nil).IsTxTracked), hash)
+}
+
+// MarkPrivateTx mocks base method.
+func (m *MockBackend) MarkPrivateTx(hash common.Hash) bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "MarkPrivateTx", hash)
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// MarkPrivateTx indicates an expected call of MarkPrivateTx.
+func (mr *MockBackendMockRecorder) MarkPrivateTx(hash any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MarkPrivateTx", reflect.TypeOf((*MockBackend)(nil).MarkPrivateTx), hash)
+}
+
 // Mining mocks base method.
 func (m *MockBackend) Mining() (bool, error) {
 	m.ctrl.T.Helper()
@@ -1010,16 +1052,16 @@ func (mr *MockBackendMockRecorder) RPCTxSyncMaxTimeout() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RPCTxSyncMaxTimeout", reflect.TypeOf((*MockBackend)(nil).RPCTxSyncMaxTimeout))
 }
 
-// RecordPrivateTx mocks base method.
-func (m *MockBackend) RecordPrivateTx(hash common.Hash) {
+// ReannounceTx mocks base method.
+func (m *MockBackend) ReannounceTx(tx *types.Transaction) {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "RecordPrivateTx", hash)
+	m.ctrl.Call(m, "ReannounceTx", tx)
 }
 
-// RecordPrivateTx indicates an expected call of RecordPrivateTx.
-func (mr *MockBackendMockRecorder) RecordPrivateTx(hash any) *gomock.Call {
+// ReannounceTx indicates an expected call of ReannounceTx.
+func (mr *MockBackendMockRecorder) ReannounceTx(tx any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RecordPrivateTx", reflect.TypeOf((*MockBackend)(nil).RecordPrivateTx), hash)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReannounceTx", reflect.TypeOf((*MockBackend)(nil).ReannounceTx), tx)
 }
 
 // SendTx mocks base method.

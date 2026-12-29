@@ -311,6 +311,15 @@ func (tracker *TxTracker) rotateJournal(txs map[common.Address]types.Transaction
 	tracker.journaled = 0
 }
 
+// Has reports whether the tracker holds hash, including transactions awaiting
+// resubmission after pool eviction.
+func (tracker *TxTracker) Has(hash common.Hash) bool {
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	_, ok := tracker.all[hash]
+	return ok
+}
+
 // recheck checks and returns any transactions that needs to be resubmitted.
 func (tracker *TxTracker) recheck(journalCheck bool) []*types.Transaction {
 	snapshot := tracker.snapshot()
