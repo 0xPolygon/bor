@@ -124,6 +124,11 @@ var (
 	// errInvalidUncleHash is returned if a block contains an non-empty uncle list.
 	errInvalidUncleHash = errors.New("non empty uncle hash")
 
+	// errUnexpectedBlockAccessList is returned if a header commits to a block
+	// access list. Bor doesn't build or verify one, and the seal doesn't cover
+	// the field.
+	errUnexpectedBlockAccessList = errors.New("unexpected block access list hash")
+
 	// errInvalidDifficulty is returned if the difficulty of a block neither 1 or 2.
 	errInvalidDifficulty = errors.New("invalid difficulty")
 
@@ -564,6 +569,12 @@ func (c *Bor) verifyHeader(chain consensus.ChainHeaderReader, header *types.Head
 
 	if header.RequestsHash != nil {
 		return consensus.ErrUnexpectedRequests
+	}
+
+	// Not gated on Amsterdam: until Bor computes the list, a commitment to one
+	// can't be checked, so it isn't accepted at any height.
+	if header.BlockAccessListHash != nil {
+		return errUnexpectedBlockAccessList
 	}
 
 	// All basic checks passed, verify cascading fields
