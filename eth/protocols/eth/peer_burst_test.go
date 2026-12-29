@@ -58,7 +58,7 @@ func TestPeerBurstLegacyConstructors(t *testing.T) {
 	backend := newTestBackend(0)
 	defer backend.close()
 	require.Len(t, MakeProtocols(backend, 1, nil), len(ProtocolVersions))
-	p := NewPeer(ETH68, p2p.NewPeer(enode.ID{1}, "test", nil), &replyTestRW{}, nil)
+	p := NewPeer(ETH68, p2p.NewPeer(enode.ID{1}, "test", nil), &replyTestRW{}, nil, nil)
 	require.NotNil(t, p)
 	defer p.Close()
 	require.Equal(t, 128, p.limits.requests.Burst())

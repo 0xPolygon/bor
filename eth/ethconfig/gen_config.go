@@ -42,7 +42,10 @@ func (c Config) MarshalTOML() (interface{}, error) {
 		LogNoHistory                         bool   `toml:",omitempty"`
 		LogExportCheckpoints                 string
 		StateHistory                         uint64                 `toml:",omitempty"`
+		TrienodeHistory                      int64                  `toml:",omitempty"`
+		NodeFullValueCheckpoint              uint32                 `toml:",omitempty"`
 		StateScheme                          string                 `toml:",omitempty"`
+		BinTrieGroupDepth                    int                    `toml:",omitempty"`
 		RequiredBlocks                       map[uint64]common.Hash `toml:"-"`
 		SkipBcVersionCheck                   bool                   `toml:"-"`
 		DatabaseHandles                      int                    `toml:"-"`
@@ -62,6 +65,9 @@ func (c Config) MarshalTOML() (interface{}, error) {
 		TrieJournalDirectory                 string
 		FilterLogCacheSize                   int
 		LogQueryLimit                        int
+		FilterMaxCount                       int
+		FilterMaxItems                       int
+		FilterMaxBufferBytes                 uint64
 		AddressCacheSizes                    map[common.Address]int
 		PreloadRateLimit                     int64
 		AddressCachePersist                  bool
@@ -104,6 +110,7 @@ func (c Config) MarshalTOML() (interface{}, error) {
 		SyncAndProduceWitnesses              bool
 		DevFakeAuthor                        bool     `hcl:"devfakeauthor,optional" toml:"devfakeauthor,optional"`
 		OverrideOsaka                        *big.Int `toml:",omitempty"`
+		OverrideAmsterdam                    *big.Int `toml:",omitempty"`
 		OverrideVerkle                       *big.Int `toml:",omitempty"`
 		EnableBlockTracking                  bool
 		FastForwardThreshold                 uint64
@@ -151,7 +158,10 @@ func (c Config) MarshalTOML() (interface{}, error) {
 	enc.LogNoHistory = c.LogNoHistory
 	enc.LogExportCheckpoints = c.LogExportCheckpoints
 	enc.StateHistory = c.StateHistory
+	enc.TrienodeHistory = c.TrienodeHistory
+	enc.NodeFullValueCheckpoint = c.NodeFullValueCheckpoint
 	enc.StateScheme = c.StateScheme
+	enc.BinTrieGroupDepth = c.BinTrieGroupDepth
 	enc.RequiredBlocks = c.RequiredBlocks
 	enc.SkipBcVersionCheck = c.SkipBcVersionCheck
 	enc.DatabaseHandles = c.DatabaseHandles
@@ -171,6 +181,9 @@ func (c Config) MarshalTOML() (interface{}, error) {
 	enc.TrieJournalDirectory = c.TrieJournalDirectory
 	enc.FilterLogCacheSize = c.FilterLogCacheSize
 	enc.LogQueryLimit = c.LogQueryLimit
+	enc.FilterMaxCount = c.FilterMaxCount
+	enc.FilterMaxItems = c.FilterMaxItems
+	enc.FilterMaxBufferBytes = c.FilterMaxBufferBytes
 	enc.AddressCacheSizes = c.AddressCacheSizes
 	enc.PreloadRateLimit = c.PreloadRateLimit
 	enc.AddressCachePersist = c.AddressCachePersist
@@ -213,6 +226,7 @@ func (c Config) MarshalTOML() (interface{}, error) {
 	enc.SyncAndProduceWitnesses = c.SyncAndProduceWitnesses
 	enc.DevFakeAuthor = c.DevFakeAuthor
 	enc.OverrideOsaka = c.OverrideOsaka
+	enc.OverrideAmsterdam = c.OverrideAmsterdam
 	enc.OverrideVerkle = c.OverrideVerkle
 	enc.EnableBlockTracking = c.EnableBlockTracking
 	enc.FastForwardThreshold = c.FastForwardThreshold
@@ -264,7 +278,10 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 		LogNoHistory                         *bool   `toml:",omitempty"`
 		LogExportCheckpoints                 *string
 		StateHistory                         *uint64                `toml:",omitempty"`
+		TrienodeHistory                      *int64                 `toml:",omitempty"`
+		NodeFullValueCheckpoint              *uint32                `toml:",omitempty"`
 		StateScheme                          *string                `toml:",omitempty"`
+		BinTrieGroupDepth                    *int                   `toml:",omitempty"`
 		RequiredBlocks                       map[uint64]common.Hash `toml:"-"`
 		SkipBcVersionCheck                   *bool                  `toml:"-"`
 		DatabaseHandles                      *int                   `toml:"-"`
@@ -284,6 +301,9 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 		TrieJournalDirectory                 *string
 		FilterLogCacheSize                   *int
 		LogQueryLimit                        *int
+		FilterMaxCount                       *int
+		FilterMaxItems                       *int
+		FilterMaxBufferBytes                 *uint64
 		AddressCacheSizes                    map[common.Address]int
 		PreloadRateLimit                     *int64
 		AddressCachePersist                  *bool
@@ -326,6 +346,7 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 		SyncAndProduceWitnesses              *bool
 		DevFakeAuthor                        *bool    `hcl:"devfakeauthor,optional" toml:"devfakeauthor,optional"`
 		OverrideOsaka                        *big.Int `toml:",omitempty"`
+		OverrideAmsterdam                    *big.Int `toml:",omitempty"`
 		OverrideVerkle                       *big.Int `toml:",omitempty"`
 		EnableBlockTracking                  *bool
 		FastForwardThreshold                 *uint64
@@ -416,8 +437,17 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	if dec.StateHistory != nil {
 		c.StateHistory = *dec.StateHistory
 	}
+	if dec.TrienodeHistory != nil {
+		c.TrienodeHistory = *dec.TrienodeHistory
+	}
+	if dec.NodeFullValueCheckpoint != nil {
+		c.NodeFullValueCheckpoint = *dec.NodeFullValueCheckpoint
+	}
 	if dec.StateScheme != nil {
 		c.StateScheme = *dec.StateScheme
+	}
+	if dec.BinTrieGroupDepth != nil {
+		c.BinTrieGroupDepth = *dec.BinTrieGroupDepth
 	}
 	if dec.RequiredBlocks != nil {
 		c.RequiredBlocks = dec.RequiredBlocks
@@ -475,6 +505,15 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	}
 	if dec.LogQueryLimit != nil {
 		c.LogQueryLimit = *dec.LogQueryLimit
+	}
+	if dec.FilterMaxCount != nil {
+		c.FilterMaxCount = *dec.FilterMaxCount
+	}
+	if dec.FilterMaxItems != nil {
+		c.FilterMaxItems = *dec.FilterMaxItems
+	}
+	if dec.FilterMaxBufferBytes != nil {
+		c.FilterMaxBufferBytes = *dec.FilterMaxBufferBytes
 	}
 	if dec.AddressCacheSizes != nil {
 		c.AddressCacheSizes = dec.AddressCacheSizes
@@ -601,6 +640,9 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	}
 	if dec.OverrideOsaka != nil {
 		c.OverrideOsaka = dec.OverrideOsaka
+	}
+	if dec.OverrideAmsterdam != nil {
+		c.OverrideAmsterdam = dec.OverrideAmsterdam
 	}
 	if dec.OverrideVerkle != nil {
 		c.OverrideVerkle = dec.OverrideVerkle

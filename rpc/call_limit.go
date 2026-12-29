@@ -2,6 +2,7 @@ package rpc
 
 import (
 	"context"
+	"fmt"
 	"sync"
 )
 
@@ -107,16 +108,38 @@ type limitedWriter struct {
 	limit *writeLimit
 }
 
-func (w *limitedWriter) writeJSON(ctx context.Context, msg interface{}, isErr bool) error {
+func (w *limitedWriter) writeJSON(ctx context.Context, msg *jsonrpcMessage, isErr bool) error {
+	defer w.count(ctx, writeSize(msg))()
+	return w.jsonWriter.writeJSON(ctx, msg, isErr)
+}
+
+func (w *limitedWriter) writeJSONBatch(ctx context.Context, msgs []*jsonrpcMessage, isErr bool) error {
+	defer w.count(ctx, writeSize(msgs))()
+	return w.jsonWriter.writeJSONBatch(ctx, msgs, isErr)
+}
+
+// count holds an answer's bytes, plus its request's, against the limit until
+// the returned function is called. Writes without a request size (subscription
+// notifications) aren't counted.
+func (w *limitedWriter) count(ctx context.Context, respSize int) func() {
 	size, ok := ctx.Value(requestSizeKey{}).(int)
 	if !ok {
-		return w.jsonWriter.writeJSON(ctx, msg, isErr)
+		return func() {}
 	}
-	n := size + writeSize(msg)
+	n := size + respSize
 	w.limit.begin(n)
-	defer w.limit.end(n)
+	return func() { w.limit.end(n) }
+}
 
-	return w.jsonWriter.writeJSON(ctx, msg, isErr)
+// writeMessage writes a single answer or a batch of answers to conn.
+func writeMessage(ctx context.Context, conn jsonWriter, msg any, isErr bool) error {
+	switch m := msg.(type) {
+	case *jsonrpcMessage:
+		return conn.writeJSON(ctx, m, isErr)
+	case []*jsonrpcMessage:
+		return conn.writeJSONBatch(ctx, m, isErr)
+	}
+	return fmt.Errorf("rpc: unexpected response type %T", msg)
 }
 
 func writeSize(msg interface{}) int {

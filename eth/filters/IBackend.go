@@ -31,6 +31,7 @@ import (
 	vm "github.com/ethereum/go-ethereum/core/vm"
 	ethdb "github.com/ethereum/go-ethereum/ethdb"
 	event "github.com/ethereum/go-ethereum/event"
+	ethapi "github.com/ethereum/go-ethereum/internal/ethapi"
 	params "github.com/ethereum/go-ethereum/params"
 	rpc "github.com/ethereum/go-ethereum/rpc"
 )
@@ -747,6 +748,20 @@ func (mr *MockBackendMockRecorder) HistoryPruningCutoff() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "HistoryPruningCutoff", reflect.TypeOf((*MockBackend)(nil).HistoryPruningCutoff))
 }
 
+// HistoryRetention mocks base method.
+func (m *MockBackend) HistoryRetention() ethapi.HistoryRetention {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "HistoryRetention")
+	ret0, _ := ret[0].(ethapi.HistoryRetention)
+	return ret0
+}
+
+// HistoryRetention indicates an expected call of HistoryRetention.
+func (mr *MockBackendMockRecorder) HistoryRetention() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "HistoryRetention", reflect.TypeOf((*MockBackend)(nil).HistoryRetention))
+}
+
 // IsParallelImportActive mocks base method.
 func (m *MockBackend) IsParallelImportActive() bool {
 	m.ctrl.T.Helper()
@@ -1037,9 +1052,11 @@ func (mr *MockBackendMockRecorder) SendTx(ctx, signedTx any) *gomock.Call {
 }
 
 // SetHead mocks base method.
-func (m *MockBackend) SetHead(number uint64) {
+func (m *MockBackend) SetHead(number uint64) error {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "SetHead", number)
+	ret := m.ctrl.Call(m, "SetHead", number)
+	ret0, _ := ret[0].(error)
+	return ret0
 }
 
 // SetHead indicates an expected call of SetHead.

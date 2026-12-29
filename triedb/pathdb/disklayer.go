@@ -27,6 +27,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/log"
 )
 
@@ -121,12 +122,12 @@ func (dl *diskLayer) markStale() {
 
 // node implements the layer interface, retrieving the trie node with the
 // provided node info. No error will be returned if the node is not found.
-func (dl *diskLayer) node(owner common.Hash, path []byte, depth int) ([]byte, common.Hash, *nodeLoc, error) {
+func (dl *diskLayer) node(owner common.Hash, path []byte, depth int) ([]byte, common.Hash, nodeLoc, error) {
 	dl.lock.RLock()
 	defer dl.lock.RUnlock()
 
 	if dl.stale {
-		return nil, common.Hash{}, nil, errSnapshotStale
+		return nil, common.Hash{}, nodeLoc{}, errSnapshotStale
 	}
 	// Try to retrieve the trie node from the not-yet-written node buffer first
 	// (both the live one and the frozen one). Note the buffer is lock free since
@@ -138,7 +139,7 @@ func (dl *diskLayer) node(owner common.Hash, path []byte, depth int) ([]byte, co
 				dirtyNodeHitMeter.Mark(1)
 				dirtyNodeReadMeter.Mark(int64(len(n.Blob)))
 				dirtyNodeHitDepthHist.Update(int64(depth))
-				return n.Blob, n.Hash, &nodeLoc{loc: locDirtyCache, depth: depth}, nil
+				return n.Blob, n.Hash, nodeLoc{loc: locDirtyCache, depth: depth}, nil
 			}
 		}
 	}
@@ -150,7 +151,7 @@ func (dl *diskLayer) node(owner common.Hash, path []byte, depth int) ([]byte, co
 		if blob := dl.nodes.Get(key); len(blob) > 0 {
 			cleanNodeHitMeter.Mark(1)
 			cleanNodeReadMeter.Mark(int64(len(blob)))
-			return blob, crypto.Keccak256Hash(blob), &nodeLoc{loc: locCleanCache, depth: depth}, nil
+			return blob, crypto.Keccak256Hash(blob), nodeLoc{loc: locCleanCache, depth: depth}, nil
 		}
 		cleanNodeMissMeter.Mark(1)
 	}
@@ -170,7 +171,7 @@ func (dl *diskLayer) node(owner common.Hash, path []byte, depth int) ([]byte, co
 		dl.nodes.Set(key, blob)
 		cleanNodeWriteMeter.Mark(int64(len(blob)))
 	}
-	return blob, crypto.Keccak256Hash(blob), &nodeLoc{loc: locDiskLayer, depth: depth}, nil
+	return blob, crypto.Keccak256Hash(blob), nodeLoc{loc: locDiskLayer, depth: depth}, nil
 }
 
 // account directly retrieves the account RLP associated with a particular
@@ -285,7 +286,7 @@ func (dl *diskLayer) storage(accountHash, storageHash common.Hash, depth int) ([
 
 	// If the layer is being generated, ensure the requested storage slot
 	// has already been covered by the generator.
-	key := append(accountHash[:], storageHash[:]...)
+	key := storageKeySlice(accountHash, storageHash)
 	marker := dl.genMarker()
 	if marker != nil && bytes.Compare(key, marker) > 0 {
 		return nil, errNotCoveredYet
@@ -333,67 +334,147 @@ func (dl *diskLayer) update(root common.Hash, id uint64, block uint64, nodes *no
 	return newDiffLayer(dl, root, id, block, nodes, states)
 }
 
-// writeStateHistory stores the state history and indexes if indexing is
-// permitted.
+// historyTask returns the task storing the specified history, indexing it if
+// indexing is permitted and truncating the history tail beyond the configured
+// limit.
 //
 // What's more, this function also returns a flag indicating whether the
 // buffer flushing is required, ensuring the persistent state ID is always
 // greater than or equal to the first history ID.
-func (dl *diskLayer) writeStateHistory(diff *diffLayer) (bool, error) {
-	// Short circuit if state history is not permitted
-	if dl.db.stateFreezer == nil {
-		return false, nil
+func (dl *diskLayer) historyTask(typ historyType, diff *diffLayer) (func() error, bool, error) {
+	var (
+		limit     uint64
+		freezer   ethdb.AncientStore
+		indexer   *historyIndexer
+		writeFunc func(writer ethdb.AncientWriter, dl *diffLayer) error
+	)
+	switch typ {
+	case typeStateHistory:
+		freezer = dl.db.stateFreezer
+		indexer = dl.db.stateIndexer
+		writeFunc = writeStateHistory
+		limit = dl.db.config.StateHistory
+	case typeTrienodeHistory:
+		freezer = dl.db.trienodeFreezer
+		indexer = dl.db.trienodeIndexer
+		writeFunc = func(writer ethdb.AncientWriter, diff *diffLayer) error {
+			return writeTrienodeHistory(writer, diff, dl.db.config.FullValueCheckpoint)
+		}
+		// Skip the history commit if the trienode history is not permitted
+		if dl.db.config.TrienodeHistory < 0 {
+			return nil, false, nil
+		}
+		limit = uint64(dl.db.config.TrienodeHistory)
+	default:
+		panic(fmt.Sprintf("unknown history type: %v", typ))
 	}
-	// Bail out with an error if writing the state history fails.
-	// This can happen, for example, if the device is full.
-	err := writeStateHistory(dl.db.stateFreezer, diff)
-	if err != nil {
-		return false, err
+	// Short circuit if the history freezer is nil
+	if freezer == nil {
+		return nil, false, nil
 	}
-	// Notify the state history indexer for newly created history
-	if dl.db.stateIndexer != nil {
-		if err := dl.db.stateIndexer.extend(diff.stateID()); err != nil {
-			return false, err
+	// Determine whether the persisted history object exceeds the configured
+	// limitation once the history is stored. The tail read here may lag behind
+	// the scheduled truncations, which yields the same truncation target.
+	var (
+		id       = diff.stateID()
+		newFirst uint64 // the id of first history **after truncation**, 0 for no truncation
+		flush    bool
+	)
+	if limit != 0 {
+		tail, err := freezer.Tail(rawdb.DefaultHistoryGroup)
+		if err != nil {
+			return nil, false, err
+		} // firstID = tail+1
+
+		// length = id-firstID+1 = id-tail
+		if id-tail > limit {
+			newFirst = id - limit + 1
+
+			// In a rare case where the ID of the first history object (after tail
+			// truncation) exceeds the persisted state ID, we must take corrective
+			// steps:
+			//
+			// - Skip tail truncation temporarily, avoid the scenario that associated
+			//   history of persistent state is removed
+			//
+			// - Force a commit of the cached dirty states into persistent state
+			//
+			// These measures ensure the persisted state ID always remains greater
+			// than or equal to the first history ID.
+			if persistentID := rawdb.ReadPersistentStateID(dl.db.diskdb); persistentID < newFirst {
+				log.Debug("Skip tail truncation", "type", typ, "persistentID", persistentID, "tailID", tail+1, "headID", id, "limit", limit)
+				newFirst, flush = 0, true
+			}
 		}
 	}
-	// Determine if the persisted history object has exceeded the
-	// configured limitation.
-	limit := dl.db.config.StateHistory
-	if limit == 0 {
-		return false, nil
+	task := func() error {
+		// Bail out with an error if writing the state history fails.
+		// This can happen, for example, if the device is full.
+		if err := writeFunc(freezer, diff); err != nil {
+			return err
+		}
+		// Notify the history indexer for newly created history
+		if indexer != nil {
+			if err := indexer.extend(id); err != nil {
+				return err
+			}
+		}
+		if newFirst == 0 {
+			return nil
+		}
+		pruned, err := truncateFromTail(freezer, typ, newFirst-1)
+		if err != nil {
+			return err
+		}
+		// Notify the index pruner about the new tail so that stale index
+		// blocks referencing the pruned histories can be cleaned up.
+		if indexer != nil && pruned > 0 {
+			indexer.prune(newFirst)
+		}
+		log.Debug("Pruned history", "type", typ, "items", pruned, "tailid", newFirst)
+		return nil
 	}
-	tail, err := dl.db.stateFreezer.Tail()
+	return task, flush, nil
+}
+
+// write schedules the writes of merging the given bottom-most diff layer into
+// the disk layer as a single task, run in background in the commit order.
+//
+// What's more, this function also returns a flag indicating whether the buffer
+// flushing is required. Since the state history and trienode history may be
+// configured with different lengths, the buffer will be flushed once either of
+// them meets its threshold.
+func (dl *diskLayer) write(diff *diffLayer) (bool, error) {
+	states, flushA, err := dl.historyTask(typeStateHistory, diff)
 	if err != nil {
 		return false, err
-	} // firstID = tail+1
-
-	// length = diff.stateID()-firstID+1 = diff.stateID()-tail
-	if diff.stateID()-tail <= limit {
-		return false, nil
 	}
-	newFirst := diff.stateID() - limit + 1 // the id of first history **after truncation**
-
-	// In a rare case where the ID of the first history object (after tail
-	// truncation) exceeds the persisted state ID, we must take corrective
-	// steps:
-	//
-	// - Skip tail truncation temporarily, avoid the scenario that associated
-	//   history of persistent state is removed
-	//
-	// - Force a commit of the cached dirty states into persistent state
-	//
-	// These measures ensure the persisted state ID always remains greater
-	// than or equal to the first history ID.
-	if persistentID := rawdb.ReadPersistentStateID(dl.db.diskdb); persistentID < newFirst {
-		log.Debug("Skip tail truncation", "persistentID", persistentID, "tailID", tail+1, "headID", diff.stateID(), "limit", limit)
-		return true, nil
-	}
-	pruned, err := truncateFromTail(dl.db.stateFreezer, typeStateHistory, newFirst-1)
+	trienodes, flushB, err := dl.historyTask(typeTrienodeHistory, diff)
 	if err != nil {
 		return false, err
 	}
-	log.Debug("Pruned state history", "items", pruned, "tailid", newFirst)
-	return false, nil
+	task := func() error {
+		// Construct and store the histories first. If crash happens after storing
+		// the histories but without flushing the corresponding states(journal),
+		// the stored histories will be truncated from head in the next restart.
+		for _, fn := range []func() error{states, trienodes} {
+			if fn == nil {
+				continue
+			}
+			if err := fn(); err != nil {
+				return err
+			}
+		}
+		// Store the root->id lookup afterwards. All stored lookups are identified
+		// by the **unique** state root. It's impossible that in the same chain
+		// blocks are not adjacent but have the same root.
+		if dl.id == 0 {
+			rawdb.WriteStateID(dl.db.diskdb, dl.root, 0)
+		}
+		rawdb.WriteStateID(dl.db.diskdb, diff.rootHash(), diff.stateID())
+		return nil
+	}
+	return flushA || flushB, dl.db.writer.submit(task)
 }
 
 // commit merges the given bottom-most diff layer into the node buffer
@@ -403,23 +484,15 @@ func (dl *diskLayer) commit(bottom *diffLayer, force bool) (*diskLayer, error) {
 	dl.lock.Lock()
 	defer dl.lock.Unlock()
 
-	// Construct and store the state history first. If crash happens after storing
-	// the state history but without flushing the corresponding states(journal),
-	// the stored state history will be truncated from head in the next restart.
-	flush, err := dl.writeStateHistory(bottom)
+	// Schedule the writes of the bottom-most diff layer, e.g. the histories
+	// and the root->id lookups.
+	flush, err := dl.write(bottom)
 	if err != nil {
 		return nil, err
 	}
+
 	// Mark the diskLayer as stale before applying any mutations on top.
 	dl.stale = true
-
-	// Store the root->id lookup afterwards. All stored lookups are identified
-	// by the **unique** state root. It's impossible that in the same chain
-	// blocks are not adjacent but have the same root.
-	if dl.id == 0 {
-		rawdb.WriteStateID(dl.db.diskdb, dl.root, 0)
-	}
-	rawdb.WriteStateID(dl.db.diskdb, bottom.rootHash(), bottom.stateID())
 
 	// Merge the trie nodes and flat states of the bottom-most diff layer into the
 	// buffer as the combined layer.
@@ -458,7 +531,7 @@ func (dl *diskLayer) commit(bottom *diffLayer, force bool) (*diskLayer, error) {
 
 		// Freeze the live buffer and schedule background flushing
 		dl.frozen = combined
-		dl.frozen.flush(bottom.root, dl.db.diskdb, dl.db.stateFreezer, progress, dl.nodes, dl.states, bottom.stateID(), func() {
+		dl.frozen.flush(bottom.root, dl.db.diskdb, dl.db.persistHistory, progress, dl.nodes, dl.states, bottom.stateID(), func() {
 			// Resume the background generation if it's not completed yet.
 			// The generator is assumed to be available if the progress is
 			// not nil.
@@ -526,9 +599,14 @@ func (dl *diskLayer) revert(h *stateHistory) (*diskLayer, error) {
 
 	dl.stale = true
 
-	// Unindex the corresponding state history
+	// Unindex the corresponding history
 	if dl.db.stateIndexer != nil {
 		if err := dl.db.stateIndexer.shorten(dl.id); err != nil {
+			return nil, err
+		}
+	}
+	if dl.db.trienodeIndexer != nil {
+		if err := dl.db.trienodeIndexer.shorten(dl.id); err != nil {
 			return nil, err
 		}
 	}

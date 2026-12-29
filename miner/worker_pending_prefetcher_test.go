@@ -18,7 +18,7 @@ func TestPendingStateDoesNotShareThePrefetcher(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot.StartPrefetcher("test", nil, nil)
+	snapshot.StartPrefetcher("test", nil)
 
 	w.snapshotMu.Lock()
 	w.snapshotBlock, w.snapshotState = types.NewBlockWithHeader(b.chain.CurrentBlock()), snapshot

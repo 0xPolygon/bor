@@ -70,7 +70,7 @@ func (h *handler) runBatch(cp *callProc, calls []*jsonrpcMessage) {
 		// It runs beside the call, which holds the slot, so it writes directly.
 		timer = time.AfterFunc(time.Until(cp.deadline), func() {
 			callBuffer.write(timeoutErr, cancel, func(resp []*jsonrpcMessage, isErr bool) {
-				_ = h.conn.writeJSON(cp.ctx, resp, isErr)
+				_ = h.conn.writeJSONBatch(cp.ctx, resp, isErr)
 			})
 		})
 	}

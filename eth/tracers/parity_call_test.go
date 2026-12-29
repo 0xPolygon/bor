@@ -612,14 +612,14 @@ func TestTraceCallDebugNestedMuxVMTraceSharesBudget(t *testing.T) {
 	one := loopCallItem(from, contract, 40).args
 
 	// One vmTrace child retains about 60% of the call budget.
-	res, err := api.TraceCall(t.Context(), one, latest, nested(`{"`+vmTraceName+`":{}}`))
+	res, err := api.TraceCall(t.Context(), one, &latest, nested(`{"`+vmTraceName+`":{}}`))
 	if err != nil {
 		t.Fatalf("one vmTrace child within budget: %v", err)
 	}
 	requireLoopsCompleted(t, res, 1)
 	// Two children of the same single call must share it.
 	two := `{"` + vmTraceName + `":{},"muxTracer":{"` + vmTraceName + `":{}}}`
-	if _, err = api.TraceCall(t.Context(), one, latest, nested(two)); err == nil || !strings.Contains(err.Error(), errVMTraceMemLimit.Error()) {
+	if _, err = api.TraceCall(t.Context(), one, &latest, nested(two)); err == nil || !strings.Contains(err.Error(), errVMTraceMemLimit.Error()) {
 		t.Fatalf("two vmTrace children: error = %v, want %v", err, errVMTraceMemLimit)
 	}
 }
@@ -639,7 +639,7 @@ func TestTraceChainTaskBudgetIsPerBlock(t *testing.T) {
 	name := vmTraceName
 	config := &TraceConfig{Tracer: &name}
 	for i := 0; i < 2; i++ {
-		statedb, release, err := api.backend.StateAtBlock(t.Context(), genesis, defaultTraceReexec, nil, true, false)
+		statedb, release, err := api.backend.StateAtBlock(t.Context(), genesis, nil, true, false)
 		if err != nil {
 			t.Fatal(err)
 		}

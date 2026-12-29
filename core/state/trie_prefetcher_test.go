@@ -33,6 +33,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/internal/testrand"
 	"github.com/ethereum/go-ethereum/metrics"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/triedb"
 )
 
@@ -75,7 +76,7 @@ func TestUseAfterTerminate(t *testing.T) {
 
 func TestDetachedPrefetcherLifecycle(t *testing.T) {
 	db := filledStateDB()
-	db.StartPrefetcher("detach-lifecycle", nil, nil)
+	db.StartPrefetcher("detach-lifecycle", nil)
 	if db.prefetcher == nil {
 		t.Fatal("expected StartPrefetcher to install a prefetcher")
 	}
@@ -103,7 +104,7 @@ func TestDetachedPrefetcherLifecycle(t *testing.T) {
 
 func TestDetachedPrefetcherCollectsWarmSnapshot(t *testing.T) {
 	db := filledStateDB()
-	db.StartPrefetcher("detach-warm-snapshot", nil, nil)
+	db.StartPrefetcher("detach-warm-snapshot", nil)
 
 	// Resolve an account through the prefetcher before detaching it so the
 	// collection path has a real account-trie witness to hand to SRC.
@@ -425,10 +426,10 @@ func (t *blockingPrefetchTrie) accountStats() (int, int) {
 
 func TestVerklePrefetcher(t *testing.T) {
 	disk := rawdb.NewMemoryDatabase()
-	db := triedb.NewDatabase(disk, triedb.VerkleDefaults)
+	db := triedb.NewDatabase(disk, triedb.UBTDefaults)
 	sdb := NewDatabase(db, nil)
 
-	state, err := New(types.EmptyRootHash, sdb)
+	state, err := New(types.EmptyBinaryHash, sdb)
 	if err != nil {
 		t.Fatalf("failed to initialize state: %v", err)
 	}
@@ -440,21 +441,20 @@ func TestVerklePrefetcher(t *testing.T) {
 	state.SetBalance(addr, uint256.NewInt(42), tracing.BalanceChangeUnspecified) // Change the account trie
 	state.SetCode(addr, []byte("hello"), tracing.CodeChangeUnspecified)          // Change an external metadata
 	state.SetState(addr, skey, sval)                                             // Change the storage trie
-	root, _ := state.Commit(0, true, false)
+	root, _ := state.Commit(params.Rules{IsEIP158: true}, 0)
 
 	state, _ = New(root, sdb)
-	sRoot := state.GetStorageRoot(addr)
 	fetcher := newTriePrefetcher(sdb, root, "", false)
 
 	// Read account
 	fetcher.prefetch(common.Hash{}, root, common.Address{}, []common.Address{addr}, nil, false)
 
 	// Read storage slot
-	fetcher.prefetch(crypto.Keccak256Hash(addr.Bytes()), sRoot, addr, nil, []common.Hash{skey}, false)
+	fetcher.prefetch(crypto.Keccak256Hash(addr.Bytes()), common.Hash{}, addr, nil, []common.Hash{skey}, false)
 
 	fetcher.terminate(false)
 	accountTrie := fetcher.trie(nil, common.Hash{}, root)
-	storageTrie := fetcher.trie(nil, crypto.Keccak256Hash(addr.Bytes()), sRoot)
+	storageTrie := fetcher.trie(nil, crypto.Keccak256Hash(addr.Bytes()), common.Hash{})
 
 	rootA := accountTrie.Hash()
 	rootB := storageTrie.Hash()
@@ -719,15 +719,15 @@ func TestPeekWithoutOpenedTrie(t *testing.T) {
 // must get the same prefetched trie on each lookup or its storage writes are
 // lost from the root. Copies sharing the prefetcher still get their own.
 func TestVerklePrefetchedRootMatchesUnprefetched(t *testing.T) {
-	sdb := NewDatabase(triedb.NewDatabase(rawdb.NewMemoryDatabase(), triedb.VerkleDefaults), nil)
+	sdb := NewDatabase(triedb.NewDatabase(rawdb.NewMemoryDatabase(), triedb.UBTDefaults), nil)
 	addrs := []common.Address{testrand.Address(), testrand.Address()}
 
-	base, _ := New(types.EmptyVerkleHash, sdb)
+	base, _ := New(types.EmptyBinaryHash, sdb)
 	for _, addr := range addrs {
 		base.SetBalance(addr, uint256.NewInt(1), tracing.BalanceChangeUnspecified)
 		base.SetState(addr, common.Hash{0x01}, common.Hash{0x01})
 	}
-	root, err := base.Commit(0, true, false)
+	root, err := base.Commit(params.Rules{IsEIP158: true}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -739,18 +739,18 @@ func TestVerklePrefetchedRootMatchesUnprefetched(t *testing.T) {
 
 	plain, _ := New(root, sdb)
 	write(plain, common.Hash{0x02})
-	want := plain.IntermediateRoot(true)
+	want := plain.IntermediateRoot(params.Rules{IsEIP158: true})
 
 	state, _ := New(root, sdb)
-	state.StartPrefetcher("test", nil, nil)
+	state.StartPrefetcher("test", nil)
 	defer state.StopPrefetcher()
 	write(state, common.Hash{0x02})
 
 	cpy := state.Copy()
 	write(cpy, common.Hash{0x03})
-	cpy.IntermediateRoot(true)
+	cpy.IntermediateRoot(params.Rules{IsEIP158: true})
 
-	if got := state.IntermediateRoot(true); got != want {
+	if got := state.IntermediateRoot(params.Rules{IsEIP158: true}); got != want {
 		t.Fatalf("prefetched root %x, want %x", got, want)
 	}
 }
@@ -773,20 +773,20 @@ func TestPrefetcherDoesNotRetainCopies(t *testing.T) {
 
 	base, _ := New(types.EmptyRootHash, db)
 	base.SetState(addr, common.HexToHash("0x01"), common.HexToHash("0x01"))
-	root, err := base.Commit(0, true, false)
+	root, err := base.Commit(params.Rules{IsEIP158: true}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	state, _ := New(root, db)
-	state.StartPrefetcher("test", nil, nil)
+	state.StartPrefetcher("test", nil)
 	defer state.StopPrefetcher()
 	state.SetState(addr, common.HexToHash("0x02"), common.HexToHash("0x02"))
 
 	ref := func() weak.Pointer[StateDB] {
 		cpy := state.Copy()
 		cpy.SetState(addr, common.HexToHash("0x03"), common.HexToHash("0x03"))
-		cpy.IntermediateRoot(true)
+		cpy.IntermediateRoot(params.Rules{IsEIP158: true})
 		return weak.Make(cpy)
 	}()
 	for i := 0; i < 10 && ref.Value() != nil; i++ {
@@ -865,20 +865,20 @@ func TestRemovingThePrefetcherDropsItsCopies(t *testing.T) {
 
 	base, _ := New(types.EmptyRootHash, db)
 	base.SetState(addr, common.HexToHash("0x01"), common.HexToHash("0x01"))
-	root, err := base.Commit(0, true, false)
+	root, err := base.Commit(params.Rules{IsEIP158: true}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	for name, remove := range map[string]func(*StateDB){
-		"IntermediateRoot": func(s *StateDB) { s.IntermediateRoot(true) },
+		"IntermediateRoot": func(s *StateDB) { s.IntermediateRoot(params.Rules{IsEIP158: true}) },
 		"StopPrefetcher":   func(s *StateDB) { s.StopPrefetcher() },
 		"DetachPrefetcher": func(s *StateDB) { s.DetachPrefetcher().Stop() },
 		"ResetPrefetcher":  func(s *StateDB) { s.ResetPrefetcher() },
 	} {
 		t.Run(name, func(t *testing.T) {
 			state, _ := New(root, db)
-			state.StartPrefetcher("test", nil, nil)
+			state.StartPrefetcher("test", nil)
 			defer state.StopPrefetcher()
 			state.SetState(addr, common.HexToHash("0x02"), common.HexToHash("0x02"))
 

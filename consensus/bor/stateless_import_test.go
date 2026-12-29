@@ -97,7 +97,7 @@ func (f *statelessImportFixture) block(t *testing.T, sealer *ecdsa.PrivateKey, t
 func (f *statelessImportFixture) witness(t *testing.T, block *types.Block) *stateless.Witness {
 	t.Helper()
 
-	w, err := stateless.NewWitness(block.Header(), f.chain)
+	w, err := stateless.NewWitness(block.Header(), f.chain, false)
 	require.NoError(t, err)
 	tr, err := trie.New(trie.StateTrieID(f.genesis.Root), f.chain.TrieDB())
 	require.NoError(t, err)
@@ -110,7 +110,7 @@ func (f *statelessImportFixture) witness(t *testing.T, block *types.Block) *stat
 		}
 	}
 	require.NoError(t, it.Error())
-	w.AddState(nodes)
+	w.AddState(nodes, common.Hash{})
 	return w
 }
 

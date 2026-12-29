@@ -95,7 +95,7 @@ func installHeadOverlay(t *testing.T, h *execHarness) {
 	if err != nil {
 		t.Fatalf("open overlay: %v", err)
 	}
-	if overlay.IntermediateRoot(true) == head.Root {
+	if overlay.IntermediateRoot(params.Rules{IsEIP158: true}) == head.Root {
 		t.Fatal("overlay must omit the head's writes for this test to mean anything")
 	}
 }

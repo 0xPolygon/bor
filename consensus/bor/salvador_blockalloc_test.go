@@ -159,9 +159,9 @@ func salvadorEVM(cfg *params.ChainConfig, statedb *state.StateDB, number uint64)
 }
 
 func applySalvadorMsg(cfg *params.ChainConfig, statedb *state.StateDB, number uint64, msg *core.Message) (*core.ExecutionResult, error) {
-	msg.Value = new(big.Int)
-	msg.GasPrice, msg.GasFeeCap, msg.GasTipCap = new(big.Int), new(big.Int), new(big.Int)
-	return core.ApplyMessage(salvadorEVM(cfg, statedb, number), msg, new(core.GasPool).AddGas(30_000_000))
+	msg.Value = new(uint256.Int)
+	msg.GasPrice, msg.GasFeeCap, msg.GasTipCap = new(uint256.Int), new(uint256.Int), new(uint256.Int)
+	return core.ApplyMessage(salvadorEVM(cfg, statedb, number), msg, core.NewGasPool(30_000_000))
 }
 
 // installSalvador finalizes the fork block and returns the state after it.
@@ -222,7 +222,7 @@ func TestSalvadorSweep(t *testing.T) {
 
 	recoveries := make(map[common.Address]bool)
 	for _, a := range accounts {
-		ret, _, err := salvadorEVM(cfg, statedb, fork+1).StaticCall(caller, a.addr, recoverySelector, 100_000)
+		ret, _, err := salvadorEVM(cfg, statedb, fork+1).StaticCall(caller, a.addr, recoverySelector, vm.NewGasBudget(100_000, 0))
 		require.NoError(t, err)
 		recovery := common.BytesToAddress(ret)
 		require.NotEqual(t, common.Address{}, recovery)

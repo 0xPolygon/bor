@@ -111,8 +111,8 @@ func retainedSyncSibling(t *testing.T, source *handler, blocks types.Blocks) *ty
 func connectSyncSource(t *testing.T, target, source *handler, id byte) *eth.Peer {
 	t.Helper()
 	targetRW, sourceRW := p2p.MsgPipe()
-	local := eth.NewPeer(eth.ETH69, p2p.NewPeer(enode.ID{id}, "source", nil), targetRW, target.txpool)
-	remote := eth.NewPeer(eth.ETH69, p2p.NewPeer(enode.ID{id + 10}, "target", nil), sourceRW, source.txpool)
+	local := eth.NewPeer(eth.ETH69, p2p.NewPeer(enode.ID{id}, "source", nil), targetRW, target.txpool, nil)
+	remote := eth.NewPeer(eth.ETH69, p2p.NewPeer(enode.ID{id + 10}, "target", nil), sourceRW, source.txpool, nil)
 	head := source.chain.CurrentBlock()
 	local.SetHead(head.Hash(), source.chain.GetTd(head.Hash(), head.Number.Uint64()))
 	if err := target.peers.registerPeer(local, nil, nil); err != nil {

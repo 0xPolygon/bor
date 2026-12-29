@@ -82,12 +82,11 @@ func TestV2BlockGasHeadroomParity(t *testing.T) {
 	}
 	runSerial := func(txs types.Transactions) error {
 		db := newState()
-		gp := new(GasPool).AddGas(gasLimit)
-		var used uint64
+		gp := NewGasPool(gasLimit)
 		for i, tx := range txs {
-			db.SetTxContext(tx.Hash(), i)
+			db.SetTxContext(tx.Hash(), i, uint32(i+1))
 			evm := vm.NewEVM(blockCtx, db, cfg, vm.Config{})
-			if _, err := ApplyTransactionWithEVM(toMsg(tx), gp, db, blockCtx.BlockNumber, common.Hash{}, blockCtx.Time, tx, &used, evm); err != nil {
+			if _, err := ApplyTransactionWithEVM(toMsg(tx), gp, db, blockCtx.BlockNumber, common.Hash{}, blockCtx.Time, tx, evm); err != nil {
 				return err
 			}
 		}
@@ -96,12 +95,12 @@ func TestV2BlockGasHeadroomParity(t *testing.T) {
 
 	tx0 := mk(keyA, burner, 80_000)
 	db := newState()
-	var used0 uint64
+	gp0 := NewGasPool(gasLimit)
 	evm := vm.NewEVM(blockCtx, db, cfg, vm.Config{})
-	if _, err := ApplyTransactionWithEVM(toMsg(tx0), new(GasPool).AddGas(gasLimit), db, blockCtx.BlockNumber, common.Hash{}, blockCtx.Time, tx0, &used0, evm); err != nil {
+	if _, err := ApplyTransactionWithEVM(toMsg(tx0), gp0, db, blockCtx.BlockNumber, common.Hash{}, blockCtx.Time, tx0, evm); err != nil {
 		t.Fatalf("tx0: %v", err)
 	}
-	headroom := gasLimit - used0
+	headroom := gasLimit - gp0.Used()
 
 	tests := []struct {
 		name    string
@@ -176,7 +175,7 @@ func TestV2BlockGasHeadroomImport(t *testing.T) {
 	_, blocks, _ := GenerateChainWithGenesis(genesis, ethash.NewFaker(), 1, func(_ int, b *BlockGen) {
 		b.AddTx(tx0)
 		// The generator applies the gas pool too; refill it to include tx1.
-		b.gasPool = new(GasPool).AddGas(b.header.GasLimit)
+		b.gasPool = NewGasPool(b.header.GasLimit)
 		b.AddTx(tx1)
 	})
 

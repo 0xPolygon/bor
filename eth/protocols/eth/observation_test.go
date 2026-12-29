@@ -15,6 +15,7 @@ import (
 	"github.com/ethereum/go-ethereum/p2p"
 	"github.com/ethereum/go-ethereum/p2p/enode"
 	"github.com/ethereum/go-ethereum/p2p/peerpolicy"
+	"github.com/ethereum/go-ethereum/p2p/tracker"
 	"github.com/ethereum/go-ethereum/rlp"
 )
 
@@ -126,7 +127,7 @@ func TestPeerPolicyFraming(t *testing.T) {
 		{Code: 0xff, Payload: bytes.NewReader(nil)},
 	} {
 		var got peerpolicy.Evidence
-		p := NewPeer(ETH68, p2p.NewPeer(enode.ID{1}, "", nil), observationReader{msg}, nil)
+		p := NewPeer(ETH68, p2p.NewPeer(enode.ID{1}, "", nil), observationReader{msg}, nil, nil)
 		defer p.Close()
 		p.SetObserver(func(e peerpolicy.Evidence) { got = e })
 		if err := handleMessage(nil, p); err == nil {
@@ -153,7 +154,7 @@ func TestPeerPolicyAnnouncementFramingPrecedence(t *testing.T) {
 				for _, enabled := range []bool{false, true} {
 					payload := bytes.NewReader([]byte{0xff})
 					msg := p2p.Msg{Code: NewBlockHashesMsg, Size: tc.size, Payload: payload}
-					p := NewPeer(version, p2p.NewPeer(enode.ID{1}, "", nil), observationReader{msg}, nil)
+					p := NewPeer(version, p2p.NewPeer(enode.ID{1}, "", nil), observationReader{msg}, nil, nil)
 					t.Cleanup(p.Close)
 					tracker := peerpolicy.New(new(mclock.Simulated))
 					var observed []peerpolicy.Evidence
@@ -215,7 +216,7 @@ func TestPeerActivityCompletedResponses(t *testing.T) {
 			if mode != "ordinary" {
 				base = configuredLimitsTestPeer(t, mode)
 			}
-			p := NewPeer(ETH69, base, local, nil)
+			p := NewPeer(ETH69, base, local, nil, nil)
 			t.Cleanup(func() { p.Close(); local.Close(); remote.Close() })
 			events := make(chan peerpolicy.Evidence, 4)
 			p.SetObserver(func(e peerpolicy.Evidence) { events <- e })
@@ -275,7 +276,7 @@ func TestPeerActivityUnsentResponses(t *testing.T) {
 		t.Run(failure, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				rw := &replyTestRW{sent: make(chan p2p.Msg, 4)}
-				p := NewPeer(ETH69, p2p.NewPeer(enode.ID{1}, "", nil), rw, nil)
+				p := NewPeer(ETH69, p2p.NewPeer(enode.ID{1}, "", nil), rw, nil, nil)
 				events := make(chan peerpolicy.Evidence, 4)
 				p.SetObserver(func(e peerpolicy.Evidence) { events <- e })
 				if failure == "write" {
@@ -409,7 +410,7 @@ func TestPeerPolicyAcceptedTransactionsDeferCorrelation(t *testing.T) {
 			}
 			backend := &transactionObservationBackend{accept: true}
 			var events []peerpolicy.Evidence
-			peer := &Peer{observer: func(e peerpolicy.Evidence) { events = append(events, e) }}
+			peer := &Peer{observer: func(e peerpolicy.Evidence) { events = append(events, e) }, tracker: tracker.New(p2p.Cap{Name: ProtocolName, Version: ETH69}, "test", time.Minute)}
 			msg := p2p.Msg{Code: tc.code, Size: uint32(len(encoded)), Payload: bytes.NewReader(encoded)}
 			if err := peer.handleObserved(backend, msg, tc.handle); err != nil {
 				t.Fatal(err)
@@ -423,6 +424,96 @@ func TestPeerPolicyAcceptedTransactionsDeferCorrelation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPeerPolicyTrackerRejections(t *testing.T) {
+	handlers := map[uint64]msgHandler{
+		BlockHeadersMsg: handleBlockHeaders,
+		BlockBodiesMsg:  handleBlockBodies,
+		ReceiptsMsg:     handleReceipts[*ReceiptList69],
+	}
+	for code, handle := range handlers {
+		for _, tc := range []struct {
+			name     string
+			tracked  *tracker.Request
+			want     error
+			evidence peerpolicy.Reason
+		}{
+			{"too many items", &tracker.Request{ID: 1, Size: 1, ReqCode: code - 1, RespCode: code}, tracker.ErrTooManyItems, peerpolicy.InvalidEncoding},
+			{"code mismatch", &tracker.Request{ID: 1, Size: 2, ReqCode: GetPooledTransactionsMsg, RespCode: PooledTransactionsMsg}, tracker.ErrCodeMismatch, peerpolicy.InvalidEncoding},
+			{"expired", nil, tracker.ErrNoMatchingRequest, peerpolicy.None},
+		} {
+			t.Run(fmt.Sprintf("%d/%s", code, tc.name), func(t *testing.T) {
+				var got []peerpolicy.Evidence
+				peer := &Peer{
+					observer: func(e peerpolicy.Evidence) { got = append(got, e) },
+					tracker:  tracker.New(p2p.Cap{Name: ProtocolName, Version: ETH69}, "test", time.Minute),
+				}
+				defer peer.tracker.Stop()
+				if tc.tracked != nil {
+					if err := peer.tracker.Track(*tc.tracked); err != nil {
+						t.Fatal(err)
+					}
+				}
+				msg := encodedResponse(t, code, 1, 2)
+				if err := peer.handleObserved(nil, msg, handle); !errors.Is(err, tc.want) {
+					t.Fatalf("err = %v, want %v", err, tc.want)
+				}
+				if len(got) != 1 || got[0].Reason != tc.evidence {
+					t.Fatalf("evidence = %+v, want %v", got, tc.evidence)
+				}
+			})
+		}
+	}
+}
+
+func TestPeerPolicyUnmatchedPooledTransactionsLimit(t *testing.T) {
+	for _, tc := range []struct {
+		items    int
+		evidence peerpolicy.Reason
+		wantErr  bool
+	}{
+		{0, peerpolicy.None, false},
+		{maxPooledTxsServe + 1, peerpolicy.InvalidEncoding, true},
+	} {
+		t.Run(fmt.Sprint(tc.items), func(t *testing.T) {
+			backend := &transactionObservationBackend{accept: true}
+			var got []peerpolicy.Evidence
+			peer := &Peer{
+				observer: func(e peerpolicy.Evidence) { got = append(got, e) },
+				tracker:  tracker.New(p2p.Cap{Name: ProtocolName, Version: ETH69}, "test", time.Minute),
+			}
+			defer peer.tracker.Stop()
+			err := peer.handleObserved(backend, encodedResponse(t, PooledTransactionsMsg, 42, tc.items), handlePooledTransactions)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, want error %t", err, tc.wantErr)
+			}
+			if len(got) != 1 || got[0].Reason != tc.evidence {
+				t.Fatalf("evidence = %+v, want %v", got, tc.evidence)
+			}
+			if tc.wantErr && backend.deliveries != 0 {
+				t.Fatal("oversized reply was delivered")
+			}
+		})
+	}
+}
+
+// encodedResponse builds a response message whose items are placeholders; the
+// checks under test run before any item is decoded.
+func encodedResponse(t *testing.T, code, id uint64, items int) p2p.Msg {
+	t.Helper()
+	list := make([]rlp.RawValue, items)
+	for i := range list {
+		list[i] = rlp.RawValue{0xc0}
+	}
+	enc, err := rlp.EncodeToBytes(struct {
+		ID   uint64
+		List []rlp.RawValue
+	}{id, list})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p2p.Msg{Code: code, Size: uint32(len(enc)), Payload: bytes.NewReader(enc)}
 }
 
 func TestPeerPolicyContributionClassification(t *testing.T) {

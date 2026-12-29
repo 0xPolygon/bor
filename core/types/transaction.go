@@ -39,6 +39,7 @@ var (
 	ErrGasFeeCapTooLow      = errors.New("fee cap less than base fee")
 	ErrUint256Overflow      = errors.New("bigint overflow, too large for uint256")
 	errShortTypedTx         = errors.New("typed transaction too short")
+	errOversizedSigValue    = errors.New("transaction chain id or signature value exceeds 256 bits")
 	errInvalidYParity       = errors.New("'yParity' field must be 0 or 1")
 	errVYParityMismatch     = errors.New("'v' and 'yParity' fields do not match")
 	errVYParityMissing      = errors.New("missing 'yParity' or 'v' field in transaction")
@@ -150,11 +151,14 @@ func (tx *Transaction) DecodeRLP(s *rlp.Stream) error {
 	case kind == rlp.List:
 		// It's a legacy transaction.
 		var inner LegacyTx
-		err := s.Decode(&inner)
-		if err == nil {
-			tx.setDecoded(&inner, rlp.ListSize(size))
+		if err := s.Decode(&inner); err != nil {
+			return err
 		}
-		return err
+		if err := validateDecoded(&inner); err != nil {
+			return err
+		}
+		tx.setDecoded(&inner, rlp.ListSize(size))
+		return nil
 	case kind == rlp.Byte:
 		return errShortTypedTx
 	default:
@@ -183,8 +187,10 @@ func (tx *Transaction) UnmarshalBinary(b []byte) error {
 	if len(b) > 0 && b[0] > 0x7f {
 		// It's a legacy transaction.
 		var data LegacyTx
-		err := rlp.DecodeBytes(b, &data)
-		if err != nil {
+		if err := rlp.DecodeBytes(b, &data); err != nil {
+			return err
+		}
+		if err := validateDecoded(&data); err != nil {
 			return err
 		}
 		tx.setDecoded(&data, uint64(len(b)))
@@ -219,8 +225,25 @@ func (tx *Transaction) decodeTyped(b []byte) (TxData, error) {
 	default:
 		return nil, ErrTxTypeNotSupported
 	}
-	err := inner.decode(b[1:])
-	return inner, err
+	if err := inner.decode(b[1:]); err != nil {
+		return nil, err
+	}
+	if err := validateDecoded(inner); err != nil {
+		return nil, err
+	}
+	return inner, nil
+}
+
+func validateDecoded(inner TxData) error {
+	v, r, s := inner.rawSignatureValues()
+	if v.BitLen() > 256 || r.BitLen() > 256 || s.BitLen() > 256 {
+		return errOversizedSigValue
+	}
+	// Bor's state-sync transactions carry no chain ID.
+	if chainID := inner.chainID(); inner.txType() != LegacyTxType && chainID != nil && chainID.BitLen() > 256 {
+		return errOversizedSigValue
+	}
+	return nil
 }
 
 // setDecoded sets the inner transaction and size after decoding.
@@ -321,11 +344,15 @@ func (tx *Transaction) To() *common.Address {
 
 // Cost returns (gas * gasPrice) + (blobGas * blobGasPrice) + value.
 func (tx *Transaction) Cost() *big.Int {
-	total := new(big.Int).Mul(tx.GasPrice(), new(big.Int).SetUint64(tx.Gas()))
-	if tx.Type() == BlobTxType {
-		total.Add(total, new(big.Int).Mul(tx.BlobGasFeeCap(), new(big.Int).SetUint64(tx.BlobGas())))
+	// Avoid allocating copies via tx.GasPrice()/tx.Value(); use inner values directly.
+	total := new(big.Int).SetUint64(tx.inner.gas())
+	total.Mul(total, tx.inner.gasPrice())
+	if blobtx, ok := tx.inner.(*BlobTx); ok {
+		tmp := new(big.Int).SetUint64(blobtx.blobGas())
+		tmp.Mul(tmp, blobtx.BlobFeeCap.ToBig())
+		total.Add(total, tmp)
 	}
-	total.Add(total, tx.Value())
+	total.Add(total, tx.inner.value())
 	return total
 }
 
@@ -376,7 +403,7 @@ func (tx *Transaction) EffectiveGasTip(baseFee *big.Int) (*big.Int, error) {
 }
 
 // calcEffectiveGasTip calculates the effective gas tip of the transaction and
-// saves the result to dst.
+// saves the result to dst. On error, dst is undefined.
 func (tx *Transaction) calcEffectiveGasTip(dst *uint256.Int, baseFee *uint256.Int) error {
 	if baseFee == nil {
 		if dst.SetFromBig(tx.inner.gasTipCap()) {
@@ -384,15 +411,12 @@ func (tx *Transaction) calcEffectiveGasTip(dst *uint256.Int, baseFee *uint256.In
 		}
 		return nil
 	}
-
-	var err error
 	if dst.SetFromBig(tx.inner.gasFeeCap()) {
 		return ErrUint256Overflow
 	}
 	if dst.Cmp(baseFee) < 0 {
-		err = ErrGasFeeCapTooLow
+		return ErrGasFeeCapTooLow
 	}
-
 	dst.Sub(dst, baseFee)
 	gasTipCap := new(uint256.Int)
 	if gasTipCap.SetFromBig(tx.inner.gasTipCap()) {
@@ -401,7 +425,25 @@ func (tx *Transaction) calcEffectiveGasTip(dst *uint256.Int, baseFee *uint256.In
 	if gasTipCap.Cmp(dst) < 0 {
 		dst.Set(gasTipCap)
 	}
-	return err
+	return nil
+}
+
+// EffectiveGasTipValue returns the effective gasTip value for the given base fee,
+// even if it would be negative. This can be used for sorting purposes.
+func (tx *Transaction) EffectiveGasTipValue(baseFee *big.Int) *big.Int {
+	// min(gasTipCap, gasFeeCap - baseFee)
+	dst := new(big.Int)
+	if baseFee == nil {
+		dst.Set(tx.inner.gasTipCap())
+		return dst
+	}
+
+	dst.Sub(tx.inner.gasFeeCap(), baseFee) // gasFeeCap - baseFee
+	gasTipCap := tx.inner.gasTipCap()
+	if gasTipCap.Cmp(dst) < 0 { // gasTipCap < (gasFeeCap - baseFee)
+		dst.Set(gasTipCap)
+	}
+	return dst
 }
 
 func (tx *Transaction) EffectiveGasTipCmp(other *Transaction, baseFee *uint256.Int) int {
@@ -410,8 +452,13 @@ func (tx *Transaction) EffectiveGasTipCmp(other *Transaction, baseFee *uint256.I
 	}
 	// Use more efficient internal method.
 	txTip, otherTip := new(uint256.Int), new(uint256.Int)
-	tx.calcEffectiveGasTip(txTip, baseFee)
-	other.calcEffectiveGasTip(otherTip, baseFee)
+	err1 := tx.calcEffectiveGasTip(txTip, baseFee)
+	err2 := other.calcEffectiveGasTip(otherTip, baseFee)
+	if err1 != nil || err2 != nil {
+		// fall back to big int comparison in case of error
+		base := baseFee.ToBig()
+		return tx.EffectiveGasTipValue(base).Cmp(other.EffectiveGasTipValue(base))
+	}
 	return txTip.Cmp(otherTip)
 }
 
@@ -421,7 +468,15 @@ func (tx *Transaction) EffectiveGasTipIntCmp(other *uint256.Int, baseFee *uint25
 		return tx.GasTipCapIntCmp(other.ToBig())
 	}
 	txTip := new(uint256.Int)
-	tx.calcEffectiveGasTip(txTip, baseFee)
+	if err := tx.calcEffectiveGasTip(txTip, baseFee); err != nil {
+		if err == ErrGasFeeCapTooLow {
+			// The fee cap is below the base fee: the effective tip is
+			// negative, below any uint256.
+			return -1
+		}
+		// fall back to big int comparison in case of error
+		return tx.EffectiveGasTipValue(baseFee.ToBig()).Cmp(other.ToBig())
+	}
 	return txTip.Cmp(other)
 }
 

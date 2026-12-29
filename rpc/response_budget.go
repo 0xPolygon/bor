@@ -3,9 +3,7 @@ package rpc
 import (
 	"encoding/json"
 	"sync/atomic"
-	"unicode/utf8"
 
-	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/metrics"
 )
 
@@ -67,7 +65,7 @@ func (h *handler) writeResponse(cp *callProc, resp any, isErr bool) {
 			cp.releaseSlot()
 		}
 	}
-	_ = h.conn.writeJSON(cp.ctx, resp, isErr)
+	_ = writeMessage(cp.ctx, h.conn, resp, isErr)
 }
 
 // awaitClaimedWrite waits for an answer the timeout claimed and is writing
@@ -89,55 +87,9 @@ func (h *handler) awaitClaimedWrite(cp *callProc, size int, wait func()) {
 // be large too), counted twice since the transport encodes a full copy and
 // keeps it for the write.
 func responseSize(msg *jsonrpcMessage) int {
-	n := rawJSONSize(msg.ID) + len(msg.Result)
-	if msg.Error != nil {
-		n += jsonStringSize(msg.Error.Message) + errorDataSize(msg.Error.Data)
-	}
+	n := rawJSONSize(msg.ID) + len(msg.Result) + len(msg.Error)
 
 	return 2 * n
-}
-
-// errorDataSize sizes error data without re-encoding the common shapes. Data
-// that doesn't encode can't be written either, so it counts as nothing.
-func errorDataSize(data any) int {
-	switch d := data.(type) {
-	case nil:
-		return 0
-	case string:
-		return jsonStringSize(d)
-	case hexutil.Bytes:
-		return 2*len(d) + 2
-	}
-
-	enc, err := json.Marshal(data)
-	if err != nil {
-		return 0
-	}
-
-	return len(enc)
-}
-
-// jsonStringSize is the encoded size of s without its quotes. The encoder
-// escapes HTML characters, control characters, U+2028/U+2029 and invalid UTF-8
-// to six bytes each, so error strings taken from contracts can't be undercounted.
-func jsonStringSize(s string) int {
-	n := 0
-	for i := 0; i < len(s); {
-		c := s[i]
-		if c < utf8.RuneSelf {
-			n += asciiEscapeSize[c]
-			i++
-			continue
-		}
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if r == utf8.RuneError && size == 1 || r == '\u2028' || r == '\u2029' {
-			n += 6
-		} else {
-			n += size
-		}
-		i += size
-	}
-	return n
 }
 
 // rawJSONSize is the encoded size of raw JSON taken from a request, such as an
@@ -156,17 +108,3 @@ func rawJSONSize(raw json.RawMessage) int {
 	}
 	return n
 }
-
-var asciiEscapeSize = func() (t [utf8.RuneSelf]int) {
-	for c := range t {
-		switch {
-		case c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t' || c == '\b' || c == '\f':
-			t[c] = 2
-		case c < 0x20 || c == '<' || c == '>' || c == '&':
-			t[c] = 6
-		default:
-			t[c] = 1
-		}
-	}
-	return t
-}()

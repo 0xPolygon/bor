@@ -263,7 +263,7 @@ func TestCanonicalImportWithSuppliedWitnessSkipsPreconf(t *testing.T) {
 
 	_, blocks := makeBlockChainWithGenesis(genesis, 1, engine, canonicalSeed)
 	block := blocks[0]
-	witness, err := stateless.NewWitness(block.Header(), blockchain)
+	witness, err := stateless.NewWitness(block.Header(), blockchain, false)
 	if err != nil {
 		t.Fatalf("witness: %v", err)
 	}
@@ -422,7 +422,7 @@ func newBlockingPrefetcher() *blockingPrefetcher {
 }
 
 func (p *blockingPrefetcher) Prefetch(block *types.Block, statedb *state.StateDB, _ vm.Config, tries bool, interrupt *atomic.Bool) *PrefetchResult {
-	p.block, p.root, p.tries = block.Hash(), statedb.IntermediateRoot(false), tries
+	p.block, p.root, p.tries = block.Hash(), statedb.IntermediateRoot(params.Rules{}), tries
 	close(p.started)
 	for !interrupt.Load() {
 		time.Sleep(time.Millisecond)

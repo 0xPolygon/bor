@@ -17,8 +17,11 @@
 package eth
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"sync/atomic"
 	"time"
@@ -27,6 +30,7 @@ import (
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/metrics"
 	"github.com/ethereum/go-ethereum/p2p/peerpolicy"
@@ -36,10 +40,7 @@ import (
 	"github.com/ethereum/go-ethereum/trie"
 )
 
-// requestTracker is a singleton tracker for eth/66 and newer request times.
 var (
-	requestTracker = tracker.New(ProtocolName, 5*time.Minute)
-
 	// newBlockPushIntervalTimer tracks time deltas between consecutive inbound NewBlock pushes.
 	newBlockPushIntervalTimer = metrics.NewRegisteredTimer("eth/protocols/eth/newblock/push_interval", nil)
 
@@ -278,13 +279,15 @@ func serviceGetBlockBodiesQuery(chain *core.BlockChain, query GetBlockBodiesRequ
 			break
 		}
 
-		if data := chain.GetBodyRLP(hash); len(data) != 0 {
-			bodies = append(bodies, data)
-			if served != nil {
-				served(hash, len(data))
-			}
-			bytes += len(data)
+		data := chain.GetBodyRLP(hash)
+		if len(data) == 0 {
+			break // If we don't have this block's body, stop serving.
 		}
+		bodies = append(bodies, data)
+		if served != nil {
+			served(hash, len(data))
+		}
+		bytes += len(data)
 	}
 
 	return bodies
@@ -310,6 +313,17 @@ func handleGetReceipts69(backend Backend, msg Decoder, peer *Peer) error {
 	return peer.ReplyReceiptsRLP(query.RequestId, response)
 }
 
+func handleGetReceipts70(backend Backend, msg Decoder, peer *Peer) error {
+	// Decode the block receipts retrieval message
+	var query GetReceiptsPacket70
+	if err := msg.Decode(&query); err != nil {
+		return err
+	}
+	response, lastBlockIncomplete := ServiceGetReceiptsQuery70(backend.Chain(), query.GetReceiptsRequest, query.FirstBlockReceiptIndex)
+
+	return peer.ReplyReceiptsRLP70(query.RequestId, response, lastBlockIncomplete)
+}
+
 // ServiceGetReceiptsQuery68 assembles the response to a receipt query. It is
 // exposed to allow external packages to test protocol behavior.
 func ServiceGetReceiptsQuery68(chain *core.BlockChain, query GetReceiptsRequest) []rlp.RawValue {
@@ -330,25 +344,111 @@ func ServiceGetReceiptsQuery68(chain *core.BlockChain, query GetReceiptsRequest)
 		results := chain.GetReceiptsRLP(hash)
 		if len(results) == 0 {
 			if header := chain.GetHeaderByHash(hash); header == nil || header.ReceiptHash != types.EmptyRootHash {
-				continue
+				break // Don't have this block's receipts, stop serving.
 			}
 			results = rlp.EmptyList
 		} else {
 			body := chain.GetBodyRLP(hash)
 			if body == nil {
-				continue
+				break // The block body is missing, stop serving.
 			}
 			var err error
 			results, err = blockReceiptsToNetwork68(results, body)
 			if err != nil {
 				log.Error("Error in block receipts conversion", "hash", hash, "err", err)
-				continue
+				break
 			}
 		}
 		receipts = append(receipts, results)
 		bytes += len(results)
 	}
 	return receipts
+}
+
+// gatherBlockReceipts assembles the storage-encoded receipt list of a block, together
+// with a predicate reporting the position of the state-sync receipt within it.
+//
+// Before the Madhugiri hardfork the state-sync receipt is stored apart from the block
+// receipts and has to be merged in at the tail; from Madhugiri onwards it is already
+// among them and needs no special handling. The final return reports whether the block
+// can be served at all.
+func gatherBlockReceipts(chain *core.BlockChain, hash common.Hash, borCfg *params.BorConfig) (rlp.RawValue, func(index int) bool, bool) {
+	noStateSyncReceipt := func(index int) bool { return false }
+
+	number, ok := rawdb.ReadHeaderNumber(chain.DB(), hash)
+	if !ok {
+		return nil, nil, false
+	}
+
+	if borCfg != nil && borCfg.IsMadhugiri(big.NewInt(int64(number))) {
+		allReceipts := chain.GetReceiptsRLP(hash)
+		if len(allReceipts) == 0 {
+			if header := chain.GetHeaderByHash(hash); header == nil || header.ReceiptHash != types.EmptyRootHash {
+				return nil, nil, false
+			}
+			// If receipts are empty, replace the result with an rlp.EmptyList
+			// to encode in the final response.
+			allReceipts = rlp.EmptyList
+		}
+		return allReceipts, noStateSyncReceipt, true
+	}
+
+	// Before the Madhugiri hardfork, the state-sync receipt is fetched separately from the
+	// block receipts, decoded, merged into a single unit and re-encoded for the wire.
+	normalReceipts := chain.GetReceiptsRLP(hash)
+	var normalReceiptsDecoded []*types.ReceiptForStorage
+	if len(normalReceipts) != 0 {
+		if err := rlp.DecodeBytes(normalReceipts, &normalReceiptsDecoded); err != nil {
+			log.Error("Failed to decode normal receipts", "err", err)
+			return nil, nil, false
+		}
+	}
+
+	borReceipt := chain.GetBorReceiptRLPByHash(hash)
+	var borReceiptDecoded types.ReceiptForStorage
+	if len(borReceipt) != 0 {
+		if err := rlp.DecodeBytes(borReceipt, &borReceiptDecoded); err != nil {
+			log.Error("Failed to decode state-sync receipt", "err", err)
+			return nil, nil, false
+		}
+	}
+
+	// Check if receipts are absent due to non existence or something else
+	if len(normalReceipts) == 0 && len(borReceipt) == 0 {
+		// Don't append empty receipt data for this block if either the local header is nil
+		// or the receipt root of header denotes existence of receipt (i.e. is not empty hash)
+		if header := chain.GetHeaderByHash(hash); header == nil || header.ReceiptHash != types.EmptyRootHash {
+			return nil, nil, false
+		}
+	}
+
+	// Track existence of bor receipts for encoding
+	var isBorReceiptPresent bool
+
+	// We at least have some non-empty data for this block. Combine the receipts for encoding.
+	var blockReceipts []*types.ReceiptForStorage = make([]*types.ReceiptForStorage, 0)
+	if len(normalReceipts) != 0 {
+		blockReceipts = append(blockReceipts, normalReceiptsDecoded...)
+	}
+	if len(borReceipt) != 0 {
+		isBorReceiptPresent = true
+		blockReceipts = append(blockReceipts, &borReceiptDecoded)
+	}
+
+	// isStateSyncReceipt denotes whether a receipt belongs to state-sync transaction or not
+	isStateSyncReceipt := func(index int) bool {
+		// If bor receipt is present, it will always be at the end of list
+		if isBorReceiptPresent && index == len(blockReceipts)-1 {
+			return true
+		}
+		return false
+	}
+
+	encodedBlockReceipts, err := rlp.EncodeToBytes(blockReceipts)
+	if err != nil {
+		return nil, nil, false
+	}
+	return encodedBlockReceipts, isStateSyncReceipt, true
 }
 
 // ServiceGetReceiptsQuery69 assembles the response to a receipt query.
@@ -366,109 +466,20 @@ func ServiceGetReceiptsQuery69(chain *core.BlockChain, query GetReceiptsRequest)
 			break
 		}
 
-		number, ok := rawdb.ReadHeaderNumber(chain.DB(), hash)
+		// If we don't have this block's receipts or body, stop serving.
+		blockReceipts, isStateSyncReceipt, ok := gatherBlockReceipts(chain, hash, borCfg)
 		if !ok {
-			continue
-		}
-
-		// If we're past the Madhugiri hardfork, state-sync receipts (if present) are stored
-		// with normal block receipts so no special handling needed.
-		if borCfg != nil && borCfg.IsMadhugiri(big.NewInt(int64(number))) {
-			allReceipts := chain.GetReceiptsRLP(hash)
-			if len(allReceipts) == 0 {
-				if header := chain.GetHeaderByHash(hash); header == nil || header.ReceiptHash != types.EmptyRootHash {
-					continue
-				}
-				// If receipts are empty, replace the result with an rlp.EmptyList
-				// to encode in the final response.
-				allReceipts = rlp.EmptyList
-			}
-			body := chain.GetBodyRLP(hash)
-			if body == nil {
-				continue
-			}
-			// Noop as no special handling is needed
-			isStateSyncReceipt := func(index int) bool {
-				return false
-			}
-			results, err := blockReceiptsToNetwork69(allReceipts, body, isStateSyncReceipt)
-			if err != nil {
-				log.Error("Error in block receipts conversion", "hash", hash, "err", err)
-				continue
-			}
-
-			receipts = append(receipts, results)
-			bytes += len(results)
-			continue
-		}
-
-		// Before Madhugiri hardfork, we need to fetch state-sync receipts separately along with fetching
-		// block receipts. Upon fetching, decode them, merge them into a single unit and re-encode
-		// the final list to be sent over p2p.
-		normalReceipts := chain.GetReceiptsRLP(hash)
-		var normalReceiptsDecoded []*types.ReceiptForStorage
-		if len(normalReceipts) != 0 {
-			if err := rlp.DecodeBytes(normalReceipts, &normalReceiptsDecoded); err != nil {
-				log.Error("Failed to decode normal receipts", "err", err)
-				continue
-			}
-		}
-
-		// Fetch state-sync transaction receipt (if any)
-		borReceipt := chain.GetBorReceiptRLPByHash(hash)
-		var borReceiptDecoded types.ReceiptForStorage
-		if len(borReceipt) != 0 {
-			if err := rlp.DecodeBytes(borReceipt, &borReceiptDecoded); err != nil {
-				log.Error("Failed to decode state-sync receipt", "err", err)
-				continue
-			}
-		}
-
-		// Check if receipts are absent due to non existence or something else
-		if len(normalReceipts) == 0 && len(borReceipt) == 0 {
-			// Don't append empty receipt data for this block if either the local header is nil
-			// or the receipt root of header denotes existence of receipt (i.e. is not empty hash)
-			if header := chain.GetHeaderByHash(hash); header == nil || header.ReceiptHash != types.EmptyRootHash {
-				continue
-			}
-		}
-
-		// Track existence of bor receipts for encoding
-		var isBorReceiptPresent bool
-
-		// We at least have some non-empty data for this block. Combine the receipts for encoding.
-		var blockReceipts []*types.ReceiptForStorage = make([]*types.ReceiptForStorage, 0)
-		if len(normalReceipts) != 0 {
-			blockReceipts = append(blockReceipts, normalReceiptsDecoded...)
-		}
-		if len(borReceipt) != 0 {
-			isBorReceiptPresent = true
-			blockReceipts = append(blockReceipts, &borReceiptDecoded)
-		}
-
-		// isStateSyncReceipt denotes whether a receipt belongs to state-sync transaction or not
-		isStateSyncReceipt := func(index int) bool {
-			// If bor receipt is present, it will always be at the end of list
-			if isBorReceiptPresent && index == len(blockReceipts)-1 {
-				return true
-			}
-			return false
-		}
-
-		// Encode the final list and convert to network format
-		encodedBlockReceipts, err := rlp.EncodeToBytes(blockReceipts)
-		if err != nil {
-			continue
+			break
 		}
 		body := chain.GetBodyRLP(hash)
 		if body == nil {
-			continue
+			break
 		}
 
-		results, err := blockReceiptsToNetwork69(encodedBlockReceipts, body, isStateSyncReceipt)
+		results, _, err := blockReceiptsToNetwork69(blockReceipts, body, isStateSyncReceipt, receiptQueryParams{})
 		if err != nil {
 			log.Error("Error in block receipts conversion", "hash", hash, "err", err)
-			continue
+			break
 		}
 
 		receipts = append(receipts, results)
@@ -476,6 +487,62 @@ func ServiceGetReceiptsQuery69(chain *core.BlockChain, query GetReceiptsRequest)
 	}
 
 	return receipts
+}
+
+// ServiceGetReceiptsQuery70 assembles the response to an eth/70 receipt query. Receipts
+// of the first block positioned before firstBlockReceiptIndex are omitted, resuming a
+// block that a previous response had to truncate. The second return value reports that
+// the last block in the response is itself truncated.
+func ServiceGetReceiptsQuery70(chain *core.BlockChain, query GetReceiptsRequest, firstBlockReceiptIndex uint64) ([]rlp.RawValue, bool) {
+	var (
+		bytes    int
+		receipts []rlp.RawValue
+	)
+	borCfg := chain.Config().Bor
+	for i, hash := range query {
+		// The lookup bound matters more here than in the size and count bounds
+		// above: a hash that misses is skipped without adding to either, so
+		// without it a peer can make the node pay one database lookup per hash
+		// for as many hashes as fit in a message. eth/68 and eth/69 bound it the
+		// same way.
+		if bytes >= softResponseLimit || len(receipts) >= maxReceiptsServe ||
+			i >= 2*maxReceiptsServe {
+			break
+		}
+
+		blockReceipts, isStateSyncReceipt, ok := gatherBlockReceipts(chain, hash, borCfg)
+		if !ok {
+			continue
+		}
+		body := chain.GetBodyRLP(hash)
+		if body == nil {
+			continue
+		}
+
+		q := receiptQueryParams{sizeLimit: uint64(maxMessageSize - receiptsPacketOverhead - bytes)}
+		if i == 0 {
+			q.firstIndex = firstBlockReceiptIndex
+		}
+		results, incomplete, err := blockReceiptsToNetwork69(blockReceipts, body, isStateSyncReceipt, q)
+		if err != nil {
+			log.Error("Error in block receipts conversion", "hash", hash, "err", err)
+			break
+		}
+		if results == nil {
+			// Not even the first receipt of this block fits in the remaining space. There
+			// is no progress to report, so the response ends here.
+			break
+		}
+
+		receipts = append(receipts, results)
+		bytes += len(results)
+
+		if incomplete {
+			return receipts, true
+		}
+	}
+
+	return receipts, false
 }
 
 func handleNewBlockhashes(backend Backend, msg Decoder, peer *Peer) error {
@@ -545,10 +612,20 @@ func handleBlockHeaders(backend Backend, msg Decoder, peer *Peer) error {
 	if err := msg.Decode(res); err != nil {
 		return err
 	}
+	tresp := tracker.Response{ID: res.RequestId, MsgCode: BlockHeadersMsg, Size: res.List.Len()}
+	if err := peer.tracker.Fulfil(tresp); err != nil {
+		observeUnmatchedResponse(msg, err)
+		return fmt.Errorf("BlockHeaders: %w", err)
+	}
+	headers, err := res.List.Items()
+	if err != nil {
+		observeInvalid(msg, peerpolicy.InvalidEncoding)
+		return fmt.Errorf("BlockHeaders: %w", err)
+	}
 
 	metadata := func() interface{} {
-		hashes := make([]common.Hash, len(res.BlockHeadersRequest))
-		for i, header := range res.BlockHeadersRequest {
+		hashes := make([]common.Hash, len(headers))
+		for i, header := range headers {
 			hashes[i] = header.Hash()
 		}
 
@@ -558,7 +635,7 @@ func handleBlockHeaders(backend Backend, msg Decoder, peer *Peer) error {
 	return peer.dispatchResponse(&Response{
 		id:   res.RequestId,
 		code: BlockHeadersMsg,
-		Res:  &res.BlockHeadersRequest,
+		Res:  (*BlockHeadersRequest)(&headers),
 	}, metadata)
 }
 
@@ -569,30 +646,154 @@ func handleBlockBodies(backend Backend, msg Decoder, peer *Peer) error {
 		return err
 	}
 
-	metadata := func() interface{} {
-		var (
-			txsHashes        = make([]common.Hash, len(res.BlockBodiesResponse))
-			uncleHashes      = make([]common.Hash, len(res.BlockBodiesResponse))
-			withdrawalHashes = make([]common.Hash, len(res.BlockBodiesResponse))
-		)
-
-		hasher := trie.NewStackTrie(nil)
-		for i, body := range res.BlockBodiesResponse {
-			txsHashes[i] = types.DeriveSha(types.Transactions(body.Transactions), hasher)
-			uncleHashes[i] = types.CalcUncleHash(body.Uncles)
-
-			if body.Withdrawals != nil {
-				withdrawalHashes[i] = types.DeriveSha(types.Withdrawals(body.Withdrawals), hasher)
-			}
-		}
-		return [][]common.Hash{txsHashes, uncleHashes, withdrawalHashes}
+	// Check against the request.
+	length := res.List.Len()
+	tresp := tracker.Response{ID: res.RequestId, MsgCode: BlockBodiesMsg, Size: length}
+	if err := peer.tracker.Fulfil(tresp); err != nil {
+		observeUnmatchedResponse(msg, err)
+		return fmt.Errorf("BlockBodies: %w", err)
 	}
 
+	// Collect items and dispatch.
+	items, err := res.List.Items()
+	if err != nil {
+		observeInvalid(msg, peerpolicy.InvalidEncoding)
+		return fmt.Errorf("BlockBodies: %w", err)
+	}
+	for i := range items {
+		if err := checkBodyItemCounts(&items[i]); err != nil {
+			observeInvalid(msg, peerpolicy.InvalidEncoding)
+			return fmt.Errorf("BlockBodies: body %d: %w", i, err)
+		}
+	}
+	metadata := func() any { return hashBodyParts(items) }
 	return peer.dispatchResponse(&Response{
 		id:   res.RequestId,
 		code: BlockBodiesMsg,
-		Res:  &res.BlockBodiesResponse,
+		Res:  (*BlockBodiesResponse)(&items),
 	}, metadata)
+}
+
+const (
+	minTxEncodedSize         = 1 + 9      // Min size for RLP encoded transaction
+	minWithdrawalEncodedSize = 1 + 3 + 21 // Min size for RLP encoded withdrawal
+	minReceiptEncodedSize    = 1 + 4      // Min size for RLP encoded receipt
+	minHeaderEncodedSize     = 496        // Min size for RLP encoded header (pre-London fields only)
+)
+
+// checkBodyItemCounts rejects bodies containing more transactions, uncles or
+// withdrawals than can fit in their encoded size. The block fetcher decodes
+// uncles before matching their hash, so they are bounded here too.
+func checkBodyItemCounts(body *BlockBody) error {
+	if n := body.Transactions.Len(); n*minTxEncodedSize > len(body.Transactions.Content()) {
+		return fmt.Errorf("%d transactions in %d bytes", n, len(body.Transactions.Content()))
+	}
+	if n := body.Uncles.Len(); n*minHeaderEncodedSize > len(body.Uncles.Content()) {
+		return fmt.Errorf("%d uncles in %d bytes", n, len(body.Uncles.Content()))
+	}
+	if body.Withdrawals != nil {
+		if n := body.Withdrawals.Len(); n*minWithdrawalEncodedSize > len(body.Withdrawals.Content()) {
+			return fmt.Errorf("%d withdrawals in %d bytes", n, len(body.Withdrawals.Content()))
+		}
+	}
+	return nil
+}
+
+// checkReceiptItemCounts rejects receipt lists containing more receipts than
+// can fit in their encoded size.
+func checkReceiptItemCounts[L ReceiptsList](lists []L) error {
+	for i, list := range lists {
+		items := list.rawItems()
+		if n := items.Len(); n*minReceiptEncodedSize > len(items.Content()) {
+			return fmt.Errorf("list %d: %d receipts in %d bytes", i, n, len(items.Content()))
+		}
+	}
+	return nil
+}
+
+// BlockBodyHashes contains the lists of block body part roots for a list of block bodies.
+type BlockBodyHashes struct {
+	TransactionRoots []common.Hash
+	WithdrawalRoots  []common.Hash
+	UncleHashes      []common.Hash
+}
+
+func hashBodyParts(items []BlockBody) BlockBodyHashes {
+	h := BlockBodyHashes{
+		TransactionRoots: make([]common.Hash, len(items)),
+		WithdrawalRoots:  make([]common.Hash, len(items)),
+		UncleHashes:      make([]common.Hash, len(items)),
+	}
+	hasher := trie.NewStackTrie(nil)
+	for i, body := range items {
+		// txs
+		txsList := newDerivableRawList(&body.Transactions, writeTxForHash)
+		h.TransactionRoots[i] = types.DeriveSha(txsList, hasher)
+		// uncles
+		if body.Uncles.Len() == 0 {
+			h.UncleHashes[i] = types.EmptyUncleHash
+		} else {
+			h.UncleHashes[i] = crypto.Keccak256Hash(body.Uncles.Bytes())
+		}
+		// withdrawals
+		if body.Withdrawals != nil {
+			wdlist := newDerivableRawList(body.Withdrawals, nil)
+			h.WithdrawalRoots[i] = types.DeriveSha(wdlist, hasher)
+		}
+	}
+	return h
+}
+
+// derivableRawList implements types.DerivableList for a serialized RLP list.
+type derivableRawList struct {
+	data    []byte
+	offsets []uint32
+	write   func([]byte, *bytes.Buffer)
+}
+
+func newDerivableRawList[T any](list *rlp.RawList[T], write func([]byte, *bytes.Buffer)) *derivableRawList {
+	dl := derivableRawList{data: list.Content(), write: write}
+	if dl.write == nil {
+		// default transform is identity
+		dl.write = func(b []byte, buf *bytes.Buffer) { buf.Write(b) }
+	}
+	// Assert to ensure 32-bit offsets are valid. This can never trigger
+	// unless a block body component or p2p receipt list is larger than 4GB.
+	if uint(len(dl.data)) > math.MaxUint32 {
+		panic("list data too big for derivableRawList")
+	}
+	it := list.ContentIterator()
+	dl.offsets = make([]uint32, list.Len())
+	for i := 0; it.Next(); i++ {
+		dl.offsets[i] = uint32(it.Offset())
+	}
+	return &dl
+}
+
+// Len returns the number of items in the list.
+func (dl *derivableRawList) Len() int {
+	return len(dl.offsets)
+}
+
+// EncodeIndex writes the i'th item to the buffer.
+func (dl *derivableRawList) EncodeIndex(i int, buf *bytes.Buffer) {
+	start := dl.offsets[i]
+	end := uint32(len(dl.data))
+	if i != len(dl.offsets)-1 {
+		end = dl.offsets[i+1]
+	}
+	dl.write(dl.data[start:end], buf)
+}
+
+// writeTxForHash changes a transaction in 'network encoding' into the format used for
+// the transactions MPT.
+func writeTxForHash(tx []byte, buf *bytes.Buffer) {
+	k, content, _, _ := rlp.Split(tx)
+	if k == rlp.List {
+		buf.Write(tx) // legacy tx
+	} else {
+		buf.Write(content) // typed tx
+	}
 }
 
 func handleReceipts[L ReceiptsList](backend Backend, msg Decoder, peer *Peer) error {
@@ -602,11 +803,26 @@ func handleReceipts[L ReceiptsList](backend Backend, msg Decoder, peer *Peer) er
 		return err
 	}
 
+	tresp := tracker.Response{ID: res.RequestId, MsgCode: ReceiptsMsg, Size: res.List.Len()}
+	if err := peer.tracker.Fulfil(tresp); err != nil {
+		observeUnmatchedResponse(msg, err)
+		return fmt.Errorf("Receipts: %w", err)
+	}
+
 	// Assign temporary hashing buffer to each list item, the same buffer is shared
 	// between all receipt list instances.
+	receiptLists, err := res.List.Items()
+	if err != nil {
+		observeInvalid(msg, peerpolicy.InvalidEncoding)
+		return fmt.Errorf("Receipts: %w", err)
+	}
+	if err := checkReceiptItemCounts(receiptLists); err != nil {
+		observeInvalid(msg, peerpolicy.InvalidEncoding)
+		return fmt.Errorf("Receipts: %w", err)
+	}
 	buffers := new(receiptListBuffers)
-	for i := range res.List {
-		res.List[i].setBuffers(buffers)
+	for i := range receiptLists {
+		receiptLists[i].setBuffers(buffers)
 	}
 
 	// The `metadata` function below was used earlier to calculate `ReceiptHash` which is further
@@ -624,60 +840,120 @@ func handleReceipts[L ReceiptsList](backend Backend, msg Decoder, peer *Peer) er
 	return peer.dispatchResponse(&Response{
 		id:   res.RequestId,
 		code: ReceiptsMsg,
-		Res:  &res.List,
+		Res:  &receiptLists,
+	}, metadata)
+}
+
+func handleReceipts70(backend Backend, msg Decoder, peer *Peer) error {
+	// A batch of receipts arrived to one of our previous requests
+	res := new(ReceiptsPacket70)
+	if err := msg.Decode(res); err != nil {
+		return err
+	}
+
+	tresp := tracker.Response{ID: res.RequestId, MsgCode: ReceiptsMsg, Size: res.List.Len()}
+	if err := peer.tracker.Fulfil(tresp); err != nil {
+		observeUnmatchedResponse(msg, err)
+		return fmt.Errorf("Receipts: %w", err)
+	}
+	receiptLists, err := res.List.Items()
+	if err != nil {
+		observeInvalid(msg, peerpolicy.InvalidEncoding)
+		return fmt.Errorf("Receipts: %w", err)
+	}
+	if err := checkReceiptItemCounts(receiptLists); err != nil {
+		observeInvalid(msg, peerpolicy.InvalidEncoding)
+		return fmt.Errorf("Receipts: %w", err)
+	}
+
+	// Assign temporary hashing buffer to each list item, the same buffer is shared
+	// between all receipt list instances.
+	buffers := new(receiptListBuffers)
+	for i := range receiptLists {
+		receiptLists[i].setBuffers(buffers)
+	}
+
+	if err := peer.bufferReceipts(res.RequestId, receiptLists, res.LastBlockIncomplete); err != nil {
+		return err
+	}
+	if res.LastBlockIncomplete {
+		// The response stops part way through a block, so ask the same peer to continue
+		// it. Nothing is handed to the downloader until the block is whole.
+		return peer.requestPartialReceipts(res.RequestId)
+	}
+	if complete := peer.flushReceipts(res.RequestId); complete != nil {
+		receiptLists = complete
+	}
+
+	// The metadata function is a no-op for the same reason as in handleReceipts: the
+	// block number that decides whether the state-sync receipt takes part in the receipt
+	// hash is only known to the receipt queue, which validates the reassembled list.
+	metadata := func() interface{} {
+		return nil
+	}
+
+	return peer.dispatchResponse(&Response{
+		id:   res.RequestId,
+		code: ReceiptsMsg,
+		Res:  &receiptLists,
 	}, metadata)
 }
 
 // EncodeReceiptsAndPrepareHasher encodes a list of receipts to the storage format (does not
 // include TxType field). It also returns a function which calculates `ReceiptHash` of a receipt list
 // based on the whether we've crossed the Madhugiri hardfork or not.
-func EncodeReceiptsAndPrepareHasher(packet interface{}, borCfg *params.BorConfig) (ReceiptsRLPResponse, func(int, *big.Int) common.Hash) {
+func EncodeReceiptsAndPrepareHasher(packet interface{}, borCfg *params.BorConfig) (ReceiptsRLPResponse, func(int, *big.Int) common.Hash, error) {
 	// Extract receipts based on type. Add/remove support for new types here as needed.
 	var (
 		receipts             ReceiptsRLPResponse
 		getReceiptListHashes func(int, *big.Int) common.Hash
+		err                  error
 	)
 	switch packet := packet.(type) {
 	case []*ReceiptList68:
 		receiptList := packet
-		receipts, getReceiptListHashes = encodeReceiptsAndPrepareHasher(receiptList, borCfg)
+		receipts, getReceiptListHashes, err = encodeReceiptsAndPrepareHasher(receiptList, borCfg)
 	case *[]*ReceiptList68:
 		receiptList := packet
-		receipts, getReceiptListHashes = encodeReceiptsAndPrepareHasher(*receiptList, borCfg)
+		receipts, getReceiptListHashes, err = encodeReceiptsAndPrepareHasher(*receiptList, borCfg)
 	case []*ReceiptList69:
 		receiptList := packet
-		receipts, getReceiptListHashes = encodeReceiptsAndPrepareHasher(receiptList, borCfg)
+		receipts, getReceiptListHashes, err = encodeReceiptsAndPrepareHasher(receiptList, borCfg)
 	case *[]*ReceiptList69:
 		receiptList := packet
-		receipts, getReceiptListHashes = encodeReceiptsAndPrepareHasher(*receiptList, borCfg)
+		receipts, getReceiptListHashes, err = encodeReceiptsAndPrepareHasher(*receiptList, borCfg)
 	default:
 		// This shouldn't happen unless there's a bug in identifying type of receipt list
 		// or there's a new type which isn't handled here.
 		log.Debug("EncodeReceiptsAndPrepareHasher: unsupported receipt list type", "type", fmt.Sprintf("%T", packet))
-		return nil, nil
+		return nil, nil, nil
 	}
-	return receipts, getReceiptListHashes
+	return receipts, getReceiptListHashes, err
 }
 
 // encodeReceiptsAndPrepareHasher is an internal generic function for all receipt types
-func encodeReceiptsAndPrepareHasher[L ReceiptsList](receipts []L, borCfg *params.BorConfig) (ReceiptsRLPResponse, func(int, *big.Int) common.Hash) {
+func encodeReceiptsAndPrepareHasher[L ReceiptsList](receipts []L, borCfg *params.BorConfig) (ReceiptsRLPResponse, func(int, *big.Int) common.Hash, error) {
 	var encodedReceipts ReceiptsRLPResponse = make(ReceiptsRLPResponse, len(receipts))
 	for i := range receipts {
-		encodedReceipts[i] = receipts[i].EncodeForStorage()
+		enc, err := receipts[i].EncodeForStorage()
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid receipt list %d: %w", i, err)
+		}
+		encodedReceipts[i] = enc
 	}
 
 	hasher := trie.NewStackTrie(nil)
 	calculateReceiptHashes := func(index int, number *big.Int) common.Hash {
 		// For non-bor chains or post-Madhugiri blocks, include all receipts in hash
 		if borCfg == nil || borCfg.IsMadhugiri(number) {
-			return types.DeriveSha(receipts[index], hasher)
+			return types.DeriveSha(receipts[index].Derivable(), hasher)
 		}
 		// Pre-Madhugiri bor blocks: exclude state-sync receipt from hash calculation
 		receipts[index].ExcludeStateSyncReceipt()
-		return types.DeriveSha(receipts[index], hasher)
+		return types.DeriveSha(receipts[index].Derivable(), hasher)
 	}
 
-	return encodedReceipts, calculateReceiptHashes
+	return encodedReceipts, calculateReceiptHashes, nil
 }
 
 func handleNewPooledTransactionHashes(backend Backend, msg Decoder, peer *Peer) error {
@@ -753,23 +1029,19 @@ func handleTransactions(backend Backend, msg Decoder, peer *Peer) error {
 	if err := msg.Decode(&txs); err != nil {
 		return err
 	}
-	// Duplicate transactions are not allowed
-	seen := make(map[common.Hash]struct{})
-	for i, tx := range txs {
-		// Validate and mark the remote transaction
-		if tx == nil {
-			observeInvalid(msg, peerpolicy.InvalidTransaction)
-			return fmt.Errorf("Transactions: transaction %d is nil", i)
-		}
-
-		hash := tx.Hash()
-		if _, exists := seen[hash]; exists {
-			observeInvalid(msg, peerpolicy.InvalidEncoding)
-			return fmt.Errorf("Transactions: multiple copies of the same hash %v", hash)
-		}
-		seen[hash] = struct{}{}
-		peer.markTransaction(hash)
+	if txs.Len() > maxTransactionAnnouncements {
+		observeInvalid(msg, peerpolicy.InvalidEncoding)
+		return fmt.Errorf("Transactions: too many transactions")
 	}
+	list, err := txs.Items()
+	if err != nil {
+		observeInvalid(msg, peerpolicy.InvalidEncoding)
+		return fmt.Errorf("Transactions: %w", err)
+	}
+	if err := checkTransactions(msg, peer, list, "Transactions"); err != nil {
+		return err
+	}
+	txs.decoded = list
 
 	if err := backend.Handle(peer, &txs); err != nil {
 		return err
@@ -784,35 +1056,73 @@ func handlePooledTransactions(backend Backend, msg Decoder, peer *Peer) error {
 		observeIgnoredTransactions(msg)
 		return nil
 	}
-	// Transactions can be processed, parse all of them and deliver to the pool
-	var txs PooledTransactionsPacket
-	if err := msg.Decode(&txs); err != nil {
+
+	// Check against request and decode.
+	var resp PooledTransactionsPacket
+	if err := msg.Decode(&resp); err != nil {
 		return err
 	}
-	// Duplicate transactions are not allowed
+	// A reply that matches no pending request is not fatal: the fetcher
+	// correlates deliveries itself and treats unknown ones as neutral.
+	tresp := tracker.Response{
+		ID:      resp.RequestId,
+		MsgCode: PooledTransactionsMsg,
+		Size:    resp.List.Len(),
+	}
+	if err := peer.tracker.Fulfil(tresp); err != nil && !errors.Is(err, tracker.ErrNoMatchingRequest) {
+		observeInvalid(msg, peerpolicy.InvalidEncoding)
+		return fmt.Errorf("PooledTransactions: %w", err)
+	}
+	// Unmatched replies skip the tracker's size check, so bound them by the
+	// largest request we send before decoding.
+	if resp.List.Len() > maxPooledTxsServe {
+		observeInvalid(msg, peerpolicy.InvalidEncoding)
+		return fmt.Errorf("PooledTransactions: too many transactions")
+	}
+	list, err := resp.List.Items()
+	if err != nil {
+		observeInvalid(msg, peerpolicy.InvalidEncoding)
+		return fmt.Errorf("PooledTransactions: %w", err)
+	}
+	if err := checkTransactions(msg, peer, list, "PooledTransactions"); err != nil {
+		return err
+	}
+	resp.decoded = list
+
+	if err := backend.Handle(peer, &resp); err != nil {
+		return err
+	}
+	observeForwardedTransactions(msg)
+	return nil
+}
+
+// observeUnmatchedResponse records evidence for a response that contradicts
+// its request. A response to an expired request is not evidence, since honest
+// peers can be slow.
+func observeUnmatchedResponse(msg Decoder, err error) {
+	if !errors.Is(err, tracker.ErrNoMatchingRequest) {
+		observeInvalid(msg, peerpolicy.InvalidEncoding)
+	}
+}
+
+// checkTransactions rejects nil and duplicate transactions and marks the rest
+// as known to the peer.
+func checkTransactions(msg Decoder, peer *Peer, txs []*types.Transaction, kind string) error {
 	seen := make(map[common.Hash]struct{})
-	for i, tx := range txs.PooledTransactionsResponse {
-		// Validate and mark the remote transaction
+	for i, tx := range txs {
 		if tx == nil {
 			observeInvalid(msg, peerpolicy.InvalidTransaction)
-			return fmt.Errorf("PooledTransactions: transaction %d is nil", i)
+			return fmt.Errorf("%s: transaction %d is nil", kind, i)
 		}
 
 		hash := tx.Hash()
 		if _, exists := seen[hash]; exists {
 			observeInvalid(msg, peerpolicy.InvalidEncoding)
-			return fmt.Errorf("PooledTransactions: multiple copies of the same hash %v", hash)
+			return fmt.Errorf("%s: multiple copies of the same hash %v", kind, hash)
 		}
 		seen[hash] = struct{}{}
 		peer.markTransaction(hash)
 	}
-
-	requestTracker.Fulfil(peer.id, peer.version, PooledTransactionsMsg, txs.RequestId)
-
-	if err := backend.Handle(peer, &txs); err != nil {
-		return err
-	}
-	observeForwardedTransactions(msg)
 	return nil
 }
 

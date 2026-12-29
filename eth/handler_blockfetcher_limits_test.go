@@ -88,7 +88,7 @@ func floodNewBlocks(t *testing.T, limits fetcher.Limits, count, txCount int, wan
 	defer h.close()
 
 	app, net := p2p.MsgPipe()
-	peer := eth.NewPeer(eth.ETH68, p2p.NewPeerPipe(enode.ID{1}, "peer", nil, net), net, nil)
+	peer := eth.NewPeer(eth.ETH68, p2p.NewPeerPipe(enode.ID{1}, "peer", nil, net), net, nil, nil)
 	defer peer.Close()
 	defer app.Close()
 

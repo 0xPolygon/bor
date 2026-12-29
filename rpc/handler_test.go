@@ -37,7 +37,15 @@ func newBlockingWriter(blocking bool) *blockingWriter {
 	return w
 }
 
-func (w *blockingWriter) writeJSON(_ context.Context, msg any, isErr bool) error {
+func (w *blockingWriter) writeJSON(_ context.Context, msg *jsonrpcMessage, isErr bool) error {
+	return w.write(msg, isErr)
+}
+
+func (w *blockingWriter) writeJSONBatch(_ context.Context, msgs []*jsonrpcMessage, isErr bool) error {
+	return w.write(msgs, isErr)
+}
+
+func (w *blockingWriter) write(msg any, isErr bool) error {
 	w.entered <- written{msg, isErr}
 	<-w.unblock
 
@@ -161,8 +169,8 @@ func errorCodes(t *testing.T, w written) []int {
 
 	codes := make([]int, len(msgs))
 	for i, m := range msgs {
-		if m.Error != nil {
-			codes[i] = m.Error.Code
+		if e := m.decodeError(); e != nil {
+			codes[i] = e.Code
 		}
 	}
 
@@ -379,7 +387,7 @@ func TestBatchTimeoutClaimsBeforeCancel(t *testing.T) {
 	buf.write(timeoutErr, func() {
 		buf.pushResponse(calls[0].response("cancelled"))
 	}, func(resp []*jsonrpcMessage, isErr bool) {
-		_ = w.writeJSON(context.Background(), resp, isErr)
+		_ = w.writeJSONBatch(context.Background(), resp, isErr)
 	})
 
 	resp := w.next(t)

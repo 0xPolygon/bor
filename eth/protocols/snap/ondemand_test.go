@@ -33,7 +33,7 @@ import (
 // requested blobs it has in corpus, in request order, omitting any it lacks —
 // the well-behaving snap-server behaviour.
 func serveCodesFromCorpus(corpus map[common.Hash][]byte) codeHandlerFunc {
-	return func(tp *testPeer, id uint64, hashes []common.Hash, _ uint64) error {
+	return func(tp *testPeer, id uint64, hashes []common.Hash, _ int) error {
 		var out [][]byte
 		for _, h := range hashes {
 			if code, ok := corpus[h]; ok {
@@ -46,7 +46,7 @@ func serveCodesFromCorpus(corpus map[common.Hash][]byte) codeHandlerFunc {
 
 // neverAnswer is a codeRequestHandler for a peer that accepts a request and
 // never replies, so a fetch against it ends only via timeout or cancellation.
-func neverAnswer(*testPeer, uint64, []common.Hash, uint64) error { return nil }
+func neverAnswer(*testPeer, uint64, []common.Hash, int) error { return nil }
 
 // newCodePeer registers a testPeer on syncer with the given bytecode handler.
 func newCodePeer(t *testing.T, syncer *Syncer, id string, handler codeHandlerFunc) *testPeer {
@@ -90,8 +90,8 @@ func TestFetchByteCodesOnDemand(t *testing.T) {
 	if !bytes.Equal(got[hashA], codeA) || !bytes.Equal(got[hashB], codeB) {
 		t.Fatalf("wrong codes: got[A]=%x got[B]=%x", got[hashA], got[hashB])
 	}
-	if peer.nBytecodeRequests != 1 {
-		t.Fatalf("expected a single request for two servable hashes, got %d", peer.nBytecodeRequests)
+	if peer.nBytecodeRequests.Load() != 1 {
+		t.Fatalf("expected a single request for two servable hashes, got %d", peer.nBytecodeRequests.Load())
 	}
 	assertNoInflightCodeReqs(t, syncer)
 
@@ -137,8 +137,8 @@ func TestFetchByteCodesEmpty(t *testing.T) {
 	if len(got) != 0 {
 		t.Fatalf("empty request should return no codes, got %d", len(got))
 	}
-	if peer.nBytecodeRequests != 0 {
-		t.Fatalf("empty request must not touch a peer, got %d request(s)", peer.nBytecodeRequests)
+	if peer.nBytecodeRequests.Load() != 0 {
+		t.Fatalf("empty request must not touch a peer, got %d request(s)", peer.nBytecodeRequests.Load())
 	}
 }
 
@@ -318,7 +318,7 @@ func TestFetchByteCodesStopsWhenComplete(t *testing.T) {
 	corpus := map[common.Hash][]byte{hash: code}
 
 	syncer := NewSyncer(rawdb.NewMemoryDatabase(), rawdb.HashScheme)
-	strict := func(tp *testPeer, id uint64, hashes []common.Hash, max uint64) error {
+	strict := func(tp *testPeer, id uint64, hashes []common.Hash, max int) error {
 		if len(hashes) == 0 {
 			tp.test.Errorf("peer %s was sent an empty bytecode request", tp.id)
 		}
@@ -334,7 +334,7 @@ func TestFetchByteCodesStopsWhenComplete(t *testing.T) {
 	if !bytes.Equal(got[hash], code) {
 		t.Fatalf("wrong code: got %x want %x", got[hash], code)
 	}
-	if n := p1.nBytecodeRequests + p2.nBytecodeRequests; n != 1 {
+	if n := p1.nBytecodeRequests.Load() + p2.nBytecodeRequests.Load(); n != 1 {
 		t.Fatalf("expected exactly one request once the code was served, got %d", n)
 	}
 	assertNoInflightCodeReqs(t, syncer)
@@ -363,8 +363,8 @@ func TestFetchByteCodesSkipsStatelessPeers(t *testing.T) {
 	if _, ok := got[hash]; ok {
 		t.Fatal("code was served by a peer flagged stateless")
 	}
-	if flagged.nBytecodeRequests != 0 {
-		t.Fatalf("stateless-flagged peer was asked %d time(s)", flagged.nBytecodeRequests)
+	if flagged.nBytecodeRequests.Load() != 0 {
+		t.Fatalf("stateless-flagged peer was asked %d time(s)", flagged.nBytecodeRequests.Load())
 	}
 }
 
@@ -376,7 +376,7 @@ func TestFetchByteCodesFailsOverAndVerifies(t *testing.T) {
 	hash := crypto.Keccak256Hash(code)
 
 	syncer := NewSyncer(rawdb.NewMemoryDatabase(), rawdb.HashScheme)
-	newCodePeer(t, syncer, "liar", func(tp *testPeer, id uint64, hashes []common.Hash, _ uint64) error {
+	newCodePeer(t, syncer, "liar", func(tp *testPeer, id uint64, hashes []common.Hash, _ int) error {
 		// Serve the wrong bytes for every requested hash.
 		out := make([][]byte, len(hashes))
 		for i := range out {
@@ -415,8 +415,8 @@ func TestFetchByteCodesHonorsCancel(t *testing.T) {
 	if len(got) != 0 {
 		t.Fatalf("cancelled fetch returned codes: %v", got)
 	}
-	if silent.nBytecodeRequests != 1 {
-		t.Fatalf("expected the single peer to be asked once, got %d", silent.nBytecodeRequests)
+	if silent.nBytecodeRequests.Load() != 1 {
+		t.Fatalf("expected the single peer to be asked once, got %d", silent.nBytecodeRequests.Load())
 	}
 	assertNoInflightCodeReqs(t, syncer)
 }
@@ -437,7 +437,7 @@ func TestFetchByteCodesPartialSurvivesCancel(t *testing.T) {
 	defer cancel()
 
 	stalled := make(chan struct{}, 2)
-	serveAOrStall := func(tp *testPeer, id uint64, hashes []common.Hash, _ uint64) error {
+	serveAOrStall := func(tp *testPeer, id uint64, hashes []common.Hash, _ int) error {
 		for _, h := range hashes {
 			if h == hashA {
 				return tp.remote.OnByteCodes(tp, id, [][]byte{codeA})
@@ -490,8 +490,8 @@ func TestFetchByteCodesTimesOut(t *testing.T) {
 	if len(got) != 0 {
 		t.Fatalf("timed-out fetch returned codes: %v", got)
 	}
-	if silent.nBytecodeRequests != 1 {
-		t.Fatalf("expected the silent peer to be asked once, got %d", silent.nBytecodeRequests)
+	if silent.nBytecodeRequests.Load() != 1 {
+		t.Fatalf("expected the silent peer to be asked once, got %d", silent.nBytecodeRequests.Load())
 	}
 	assertNoInflightCodeReqs(t, syncer)
 
@@ -519,19 +519,19 @@ type sendFailPeer struct {
 func (p *sendFailPeer) ID() string      { return p.id }
 func (p *sendFailPeer) Log() log.Logger { return log.New("id", p.id) }
 
-func (p *sendFailPeer) RequestAccountRange(id uint64, root, origin, limit common.Hash, bytes uint64) error {
+func (p *sendFailPeer) RequestAccountRange(id uint64, root, origin, limit common.Hash, bytes int) error {
 	return nil
 }
 
-func (p *sendFailPeer) RequestStorageRanges(id uint64, root common.Hash, accounts []common.Hash, origin, limit []byte, bytes uint64) error {
+func (p *sendFailPeer) RequestStorageRanges(id uint64, root common.Hash, accounts []common.Hash, origin, limit []byte, bytes int) error {
 	return nil
 }
 
-func (p *sendFailPeer) RequestTrieNodes(id uint64, root common.Hash, paths []TrieNodePathSet, bytes uint64) error {
+func (p *sendFailPeer) RequestTrieNodes(id uint64, root common.Hash, count int, paths []TrieNodePathSet, bytes int) error {
 	return nil
 }
 
-func (p *sendFailPeer) RequestByteCodes(id uint64, hashes []common.Hash, bytes uint64) error {
+func (p *sendFailPeer) RequestByteCodes(id uint64, hashes []common.Hash, bytes int) error {
 	p.requests++
 	return errors.New("connection closed")
 }

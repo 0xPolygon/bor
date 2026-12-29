@@ -9,8 +9,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/ethereum/go-ethereum/common/hexutil"
 )
 
 func TestResponseBudgetReleasedAfterWrite(t *testing.T) {
@@ -45,50 +43,18 @@ func TestResponseBudgetReleasedAfterWrite(t *testing.T) {
 func TestResponseSizeCountsErrors(t *testing.T) {
 	t.Parallel()
 
+	reverted := json.RawMessage(`{"code":3,"message":"reverted","data":"0xdeadbeef"}`)
 	tests := []struct {
 		msg  *jsonrpcMessage
 		want int
 	}{
 		{&jsonrpcMessage{Result: []byte(`"0x1234"`)}, 2 * 8},
-		{&jsonrpcMessage{Error: &jsonError{Message: "reverted"}}, 2 * 8},
-		{&jsonrpcMessage{Error: &jsonError{Message: "reverted", Data: "0xdeadbeef"}}, 2 * (8 + 10)},
-		{&jsonrpcMessage{Error: &jsonError{Message: "reverted", Data: hexutil.Bytes{1, 2, 3}}}, 2 * (8 + 8)},
-		{&jsonrpcMessage{Error: &jsonError{Message: "reverted", Data: map[string]int{"a": 1}}}, 2 * (8 + 7)},
-		{&jsonrpcMessage{Error: &jsonError{Message: "reverted", Data: func() {}}}, 2 * 8},
+		{&jsonrpcMessage{Error: reverted}, 2 * len(reverted)},
+		{&jsonrpcMessage{ID: json.RawMessage(`7`), Error: reverted}, 2 * (1 + len(reverted))},
 	}
 	for i, tt := range tests {
 		if got := responseSize(tt.msg); got != tt.want {
 			t.Errorf("case %d: size %d, want %d", i, got, tt.want)
-		}
-	}
-}
-
-// Error strings count as encoded: escapes such as \u003c take six bytes, so a
-// revert reason full of them must not be undercounted.
-func TestResponseSizeCountsEscapedStrings(t *testing.T) {
-	t.Parallel()
-
-	for _, s := range []string{
-		"plain",
-		"<script>&</script>",
-		"quote\" back\\slash",
-		"\n\r\t\b\f",
-		"\x00\x01\x1f",
-		"caf\u00e9 \u2028\u2029",
-		"bad \xff\xfe utf8",
-		"\x80",
-		"",
-	} {
-		enc, err := json.Marshal(s)
-		if err != nil {
-			t.Fatal(err)
-		}
-		want := len(enc) - 2 // without the quotes, like a plain string's length
-		if got := responseSize(&jsonrpcMessage{Error: &jsonError{Message: s}}); got != 2*want {
-			t.Errorf("message %q: size %d, want %d", s, got, 2*want)
-		}
-		if got := responseSize(&jsonrpcMessage{Error: &jsonError{Data: s}}); got != 2*want {
-			t.Errorf("data %q: size %d, want %d", s, got, 2*want)
 		}
 	}
 }
