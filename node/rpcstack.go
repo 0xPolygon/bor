@@ -67,6 +67,18 @@ type rpcEndpointConfig struct {
 	batchItemLimit         int
 	batchResponseSizeLimit int
 	httpBodyLimit          int
+	responseLimits         responseLimits
+}
+
+// responseLimits are the limits of rpc.Server.SetResponseLimits.
+type responseLimits struct {
+	unwrittenMaxSize int
+	connWrites       int
+	connMaxSize      int
+}
+
+func (l responseLimits) apply(srv *rpc.Server) {
+	srv.SetResponseLimits(l.unwrittenMaxSize, l.connWrites, l.connMaxSize)
 }
 
 type rpcHandler struct {
@@ -343,6 +355,7 @@ func (h *httpServer) enableRPC(apis []rpc.API, config httpConfig) error {
 	// A request that waits longer than the pool request timeout (0 = never) runs unbounded.
 	srv := rpc.NewServer("http", config.executionPoolSize, config.executionPoolRequestTimeout)
 	srv.SetBatchLimits(config.batchItemLimit, config.batchResponseSizeLimit)
+	config.responseLimits.apply(srv)
 	if config.httpBodyLimit > 0 {
 		srv.SetHTTPBodyLimit(config.httpBodyLimit)
 	}
@@ -382,6 +395,7 @@ func (h *httpServer) enableWS(apis []rpc.API, config wsConfig) error {
 	// See enableRPC for the size/timeout semantics.
 	srv := rpc.NewServer("ws", config.executionPoolSize, config.executionPoolRequestTimeout)
 	srv.SetBatchLimits(config.batchItemLimit, config.batchResponseSizeLimit)
+	config.responseLimits.apply(srv)
 	if config.httpBodyLimit > 0 {
 		srv.SetHTTPBodyLimit(config.httpBodyLimit)
 	}
@@ -651,14 +665,15 @@ func newGzipHandler(next http.Handler) http.Handler {
 type ipcServer struct {
 	log      log.Logger
 	endpoint string
+	limits   responseLimits
 
 	mu       sync.Mutex
 	listener net.Listener
 	srv      *rpc.Server
 }
 
-func newIPCServer(log log.Logger, endpoint string) *ipcServer {
-	return &ipcServer{log: log, endpoint: endpoint}
+func newIPCServer(log log.Logger, endpoint string, limits responseLimits) *ipcServer {
+	return &ipcServer{log: log, endpoint: endpoint, limits: limits}
 }
 
 // start starts the httpServer's http.Server
@@ -670,7 +685,7 @@ func (is *ipcServer) start(apis []rpc.API) error {
 		return nil // already running
 	}
 
-	listener, srv, err := rpc.StartIPCEndpoint(is.endpoint, apis)
+	listener, srv, err := rpc.StartIPCEndpoint(is.endpoint, apis, is.limits.apply)
 	if err != nil {
 		is.log.Warn("IPC opening failed", "url", is.endpoint, "error", err)
 		return err

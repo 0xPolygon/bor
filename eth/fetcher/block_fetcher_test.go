@@ -104,12 +104,12 @@ type fetcherTester struct {
 
 // newTester creates a new fetcher test mocker.
 func newTester(light bool) *fetcherTester {
-	return newTesterWithGatherSlack(light, gatherSlack)
+	return newConfiguredTester(light, nil)
 }
 
-// newTesterWithGatherSlack is newTester with a shorter header-to-body gather
-// delay, for tests that import many blocks one at a time.
-func newTesterWithGatherSlack(light bool, slack time.Duration) *fetcherTester {
+// newConfiguredTester creates a new fetcher test mocker, letting configure
+// adjust the fetcher (limits, expiry timings) before it starts.
+func newConfiguredTester(light bool, configure func(*BlockFetcher)) *fetcherTester {
 	tester := &fetcherTester{
 		hashes:  []common.Hash{genesis.Hash()},
 		headers: map[common.Hash]*types.Header{genesis.Hash(): genesis.Header()},
@@ -117,10 +117,18 @@ func newTesterWithGatherSlack(light bool, slack time.Duration) *fetcherTester {
 		drops:   make(map[string]bool),
 	}
 	tester.fetcher = NewBlockFetcher(light, tester.getHeader, tester.getBlock, tester.verifyHeader, tester.broadcastBlock, tester.chainHeight, nil, tester.insertHeaders, tester.insertChain, tester.dropPeer, false, false, 0, nil, nil)
-	tester.fetcher.gatherSlack = slack
+	if configure != nil {
+		configure(tester.fetcher)
+	}
 	tester.fetcher.Start()
 
 	return tester
+}
+
+// newTesterWithGatherSlack is newTester with a shorter header-to-body gather
+// delay, for tests that import many blocks one at a time.
+func newTesterWithGatherSlack(light bool, slack time.Duration) *fetcherTester {
+	return newConfiguredTester(light, func(f *BlockFetcher) { f.gatherSlack = slack })
 }
 
 // getHeader retrieves a header from the tester's block chain.
@@ -504,7 +512,12 @@ func testOverlappingAnnouncements(t *testing.T, light bool) {
 	targetBlocks := 4 * hashLimit
 	hashes, blocks := makeChain(targetBlocks, 0, genesis)
 
-	tester := newTesterWithGatherSlack(light, time.Millisecond)
+	// One peer keeps up to overlap+1 blocks queued at once, above the default
+	// per-peer queue limit.
+	tester := newConfiguredTester(light, func(f *BlockFetcher) {
+		f.gatherSlack = time.Millisecond
+		f.SetLimits(Limits{QueuedBlocksPerPeer: maxQueueDist})
+	})
 	headerFetcher := tester.makeHeaderFetcher("valid", blocks, -gatherSlack)
 	bodyFetcher := tester.makeBodyFetcher("valid", blocks, 0)
 	witnessFetcher := tester.makeWitnessFetcher("valid", blocks, 0)
@@ -613,7 +626,11 @@ func testRandomArrivalImport(t *testing.T, light bool) {
 	hashes, blocks := makeChain(targetBlocks, 0, genesis)
 	skip := targetBlocks / 2
 
-	tester := newTester(light)
+	// One peer queues the whole window behind the gap, so lift the per-peer
+	// queue limit to the window size.
+	tester := newConfiguredTester(light, func(f *BlockFetcher) {
+		f.SetLimits(Limits{QueuedBlocksPerPeer: maxQueueDist})
+	})
 	headerFetcher := tester.makeHeaderFetcher("valid", blocks, -gatherSlack)
 	bodyFetcher := tester.makeBodyFetcher("valid", blocks, 0)
 	witnessFetcher := tester.makeWitnessFetcher("valid", blocks, 0)
@@ -654,7 +671,11 @@ func TestQueueGapFill(t *testing.T) {
 	hashes, blocks := makeChain(targetBlocks, 0, genesis)
 	skip := targetBlocks / 2
 
-	tester := newTester(false)
+	// One peer queues the whole window behind the gap, so lift the per-peer
+	// queue limit to the window size.
+	tester := newConfiguredTester(false, func(f *BlockFetcher) {
+		f.SetLimits(Limits{QueuedBlocksPerPeer: maxQueueDist})
+	})
 	headerFetcher := tester.makeHeaderFetcher("valid", blocks, -gatherSlack)
 	bodyFetcher := tester.makeBodyFetcher("valid", blocks, 0)
 	witnessFetcher := tester.makeWitnessFetcher("valid", blocks, 0)
@@ -914,8 +935,13 @@ func TestEmptyBlockShortCircuit(t *testing.T) {
 // block announcements to a node, but that even in the face of such an attack,
 // the fetcher remains operational.
 func TestHashMemoryExhaustionAttack(t *testing.T) {
-	// Create a tester with instrumented import hooks
-	tester := newTesterWithGatherSlack(false, time.Millisecond)
+	// Create a tester with instrumented import hooks. The valid peer delivers
+	// a whole maxQueueDist window at once, above the default per-peer queue
+	// limit; this test is about announces.
+	tester := newConfiguredTester(false, func(f *BlockFetcher) {
+		f.gatherSlack = time.Millisecond
+		f.SetLimits(Limits{QueuedBlocksPerPeer: maxQueueDist})
+	})
 
 	imported, announces := make(chan interface{}), atomic.Int32{}
 	tester.fetcher.importedHook = func(header *types.Header, block *types.Block) { imported <- block }
@@ -964,8 +990,14 @@ func TestHashMemoryExhaustionAttack(t *testing.T) {
 // announces and retrievals) don't pile up indefinitely, exhausting available
 // system memory.
 func TestBlockMemoryExhaustionAttack(t *testing.T) {
+	// The per-peer block allowance used here. It is the upstream-era value,
+	// above maxQueueDist, so the valid peer below can queue a whole window.
+	const blockLimit = 64 * 3
+
 	// Create a tester with instrumented import hooks
-	tester := newTester(false)
+	tester := newConfiguredTester(false, func(f *BlockFetcher) {
+		f.SetLimits(Limits{QueuedBlocksPerPeer: blockLimit})
+	})
 
 	imported, enqueued := make(chan interface{}), atomic.Int32{}
 	tester.fetcher.importedHook = func(header *types.Header, block *types.Block) { imported <- block }

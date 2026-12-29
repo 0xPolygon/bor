@@ -31,7 +31,6 @@ import (
 	"github.com/ethereum/go-ethereum/core/history"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/internal/ethapi"
-	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
 )
 
@@ -124,15 +123,13 @@ type filter struct {
 // FilterAPI offers support to create and manage filters. This will allow external clients to retrieve various
 // information related to the Ethereum protocol such as blocks, transactions and logs.
 type FilterAPI struct {
-	sys           *FilterSystem
-	events        *EventSystem
-	filtersMu     sync.Mutex
-	filters       map[rpc.ID]*filter
-	timeout       time.Duration
-	logQueryLimit int
-	borLogs       bool
-	chainConfig   *params.ChainConfig
-
+	sys             *FilterSystem
+	events          *EventSystem
+	filtersMu       sync.Mutex
+	filters         map[rpc.ID]*filter
+	timeout         time.Duration
+	logQueryLimit   int
+	borLogs         bool
 	maxFilters      int
 	maxPendingItems int
 	maxBufferBytes  uint64

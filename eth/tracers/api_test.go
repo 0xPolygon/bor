@@ -65,6 +65,9 @@ type testBackend struct {
 
 	refHook func() // Hook is invoked when the requested state is referenced
 	relHook func() // Hook is invoked when the requested state is released
+
+	vmTraceCallCap  uint64 // zero means the default
+	vmTraceTotalCap uint64 // zero means the default
 }
 
 // newTestBackend creates a new test backend. OBS: After test is done, teardown must be
@@ -136,6 +139,10 @@ func (b *testBackend) TxIndexDone() bool {
 
 func (b *testBackend) RPCGasCap() uint64 {
 	return 25000000
+}
+
+func (b *testBackend) RPCVMTraceMemLimits() (uint64, uint64) {
+	return b.vmTraceCallCap, b.vmTraceTotalCap
 }
 
 func (b *testBackend) RPCRpcReturnDataLimit() uint64 {

@@ -2553,3 +2553,33 @@ func TestStateDBCopyBinaryTrie(t *testing.T) {
 		t.Fatal("Copy returned nil")
 	}
 }
+
+func TestCopySharingPrefetcherKeepsRootsIndependent(t *testing.T) {
+	addr := common.HexToAddress("0xaffeaffeaffeaffeaffeaffeaffeaffeaffeaffe")
+	db := NewDatabaseForTesting()
+
+	base, _ := New(types.EmptyRootHash, db)
+	base.SetNonce(addr, 1, tracing.NonceChangeUnspecified)
+	base.SetState(addr, common.HexToHash("0x01"), common.HexToHash("0x01"))
+	root, err := base.Commit(params.Rules{IsEIP158: true}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want, _ := New(root, db)
+	want.SetState(addr, common.HexToHash("0x02"), common.HexToHash("0x02"))
+	wantRoot := want.IntermediateRoot(params.Rules{IsEIP158: true})
+
+	state, _ := New(root, db)
+	state.StartPrefetcher("test", nil)
+	defer state.StopPrefetcher()
+	state.SetState(addr, common.HexToHash("0x02"), common.HexToHash("0x02"))
+
+	cpy := state.Copy()
+	cpy.SetState(addr, common.HexToHash("0x03"), common.HexToHash("0x03"))
+	cpy.IntermediateRoot(params.Rules{IsEIP158: true})
+
+	if got := state.IntermediateRoot(params.Rules{IsEIP158: true}); got != wantRoot {
+		t.Fatalf("root changed by the copy's writes: got %x, want %x", got, wantRoot)
+	}
+}

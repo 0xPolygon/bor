@@ -89,6 +89,8 @@ type Client struct {
 	// config fields
 	batchItemLimit       int
 	batchResponseMaxSize int
+	responseBudget       *responseBudget // set when serving, nil for a dialed client
+	connWriteLimits      connWriteLimits // set when serving
 
 	// writeConn is used for writing to the connection on the caller's goroutine. It should
 	// only be accessed outside of dispatch, with the write lock held. The write lock is
@@ -121,6 +123,7 @@ func (c *Client) newClientConn(conn ServerCodec) *clientConn {
 	ctx = context.WithValue(ctx, clientContextKey{}, c)
 	ctx = context.WithValue(ctx, peerInfoContextKey{}, conn.peerInfo())
 	handler := newHandler(ctx, conn, c.idgen, c.services, NewExecutionPool(100, 0, "rpcclient", true), c.batchItemLimit, c.batchResponseMaxSize)
+	handler.setResponseLimits(c.responseBudget, c.connWriteLimits)
 	return &clientConn{conn, handler}
 }
 
@@ -263,6 +266,8 @@ func initClient(conn ServerCodec, services *serviceRegistry, cfg *clientConfig) 
 		idgen:                cfg.idgen,
 		batchItemLimit:       cfg.batchItemLimit,
 		batchResponseMaxSize: cfg.batchResponseLimit,
+		responseBudget:       cfg.responseBudget,
+		connWriteLimits:      cfg.connWriteLimits,
 		writeConn:            conn,
 		close:                make(chan struct{}),
 		closing:              make(chan struct{}),

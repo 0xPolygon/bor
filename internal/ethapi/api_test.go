@@ -867,6 +867,10 @@ func (b testBackend) PurgeWhitelistedCheckpoint() {
 	panic("implement me")
 }
 
+func (b testBackend) RPCLogQueryLimit() int {
+	return 0
+}
+
 func (b testBackend) RPCRpcReturnDataLimit() uint64 {
 	return 0
 }

@@ -87,6 +87,7 @@ func (m *mutation) isDelete() bool {
 type StateDB struct {
 	db         Database
 	prefetcher *triePrefetcher
+	prefetched *prefetchedTries
 	reader     Reader
 	trie       Trie // it's resolved on first access
 
@@ -274,6 +275,7 @@ func NewWithReader(root common.Hash, db Database, reader Reader) (*StateDB, erro
 		journal:               newJournal(),
 		accessList:            newAccessList(),
 		transientStorage:      newTransientStorage(),
+		prefetched:            newPrefetchedTries(),
 	}
 	if db.Type().Is(TypeUBT) {
 		sdb.accessEvents = NewAccessEvents()
@@ -824,8 +826,15 @@ func (s *StateDB) StopPrefetcher() {
 	if s.prefetcher != nil {
 		s.prefetcher.terminate(false)
 		s.prefetcher.report()
-		s.prefetcher = nil
+		s.dropPrefetcher()
 	}
+}
+
+// dropPrefetcher removes the prefetcher along with this state's copies of its
+// tries; any copy still in use is already installed on the trie or objects.
+func (s *StateDB) dropPrefetcher() {
+	s.prefetcher = nil
+	s.prefetched.reset()
 }
 
 // DetachedPrefetcher is a trie prefetcher that has been removed from its
@@ -848,7 +857,7 @@ func (s *StateDB) DetachPrefetcher() *DetachedPrefetcher {
 		return nil
 	}
 	prefetcher := s.prefetcher
-	s.prefetcher = nil
+	s.dropPrefetcher()
 	return &DetachedPrefetcher{prefetcher: prefetcher}
 }
 
@@ -936,7 +945,7 @@ func (p *DetachedPrefetcher) StopAndCollectWarmSnapshot() (*WarmSnapshotInput, P
 // ResetPrefetcher cleans the prefetcher from a State, commonly used in tempStates to track witness while no impacting block building
 // Do also remove mutations previously tracked to just look to the new ones
 func (s *StateDB) ResetPrefetcher() {
-	s.prefetcher = nil
+	s.dropPrefetcher()
 	s.mutations = make(map[common.Address]*mutation)
 	s.stateObjects = make(map[common.Address]*stateObject)
 	s.stateObjectsDestruct = make(map[common.Address]*stateObject)
@@ -1697,6 +1706,7 @@ func (s *StateDB) copy(copyLogHistory bool) *StateDB {
 func (s *StateDB) newCopyState() *StateDB {
 	return &StateDB{
 		db:                    s.db,
+		prefetched:            newPrefetchedTries(),
 		reader:                s.reader,
 		originalRoot:          s.originalRoot,
 		stateObjects:          make(map[common.Address]*stateObject, len(s.stateObjects)),
@@ -1973,7 +1983,7 @@ func (s *StateDB) IntermediateRoot(rules params.Rules) common.Hash {
 		s.prefetcher.terminate(true)
 		defer func() {
 			s.prefetcher.report()
-			s.prefetcher = nil // Pre-byzantium, unset any used up prefetcher
+			s.dropPrefetcher() // Pre-byzantium, unset any used up prefetcher
 		}()
 	}
 	// Process all storage updates concurrently. The state object update root
@@ -2092,7 +2102,7 @@ func (s *StateDB) IntermediateRoot(rules params.Rules) common.Hash {
 		start = time.Now()
 	}
 	if s.prefetcher != nil && s.db.Type().Is(TypeMPT) {
-		if trie := s.prefetcher.trie(common.Hash{}, s.originalRoot); trie == nil {
+		if trie := s.prefetcher.trie(s, common.Hash{}, s.originalRoot); trie == nil {
 			log.Error("Failed to retrieve account pre-fetcher trie")
 		} else {
 			s.trie = trie
