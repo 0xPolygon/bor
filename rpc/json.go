@@ -115,12 +115,83 @@ func (msg *jsonrpcMessage) errorResponse(err error) *jsonrpcMessage {
 }
 
 func (msg *jsonrpcMessage) response(result interface{}) *jsonrpcMessage {
-	enc, err := json.Marshal(result)
+	var (
+		enc []byte
+		err error
+	)
+	// Avoid the validation and compaction pass json.Marshal repeats on output
+	// that a Marshaler has already encoded.
+	value := reflect.ValueOf(result)
+	marshaler, encoded := result.(json.Marshaler)
+	if encoded && !(value.Kind() == reflect.Ptr && value.IsNil()) {
+		enc, err = marshaler.MarshalJSON()
+		if err == nil && !json.Valid(enc) {
+			err = fmt.Errorf("marshaler returned invalid JSON")
+		}
+		if err == nil {
+			enc, err = normalizeMarshalerJSON(enc)
+		}
+	} else {
+		enc, err = json.Marshal(result)
+	}
 	if err != nil {
 		return msg.errorResponse(&internalServerError{errcodeMarshalError, err.Error()})
 	}
 
 	return &jsonrpcMessage{Version: vsn, ID: msg.ID, Result: enc}
+}
+
+// Preserve json.Marshal's wire size for batch response accounting.
+func normalizeMarshalerJSON(enc []byte) ([]byte, error) {
+	if bytes.IndexAny(enc, " \t\r\n<>&") >= 0 || bytes.Contains(enc, []byte{0xe2}) {
+		return normalizeSpecialMarshalerJSON(enc)
+	}
+	return enc, nil
+}
+
+func normalizeSpecialMarshalerJSON(enc []byte) ([]byte, error) {
+	compact := bytes.IndexAny(enc, " \t\r\n") >= 0 && hasInsignificantJSONWhitespace(enc)
+	if compact {
+		var buf bytes.Buffer
+		if err := json.Compact(&buf, enc); err != nil {
+			return nil, err
+		}
+		enc = buf.Bytes()
+	}
+	if !needsHTMLEscape(enc) {
+		return enc, nil
+	}
+	var buf bytes.Buffer
+	json.HTMLEscape(&buf, enc)
+	return buf.Bytes(), nil
+}
+
+func needsHTMLEscape(enc []byte) bool {
+	return bytes.IndexAny(enc, "<>&") >= 0 ||
+		bytes.Contains(enc, []byte("\u2028")) || bytes.Contains(enc, []byte("\u2029"))
+}
+
+func hasInsignificantJSONWhitespace(enc []byte) bool {
+	var inString, escaped bool
+	for _, char := range enc {
+		if inString {
+			switch {
+			case escaped:
+				escaped = false
+			case char == '\\':
+				escaped = true
+			case char == '"':
+				inString = false
+			}
+			continue
+		}
+		if char == '"' {
+			inString = true
+		} else if char == ' ' || char == '\t' || char == '\r' || char == '\n' {
+			return true
+		}
+	}
+	return false
 }
 
 func errorMessage(err error) *jsonrpcMessage {
