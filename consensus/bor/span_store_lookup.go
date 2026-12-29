@@ -296,12 +296,20 @@ func (s *SpanStore) warmSpanRanges(ctx context.Context) bool {
 	if err != nil {
 		return false
 	}
+	s.indexLatestSpanRange(latest)
+	if err := s.validatePendingRangeSnapshot(ctx, latest.Id); err != nil {
+		return false
+	}
+	s.restoreSpanRangeSnapshot(latest.Id, latest.StartBlock, latest.EndBlock)
 	// No span ends at the last block number, so the walk covers every id down to the first
 	// pre-Rio span, or to span 0.
 	_, err = s.highestSpanIdContaining(ctx, math.MaxUint64, latest.Id)
 	if !errors.Is(err, errSpanNotFound) {
 		log.Debug("Span range warmup incomplete", "err", err)
 		return false
+	}
+	if err := s.persistSpanRangeSnapshot(latest.Id); err != nil {
+		log.Warn("Failed to persist span range snapshot", "err", err)
 	}
 	return true
 }
