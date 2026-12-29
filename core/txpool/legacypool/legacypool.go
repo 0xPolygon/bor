@@ -812,29 +812,27 @@ func (pool *LegacyPool) validateAuth(tx *types.Transaction) error {
 	}
 	// For symmetry, allow at most one in-flight tx for any authority with a
 	// pending transaction.
-	if auths := tx.SetCodeAuthorities(); len(auths) > 0 {
-		for _, auth := range auths {
-			var count int
-			if pending := pool.pending[auth]; pending != nil {
-				count += pending.Len()
-			}
-			if queue, ok := pool.queue.get(auth); ok {
-				count += queue.Len()
-			}
-			if count > 1 {
-				return ErrAuthorityReserved
-			}
-			// Because there is no exclusive lock held between different subpools
-			// when processing transactions, the SetCode transaction may be accepted
-			// while other transactions with the same sender address are also
-			// accepted simultaneously in the other pools.
-			//
-			// This scenario is considered acceptable, as the rule primarily ensures
-			// that attackers cannot easily stack a SetCode transaction when the sender
-			// is reserved by other pools.
-			if pool.reserver.Has(auth) {
-				return ErrAuthorityReserved
-			}
+	for auth := range tx.RangeSetCodeAuthorities {
+		var count int
+		if pending := pool.pending[auth]; pending != nil {
+			count += pending.Len()
+		}
+		if queue, ok := pool.queue.get(auth); ok {
+			count += queue.Len()
+		}
+		if count > 1 {
+			return ErrAuthorityReserved
+		}
+		// Because there is no exclusive lock held between different subpools
+		// when processing transactions, the SetCode transaction may be accepted
+		// while other transactions with the same sender address are also
+		// accepted simultaneously in the other pools.
+		//
+		// This scenario is considered acceptable, as the rule primarily ensures
+		// that attackers cannot easily stack a SetCode transaction when the sender
+		// is reserved by other pools.
+		if pool.reserver.Has(auth) {
+			return ErrAuthorityReserved
 		}
 	}
 	return nil
@@ -2178,7 +2176,7 @@ func (t *lookup) TxsBelowTip(threshold *big.Int) types.Transactions {
 // addAuthorities tracks the supplied tx in relation to each authority it
 // specifies.
 func (t *lookup) addAuthorities(tx *types.Transaction) {
-	for _, addr := range tx.SetCodeAuthorities() {
+	for addr := range tx.RangeSetCodeAuthorities {
 		list, ok := t.auths[addr]
 		if !ok {
 			list = []common.Hash{}
@@ -2196,7 +2194,7 @@ func (t *lookup) addAuthorities(tx *types.Transaction) {
 // authorities.
 func (t *lookup) removeAuthorities(tx *types.Transaction) {
 	hash := tx.Hash()
-	for _, addr := range tx.SetCodeAuthorities() {
+	for addr := range tx.RangeSetCodeAuthorities {
 		list := t.auths[addr]
 		// Remove tx from tracker.
 		if i := slices.Index(list, hash); i >= 0 {
@@ -2316,7 +2314,7 @@ func (pool *LegacyPool) checkFiltered(tx *types.Transaction) error {
 		return nil
 	}
 
-	for _, authority := range tx.SetCodeAuthorities() {
+	for authority := range tx.RangeSetCodeAuthorities {
 		if pool.isFiltered(authority) {
 			filteredTxMeter.Mark(1)
 			log.Warn("Filtered transaction rejected", "hash", tx.Hash(), "from", from, "authority", authority)

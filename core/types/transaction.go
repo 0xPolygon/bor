@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -60,9 +61,10 @@ type Transaction struct {
 	time  time.Time // Time first seen locally (spam avoidance)
 
 	// caches
-	hash atomic.Pointer[common.Hash]
-	size atomic.Uint64
-	from atomic.Pointer[sigCache]
+	hash        atomic.Pointer[common.Hash]
+	size        atomic.Uint64
+	from        atomic.Pointer[sigCache]
+	authorities atomic.Pointer[[]common.Address]
 }
 
 // NewTx creates a new transaction.
@@ -226,6 +228,7 @@ func (tx *Transaction) decodeTyped(b []byte) (TxData, error) {
 // setDecoded sets the inner transaction and size after decoding.
 func (tx *Transaction) setDecoded(inner TxData, size uint64) {
 	tx.inner = inner
+	tx.authorities.Store(nil)
 	tx.time = time.Now()
 	if size > 0 {
 		tx.size.Store(size)
@@ -517,30 +520,7 @@ func (tx *Transaction) SetCodeAuthorizations() []SetCodeAuthorization {
 	if !ok {
 		return nil
 	}
-	return setcodetx.AuthList
-}
-
-// SetCodeAuthorities returns a list of unique authorities from the
-// authorization list.
-func (tx *Transaction) SetCodeAuthorities() []common.Address {
-	setcodetx, ok := tx.inner.(*SetCodeTx)
-	if !ok {
-		return nil
-	}
-	var (
-		marks = make(map[common.Address]bool)
-		auths = make([]common.Address, 0, len(setcodetx.AuthList))
-	)
-	for _, auth := range setcodetx.AuthList {
-		if addr, err := auth.Authority(); err == nil {
-			if marks[addr] {
-				continue
-			}
-			marks[addr] = true
-			auths = append(auths, addr)
-		}
-	}
-	return auths
+	return slices.Clone(setcodetx.AuthList)
 }
 
 // SetTime sets the decoding time of a transaction. This is used by tests to set
