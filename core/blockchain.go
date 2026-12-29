@@ -720,6 +720,9 @@ func NewBlockChain(db ethdb.Database, genesis *Genesis, engine consensus.Engine,
 		pipelineImportEnabledGauge.Update(0)
 	}
 
+	if err := configRewindPreflight(db, genesis, cfg); err != nil {
+		return nil, err
+	}
 	// Open trie database with provided config
 	enableVerkle, err := EnableVerkleAtGenesis(db, genesis)
 	if err != nil {
@@ -925,7 +928,7 @@ func NewBlockChain(db ethdb.Database, genesis *Genesis, engine consensus.Engine,
 
 	// Rewind the chain in case of an incompatible config upgrade.
 	if compatErr != nil {
-		log.Warn("Rewinding chain to upgrade configuration", "err", compatErr)
+		logConfigRewind(compatErr, bc.CurrentBlock().Number)
 		if compatErr.RewindToTime > 0 {
 			bc.SetHeadWithTimestamp(compatErr.RewindToTime)
 		} else {
@@ -972,6 +975,61 @@ func (bc *BlockChain) SetParallelStatelessImportWorkers(n int) {
 // IsParallelStatelessImportEnabled returns true if parallel stateless import is currently enabled.
 func (bc *BlockChain) IsParallelStatelessImportEnabled() bool {
 	return bc.parallelStatelessImportEnabled.Load()
+}
+
+// configRewindPreflight refuses a config rewind on an initialized chain before
+// anything opens the database for writing: the path-scheme trie database
+// repairs its state history on open, and startup repair can persist lower
+// heads. It only reads.
+func configRewindPreflight(db ethdb.Database, genesis *Genesis, cfg *BlockChainConfig) error {
+	ghash := rawdb.ReadCanonicalHash(db, 0)
+	stored := rawdb.ReadChainConfig(db, ghash)
+	// Genesis setup reports a genesis without a config.
+	if stored == nil || (genesis != nil && genesis.Config == nil) {
+		return nil
+	}
+	newCfg, _, compatErr, err := storedConfigCompat(db, ghash, stored, genesis.copy(), cfg.Overrides)
+	if err != nil {
+		return err
+	}
+
+	return configRewindRefusal(stored, newCfg, compatErr, storedHeadNumber(db), cfg.GetTriesInMemory())
+}
+
+// storedHeadNumber is the highest persisted head (header, block or snap
+// block), the deepest a config rewind would discard. It's read before startup
+// repair, which only moves heads down. A missing head reads as 0.
+func storedHeadNumber(db ethdb.Reader) uint64 {
+	var head uint64
+	for _, hash := range []common.Hash{rawdb.ReadHeadHeaderHash(db), rawdb.ReadHeadBlockHash(db), rawdb.ReadHeadFastBlockHash(db)} {
+		n, _ := rawdb.ReadHeaderNumber(db, hash)
+		head = max(head, n)
+	}
+	return head
+}
+
+func logConfigRewind(compatErr *params.ConfigCompatError, head *big.Int) {
+	log.Warn("Rewinding chain to apply a changed chain config", "rule", compatErr.What,
+		"stored", compatErr.StoredBlock, "new", compatErr.NewBlock, "head", head, "rewindTo", compatErr.RewindToBlock)
+}
+
+// configRewindRefusal refuses to start a Bor chain, stored or new, whose config
+// change needs a rewind of window blocks or more: hash-scheme nodes keep no
+// state that far back, so SetHead would walk back further still. Geth rewinds
+// silently, but some Bor forks leave no trace in the blocks they cover, so a
+// node that followed past one on an older release would lose that whole range,
+// often falling back to a resync, with only a warning to show for it.
+func configRewindRefusal(stored, config *params.ChainConfig, compatErr *params.ConfigCompatError, head uint64, window uint64) error {
+	isBor := config.Bor != nil || (stored != nil && stored.Bor != nil)
+	if !isBor || compatErr == nil || compatErr.RewindToTime > 0 || head < compatErr.RewindToBlock+window {
+		return nil
+	}
+
+	return fmt.Errorf("refusing to rewind %d blocks, from head %d to %d, to apply a changed chain config (%s): "+
+		"if this node ran past block %d on a release with the old rule, resync it, or rewind it to block %d: "+
+		"run the previous release isolated from peers (--maxpeers 0 --nodiscover), call debug_setHead, "+
+		"stop it and restart on this release",
+		head-compatErr.RewindToBlock, head, compatErr.RewindToBlock, compatErr.What, compatErr.RewindToBlock, compatErr.RewindToBlock)
 }
 
 // NewParallelBlockChain is similar to NewBlockChain and creates a new blockchain object,
