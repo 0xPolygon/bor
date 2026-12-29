@@ -386,7 +386,7 @@ func ServiceGetTrieNodesQuery(chain *core.BlockChain, req *GetTrieNodesPacket, s
 	var (
 		nodes [][]byte
 		bytes uint64
-		loads int // Trie hash expansions to count database reads
+		loads int // Trie lookups, including cached hits and misses
 	)
 
 	for _, pathset := range req.Paths {
@@ -398,7 +398,7 @@ func ServiceGetTrieNodesQuery(chain *core.BlockChain, req *GetTrieNodesPacket, s
 		case 1:
 			// If we're only retrieving an account trie node, fetch it directly
 			blob, resolved, err := accTrie.GetNode(pathset[0])
-			loads += resolved // always account database reads, even for failures
+			loads += max(resolved, 1) // Cached paths still consume lookup work.
 
 			if err != nil {
 				break
@@ -443,7 +443,7 @@ func ServiceGetTrieNodesQuery(chain *core.BlockChain, req *GetTrieNodesPacket, s
 
 			for _, path := range pathset[1:] {
 				blob, resolved, err := stTrie.GetNode(path)
-				loads += resolved // always account database reads, even for failures
+				loads += max(resolved, 1) // Cached paths still consume lookup work.
 
 				if err != nil {
 					break
