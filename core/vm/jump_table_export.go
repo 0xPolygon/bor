@@ -25,6 +25,9 @@ import (
 // LookupInstructionSet returns the instruction set for the fork configured by
 // the rules.
 func LookupInstructionSet(rules params.Rules) (JumpTable, error) {
+	if jt := borAmsterdamInstructionSet(rules); jt != nil {
+		return *copyJumpTable(jt), nil
+	}
 	switch {
 	// Note: geth only returns an error for the verkle-fork.
 	// Return nil for other forks.
@@ -34,14 +37,15 @@ func LookupInstructionSet(rules params.Rules) (JumpTable, error) {
 		return newLisovoProInstructionSet(), nil
 	case rules.IsLisovo:
 		return newLisovoInstructionSet(), nil
-	case rules.IsMadhugiriPro:
-		return newPragueInstructionSet(), nil
-	case rules.IsMadhugiri:
-		return newPragueInstructionSet(), nil
+	// Amsterdam ahead of Madhugiri, matching NewEVM, which has no Madhugiri case.
 	case rules.IsBogota:
 		return newBogotaInstructionSet(), nil
 	case rules.IsAmsterdam:
 		return newAmsterdamInstructionSet(), nil
+	case rules.IsMadhugiriPro:
+		return newPragueInstructionSet(), nil
+	case rules.IsMadhugiri:
+		return newPragueInstructionSet(), nil
 	case rules.IsOsaka:
 		return newOsakaInstructionSet(), nil
 	case rules.IsVerkle:
