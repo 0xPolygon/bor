@@ -9,6 +9,8 @@ import (
 
 	"github.com/0xPolygon/heimdall-v2/x/bor/types"
 	ctypes "github.com/cometbft/cometbft/rpc/core/types"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/ethereum/go-ethereum/consensus/bor/clerk"
 	"github.com/ethereum/go-ethereum/consensus/bor/heimdall/checkpoint"
@@ -84,14 +86,28 @@ func NewMultiHeimdallClient(clients ...Endpoint) (*MultiHeimdallClient, error) {
 	return f, nil
 }
 
-// probeEndpoint probes a single endpoint via FetchStatus.
+// errHeimdallCatchingUp fails the probe of an endpoint whose Heimdall answers
+// but is still catching up. Bor holds back block import and production while
+// the status it reads says catching up, so such an endpoint must not stay
+// active, or be promoted back, while a synced one is available.
+var errHeimdallCatchingUp = errors.New("heimdall is catching up")
+
+// probeEndpoint probes a single endpoint via FetchStatus. An endpoint that is
+// still catching up fails the probe.
 func (f *MultiHeimdallClient) probeEndpoint(i int) error {
 	ctx, cancel := context.WithTimeout(f.probeCtx, f.probeTimeout)
 	defer cancel()
 
-	_, err := f.clients[i].FetchStatus(ctx)
+	syncInfo, err := f.clients[i].FetchStatus(ctx)
+	if err != nil {
+		return err
+	}
 
-	return err
+	if syncInfo != nil && syncInfo.CatchingUp {
+		return errHeimdallCatchingUp
+	}
+
+	return nil
 }
 
 // ensureHealthRegistry lazily starts the health registry goroutine on the first
@@ -308,5 +324,19 @@ func isFailoverError(err error, callerCtx context.Context) bool {
 		return true
 	}
 
-	return false
+	return isGRPCFailoverError(err)
+}
+
+// isGRPCFailoverError reports whether err is a gRPC status error from an
+// endpoint that can't be reached (Unavailable) or didn't answer in time
+// (DeadlineExceeded). The gRPC client and its retry interceptor return these
+// as status errors, which are neither net.Error values nor wrap the context
+// errors, so the checks in isFailoverError miss them.
+func isGRPCFailoverError(err error) bool {
+	switch status.Code(err) {
+	case codes.Unavailable, codes.DeadlineExceeded:
+		return true
+	default:
+		return false
+	}
 }
