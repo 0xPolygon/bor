@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -19,6 +20,12 @@ import (
 type fsWitnessStore struct {
 	dir string
 	db  ethdb.Database
+
+	// shardLock keeps DeleteWitness from removing a shard directory that
+	// WriteWitness has created but not yet placed its file in. Writes hold it
+	// shared, so they do not block each other; the empty shard directory
+	// cleanup in DeleteWitness holds it exclusively.
+	shardLock sync.RWMutex
 }
 
 // NewFSWitnessStore creates a filesystem-backed WitnessStore.
@@ -54,6 +61,10 @@ func (s *fsWitnessStore) readWitnessSizeFromFile(hash common.Hash) *uint64 {
 }
 
 func (s *fsWitnessStore) WriteWitness(hash common.Hash, witness []byte) {
+	// Hold the shard lock until the file is in place, so that DeleteWitness
+	// cannot remove the shard directories while they are still empty.
+	s.shardLock.RLock()
+
 	dir := witnessDir(s.dir, hash)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		log.Crit("Failed to create witness shard directory", "dir", dir, "err", err)
@@ -69,6 +80,7 @@ func (s *fsWitnessStore) WriteWitness(hash common.Hash, witness []byte) {
 	if err := os.Rename(tmpPath, finalPath); err != nil {
 		log.Crit("Failed to rename witness temp file", "from", tmpPath, "to", finalPath, "err", err)
 	}
+	s.shardLock.RUnlock()
 
 	// Write size metadata to Pebble for P2P pagination queries.
 	var buf [8]byte
@@ -96,10 +108,13 @@ func (s *fsWitnessStore) DeleteWitness(hash common.Hash) {
 		log.Error("Failed to delete witness file", "path", path, "err", err)
 	}
 
-	// Best-effort removal of empty shard directories.
+	// Best-effort removal of empty shard directories. The exclusive shard lock
+	// waits for in-flight writes, whose directory may still be empty.
 	dir := witnessDir(s.dir, hash)
+	s.shardLock.Lock()
 	os.Remove(dir) // only succeeds if empty
 	os.Remove(filepath.Dir(dir))
+	s.shardLock.Unlock()
 
 	// Also clean Pebble data (handles migration-era witnesses).
 	DeleteWitness(s.db, hash)
