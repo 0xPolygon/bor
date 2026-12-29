@@ -17,6 +17,7 @@
 package eth
 
 import (
+	"errors"
 	"maps"
 	"math/big"
 	"math/rand"
@@ -302,6 +303,7 @@ func setupJailPeerTest(t *testing.T, startP2PServer bool) *jailPeerTestSetup {
 		p2pServer = &p2p.Server{
 			Config: p2p.Config{
 				PrivateKey:  key,
+				MaxPeers:    1000, // the handler admits up to the server's limit
 				NoDial:      true,
 				NoDiscovery: true,
 			},
@@ -335,6 +337,97 @@ func setupJailPeerTest(t *testing.T, startP2PServer bool) *jailPeerTestSetup {
 		txpool:    txpool,
 		p2pServer: p2pServer,
 		handler:   handler,
+	}
+}
+
+// The eth handler must admit peers up to the p2p server's current MaxPeers,
+// which admin_setMaxPeers can raise or lower after the handler has started.
+func TestHandlerFollowsRuntimeMaxPeers(t *testing.T) {
+	tests := []struct {
+		name          string
+		start, update int
+		want          error
+	}{
+		{"raised", 1, 2, nil},
+		{"lowered", 2, 1, p2p.DiscTooManyPeers},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h, srv := newP2PWiredTestHandler(t, tt.start)
+			if err := admitTestEthPeer(t, h, enode.ID{1}); err != nil {
+				t.Fatalf("first peer refused: %v", err)
+			}
+			srv.SetMaxPeers(tt.update)
+			if err := admitTestEthPeer(t, h, enode.ID{2}); !errors.Is(err, tt.want) {
+				t.Fatalf("second peer after SetMaxPeers(%d): have %v, want %v", tt.update, err, tt.want)
+			}
+		})
+	}
+}
+
+// newP2PWiredTestHandler starts a handler on a p2p server limited to maxPeers,
+// the way Ethereum.Start does.
+func newP2PWiredTestHandler(t *testing.T, maxPeers int) (*testHandler, *p2p.Server) {
+	t.Helper()
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &p2p.Server{Config: p2p.Config{PrivateKey: key, MaxPeers: maxPeers, NoDial: true, NoDiscovery: true}}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("failed to start p2p server: %v", err)
+	}
+	t.Cleanup(srv.Stop)
+
+	db := rawdb.NewMemoryDatabase()
+	chain, err := core.NewBlockChain(db, &core.Genesis{Config: params.TestChainConfig}, ethash.NewFaker(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txpool := newTestTxPool()
+	handler, err := newHandler(&handlerConfig{
+		Database:   db,
+		Chain:      chain,
+		TxPool:     txpool,
+		Network:    1,
+		Sync:       downloader.FullSync,
+		BloomCache: 1,
+		p2pServer:  srv,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler.Start(srv.GetMaxPeers())
+	h := &testHandler{db: db, chain: chain, txpool: txpool, handler: handler}
+	t.Cleanup(h.close)
+
+	return h, srv
+}
+
+// admitTestEthPeer runs the eth handshake for a new non-trusted peer. It
+// returns nil once the handler admits the peer, or the error refusing it.
+func admitTestEthPeer(t *testing.T, h *testHandler, id enode.ID) error {
+	t.Helper()
+	remote, local, _ := policyAdmissionPeers(t, h, eth.ETH69, id)
+	admitted := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		result <- h.handler.runEthPeer(local, func(peer *eth.Peer) error {
+			close(admitted)
+			return eth.Handle((*ethHandler)(h.handler), peer)
+		})
+	}()
+	if err := remote.Handshake(1, h.chain, h.handler.blockRange.currentRange()); err != nil {
+		t.Fatalf("eth handshake failed: %v", err)
+	}
+	select {
+	case <-admitted:
+		return nil
+	case err := <-result:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal("eth admission did not finish")
+		return nil
 	}
 }
 
