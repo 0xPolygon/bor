@@ -613,6 +613,21 @@ func setupLogger(logLevel int, loggingInfo LoggingConfig) {
 	}
 
 	log.SetDefault(log.NewLogger(handler))
+	warnDeprecatedLogOptions(log.Root(), loggingInfo)
+}
+
+// warnDeprecatedLogOptions reports log.backtrace and log.debug when they are
+// set. Both still parse so existing configs keep loading, but the slog-based
+// logger has no per-site stack traces or call-site prefixes, so neither has
+// any effect.
+func warnDeprecatedLogOptions(logger log.Logger, loggingInfo LoggingConfig) {
+	if loggingInfo.Backtrace != "" {
+		logger.Warn("Option log.backtrace is deprecated and has no effect")
+	}
+
+	if loggingInfo.Debug {
+		logger.Warn("Option log.debug is deprecated and has no effect")
+	}
 }
 
 func (s *Server) GetLatestBlockNumber() *big.Int {
