@@ -247,6 +247,13 @@ func (db *CachingDB) Reader(stateRoot common.Hash) (Reader, error) {
 	}
 	readers = append(readers, tr)
 
+	// Configure the state history reader as the last resort in path mode with
+	// indexed state history (archive). It serves the state once a concurrent
+	// block import flattens it out of the live layer tree while it is still
+	// being read, e.g. by a long-running trace.
+	if db.triedb.StateHistoryEnabled() {
+		readers = append(readers, newHistoryFallbackReader(db.triedb, stateRoot))
+	}
 	combined, err := newMultiStateReader(readers...)
 	if err != nil {
 		return nil, err

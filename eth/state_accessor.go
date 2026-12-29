@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/big"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -37,6 +38,12 @@ import (
 // noopReleaser is returned in case there is no operation expected
 // for releasing state.
 var noopReleaser = tracers.StateReleaseFunc(func() {})
+
+// errStateRead marks a replay that failed because the StateDB could not read
+// state. A failed read does not abort EVM execution, the EVM continues with
+// zero values, so the error it causes (e.g. "nonce too high") is misleading.
+// The read error is reported instead.
+var errStateRead = errors.New("state read failed")
 
 func (eth *Ethereum) hashState(ctx context.Context, block *types.Block, reexec uint64, base *state.StateDB, readOnly bool, preferDisk bool) (statedb *state.StateDB, release tracers.StateReleaseFunc, err error) {
 	var (
@@ -157,8 +164,11 @@ func (eth *Ethereum) hashState(ctx context.Context, block *types.Block, reexec u
 			return nil, nil, fmt.Errorf("block #%d not found", next)
 		}
 		_, err := eth.blockchain.Processor().Process(current, statedb, vm.Config{}, nil, nil)
+		if stateErr := statedb.Error(); stateErr != nil {
+			return nil, nil, fmt.Errorf("%w while processing block %d: %w", errStateRead, current.NumberU64(), stateErr)
+		}
 		if err != nil {
-			return nil, nil, fmt.Errorf("processing block %d failed: %v", current.NumberU64(), err)
+			return nil, nil, fmt.Errorf("processing block %d failed: %w", current.NumberU64(), err)
 		}
 		// Finalize the state so any modifications are written to the trie
 		root, err := statedb.Commit(current.NumberU64(), eth.blockchain.Config().IsEIP158(current.Number()), eth.blockchain.Config().IsCancun(current.Number()))
@@ -168,7 +178,7 @@ func (eth *Ethereum) hashState(ctx context.Context, block *types.Block, reexec u
 		}
 		statedb, err = state.New(root, database)
 		if err != nil {
-			return nil, nil, fmt.Errorf("state reset after block %d failed: %v", current.NumberU64(), err)
+			return nil, nil, fmt.Errorf("state reset after block %d failed: %w", current.NumberU64(), err)
 		}
 		// Hold the state reference and also drop the parent state
 		// to prevent accumulating too many nodes in memory.
@@ -197,7 +207,7 @@ func (eth *Ethereum) pathState(block *types.Block) (*state.StateDB, func(), erro
 	if err == nil {
 		return statedb, noopReleaser, nil
 	}
-	return nil, nil, errors.New("historical state is not available")
+	return nil, nil, fmt.Errorf("historical state is not available: %w", err)
 }
 
 // stateAtBlock retrieves the state database associated with a certain block.
@@ -236,7 +246,11 @@ func (eth *Ethereum) stateAtBlock(ctx context.Context, block *types.Block, reexe
 // function will return the state of block after the pre-block operations have
 // been completed (e.g. updating system contracts), but before post-block
 // operations are completed (e.g. processing withdrawals).
-func (eth *Ethereum) stateAtTransaction(ctx context.Context, block *types.Block, txIndex int, reexec uint64) (*types.Transaction, vm.BlockContext, *state.StateDB, tracers.StateReleaseFunc, error) {
+//
+// A state read error recorded by the StateDB during the replay is returned,
+// wrapped with errStateRead, in preference to the transaction error it may
+// have caused. The state is released on every error return.
+func (eth *Ethereum) stateAtTransaction(ctx context.Context, block *types.Block, txIndex int, reexec uint64) (_ *types.Transaction, _ vm.BlockContext, _ *state.StateDB, _ tracers.StateReleaseFunc, err error) {
 	// Short circuit if it's genesis block.
 	if block.NumberU64() == 0 {
 		return nil, vm.BlockContext{}, nil, nil, errors.New("no transaction in genesis")
@@ -256,9 +270,17 @@ func (eth *Ethereum) stateAtTransaction(ctx context.Context, block *types.Block,
 	if err != nil {
 		return nil, vm.BlockContext{}, nil, nil, err
 	}
+	defer func() {
+		if err != nil {
+			release()
+		}
+	}()
 	// Insert parent beacon block root in the state as per EIP-4788.
-	context := core.NewEVMBlockContext(block.Header(), eth.blockchain, nil)
-	evm := vm.NewEVM(context, statedb, eth.blockchain.Config(), vm.Config{})
+	vmctx := core.NewEVMBlockContext(block.Header(), eth.blockchain, nil)
+	evm := vm.NewEVM(vmctx, statedb, eth.blockchain.Config(), vm.Config{})
+	// Abort a running transaction when the request is cancelled.
+	stop := context.AfterFunc(ctx, evm.Cancel)
+	defer stop()
 	if beaconRoot := block.BeaconRoot(); beaconRoot != nil {
 		core.ProcessBeaconBlockRoot(*beaconRoot, evm)
 	}
@@ -266,30 +288,63 @@ func (eth *Ethereum) stateAtTransaction(ctx context.Context, block *types.Block,
 	if eth.blockchain.Config().IsPrague(block.Number()) {
 		core.ProcessParentBlockHash(block.ParentHash(), evm)
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, vm.BlockContext{}, nil, nil, err
+	}
+	if stateErr := statedb.Error(); stateErr != nil {
+		return nil, vm.BlockContext{}, nil, nil, fmt.Errorf("%w in pre-execution of block %d: %w", errStateRead, block.NumberU64(), stateErr)
+	}
 	if txIndex == 0 && len(block.Transactions()) == 0 {
-		return nil, context, statedb, release, nil
+		return nil, vmctx, statedb, release, nil
 	}
 	// Recompute transactions up to the target index.
 	signer := types.MakeSigner(eth.blockchain.Config(), block.Number(), block.Time())
 	for idx, tx := range block.Transactions() {
 		if idx == txIndex {
-			return tx, context, statedb, release, nil
+			return tx, vmctx, statedb, release, nil
 		}
-		// Assemble the transaction call message and return if the requested offset
-		msg, _ := core.TransactionToMessage(tx, signer, block.BaseFee())
-
 		// Not yet the searched for transaction, execute on top of the current state
-		statedb.SetTxContext(tx.Hash(), idx)
-		// nolint : contextcheck
-		if _, err := core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(tx.Gas())); err != nil {
-			release()
-			return nil, vm.BlockContext{}, nil, nil, fmt.Errorf("transaction %#x failed: %v", tx.Hash(), err)
+		in := replayInput{evm: evm, statedb: statedb, tx: tx, signer: signer, baseFee: block.BaseFee(), index: idx}
+		if err := replayTransaction(ctx, in); err != nil {
+			return nil, vm.BlockContext{}, nil, nil, err
 		}
-		// Ensure any modifications are committed to the state
-		// Only delete empty objects if EIP158/161 (a.k.a Spurious Dragon) is in effect
-		statedb.Finalise(evm.ChainConfig().IsEIP158(block.Number()))
 	}
-
-	release()
 	return nil, vm.BlockContext{}, nil, nil, fmt.Errorf("transaction index %d out of range for block %#x", txIndex, block.Hash())
+}
+
+// replayInput holds the arguments of replayTransaction.
+type replayInput struct {
+	evm     *vm.EVM
+	statedb *state.StateDB
+	tx      *types.Transaction
+	signer  types.Signer
+	baseFee *big.Int
+	index   int
+}
+
+// replayTransaction applies a transaction that precedes the target one and
+// finalises the state. Context cancellation is reported first, then a state
+// read error recorded by the StateDB (wrapped with errStateRead), and only
+// then the transaction error.
+func replayTransaction(ctx context.Context, in replayInput) error {
+	msg, err := core.TransactionToMessage(in.tx, in.signer, in.baseFee)
+	if err != nil {
+		return fmt.Errorf("transaction %#x: %w", in.tx.Hash(), err)
+	}
+	in.statedb.SetTxContext(in.tx.Hash(), in.index)
+	// nolint : contextcheck
+	_, err = core.ApplyMessage(in.evm, msg, new(core.GasPool).AddGas(in.tx.Gas()))
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if stateErr := in.statedb.Error(); stateErr != nil {
+		return fmt.Errorf("%w while replaying tx %#x: %w", errStateRead, in.tx.Hash(), stateErr)
+	}
+	if err != nil {
+		return fmt.Errorf("transaction %#x failed: %w", in.tx.Hash(), err)
+	}
+	// Ensure any modifications are committed to the state
+	// Only delete empty objects if EIP158/161 (a.k.a Spurious Dragon) is in effect
+	in.statedb.Finalise(in.evm.ChainConfig().IsEIP158(in.evm.Context.BlockNumber))
+	return nil
 }

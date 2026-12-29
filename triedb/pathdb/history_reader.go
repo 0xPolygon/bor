@@ -65,7 +65,7 @@ func (r *indexReaderWithLimitTag) readGreaterThan(id uint64, lastID uint64) (uin
 	// histories are unindexed. For simplicity, the reader is marked as stale
 	// instead of being refreshed, as this scenario is highly unlikely.
 	if r.limit > lastID {
-		return 0, fmt.Errorf("index reader is stale, limit: %d, last-state-id: %d", r.limit, lastID)
+		return 0, fmt.Errorf("%w, limit: %d, last-state-id: %d", errIndexReaderStale, r.limit, lastID)
 	}
 	// Try to find the element which is greater than the specified target
 	res, err := r.reader.readGreaterThan(id)
