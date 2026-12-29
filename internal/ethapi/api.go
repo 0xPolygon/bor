@@ -793,8 +793,9 @@ func (api *BlockChainAPI) GetBlockReceipts(ctx context.Context, blockNrOrHash rp
 		return nil, err
 	}
 	if stateSyncReceipt != nil {
-		tx, _, _, _ := rawdb.ReadBorTransaction(api.b.ChainDb(), stateSyncReceipt.TxHash)
-		result = append(result, marshalReceipt(stateSyncReceipt, block.Hash(), block.NumberU64(), signer, tx, len(result), true))
+		// The bor tx is a placeholder, so don't depend on its lookup entry: it
+		// can be missing after a rollback or for snap-synced ancient blocks.
+		result = append(result, marshalReceipt(stateSyncReceipt, block.Hash(), block.NumberU64(), signer, types.NewBorTransaction(), len(result), true))
 	}
 
 	return result, nil
