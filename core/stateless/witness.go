@@ -184,6 +184,9 @@ func (w *Witness) AddCode(code []byte) {
 	}
 	w.lock.Lock()
 	defer w.lock.Unlock()
+	if _, ok := w.Codes[string(code)]; ok {
+		return
+	}
 	w.Codes[string(code)] = struct{}{}
 }
 
@@ -196,6 +199,9 @@ func (w *Witness) AddState(nodes map[string][]byte) {
 	defer w.lock.Unlock()
 
 	for _, value := range nodes {
+		if _, ok := w.State[string(value)]; ok {
+			continue
+		}
 		w.State[string(value)] = struct{}{}
 	}
 }
