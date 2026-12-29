@@ -3,7 +3,9 @@ coverage:
     project:
       default:
         target: auto
-        threshold: 0%
+        # Timing-dependent tests make project coverage move by ~0.01-0.03%
+        # between runs of the same code; 0% failed PRs on that noise alone.
+        threshold: 0.1%
         informational: false
     patch:
       default:
