@@ -217,10 +217,11 @@ func borVerify(ctx context.Context, eth *Ethereum, handler *ethHandler, start ui
 		return hash, errHashMismatch
 	}
 
-	// fetch the end block hash
+	// fetch the end block hash. GetBlockByNumber returns a nil block without an
+	// error if a concurrent rewind dropped it after the hash check above.
 	block, err := handler.ethAPI.GetBlockByNumber(ctx, rpc.BlockNumber(end), false, nil)
-	if err != nil {
-		log.Debug("Failed to get end block hash while whitelisting", "err", err)
+	if err != nil || block == nil || block["hash"] == nil {
+		log.Debug("Failed to get end block hash while whitelisting", "number", end, "err", err)
 		return hash, fmt.Errorf("%w: %v", errEndBlock, err)
 	}
 
