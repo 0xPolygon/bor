@@ -35,7 +35,7 @@ var (
 	warmSnapshotStorageMissMeter = metrics.NewRegisteredMeter("chain/imports/pipelined/warm_snapshot/storage/miss", nil)
 )
 
-// WarmSnapshot is an immutable, hash-verified copy of trie nodes loaded by the
+// WarmSnapshot is an immutable, hash-verified index of trie nodes loaded by the
 // execution-side prefetcher. It is constructed in the pipelined SRC goroutine
 // from a quiesced WarmSnapshotInput so SRC's NewTrieOnly reader can
 // short-circuit pathdb/pebble lookups for nodes the main thread already loaded.
@@ -60,31 +60,43 @@ type WarmSnapshot struct {
 // share owner+path across different blocks/states. It is a comparable value
 // type built on the stack: a string-keyed variant would allocate on every
 // Lookup, since Go's string(bytes) map-index optimization does not apply to
-// struct-literal keys. MPT paths are at most 64 nibbles; longer paths cannot
-// be produced by the trie and are simply not indexed (Lookup misses fall
-// through to the underlying reader).
+// struct-literal keys. MPT paths are at most 64 nibbles; longer paths, or
+// bytes that are not nibbles, cannot be produced by the trie and are simply
+// not indexed (Lookup misses fall through to the underlying reader).
+//
+// The path is packed two nibbles per byte to keep the key at 97 bytes: Go maps
+// store keys over 128 bytes out of line, which costs one heap allocation per
+// inserted node.
 type warmKey struct {
 	owner   common.Hash
 	hash    common.Hash
 	pathLen uint8
-	path    [64]byte // MPT path nibbles
+	path    [32]byte // MPT path, two nibbles per byte
 }
 
 func makeWarmKey(owner common.Hash, path []byte, hash common.Hash) (warmKey, bool) {
-	if len(path) > len(warmKey{}.path) {
+	if len(path) > 2*len(warmKey{}.path) {
 		return warmKey{}, false
 	}
 	key := warmKey{owner: owner, hash: hash, pathLen: uint8(len(path))}
-	copy(key.path[:], path)
+	for i, nibble := range path {
+		if nibble > 0x0f {
+			return warmKey{}, false
+		}
+		key.path[i/2] |= nibble << (4 * (1 - i%2))
+	}
 	return key, true
 }
 
 // NewWarmSnapshot constructs a snapshot from per-trie node maps already
 // extracted from a quiesced prefetcher. Each entry in tries supplies a trie
 // owner and a (path -> blob) map (typically the result of trie.Witness()).
-// Blobs are copied; the snapshot does not retain references into the source
-// maps. Empty input produces a non-nil empty snapshot — Lookup on an empty
-// snapshot is a fast miss.
+// The snapshot builds its own index but keeps the blob slices themselves: the
+// caller hands over the blobs and must not write to them afterwards. Trie node
+// blobs are immutable once resolved (PrevalueTracer stores them uncopied and
+// decoded nodes alias them), so copying here would only duplicate bytes nobody
+// writes. The source maps stay the caller's. Empty input produces a non-nil
+// empty snapshot — Lookup on an empty snapshot is a fast miss.
 //
 // Source maps are keyed by path only; this constructor computes each blob's
 // hash and uses (owner, path, hash) as the snapshot key. If the source
@@ -97,19 +109,25 @@ func NewWarmSnapshot(tries []TrieWarmNodes) *WarmSnapshot {
 		total += len(tries[i].Nodes)
 	}
 	s := &WarmSnapshot{nodes: make(map[warmKey][]byte, total)}
+	// One hasher and one output buffer for the whole build: Keccak256Hash and
+	// HashData both allocate per call (the variadic slice, the escaping
+	// result), i.e. per node.
+	hasher := crypto.NewKeccakState()
+	hash := new(common.Hash)
 	for i := range tries {
 		owner := tries[i].Owner
 		for path, blob := range tries[i].Nodes {
 			if len(blob) == 0 {
 				continue
 			}
-			cp := make([]byte, len(blob))
-			copy(cp, blob)
-			key, ok := makeWarmKey(owner, []byte(path), crypto.Keccak256Hash(cp))
+			hasher.Reset()
+			hasher.Write(blob)
+			hasher.Read(hash[:])
+			key, ok := makeWarmKey(owner, []byte(path), *hash)
 			if !ok {
 				continue
 			}
-			s.nodes[key] = cp
+			s.nodes[key] = blob
 		}
 	}
 	return s
@@ -130,14 +148,15 @@ type TrieWarmNodes struct {
 //
 // Build constructs the final immutable, hash-indexed WarmSnapshot. Keeping
 // this as a separate step lets the import thread stop and detach the
-// prefetcher quickly while SRC pays the copy/hash/index cost in the background.
+// prefetcher quickly while SRC pays the hash/index cost in the background.
 type WarmSnapshotInput struct {
 	tries []TrieWarmNodes
 }
 
 // NewWarmSnapshotInput wraps quiesced trie-node maps for later WarmSnapshot
 // construction. It does not copy blobs or compute hashes; callers must only
-// pass maps that will not be mutated after this point.
+// pass maps that will not be mutated before Build, and blobs that will never be
+// written to.
 func NewWarmSnapshotInput(tries []TrieWarmNodes) *WarmSnapshotInput {
 	if len(tries) == 0 {
 		return nil
@@ -145,13 +164,16 @@ func NewWarmSnapshotInput(tries []TrieWarmNodes) *WarmSnapshotInput {
 	return &WarmSnapshotInput{tries: tries}
 }
 
-// Build constructs the immutable WarmSnapshot from the input. The returned
-// snapshot owns copies of all node blobs and does not alias the input maps.
+// Build constructs the immutable WarmSnapshot from the input and consumes it:
+// the blobs move to the snapshot, so a second Build returns nil rather than
+// another snapshot sharing them. The snapshot does not alias the input maps.
 func (in *WarmSnapshotInput) Build() *WarmSnapshot {
 	if in == nil || len(in.tries) == 0 {
 		return nil
 	}
-	return NewWarmSnapshot(in.tries)
+	tries := in.tries
+	in.tries = nil
+	return NewWarmSnapshot(tries)
 }
 
 // Len returns the number of nodes in the snapshot. Useful for tests and

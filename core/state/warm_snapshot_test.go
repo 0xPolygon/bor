@@ -128,7 +128,7 @@ func (db *preimageNodeDB) PreimageEnabled() bool {
 // consequence.
 func TestWarmSnapshot_HashMismatchFallsThrough(t *testing.T) {
 	owner := common.HexToHash("0x01")
-	path := []byte{0xab, 0xcd}
+	path := []byte{0x0a, 0x0b, 0x0c, 0x0d}
 
 	correctBlob := []byte("trie-node-correct")
 	staleBlob := []byte("trie-node-stale-from-old-state")
@@ -177,7 +177,7 @@ func TestWarmSnapshot_HashMismatchFallsThrough(t *testing.T) {
 // in those cases.
 func TestWarmSnapshot_NilAndEmpty(t *testing.T) {
 	owner := common.HexToHash("0x02")
-	path := []byte{0x10}
+	path := []byte{0x01, 0x00}
 	blob := []byte("real-node")
 	hash := crypto.Keccak256Hash(blob)
 
@@ -212,7 +212,7 @@ func TestNewTrieOnlyWithSnapshotInstallsStateDBWrapper(t *testing.T) {
 	cdb := NewDatabaseForTesting()
 	snap := NewWarmSnapshot([]TrieWarmNodes{{
 		Owner: common.Hash{},
-		Nodes: map[string][]byte{"warm": []byte("warm-node")},
+		Nodes: map[string][]byte{"\x07": []byte("warm-node")},
 	}})
 	require.Equal(t, 1, snap.Len())
 
@@ -237,7 +237,7 @@ func TestNewTrieOnlyWithSnapshotInstallsStateDBWrapper(t *testing.T) {
 // loss-of-hits scenario.
 func TestWarmSnapshot_RetainsDistinctHashesAtSamePath(t *testing.T) {
 	owner := common.HexToHash("0xa1")
-	path := []byte{0x42}
+	path := []byte{0x04, 0x02}
 
 	blobA := []byte("trie-node-A")
 	blobB := []byte("trie-node-B")
@@ -339,8 +339,8 @@ func TestWarmSnapshotInputAndBounds(t *testing.T) {
 	got, ok := snapshot.Lookup(owner, path, crypto.Keccak256Hash(blob))
 	require.True(t, ok)
 	require.Equal(t, blob, got)
-	blob[0] = 'X'
-	require.Equal(t, []byte("warm-node"), got)
+	require.Same(t, &blob[0], &got[0], "Build must hand the caller's blob to the snapshot, not a copy")
+	require.Nil(t, input.Build(), "a consumed input must not build a second snapshot over the same blobs")
 	_, ok = snapshot.Lookup(owner, tooLong, common.Hash{})
 	require.False(t, ok)
 
@@ -353,7 +353,7 @@ func TestSnapshotStateDatabaseTrieOperations(t *testing.T) {
 	cdb := NewDatabaseForTesting()
 	snapshot := NewWarmSnapshot([]TrieWarmNodes{{
 		Owner: common.Hash{},
-		Nodes: map[string][]byte{"warm": []byte("node")},
+		Nodes: map[string][]byte{"\x07": []byte("node")},
 	}})
 	db := newSnapshotStateDatabase(cdb, snapshot)
 
@@ -392,7 +392,7 @@ func TestSnapshotStateDatabaseVerkleTrieOperations(t *testing.T) {
 func TestSnapshotNodeDatabaseForwardingAndErrors(t *testing.T) {
 	snapshot := NewWarmSnapshot([]TrieWarmNodes{{
 		Owner: common.Hash{},
-		Nodes: map[string][]byte{"warm": []byte("node")},
+		Nodes: map[string][]byte{"\x07": []byte("node")},
 	}})
 	expected := errors.New("reader failed")
 	wrapped := newSnapshotNodeDatabase(&errorNodeDB{err: expected}, snapshot)
