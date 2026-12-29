@@ -67,6 +67,11 @@ type Receipt struct {
 	BlobGasUsed       uint64         `json:"blobGasUsed,omitempty"`
 	BlobGasPrice      *big.Int       `json:"blobGasPrice,omitempty"`
 
+	// PaymentLaneCapacityGas is the gas the tx counted toward the block's
+	// payment share, taken from its execution. Only set on receipts this node
+	// just executed: it is neither encoded nor stored.
+	PaymentLaneCapacityGas uint64 `json:"-"`
+
 	// Inclusion information: These fields provide information about the inclusion of the
 	// transaction corresponding to this receipt.
 	BlockHash        common.Hash `json:"blockHash,omitempty"`

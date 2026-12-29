@@ -193,9 +193,10 @@ type ParallelStateDB struct {
 	Sender   common.Address // tx sender for fee transfer log
 
 	// Execution result (captured from ApplyMessage for receipt building)
-	UsedGas    uint64
-	ExecFailed bool
-	Panicked   bool // true if execution panicked (always fails validation)
+	UsedGas                uint64
+	PaymentLaneCapacityGas uint64
+	ExecFailed             bool
+	Panicked               bool // true if execution panicked (always fails validation)
 	// ExecErr is set when ApplyMessage returns a consensus-level error
 	// (e.g. invalid nonce, insufficient upfront gas, intrinsic gas underflow,
 	// blob fork-gating violation). Such a tx must NOT be settled; the caller
@@ -307,6 +308,7 @@ func (s *ParallelStateDB) Reset(txIndex int, base *SafeBase, store *blockstm.MVS
 	s.Coinbase = common.Address{}
 	s.Sender = common.Address{}
 	s.UsedGas = 0
+	s.PaymentLaneCapacityGas = 0
 	s.ExecFailed = false
 	s.Panicked = false
 	s.ExecErr = nil

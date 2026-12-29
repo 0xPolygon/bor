@@ -44,6 +44,14 @@ type ExecutionResult struct {
 	FeeBurnt             *big.Int
 	BurntContractAddress common.Address
 	FeeTipped            *big.Int
+
+	// PaymentLaneGas is the gas spent on payments (metered from the payment
+	// lane fork on, whatever the block's discount scale),
+	// PaymentLaneCapacityGas the gas counted toward the block's payment share,
+	// and PaymentLaneRefund what the sender was not charged.
+	PaymentLaneGas         uint64
+	PaymentLaneCapacityGas uint64
+	PaymentLaneRefund      *big.Int
 }
 
 // Unwrap returns the internal evm error which allows us for further
@@ -287,6 +295,15 @@ type stateTransition struct {
 	// This is useful during parallel state transition, where the common account read/write should be minimized.
 	noFeeBurnAndTip bool
 	noFeeLog        bool // If true, skip fee transfer log and coinbase balance read (for parallel execution)
+
+	// Gas the transaction paid up front, its gas used before refunds and
+	// the calldata floor, the refund counter its authorizations added and
+	// the share of the applied refund that execution earned: the payment
+	// lane prices an attempt's own share of the gas from them.
+	intrinsicGas uint64
+	peakGasUsed  uint64
+	authRefund   uint64
+	execRefund   uint64
 }
 
 // newStateTransition initialises and returns a new state transition object.
@@ -532,6 +549,7 @@ func (st *stateTransition) execute() (*ExecutionResult, error) {
 		t.OnGasChange(st.gasRemaining, st.gasRemaining-gas, tracing.GasChangeTxIntrinsicGas)
 	}
 	st.gasRemaining -= gas
+	st.intrinsicGas = gas
 
 	if rules.IsEIP4762 {
 		st.evm.AccessEvents.AddTxOrigin(msg.From)
@@ -595,9 +613,12 @@ func (st *stateTransition) execute() (*ExecutionResult, error) {
 	// Record the gas used excluding gas refunds. This value represents the actual
 	// gas allowance required to complete execution.
 	peakGasUsed := st.gasUsed()
+	st.peakGasUsed = peakGasUsed
 
 	// Compute refund counter, capped to a refund quotient.
-	st.gasRemaining += st.calcRefund()
+	refund := st.calcRefund()
+	st.execRefund = min(refund, st.state.GetRefund()-min(st.authRefund, st.state.GetRefund()))
+	st.gasRemaining += refund
 	if rules.IsPrague {
 		// After EIP-7623: Data-heavy transactions pay the floor gas.
 		if st.gasUsed() < floorDataGas {
@@ -645,12 +666,10 @@ func (st *stateTransition) execute() (*ExecutionResult, error) {
 		if bor := st.evm.ChainConfig().Bor; bor != nil {
 			burntContractAddress = common.HexToAddress(bor.CalculateBurntContract(st.evm.Context.BlockNumber.Uint64()))
 			burnAmount = new(big.Int).Mul(new(big.Int).SetUint64(st.gasUsed()), st.evm.Context.BaseFee)
-			if !st.noFeeBurnAndTip {
-				st.state.AddBalance(burntContractAddress, cmath.BigIntToUint256Int(burnAmount), tracing.BalanceChangeTransfer)
-			}
 		}
 	}
 
+	cut := st.settlePaymentLane(vmerr, effectiveTip, amount, burnAmount, burntContractAddress)
 	if !st.noFeeBurnAndTip {
 		st.state.AddBalance(st.evm.Context.Coinbase, cmath.BigIntToUint256Int(amount), tracing.BalanceIncreaseRewardTransactionFee)
 
@@ -682,7 +701,7 @@ func (st *stateTransition) execute() (*ExecutionResult, error) {
 		}
 	}
 
-	return &ExecutionResult{
+	return cut.annotate(&ExecutionResult{
 		UsedGas:              st.gasUsed(),
 		MaxUsedGas:           peakGasUsed,
 		Err:                  vmerr,
@@ -691,7 +710,7 @@ func (st *stateTransition) execute() (*ExecutionResult, error) {
 		FeeBurnt:             burnAmount,
 		BurntContractAddress: burntContractAddress,
 		FeeTipped:            amount,
-	}, nil
+	}), nil
 }
 
 // validateAuthorization validates an EIP-7702 authorization against the state.
@@ -736,6 +755,7 @@ func (st *stateTransition) applyAuthorization(auth *types.SetCodeAuthorization) 
 	// charged in the intrinsic calculation.
 	if st.state.Exist(authority) {
 		st.state.AddRefund(params.CallNewAccountGas - params.TxAuthTupleGas)
+		st.authRefund += params.CallNewAccountGas - params.TxAuthTupleGas
 	}
 
 	// Update nonce and account code.
