@@ -1,7 +1,7 @@
 // Research-only generator for self-made SLH-DSA-SHA2-128s vectors (pure, ctx="").
 //
 //	sign <dir>   : circl keys + signatures for a fixed message-length plan -> <dir>/c_<len>_<i>.{pk,msg,sig}
-//	verify <dir> : circl verifies every <dir>/*.{pk,msg,sig} triple (incl. OpenSSL-made o_*), prints failures
+//	verify <dir> : circl verifies every <dir>/*.{pk,msg,sig} triple (incl. OpenSSL-made o_*), prints failures and exits with 1 if there are any
 package main
 
 import (
@@ -64,6 +64,9 @@ func verify(dir string) {
 		}
 	}
 	fmt.Printf("circl verified %d/%d\n", ok, len(files))
+	if ok != len(files) || ok == 0 {
+		os.Exit(1)
+	}
 }
 
 func main() {

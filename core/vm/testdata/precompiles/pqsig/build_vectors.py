@@ -111,6 +111,16 @@ def slh_cases(vec, gen):
     return out
 
 
+def slh_acvp_context_cases(vec):
+    """Every external/pure SLH-DSA-SHA2-128s sigVer case, with its context and NIST's verdict."""
+    j = json.load(open(os.path.join(vec, "acvp/SLH-DSA-sigVer-FIPS205/internalProjection.json")))
+    groups = [g for g in j["testGroups"] if g["parameterSet"] == "SLH-DSA-SHA2-128s"
+              and g["signatureInterface"] == "external" and g["preHash"] == "pure"]
+    return [{"TcID": t["tcId"], "Reason": t["reason"], "Valid": t["testPassed"], "PublicKey": t["pk"].lower(),
+             "Signature": t["signature"].lower(), "Message": t["message"].lower(), "Context": t["context"].lower()}
+            for g in groups for t in g["tests"]]
+
+
 def main():
     vec, gen, apple_path, outdir = sys.argv[1:5]
     apple = json.load(open(apple_path))
@@ -120,6 +130,9 @@ def main():
         json.dump(cases, open(os.path.join(outdir, fname), "w"), indent=1)
         valid = sum(c["Expected"] == ONE for c in cases)
         print(f"{fname}: {len(cases)} cases ({valid} valid, {len(cases) - valid} invalid)")
+    ctx_cases = slh_acvp_context_cases(vec)
+    json.dump(ctx_cases, open(os.path.join(outdir, "pqsig", "slhdsaSha2128sAcvpSigVer.json"), "w"), indent=1)
+    print(f"slhdsaSha2128sAcvpSigVer.json: {len(ctx_cases)} cases")
 
 
 if __name__ == "__main__":

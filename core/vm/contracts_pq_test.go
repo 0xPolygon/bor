@@ -21,7 +21,9 @@ import (
 	"crypto"
 	"crypto/mldsa"
 	"crypto/rand"
+	"encoding/json"
 	"math"
+	"os"
 	"testing"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
@@ -387,6 +389,49 @@ func TestSLHDSAVerifyContextAndPreHash(t *testing.T) {
 	}
 	if runPQ(t, slhdsaPrecompile, concat(f.pk, sig, f.msg)) {
 		t.Error("HashSLH-DSA signature accepted")
+	}
+}
+
+// TestSLHDSAVerifyACVPContexts runs every NIST ACVP external/pure sigVer case.
+// circl must agree with NIST under the case's context, so the inputs are known
+// to be good. The precompile only knows the empty context, and no case is valid
+// with it, so it must return 0 for all of them, also for the ones NIST accepts.
+func TestSLHDSAVerifyACVPContexts(t *testing.T) {
+	data, err := os.ReadFile("testdata/precompiles/pqsig/slhdsaSha2128sAcvpSigVer.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []struct {
+		TcID                                   int
+		Reason                                 string
+		Valid                                  bool
+		PublicKey, Signature, Message, Context string
+	}
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	valid := 0
+	for _, tc := range cases {
+		pk, sig, msg, ctx := common.Hex2Bytes(tc.PublicKey), common.Hex2Bytes(tc.Signature), common.Hex2Bytes(tc.Message), common.Hex2Bytes(tc.Context)
+		key := slhdsa.PublicKey{ID: slhdsa.SHA2_128s}
+		if err := key.UnmarshalBinary(pk); err != nil {
+			t.Fatalf("tc%d: %v", tc.TcID, err)
+		}
+		if got := slhdsa.Verify(&key, slhdsa.NewMessage(msg), sig, ctx); got != tc.Valid {
+			t.Errorf("tc%d (%s): circl %v, NIST %v", tc.TcID, tc.Reason, got, tc.Valid)
+		}
+		if runPQ(t, slhdsaPrecompile, concat(pk, sig, msg)) {
+			t.Errorf("tc%d (%s): accepted without its context", tc.TcID, tc.Reason)
+		}
+		if tc.Valid {
+			valid++
+			if len(ctx) == 0 {
+				t.Errorf("tc%d: valid case with an empty context", tc.TcID)
+			}
+		}
+	}
+	if len(cases) != 14 || valid != 2 {
+		t.Errorf("%d cases, %d valid; want 14 and 2", len(cases), valid)
 	}
 }
 
