@@ -213,12 +213,15 @@ func (p *Peer) dispatcher() {
 			req.Sent = time.Now()
 
 			requestTracker.Track(p.id, p.version, req.code, req.want, req.id)
+			// Track before sending so a fast reply never sees the request as absent.
+			p.trackReceiptRequest(req, 1)
 			err := p2p.Send(p.rw, req.code, req.data)
-			reqOp.fail <- err
-
 			if err == nil {
 				pending[req.id] = req
+			} else {
+				p.trackReceiptRequest(req, -1)
 			}
+			reqOp.fail <- err
 
 		case cancelOp := <-p.reqCancel:
 			// Retrieve the pending request to cancel and short circuit if it
@@ -230,6 +233,7 @@ func (p *Peer) dispatcher() {
 			}
 			// Stop tracking the request
 			delete(pending, cancelOp.id)
+			p.trackReceiptRequest(req, -1)
 			requestTracker.Fulfil(p.id, p.version, req.code, cancelOp.id)
 			cancelOp.fail <- nil
 
@@ -263,6 +267,7 @@ func (p *Peer) dispatcher() {
 
 				// Stop tracking the request, the response dispatcher will deliver
 				delete(pending, res.id)
+				p.trackReceiptRequest(res.Req, -1)
 			}
 
 		case <-p.term:
