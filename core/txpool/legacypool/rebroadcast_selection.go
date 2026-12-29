@@ -30,10 +30,15 @@ import (
 // Selection is read-only; publication records attempts independently of queue acceptance.
 // Must be called with pool.mu.RLock held.
 func (pool *LegacyPool) identifyStuckTransactions() []*types.Transaction {
+	return pool.identifyStuckTransactionsPending(nil)
+}
+
+func (pool *LegacyPool) identifyStuckTransactionsPending(pending map[common.Hash]rebroadcastPublication) []*types.Transaction {
 	head := pool.currentHead.Load()
 	if head == nil || pool.config.RebroadcastBatchSize <= 0 {
 		return nil
 	}
+	pool.pruneRebroadcastPending(pending)
 	var baseFee *big.Int
 	if pool.chainconfig.IsLondon(head.Number) && head.BaseFee != nil {
 		baseFee = eip1559.CalcBaseFee(pool.chainconfig, head)
@@ -43,13 +48,30 @@ func (pool *LegacyPool) identifyStuckTransactions() []*types.Transaction {
 	for _, list := range pool.pending {
 		for _, tx := range list.txs.items {
 			last := pool.rebroadcastLastActivity(tx.Hash())
-			if !pool.rebroadcastEligible(tx, last, now, baseFee, minTip) {
+			eligibleAfter := pool.rebroadcastLastActivityPending(tx.Hash(), pending)
+			if !pool.rebroadcastEligible(tx, eligibleAfter, now, baseFee, minTip) {
 				continue
 			}
 			candidates.consider(rebroadcastCandidate{tx: tx, last: last}, pool.config.RebroadcastBatchSize)
 		}
 	}
 	return candidates.popTransactions()
+}
+
+func (pool *LegacyPool) pruneRebroadcastPending(pending map[common.Hash]rebroadcastPublication) {
+	for hash, publication := range pending {
+		if pool.all.Get(hash) != publication.tx {
+			delete(pending, hash)
+		}
+	}
+}
+
+func (pool *LegacyPool) rebroadcastLastActivityPending(hash common.Hash, pending map[common.Hash]rebroadcastPublication) time.Time {
+	last := pool.rebroadcastLastActivity(hash)
+	if published := pending[hash].published; published.After(last) {
+		return published
+	}
+	return last
 }
 
 func (pool *LegacyPool) rebroadcastEligible(tx *types.Transaction, last, now time.Time, baseFee, minTip *big.Int) bool {

@@ -17,6 +17,8 @@
 package legacypool
 
 import (
+	"time"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -49,6 +51,25 @@ func (pool *LegacyPool) publishRebroadcastTransactions(txs []*types.Transaction)
 			hashes[i] = tx.Hash()
 		}
 		pool.rebroadcastAcknowledgement(txs, false)(hashes)
+	}
+}
+
+type rebroadcastPublication struct {
+	tx        *types.Transaction
+	published time.Time
+}
+
+func (pool *LegacyPool) publishTrackedRebroadcast(txs []*types.Transaction, pending map[common.Hash]rebroadcastPublication) {
+	pool.mu.RLock()
+	tick := pool.rebroadcastTick
+	pool.mu.RUnlock()
+	pool.publishRebroadcastTransactions(txs)
+	pool.recordRebroadcastPending(pending, txs, rebroadcastTimeAt(time.Now(), tick, pool.config.RebroadcastInterval))
+}
+
+func (pool *LegacyPool) recordRebroadcastPending(pending map[common.Hash]rebroadcastPublication, txs []*types.Transaction, published time.Time) {
+	for _, tx := range txs {
+		pending[tx.Hash()] = rebroadcastPublication{tx: tx, published: published}
 	}
 }
 
