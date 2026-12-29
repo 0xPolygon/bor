@@ -20,27 +20,29 @@ var errInvalidSignatureLength = errors.New("invalid wit2 announce signature leng
 
 // Metrics for WIT2 signed-announce path. Emitted only when metrics are enabled.
 var (
-	wit2RelayInMeter                     = metrics.NewRegisteredMeter("eth/wit2/announce/relay_in", nil)
-	wit2RelayOutMeter                    = metrics.NewRegisteredMeter("eth/wit2/announce/relay_out", nil)
-	wit2InvalidSigMeter                  = metrics.NewRegisteredMeter("eth/wit2/announce/invalid_sig", nil)
-	wit2NotValidatorMeter                = metrics.NewRegisteredMeter("eth/wit2/announce/not_validator", nil)
-	wit2DuplicateMeter                   = metrics.NewRegisteredMeter("eth/wit2/announce/duplicate", nil)
-	wit2BroadcastOversizeMeter           = metrics.NewRegisteredMeter("eth/wit2/serve/broadcast_oversize", nil)
-	wit2BroadcastHashDivergenceMeter     = metrics.NewRegisteredMeter("eth/wit2/serve/broadcast_hash_divergence", nil)
-	wit2BroadcastExcludedSourceDropMeter = metrics.NewRegisteredMeter("eth/wit2/serve/broadcast_excluded_source_drop", nil)
-	wit2ImplausibleSizeMeter             = metrics.NewRegisteredMeter("eth/wit2/announce/implausible_size", nil)
-	wit2BroadcastUnverifiedSkippedMeter  = metrics.NewRegisteredMeter("eth/wit2/serve/broadcast_unverified_skipped", nil)
-	wit2DeferredPerPeerDropMeter         = metrics.NewRegisteredMeter("eth/wit2/announce/deferred_per_peer_drop", nil)
-	wit2DeferredPerBlockDropMeter        = metrics.NewRegisteredMeter("eth/wit2/announce/deferred_per_block_drop", nil)
-	wit2HeaderUnknownMeter               = metrics.NewRegisteredMeter("eth/wit2/announce/header_unknown", nil)
-	wit2ConflictingWitnessHashMeter      = metrics.NewRegisteredMeter("eth/wit2/announce/conflicting_witness_hash", nil)
-	wit2RateLimitDropMeter               = metrics.NewRegisteredMeter("eth/wit2/announce/rate_limit_drop", nil)
-	wit2StrikeDisconnectMeter            = metrics.NewRegisteredMeter("eth/wit2/announce/strike_disconnect", nil)
-	wit2WaiterPushMeter                  = metrics.NewRegisteredMeter("eth/wit2/serve/waiter_push", nil)
-	wit2WaiterPushOversizeMeter          = metrics.NewRegisteredMeter("eth/wit2/serve/waiter_push_oversize", nil)
-	wit2BroadcastUnknownHeaderDropMeter  = metrics.NewRegisteredMeter("eth/wit2/serve/broadcast_unknown_header_drop", nil)
-	wit2BroadcastDeferredImportMeter     = metrics.NewRegisteredMeter("eth/wit2/serve/broadcast_deferred_import_only", nil)
-	wit2FetchTriggerRateLimitDropMeter   = metrics.NewRegisteredMeter("eth/wit2/serve/fetch_trigger_rate_limit_drop", nil)
+	wit2RelayInMeter                       = metrics.NewRegisteredMeter("eth/wit2/announce/relay_in", nil)
+	wit2RelayOutMeter                      = metrics.NewRegisteredMeter("eth/wit2/announce/relay_out", nil)
+	wit2InvalidSigMeter                    = metrics.NewRegisteredMeter("eth/wit2/announce/invalid_sig", nil)
+	wit2NotValidatorMeter                  = metrics.NewRegisteredMeter("eth/wit2/announce/not_validator", nil)
+	wit2DuplicateMeter                     = metrics.NewRegisteredMeter("eth/wit2/announce/duplicate", nil)
+	wit2BroadcastOversizeMeter             = metrics.NewRegisteredMeter("eth/wit2/serve/broadcast_oversize", nil)
+	wit2BroadcastHashDivergenceMeter       = metrics.NewRegisteredMeter("eth/wit2/serve/broadcast_hash_divergence", nil)
+	wit2BroadcastExcludedSourceDropMeter   = metrics.NewRegisteredMeter("eth/wit2/serve/broadcast_excluded_source_drop", nil)
+	wit2ImplausibleSizeMeter               = metrics.NewRegisteredMeter("eth/wit2/announce/implausible_size", nil)
+	wit2BroadcastUnverifiedSkippedMeter    = metrics.NewRegisteredMeter("eth/wit2/serve/broadcast_unverified_skipped", nil)
+	wit2DeferredPerPeerDropMeter           = metrics.NewRegisteredMeter("eth/wit2/announce/deferred_per_peer_drop", nil)
+	wit2DeferredPerBlockDropMeter          = metrics.NewRegisteredMeter("eth/wit2/announce/deferred_per_block_drop", nil)
+	wit2DeferredProducerDisplaceMeter      = metrics.NewRegisteredMeter("eth/wit2/announce/deferred_producer_displace", nil)
+	wit2DeferredProducerDowngradeDropMeter = metrics.NewRegisteredMeter("eth/wit2/announce/deferred_producer_downgrade_drop", nil)
+	wit2HeaderUnknownMeter                 = metrics.NewRegisteredMeter("eth/wit2/announce/header_unknown", nil)
+	wit2ConflictingWitnessHashMeter        = metrics.NewRegisteredMeter("eth/wit2/announce/conflicting_witness_hash", nil)
+	wit2RateLimitDropMeter                 = metrics.NewRegisteredMeter("eth/wit2/announce/rate_limit_drop", nil)
+	wit2StrikeDisconnectMeter              = metrics.NewRegisteredMeter("eth/wit2/announce/strike_disconnect", nil)
+	wit2WaiterPushMeter                    = metrics.NewRegisteredMeter("eth/wit2/serve/waiter_push", nil)
+	wit2WaiterPushOversizeMeter            = metrics.NewRegisteredMeter("eth/wit2/serve/waiter_push_oversize", nil)
+	wit2BroadcastUnknownHeaderDropMeter    = metrics.NewRegisteredMeter("eth/wit2/serve/broadcast_unknown_header_drop", nil)
+	wit2BroadcastDeferredImportMeter       = metrics.NewRegisteredMeter("eth/wit2/serve/broadcast_deferred_import_only", nil)
+	wit2FetchTriggerRateLimitDropMeter     = metrics.NewRegisteredMeter("eth/wit2/serve/fetch_trigger_rate_limit_drop", nil)
 	// wit2RelayFetchTriggeredMeter is marked synchronously, once per hash,
 	// the moment triggerRelayFetch passes its per-hash dedup gate and
 	// commits to spawning a fetch goroutine — before the goroutine itself
@@ -429,6 +431,31 @@ func (h *handler) isScheduledProducer(signer common.Address, blockNumber uint64,
 	return verifyScheduledProducer(borEngine, header, signer, blockNumber, blockHash)
 }
 
+// isCachedSpanProducer reports whether signer is a selected producer of both
+// the locally cached span that governs the next block, head+1, and the one that
+// governs the signed blockNumber. It ranks deferred announcements, whose header
+// isn't local yet, and never binds one: see bor.IsCachedSpanProducer.
+//
+// Before the header is local nothing ties the signed blockNumber to the block
+// hash, so the signer picks it, and it can't be what chooses the span: the
+// producer of any cached span, past or already committed for the future, could
+// sign a number from its own range. The block an announcement races is the next
+// one, so the signer must produce head+1's span. It must also produce the span
+// of the number it signed, so a producer of head+1's span can't claim the tier
+// for blocks past that span's end, which belong to whoever produces the next
+// span. Numbers at or below the head are never ranked.
+func (h *handler) isCachedSpanProducer(signer common.Address, blockNumber uint64) bool {
+	borEngine, ok := h.chain.Engine().(*bor.Bor)
+	if !ok {
+		return false
+	}
+	head := h.chain.CurrentHeader().Number.Uint64()
+	if blockNumber <= head {
+		return false
+	}
+	return borEngine.IsCachedSpanProducer(head+1, signer) && borEngine.IsCachedSpanProducer(blockNumber, signer)
+}
+
 // drainDeferredAnnouncesFor re-evaluates every deferred candidate announcement
 // for blockHash once its header is local. Multiple candidates may be on file
 // (an honest producer's announce plus any forged header-racing ones); the one
@@ -479,7 +506,7 @@ func (h *handler) drainDeferredCandidate(blockHash common.Hash, entry *deferredA
 		if !headerAvailable {
 			// Header still not local — re-stash with fresh receivedAt so the
 			// next chain-head event can try again before the TTL expires.
-			h.deferredAnnounces.putObserved(entry.announcement, entry.peerID, entry.observe)
+			h.deferredAnnounces.putObserved(entry.announcement, entry.peerID, entry.observe, entry.producer)
 			return false
 		}
 		wit2NotValidatorMeter.Mark(1)

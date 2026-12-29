@@ -109,8 +109,8 @@ func TestPeerPolicyDeferredWitnessRefreshReplacesObserver(t *testing.T) {
 			if admitted {
 				previous, next = next, previous
 			}
-			cache.putObserved(ann, "peer", previous)
-			cache.putObserved(ann, "peer", next)
+			cache.putObserved(ann, "peer", previous, false)
+			cache.putObserved(ann, "peer", next, false)
 			entries, ok := cache.take(ann.BlockHash)
 			require.True(t, ok)
 			require.Len(t, entries, 1)
