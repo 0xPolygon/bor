@@ -64,6 +64,7 @@ func (h *MockHeimdallClient) GetSpan(ctx context.Context, spanID uint64) (*types
 			EndBlock:          255,
 			ValidatorSet:      validatorSet,
 			SelectedProducers: selectedProducers,
+			BorChainId:        "1337",
 		}, nil
 	} else {
 		return &types.Span{
@@ -72,6 +73,7 @@ func (h *MockHeimdallClient) GetSpan(ctx context.Context, spanID uint64) (*types
 			EndBlock:          6400*spanID + 255,
 			ValidatorSet:      validatorSet,
 			SelectedProducers: selectedProducers,
+			BorChainId:        "1337",
 		}, nil
 	}
 }
@@ -291,6 +293,7 @@ func (h *MockOverlappingHeimdallClient) GetSpan(ctx context.Context, spanID uint
 			EndBlock:          99,
 			ValidatorSet:      validatorSet,
 			SelectedProducers: selectedProducers,
+			BorChainId:        "1337",
 		}, nil
 	case 1:
 		return &types.Span{
@@ -299,6 +302,7 @@ func (h *MockOverlappingHeimdallClient) GetSpan(ctx context.Context, spanID uint
 			EndBlock:          199,
 			ValidatorSet:      validatorSet,
 			SelectedProducers: selectedProducers,
+			BorChainId:        "1337",
 		}, nil
 	case 2:
 		return &types.Span{
@@ -307,6 +311,7 @@ func (h *MockOverlappingHeimdallClient) GetSpan(ctx context.Context, spanID uint
 			EndBlock:          299,
 			ValidatorSet:      validatorSet,
 			SelectedProducers: selectedProducers,
+			BorChainId:        "1337",
 		}, nil
 	case 3:
 		return &types.Span{
@@ -315,6 +320,7 @@ func (h *MockOverlappingHeimdallClient) GetSpan(ctx context.Context, spanID uint
 			EndBlock:          249,
 			ValidatorSet:      validatorSet,
 			SelectedProducers: selectedProducers,
+			BorChainId:        "1337",
 		}, nil
 	case 4:
 		return &types.Span{
@@ -323,6 +329,7 @@ func (h *MockOverlappingHeimdallClient) GetSpan(ctx context.Context, spanID uint
 			EndBlock:          349,
 			ValidatorSet:      validatorSet,
 			SelectedProducers: selectedProducers,
+			BorChainId:        "1337",
 		}, nil
 	case 5:
 		return &types.Span{
@@ -331,6 +338,7 @@ func (h *MockOverlappingHeimdallClient) GetSpan(ctx context.Context, spanID uint
 			EndBlock:          225,
 			ValidatorSet:      validatorSet,
 			SelectedProducers: selectedProducers,
+			BorChainId:        "1337",
 		}, nil
 	case 6:
 		return &types.Span{
@@ -339,6 +347,7 @@ func (h *MockOverlappingHeimdallClient) GetSpan(ctx context.Context, spanID uint
 			EndBlock:          499,
 			ValidatorSet:      validatorSet,
 			SelectedProducers: selectedProducers,
+			BorChainId:        "1337",
 		}, nil
 	case 8:
 		return &types.Span{
@@ -347,6 +356,7 @@ func (h *MockOverlappingHeimdallClient) GetSpan(ctx context.Context, spanID uint
 			EndBlock:          699,
 			ValidatorSet:      validatorSet,
 			SelectedProducers: selectedProducers,
+			BorChainId:        "1337",
 		}, nil
 	default:
 		return nil, fmt.Errorf("span %d not found", spanID)
@@ -695,6 +705,7 @@ func makeTestSpan(id, start, end uint64, producerAddr string) *types.Span {
 			Proposer:   &producer,
 		},
 		SelectedProducers: []stakeTypes.Validator{producer},
+		BorChainId:        "1337",
 	}
 }
 
@@ -735,6 +746,7 @@ func (m *MockSyncStatusClient) GetSpan(ctx context.Context, spanID uint64) (*typ
 			EndBlock:          255,
 			ValidatorSet:      validatorSet,
 			SelectedProducers: selectedProducers,
+			BorChainId:        "1337",
 		}, nil
 	}
 	return &types.Span{
@@ -743,6 +755,7 @@ func (m *MockSyncStatusClient) GetSpan(ctx context.Context, spanID uint64) (*typ
 		EndBlock:          255 + spanID*6400,
 		ValidatorSet:      validatorSet,
 		SelectedProducers: selectedProducers,
+		BorChainId:        "1337",
 	}, nil
 }
 
@@ -1124,6 +1137,7 @@ func (h *TimeoutHeimdallClient) GetSpan(ctx context.Context, spanID uint64) (*ty
 		EndBlock:          (spanID+1)*100 - 1,
 		ValidatorSet:      validatorSet,
 		SelectedProducers: selectedProducers,
+		BorChainId:        "1337",
 	}, nil
 }
 

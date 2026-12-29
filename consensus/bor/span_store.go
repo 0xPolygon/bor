@@ -209,6 +209,9 @@ func (s *SpanStore) updateLatestSpan(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := s.checkSpanChainId(latestSpan); err != nil {
+		return err
+	}
 
 	validators := make([]*valset.Validator, len(latestSpan.ValidatorSet.Validators))
 	for i, v := range latestSpan.ValidatorSet.Validators {
@@ -323,7 +326,20 @@ func (s *SpanStore) fetchSpanRecord(ctx context.Context, spanId uint64) (*borTyp
 	if currentSpan == nil {
 		return nil, fmt.Errorf("span not found for id %d", spanId)
 	}
+	if err := s.checkSpanChainId(currentSpan); err != nil {
+		return nil, err
+	}
 	return currentSpan, nil
+}
+
+// checkSpanChainId rejects a span that heimdall created for another bor chain. Span ids and
+// ranges are the same on every network, so a node pointed at another network's heimdall would
+// otherwise take that network's producers for its own blocks.
+func (s *SpanStore) checkSpanChainId(span *borTypes.Span) error {
+	if span.BorChainId != s.chainId {
+		return fmt.Errorf("%w: span %d is for chain %q, want %q", errSpanChainIdMismatch, span.Id, span.BorChainId, s.chainId)
+	}
+	return nil
 }
 
 // spanByBlockNumber returns the span that governs blockNumber: the highest-id span containing it,
