@@ -1020,6 +1020,24 @@ func (bc *BlockChain) getStateSyncLocked() []*types.StateSyncData {
 	return bc.stateSyncData
 }
 
+// blockStateSyncs returns the state-sync records block commits, which the
+// state-sync feed (eth_subscribe "newDeposits") publishes for it. From
+// Madhugiri on, the block carries them in its trailing state-sync transaction,
+// so they are read from the block itself. Earlier blocks don't carry them, so
+// finalized is returned: the records the engine stored while processing or
+// assembling the block.
+func (bc *BlockChain) blockStateSyncs(block *types.Block, finalized []*types.StateSyncData) []*types.StateSyncData {
+	if bc.chainConfig.Bor == nil || !bc.chainConfig.Bor.IsMadhugiri(block.Number()) {
+		return finalized
+	}
+	txs := block.Transactions()
+	if len(txs) == 0 {
+		return nil
+	}
+	// nil unless the last transaction is a state-sync transaction
+	return txs[len(txs)-1].GetStateSyncData()
+}
+
 // SubscribeStateSyncEvent registers a subscription of StateSyncEvent.
 func (bc *BlockChain) SubscribeStateSyncEvent(ch chan<- StateSyncEvent) event.Subscription {
 	return bc.scope.Track(bc.stateSyncFeed.Subscribe(ch))
