@@ -368,6 +368,14 @@ func ProcessBeaconBlockRoot(beaconRoot common.Hash, evm *vm.EVM) {
 // ProcessParentBlockHash stores the parent block hash in the history storage contract
 // as per EIP-2935/7709.
 func ProcessParentBlockHash(prevHash common.Hash, evm *vm.EVM) {
+	if err := ProcessParentBlockHashWithError(prevHash, evm); err != nil {
+		panic(err)
+	}
+}
+
+// ProcessParentBlockHashWithError lets simulations with state overrides and
+// request limits propagate system call errors to the RPC caller.
+func ProcessParentBlockHashWithError(prevHash common.Hash, evm *vm.EVM) error {
 	if tracer := evm.Config.Tracer; tracer != nil {
 		onSystemCallStart(tracer, evm.GetVMContext())
 		if tracer.OnSystemCallEnd != nil {
@@ -387,12 +395,13 @@ func ProcessParentBlockHash(prevHash common.Hash, evm *vm.EVM) {
 	evm.StateDB.AddAddressToAccessList(params.HistoryStorageAddress)
 	_, _, err := evm.Call(msg.From, *msg.To, msg.Data, 30_000_000, common.U2560)
 	if err != nil {
-		panic(err)
+		return err
 	}
 	if evm.StateDB.AccessEvents() != nil {
 		evm.StateDB.AccessEvents().Merge(evm.AccessEvents)
 	}
 	evm.StateDB.Finalise(true)
+	return nil
 }
 
 // ProcessWithdrawalQueue calls the EIP-7002 withdrawal queue contract.
