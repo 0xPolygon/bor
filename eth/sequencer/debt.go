@@ -205,6 +205,11 @@ func (p *Publisher) drainDebtLocked(fresh *journal, cur commitment.Head, lo, hi 
 		cur = next
 	}
 
+	// An owed height leaves the debt only by entering this batch: from here
+	// the journal owes it until the store acks it, and a refold or a store
+	// going back replays or restores it. Nothing else clears debt, not even
+	// a seal seen at that height: a redundant generation is acceptable, a
+	// hole never is.
 	if n > hi {
 		p.pendingFrom, p.pendingTo, p.pendingEntries = 0, 0, 0
 	} else {

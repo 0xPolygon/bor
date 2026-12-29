@@ -1,6 +1,8 @@
 package sequencer
 
 import (
+	"math/big"
+	"slices"
 	"testing"
 
 	"github.com/0xPolygon/sequence-store-proto/commitment"
@@ -202,5 +204,136 @@ func TestCollapseMergesIntoThePendingRange(t *testing.T) {
 
 	if p.pendingEntries == 0 {
 		t.Fatal("collapsed entries were not accounted")
+	}
+}
+
+// A dangling window names its owed heights exactly, so it is primed even at
+// height 1, together with the height below it the read can't vouch for; a
+// seal edge at 1 still primes nothing.
+func TestPrimeDanglingWindow(t *testing.T) {
+	cases := []struct {
+		name     string
+		info     tailInfo
+		number   uint64
+		standing uint64
+		from, to uint64
+	}{
+		{name: "dangling parent", info: tailInfo{tipOpen: true, tipOpenHeight: 4}, number: 5, from: 4, to: 4},
+		{name: "dangling at height 1", info: tailInfo{tipOpen: true, tipOpenHeight: 1}, number: 2, from: 1, to: 1},
+		{name: "window at our height", info: tailInfo{tipOpen: true, tipOpenHeight: 5}, number: 5},
+		{name: "seal edge at 1", info: tailInfo{haveSeal: true, lastSealHeight: 1}, number: 2},
+		{name: "seal edge at 1 under standing debt", info: tailInfo{haveSeal: true, lastSealHeight: 1}, number: 5, standing: 1, from: 1, to: 4},
+		{name: "no edge under standing debt", info: tailInfo{}, number: 5, standing: 2, from: 2, to: 4},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := barePublisher()
+			p.chain = &fakeChain{}
+			p.pendingFrom, p.pendingTo = tc.standing, tc.standing
+
+			p.mu.Lock()
+			p.primeBackfillLocked(tc.info, tc.number)
+			from, to := p.pendingFrom, p.pendingTo
+			p.mu.Unlock()
+
+			if from != tc.from || to != tc.to {
+				t.Fatalf("pending [%d,%d], want [%d,%d]", from, to, tc.from, tc.to)
+			}
+		})
+	}
+}
+
+func drainedHeights(fresh *journal) []uint64 {
+	var heights []uint64
+	for _, it := range fresh.items {
+		if it.kind == entryOpen {
+			heights = append(heights, it.height)
+		}
+	}
+
+	return heights
+}
+
+// A dangling window merged into lower standing debt is drained with it, every
+// owed height rebuilt.
+func TestDanglingDebtSurvivesMerge(t *testing.T) {
+	chain := &fakeChain{blocks: map[uint64]*types.Block{}}
+	for n := uint64(2); n <= 6; n++ {
+		chain.blocks[n] = types.NewBlockWithHeader(&types.Header{Number: new(big.Int).SetUint64(n)})
+	}
+
+	p := barePublisher()
+	p.chain = chain
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.pendingFrom, p.pendingTo = 3, 6
+	p.primeBackfillLocked(tailInfo{tipOpen: true, tipOpenHeight: 4}, 5)
+
+	if p.pendingFrom != 3 || p.pendingTo != 6 {
+		t.Fatalf("pending [%d,%d], want [3,6]", p.pendingFrom, p.pendingTo)
+	}
+
+	fresh := newJournal()
+	p.drainDebtLocked(fresh, p.head, p.pendingFrom, p.pendingTo)
+
+	if heights := drainedHeights(fresh); !slices.Equal(heights, []uint64{3, 4, 5, 6}) {
+		t.Fatalf("drained %v, want [3 4 5 6]", heights)
+	}
+}
+
+// Owed debt is never dropped on a read's word: a canonical seal turning up
+// at a primed dangling height keeps it owed until a batch carries it. If
+// the store then goes back before that height is delivered, it must still
+// be rebuilt.
+func TestLateSealDoesNotClearOwedDebt(t *testing.T) {
+	canonical := common.Hash{0x04}
+
+	p := barePublisher()
+	p.chain = &fakeChain{
+		canonical: map[uint64]common.Hash{4: canonical},
+		blocks: map[uint64]*types.Block{
+			3: types.NewBlockWithHeader(&types.Header{Number: big.NewInt(3)}),
+			4: types.NewBlockWithHeader(&types.Header{Number: big.NewInt(4)}),
+		},
+	}
+
+	p.mu.Lock()
+	p.primeBackfillLocked(tailInfo{tipOpen: true, tipOpenHeight: 4}, 5)
+	p.mu.Unlock()
+
+	p.applyTail(tailInfo{sealDecoded: true, haveSeal: true, lastSealHeight: 4, lastSealHash: canonical})
+
+	p.mu.Lock()
+	from, to, journaled := p.pendingFrom, p.pendingTo, slices.Contains(drainedHeights(p.journal), 4)
+	p.mu.Unlock()
+
+	if (from == 0 || from > 4 || to < 4) && !journaled {
+		t.Fatalf("pending [%d,%d] and 4 not in the journal: a seal read must not settle owed debt", from, to)
+	}
+}
+
+func TestBackfillStart(t *testing.T) {
+	for name, tc := range map[string]struct {
+		info     tailInfo
+		from     uint64
+		dangling bool
+	}{
+		"decoded seal":              {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 7}, 8, false},
+		"inferred seal":             {tailInfo{haveSeal: true, lastSealHeight: 7}, 7, false},
+		"open window below":         {tailInfo{tipOpen: true, tipOpenHeight: 9}, 9, true},
+		"open window at number":     {tailInfo{tipOpen: true, tipOpenHeight: 10}, 0, false},
+		"nothing in view":           {tailInfo{}, 0, false},
+		"scan over a decoded seal":  {tailInfo{haveSeal: true, sealDecoded: true, lastSealHeight: 7, unsealedFrom: 5}, 5, true},
+		"scan under an open window": {tailInfo{tipOpen: true, tipOpenHeight: 9, unsealedFrom: 6}, 6, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			from, dangling := backfillStart(tc.info, 10)
+			if from != tc.from || dangling != tc.dangling {
+				t.Fatalf("have (%d, %v), want (%d, %v)", from, dangling, tc.from, tc.dangling)
+			}
+		})
 	}
 }

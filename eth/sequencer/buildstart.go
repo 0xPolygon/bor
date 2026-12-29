@@ -2,6 +2,7 @@ package sequencer
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -78,7 +79,8 @@ func (p *Publisher) buildStartRead(ctx context.Context, number uint64) (tailInfo
 	}
 
 	if h < number-1 {
-		return tailInfo{haveSeal: true, lastSealHeight: h}, buildBehind
+		// A generation at h proves no seal at or under it.
+		return tailInfo{haveSeal: true, lastSealHeight: h, scanBelow: true}, buildBehind
 	}
 
 	// h is our height or our parent's. Walk from its boundary: a live
@@ -99,7 +101,9 @@ func (p *Publisher) buildStartRead(ctx context.Context, number uint64) (tailInfo
 	case info.tipOpen && info.tipOpenHeight < number:
 		// A dangling unsealed window at our parent's height: its producer
 		// died before the seal flushed. The store is owed the canonical
-		// parent — the backfill supersedes the dangling window with it.
+		// parent — the backfill supersedes the dangling window with it, and
+		// any unsealed window under it, out of view of a walk from its open.
+		info.scanBelow = true
 		return info, buildBehind
 
 	case h == number || info.tipOpen ||
@@ -126,6 +130,70 @@ func (p *Publisher) buildStartRead(ctx context.Context, number uint64) (tailInfo
 	}
 
 	return info, boundaryOrHold(info)
+}
+
+// scanBehind owes, for a behind read that can't vouch for the store's
+// history, everything from the lowest height whose newest generation isn't
+// sealed. It runs outside the lock, and skips a read that only trails our own
+// acked parent seal or shows our own flush still draining: neither owes
+// anything, since what lies under our own window was scanned and owed by the
+// build start that opened it.
+func (p *Publisher) scanBehind(ctx context.Context, info tailInfo, state buildStartState,
+	number uint64, parent common.Hash,
+) tailInfo {
+	if state != buildBehind || !info.scanBelow {
+		return info
+	}
+
+	p.mu.Lock()
+	_, flushing := p.pendingFlushLocked()
+	trails := flushing || (p.pendingFrom == 0 && p.readTrailsOurSealLocked(info, parent))
+	below := number
+	if p.pendingFrom != 0 {
+		// Everything from the standing debt up is owed already.
+		below = min(below, p.pendingFrom)
+	}
+	p.mu.Unlock()
+
+	if trails {
+		return info
+	}
+
+	info.unsealedFrom = p.lowestUnsealed(ctx, below)
+	if info.haveSeal && !info.sealDecoded {
+		// The probed height stays owed: the probe can't tell a seal from a
+		// partial delivery. Heights above it hold no generation, so the scan
+		// owes something.
+		info.unsealedFrom = min(info.unsealedFrom, info.lastSealHeight)
+	}
+
+	return info
+}
+
+// lowestUnsealed returns the lowest height in [floor, below) whose newest
+// store generation is not sealed, zero when all are. A behind read can't
+// vouch for the store's history: a live window is served from its own open,
+// and a probe finds a generation without telling whether it is sealed. So
+// read every height's newest generation from the backfill floor up, the floor
+// being where the drain stops anyway. A missing or unreadable generation is
+// owed like an unsealed one: a redundant generation is acceptable, a hole
+// never is.
+func (p *Publisher) lowestUnsealed(ctx context.Context, below uint64) uint64 {
+	p.mu.Lock()
+	floor := max(p.backfillFloorLocked(), 1)
+	p.mu.Unlock()
+
+	rctx, cancel := recoverCtx(ctx)
+	defer cancel()
+
+	for k := floor; k < below; k++ {
+		entries, err := p.read.generation(rctx, k)
+		if err != nil || !slices.ContainsFunc(entries, func(e *pb.Entry) bool { return e.GetBlockSeal() != nil }) {
+			return k
+		}
+	}
+
+	return 0
 }
 
 // boundaryOrHold refuses to mint a generation on a head we cannot derive.

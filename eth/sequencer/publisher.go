@@ -312,6 +312,11 @@ func (p *Publisher) markReachable() {
 	p.lastContact.Store(time.Now().UnixNano())
 }
 
+// storeReadMsgLimit is the reader's receive cap, twice the journal bound.
+// Reads take whole generations, which can exceed gRPC's default; an
+// unreadable one would be owed again on every behind scan.
+const storeReadMsgLimit = 64 << 20
+
 // dialStore opens the publisher and consumer connections. gRPC's own
 // reconnect backoff is capped at the probe cap: after a long outage the
 // default (up to 120s) would keep the connection down well past the
@@ -330,7 +335,8 @@ func dialStore(publisherEndpoint, consumerEndpoint string) (*grpc.ClientConn, *g
 		return nil, nil, err
 	}
 
-	consConn, err := grpc.NewClient(consumerEndpoint, opts...)
+	consConn, err := grpc.NewClient(consumerEndpoint,
+		append(opts, grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(storeReadMsgLimit)))...)
 	if err != nil {
 		_ = pubConn.Close()
 
