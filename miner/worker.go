@@ -553,14 +553,23 @@ type worker struct {
 	newTxs  atomic.Int32 // New arrival transaction count since last sealing work submitting.
 	syncing atomic.Bool  // The indicator whether the node is still syncing.
 
-	// finalityLatched is set once a whitelisted milestone confirms this
+	// The finality gate latches once a whitelisted milestone confirms this
 	// node's chain; eligibleSince (UnixNano) anchors the grace before
 	// that. Re-armed whenever sync completes, so the grace measures time
 	// spent eligible to build rather than process uptime — commitWork
 	// returns on syncing before it consults the gate, and a resync that
 	// outlives the grace would otherwise consume it silently.
-	finalityLatched atomic.Bool
-	eligibleSince   atomic.Int64
+	// finalityLatchedAt holds finalityEpoch+1 of the confirmation; a re-arm
+	// bumps the epoch, so a confirmation that read the chain before the
+	// re-arm can't latch after it.
+	finalityEpoch     atomic.Uint64
+	finalityLatchedAt atomic.Uint64
+	// finalityFloor is one above the height a finality-mismatch rewind went
+	// back to, zero before any rewind. The milestone there survives the
+	// rewind and already matches the rewound chain, so only a milestone
+	// above it confirms.
+	finalityFloor atomic.Uint64
+	eligibleSince atomic.Int64
 
 	// newpayloadTimeout is the maximum timeout allowance for creating payload.
 	// The default value is 2 seconds but node operator can set it to arbitrary
@@ -2908,33 +2917,49 @@ const sealGateTimeout = 500 * time.Millisecond
 //
 //	no milestone yet     -> wait out the startup grace, then proceed
 //	                        (a Heimdall outage costs a pause, not the chain)
-//	milestone on chain   -> confirmed, latch open
+//	milestone on chain   -> confirmed, latch open; after a rewind only
+//	                        above the rewind target, else as no milestone
 //	milestone conflicts  -> refuse while the conflict holds: the local
 //	                        chain is provably a fork finality rejected
 func (w *worker) finalityConfirmed() bool {
-	if w.finalityLatched.Load() {
-		return true
+	// A re-arm can land anywhere in here, and a stopped miner doesn't drain
+	// commitWork, so every true is rechecked against the captured epoch.
+	epoch := w.finalityEpoch.Load()
+	if w.finalityLatchedAt.Load() == epoch+1 {
+		return w.finalityEpoch.Load() == epoch
 	}
 
 	exists, number, hash := w.eth.WhitelistedMilestone()
-	if !exists {
-		return time.Since(time.Unix(0, w.eligibleSince.Load())) > finalityGrace
+	if exists && w.chain.GetCanonicalHash(number) != hash {
+		return false
 	}
 
-	if w.chain.GetCanonicalHash(number) == hash {
-		w.finalityLatched.Store(true)
+	if exists && number >= w.finalityFloor.Load() {
+		w.finalityLatchedAt.Store(epoch + 1)
 
-		return true
+		return w.finalityEpoch.Load() == epoch
 	}
 
-	return false
+	return time.Since(time.Unix(0, w.eligibleSince.Load())) > finalityGrace &&
+		w.finalityEpoch.Load() == epoch
 }
 
-// rearmFinalityGrace restarts the finality grace clock: at construction,
-// and again when sync completes — the point the node actually becomes
-// eligible to build, and the point the restart-fork window opens.
+// rearmFinalityGrace restarts the finality grace clock and drops the latch:
+// at construction, when sync completes — the point the node actually becomes
+// eligible to build, and the point the restart-fork window opens — and after
+// a finality-mismatch rewind, since the chain the latch confirmed is gone.
 func (w *worker) rearmFinalityGrace() {
+	// Publish the new clock before the epoch, so a check that sees the new
+	// epoch never pairs it with the old, expired grace.
 	w.eligibleSince.Store(time.Now().UnixNano())
+	w.finalityEpoch.Add(1)
+}
+
+// rearmFinalityGraceAbove re-arms after a rewind to floor: milestones at or
+// below it no longer confirm the chain.
+func (w *worker) rearmFinalityGraceAbove(floor uint64) {
+	w.finalityFloor.Store(floor + 1)
+	w.rearmFinalityGrace()
 }
 
 // applyAdoption rewrites the prepared header with the adopted window's open

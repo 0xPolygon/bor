@@ -312,6 +312,13 @@ func (miner *Miner) update() {
 	}
 }
 
+// RearmFinalityGrace makes the producer wait for finality to confirm its
+// chain again, as after a restart. Call it when the chain was rewound to
+// floor: only a milestone above floor confirms the rewound chain.
+func (miner *Miner) RearmFinalityGrace(floor uint64) {
+	miner.worker.rearmFinalityGraceAbove(floor)
+}
+
 func (miner *Miner) Start() {
 	miner.startCh <- struct{}{}
 }

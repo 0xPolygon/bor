@@ -303,6 +303,7 @@ type testWorkerBackend struct {
 	msExists bool
 	msNumber uint64
 	msHash   common.Hash
+	msHook   func()
 
 	db      ethdb.Database
 	txPool  *txpool.TxPool
@@ -364,9 +365,24 @@ func (b *testWorkerBackend) setMilestone(number uint64, hash common.Hash) {
 
 func (b *testWorkerBackend) WhitelistedMilestone() (bool, uint64, common.Hash) {
 	b.msMu.Lock()
+	exists, number, hash, hook := b.msExists, b.msNumber, b.msHash, b.msHook
+	b.msHook = nil
+	b.msMu.Unlock()
+
+	if hook != nil {
+		hook()
+	}
+
+	return exists, number, hash
+}
+
+// onNextMilestoneRead runs hook once, inside the next WhitelistedMilestone
+// call, after the milestone was read.
+func (b *testWorkerBackend) onNextMilestoneRead(hook func()) {
+	b.msMu.Lock()
 	defer b.msMu.Unlock()
 
-	return b.msExists, b.msNumber, b.msHash
+	b.msHook = hook
 }
 
 func (b *testWorkerBackend) BlockChain() *core.BlockChain { return b.chain }
