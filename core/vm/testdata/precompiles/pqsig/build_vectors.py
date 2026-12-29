@@ -1,24 +1,27 @@
 #!/usr/bin/env python3
 """Build Bor precompile test vectors (core/vm/testdata/precompiles/*.json) for
-the ML-DSA-65 verify precompile.
+the ML-DSA-65 and SLH-DSA-SHA2-128s verify precompiles.
 
-Input layout: pk || sig || msg (pure mode, empty context).
+Input layout of both precompiles: pk || sig || msg (pure mode, empty context).
 Output: 32 bytes, 1 = valid, 0 = anything else.
 
 Sources (pinned):
   Wycheproof   C2SP/wycheproof @ d17cc89fa5c8f4f4d378b5385ebf75da5d0926c9 (testvectors_v1)
   ACVP         usnistgov/ACVP-Server @ 975de31eb83d87039ec88934fdc47d8c312b892d (ctx="" external/pure cases)
   Apple SE     research/pq-signatures/se-vectors/apple-se-vectors.json (CryptoKit, 2026-10-22)
+  self-made    research/pq-signatures/vectors/slh_selfgen (circl v1.6.5 + OpenSSL 3.6.1, cross-verified)
 
-Usage: python3 -I build_vectors.py <vectors-dir> <apple-json> <out-dir>
+Usage: python3 -I build_vectors.py <vectors-dir> <slhgen-dir> <apple-json> <out-dir>
 """
 import json
 import os
 import sys
 
 MLDSA65_PK, MLDSA65_SIG = 1952, 3309
+SLH_PK, SLH_SIG = 32, 7856
 # Provisional prices (M4 Pro, see phase4-implementation-design.md D3).
 MLDSA65_BASE, MLDSA_WORD = 17000, 6
+SLH_BASE, SLH_WORD = 41000, 12
 
 ONE = "00" * 31 + "01"
 ZERO = "00" * 32
@@ -91,15 +94,45 @@ def acvp(mk, d, tag, pklen, valid):
     return mk(f"acvp-{tag}", pk, sig, msg, valid)
 
 
+def slh_cases(vec, gen):
+    out = []
+    sl = lambda n, pk, sig, msg, v, b=False: case(n, pk, sig, msg, v, SLH_PK + SLH_SIG, SLH_BASE, SLH_WORD, b)
+    for tag, valid in (("tg19_tc162", True), ("tg55_tc474", True)):
+        out.append(acvp(sl, os.path.join(vec, "ctx0/slh"), tag, SLH_PK, valid))
+    out.append(acvp(sl, os.path.join(vec, "ctx0/slhv"), "tg19_tc255", SLH_PK, False))
+    for f in sorted(os.listdir(gen)):
+        if not f.endswith(".pk"):
+            continue
+        b = os.path.join(gen, f[:-3])
+        signer = "circl" if f.startswith("c_") else "openssl"
+        pk, sig, msg = (open(b + e, "rb").read() for e in (".pk", ".sig", ".msg"))
+        name = f"selfgen-{signer}-{f[2:-3]}"
+        out.append(sl(name, pk, sig, msg, True, b=(f[2:-3] in ("00032_0", "65536_0"))))
+    return out
+
+
+def slh_acvp_context_cases(vec):
+    """Every external/pure SLH-DSA-SHA2-128s sigVer case, with its context and NIST's verdict."""
+    j = json.load(open(os.path.join(vec, "acvp/SLH-DSA-sigVer-FIPS205/internalProjection.json")))
+    groups = [g for g in j["testGroups"] if g["parameterSet"] == "SLH-DSA-SHA2-128s"
+              and g["signatureInterface"] == "external" and g["preHash"] == "pure"]
+    return [{"TcID": t["tcId"], "Reason": t["reason"], "Valid": t["testPassed"], "PublicKey": t["pk"].lower(),
+             "Signature": t["signature"].lower(), "Message": t["message"].lower(), "Context": t["context"].lower()}
+            for g in groups for t in g["tests"]]
+
+
 def main():
-    vec, apple_path, outdir = sys.argv[1:4]
+    vec, gen, apple_path, outdir = sys.argv[1:5]
     apple = json.load(open(apple_path))
-    for fname, cases in (("mldsa65Verify.json", mldsa_cases(vec, apple)),):
+    for fname, cases in (("mldsa65Verify.json", mldsa_cases(vec, apple)), ("slhdsaSha2128sVerify.json", slh_cases(vec, gen))):
         names = [c["Name"] for c in cases]
         assert len(names) == len(set(names)), "duplicate names in " + fname
         json.dump(cases, open(os.path.join(outdir, fname), "w"), indent=1)
         valid = sum(c["Expected"] == ONE for c in cases)
         print(f"{fname}: {len(cases)} cases ({valid} valid, {len(cases) - valid} invalid)")
+    ctx_cases = slh_acvp_context_cases(vec)
+    json.dump(ctx_cases, open(os.path.join(outdir, "pqsig", "slhdsaSha2128sAcvpSigVer.json"), "w"), indent=1)
+    print(f"slhdsaSha2128sAcvpSigVer.json: {len(ctx_cases)} cases")
 
 
 if __name__ == "__main__":

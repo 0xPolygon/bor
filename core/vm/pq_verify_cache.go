@@ -42,9 +42,9 @@ type pqVerifyCacheKey struct {
 	input common.Hash
 }
 
-// PQVerifyCache memoizes the ML-DSA-65 verify precompile. A verification costs
-// about 80µs, so the prefetcher filling it takes that work off the block's
-// critical path. Gas is charged in full on a
+// PQVerifyCache memoizes the ML-DSA-65 and SLH-DSA-SHA2-128s verify
+// precompiles. A verification costs 80-200µs, so the prefetcher filling it
+// takes that work off the block's critical path. Gas is charged in full on a
 // hit: prices must cover a miss.
 type PQVerifyCache = BoundedCache[pqVerifyCacheKey, []byte]
 
@@ -56,8 +56,13 @@ func NewPQVerifyCache() *PQVerifyCache {
 // pqVerifyCacheable reports whether a call to p with input goes through the
 // cache: p must be a post-quantum verify precompile and the message short.
 func pqVerifyCacheable(p PrecompiledContract, input []byte) bool {
-	_, ok := p.(*mldsa65Verify)
-	return ok && len(input) <= mldsa65InputPrefix+pqVerifyCacheMaxMsg
+	switch p.(type) {
+	case *mldsa65Verify:
+		return len(input) <= mldsa65InputPrefix+pqVerifyCacheMaxMsg
+	case *slhdsaSha2128sVerify:
+		return len(input) <= slhdsaSha2128sInputPrefix+pqVerifyCacheMaxMsg
+	}
+	return false
 }
 
 // runPQVerifyWithCache runs a post-quantum verify precompile through cache.

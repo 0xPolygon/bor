@@ -21,19 +21,30 @@ import (
 	"crypto"
 	"crypto/mldsa"
 	"crypto/rand"
+	"encoding/json"
 	"math"
+	"os"
 	"testing"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
+	"github.com/cloudflare/circl/sign/slhdsa"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/params"
 )
 
-// Vectors: Wycheproof, NIST ACVP (ctx="") and Apple Secure Enclave; see
+// Vectors: Wycheproof, NIST ACVP (ctx=""), Apple Secure Enclave and
+// cross-verified circl/OpenSSL/trailofbits signatures; see
 // testdata/precompiles/pqsig/README.md for sources and regeneration.
-func TestPrecompiledMLDSA65Verify(t *testing.T)      { testJson("mldsa65Verify", "0113", t) }
+func TestPrecompiledMLDSA65Verify(t *testing.T) { testJson("mldsa65Verify", "0113", t) }
+func TestPrecompiledSLHDSASha2128sVerify(t *testing.T) {
+	testJson("slhdsaSha2128sVerify", "0115", t)
+}
+
 func BenchmarkPrecompiledMLDSA65Verify(b *testing.B) { benchJson("mldsa65Verify", "0113", b) }
+func BenchmarkPrecompiledSLHDSASha2128sVerify(b *testing.B) {
+	benchJson("slhdsaSha2128sVerify", "0115", b)
+}
 
 const (
 	mldsa65CTildeSize = 48
@@ -41,9 +52,19 @@ const (
 	mldsa65HintOffset = mldsa65CTildeSize + mldsa65ZSize
 	mldsa65Omega      = 55
 	mldsa65K          = 6
+
+	slhdsaN          = 16
+	slhdsaForsTrees  = 14
+	slhdsaForsHeight = 12
+	slhdsaLayers     = 7
+	slhdsaXmssHeight = 9
+	slhdsaWotsLen    = 35
 )
 
-var mldsa65Precompile = &mldsa65Verify{}
+var (
+	mldsa65Precompile = &mldsa65Verify{}
+	slhdsaPrecompile  = &slhdsaSha2128sVerify{}
+)
 
 // runPQ runs p and checks the invariants every call must keep: no error, a
 // 32-byte 0/1 output and an unmodified input. It returns the verdict.
@@ -258,9 +279,197 @@ func TestMLDSA65VerifyOtherParameterSets(t *testing.T) {
 	}
 }
 
+type slhFixture struct {
+	pk, sig, msg []byte
+	priv         slhdsa.PrivateKey
+}
+
+func newSLHFixture(t *testing.T, msg []byte) slhFixture {
+	t.Helper()
+	pub, priv, err := slhdsa.GenerateKey(rand.Reader, slhdsa.SHA2_128s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := slhdsa.SignRandomized(&priv, rand.Reader, slhdsa.NewMessage(msg), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pk, err := pub.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return slhFixture{pk: pk, sig: sig, msg: msg, priv: priv}
+}
+
+func (f slhFixture) input() []byte { return concat(f.pk, f.sig, f.msg) }
+
+func flipBit(b []byte, bit int) []byte {
+	c := bytes.Clone(b)
+	c[bit/8] ^= 1 << (bit % 8)
+	return c
+}
+
+// TestSLHDSAVerifyBitFlips flips every bit of the public key and of R, and
+// bits in every FORS tree and every hypertree layer (WOTS+ part and
+// authentication path).
+func TestSLHDSAVerifyBitFlips(t *testing.T) {
+	f := newSLHFixture(t, []byte("bit flips"))
+	if !runPQ(t, slhdsaPrecompile, f.input()) {
+		t.Fatal("valid signature rejected")
+	}
+	reject := func(name string, pk, sig, msg []byte) {
+		t.Helper()
+		if runPQ(t, slhdsaPrecompile, concat(pk, sig, msg)) {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	for bit := 0; bit < 8*len(f.pk); bit++ {
+		reject("pk", flipBit(f.pk, bit), f.sig, f.msg)
+	}
+	for bit := 0; bit < 8*slhdsaN; bit++ {
+		reject("R", f.pk, flipBit(f.sig, bit), f.msg)
+	}
+	const forsTreeSize = slhdsaN * (1 + slhdsaForsHeight)
+	for tree := 0; tree < slhdsaForsTrees; tree++ {
+		base := 8 * (slhdsaN + tree*forsTreeSize)
+		reject("FORS sk", f.pk, flipBit(f.sig, base+3), f.msg)
+		reject("FORS auth", f.pk, flipBit(f.sig, base+8*(forsTreeSize-1)), f.msg)
+	}
+	const xmssSize = slhdsaN * (slhdsaWotsLen + slhdsaXmssHeight)
+	htStart := slhdsaN + slhdsaForsTrees*forsTreeSize
+	for layer := 0; layer < slhdsaLayers; layer++ {
+		base := 8 * (htStart + layer*xmssSize)
+		reject("WOTS+", f.pk, flipBit(f.sig, base+5), f.msg)
+		reject("WOTS+ checksum chain", f.pk, flipBit(f.sig, base+8*slhdsaN*(slhdsaWotsLen-1)), f.msg)
+		reject("XMSS auth", f.pk, flipBit(f.sig, base+8*(xmssSize-1)), f.msg)
+	}
+	for bit := 0; bit < 8*len(f.msg); bit += 7 {
+		reject("message", f.pk, f.sig, flipBit(f.msg, bit))
+	}
+	reject("zero signature", f.pk, make([]byte, len(f.sig)), f.msg)
+	reject("zero public key", make([]byte, len(f.pk)), f.sig, f.msg)
+}
+
+// TestSLHDSAVerifyRandomFlips flips random bits anywhere in the signature.
+func TestSLHDSAVerifyRandomFlips(t *testing.T) {
+	f := newSLHFixture(t, []byte("random flips"))
+	var r [4]byte
+	for i := 0; i < 500; i++ {
+		rand.Read(r[:])
+		bit := int(uint32(r[0])|uint32(r[1])<<8|uint32(r[2])<<16) % (8 * len(f.sig))
+		if runPQ(t, slhdsaPrecompile, concat(f.pk, flipBit(f.sig, bit), f.msg)) {
+			t.Fatalf("signature bit %d flipped: accepted", bit)
+		}
+	}
+}
+
+func TestSLHDSAVerifyContextAndPreHash(t *testing.T) {
+	f := newSLHFixture(t, []byte("context"))
+	for _, ctx := range [][]byte{{0x01}, make([]byte, 255)} {
+		sig, err := slhdsa.SignRandomized(&f.priv, rand.Reader, slhdsa.NewMessage(f.msg), ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if runPQ(t, slhdsaPrecompile, concat(f.pk, sig, f.msg)) {
+			t.Errorf("%d-byte context accepted", len(ctx))
+		}
+	}
+	ph, err := slhdsa.NewPreHashWithHash(crypto.SHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ph.Write(f.msg)
+	pmsg, err := ph.BuildMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := slhdsa.SignRandomized(&f.priv, rand.Reader, pmsg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runPQ(t, slhdsaPrecompile, concat(f.pk, sig, f.msg)) {
+		t.Error("HashSLH-DSA signature accepted")
+	}
+}
+
+// TestSLHDSAVerifyACVPContexts runs every NIST ACVP external/pure sigVer case.
+// circl must agree with NIST under the case's context, so the inputs are known
+// to be good. The precompile only knows the empty context, and no case is valid
+// with it, so it must return 0 for all of them, also for the ones NIST accepts.
+func TestSLHDSAVerifyACVPContexts(t *testing.T) {
+	data, err := os.ReadFile("testdata/precompiles/pqsig/slhdsaSha2128sAcvpSigVer.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []struct {
+		TcID                                   int
+		Reason                                 string
+		Valid                                  bool
+		PublicKey, Signature, Message, Context string
+	}
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	valid := 0
+	for _, tc := range cases {
+		pk, sig, msg, ctx := common.Hex2Bytes(tc.PublicKey), common.Hex2Bytes(tc.Signature), common.Hex2Bytes(tc.Message), common.Hex2Bytes(tc.Context)
+		key := slhdsa.PublicKey{ID: slhdsa.SHA2_128s}
+		if err := key.UnmarshalBinary(pk); err != nil {
+			t.Fatalf("tc%d: %v", tc.TcID, err)
+		}
+		if got := slhdsa.Verify(&key, slhdsa.NewMessage(msg), sig, ctx); got != tc.Valid {
+			t.Errorf("tc%d (%s): circl %v, NIST %v", tc.TcID, tc.Reason, got, tc.Valid)
+		}
+		if runPQ(t, slhdsaPrecompile, concat(pk, sig, msg)) {
+			t.Errorf("tc%d (%s): accepted without its context", tc.TcID, tc.Reason)
+		}
+		if tc.Valid {
+			valid++
+			if len(ctx) == 0 {
+				t.Errorf("tc%d: valid case with an empty context", tc.TcID)
+			}
+		}
+	}
+	if len(cases) != 14 || valid != 2 {
+		t.Errorf("%d cases, %d valid; want 14 and 2", len(cases), valid)
+	}
+}
+
+func TestSLHDSAVerifyOtherParameterSets(t *testing.T) {
+	msg := []byte("other parameter sets")
+	for _, id := range []slhdsa.ID{slhdsa.SHAKE_128s, slhdsa.SHA2_128f} {
+		pub, priv, err := slhdsa.GenerateKey(rand.Reader, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig, err := slhdsa.SignRandomized(&priv, rand.Reader, slhdsa.NewMessage(msg), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pk, _ := pub.MarshalBinary()
+		if runPQ(t, slhdsaPrecompile, concat(pk, sig, msg)) {
+			t.Errorf("%v input accepted", id)
+		}
+	}
+}
+
+// TestPQVerifyCrossScheme sends each scheme's valid input to the other
+// precompile.
+func TestPQVerifyCrossScheme(t *testing.T) {
+	ml := newMLDSAFixture(t, []byte("cross"))
+	slh := newSLHFixture(t, []byte("cross"))
+	if runPQ(t, slhdsaPrecompile, ml.input()) {
+		t.Error("ML-DSA input accepted by SLH-DSA")
+	}
+	if runPQ(t, mldsa65Precompile, slh.input()) {
+		t.Error("SLH-DSA input accepted by ML-DSA")
+	}
+}
+
 // TestPQVerifyInputLengths covers every length boundary around pk || sig.
 func TestPQVerifyInputLengths(t *testing.T) {
 	ml := newMLDSAFixture(t, nil)
+	slh := newSLHFixture(t, nil)
 	for _, tc := range []struct {
 		p     PrecompiledContract
 		input []byte
@@ -268,6 +477,7 @@ func TestPQVerifyInputLengths(t *testing.T) {
 		fixed int
 	}{
 		{mldsa65Precompile, ml.input(), params.MLDSA65VerifyBaseGas, mldsa.MLDSA65PublicKeySize + mldsa.MLDSA65SignatureSize},
+		{slhdsaPrecompile, slh.input(), params.SLHDSASha2128sVerifyBaseGas, slhdsaSha2128sPublicKeySize + slhdsaSha2128sSignatureSize},
 	} {
 		if len(tc.input) != tc.fixed {
 			t.Fatalf("%s: fixture length %d, want %d", tc.p.Name(), len(tc.input), tc.fixed)
@@ -295,6 +505,7 @@ func TestPQVerifyGas(t *testing.T) {
 		base, perWord uint64
 	}{
 		{mldsa.MLDSA65PublicKeySize + mldsa.MLDSA65SignatureSize, params.MLDSA65VerifyBaseGas, params.MLDSAVerifyPerWordGas},
+		{slhdsaSha2128sPublicKeySize + slhdsaSha2128sSignatureSize, params.SLHDSASha2128sVerifyBaseGas, params.SLHDSAVerifyPerWordGas},
 	} {
 		for _, c := range []struct {
 			inputLen int
@@ -323,7 +534,7 @@ func TestPQVerifyGas(t *testing.T) {
 // TestPQVerifyNotActivated guards against an accidental activation: the
 // precompiles are not part of any fork until their hard fork is defined.
 func TestPQVerifyNotActivated(t *testing.T) {
-	addrs := []common.Address{mldsa65VerifyAddr}
+	addrs := []common.Address{mldsa65VerifyAddr, slhdsaSha2128sVerifyAddr}
 	for name, set := range map[string]PrecompiledContracts{
 		"Homestead": PrecompiledContractsHomestead, "Byzantium": PrecompiledContractsByzantium,
 		"Istanbul": PrecompiledContractsIstanbul, "Berlin": PrecompiledContractsBerlin,
@@ -348,20 +559,20 @@ func TestPQVerifyNotActivated(t *testing.T) {
 		"LisovoPro": PrecompiledAddressesLisovoPro, "Chicago": PrecompiledAddressesChicago,
 	} {
 		for _, a := range list {
-			if a == mldsa65VerifyAddr {
+			if a == mldsa65VerifyAddr || a == slhdsaSha2128sVerifyAddr {
 				t.Errorf("%v is in PrecompiledAddresses%s", a, name)
 			}
 		}
 	}
 	for a, p := range PrecompiledContractsPQ {
-		if a != mldsa65VerifyAddr {
+		if a != mldsa65VerifyAddr && a != slhdsaSha2128sVerifyAddr {
 			t.Errorf("unexpected address %v (%s) in PrecompiledContractsPQ", a, p.Name())
 		}
 	}
-	if mldsa65Precompile.Name() != "MLDSA65VERIFY" {
-		t.Errorf("name %q", mldsa65Precompile.Name())
+	if mldsa65Precompile.Name() != "MLDSA65VERIFY" || slhdsaPrecompile.Name() != "SLHDSASHA2128SVERIFY" {
+		t.Errorf("names %q, %q", mldsa65Precompile.Name(), slhdsaPrecompile.Name())
 	}
-	if len(PrecompiledContractsPQ) != 1 {
-		t.Errorf("PrecompiledContractsPQ has %d entries, want 1", len(PrecompiledContractsPQ))
+	if len(PrecompiledContractsPQ) != 2 {
+		t.Errorf("PrecompiledContractsPQ has %d entries, want 2", len(PrecompiledContractsPQ))
 	}
 }

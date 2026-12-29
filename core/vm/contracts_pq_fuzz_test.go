@@ -100,3 +100,29 @@ func FuzzMLDSA65VerifyRaw(f *testing.F) {
 		checkPQRun(t, mldsa65Precompile, input)
 	})
 }
+
+// FuzzSLHDSASha2128sVerify mutates valid SLH-DSA inputs: a mutated input must
+// never verify unless the mutation was a no-op.
+func FuzzSLHDSASha2128sVerify(f *testing.F) {
+	seeds := pqValidSeeds(f, "slhdsaSha2128sVerify")
+	for i := range seeds {
+		f.Add(uint16(i), []byte{})
+		f.Add(uint16(i), []byte{0x00, 0x20, 0x80}) // R
+	}
+	f.Fuzz(func(t *testing.T, seed uint16, edits []byte) {
+		orig := seeds[int(seed)%len(seeds)]
+		input := pqMutate(orig, edits)
+		if got := checkPQRun(t, slhdsaPrecompile, input); got != bytes.Equal(input, orig) {
+			t.Fatalf("verdict %v for input changed=%v", got, !bytes.Equal(input, orig))
+		}
+	})
+}
+
+// FuzzSLHDSASha2128sVerifyRaw feeds arbitrary bytes, including every short length.
+func FuzzSLHDSASha2128sVerifyRaw(f *testing.F) {
+	f.Add([]byte{})
+	f.Add(make([]byte, slhdsaSha2128sInputPrefix))
+	f.Fuzz(func(t *testing.T, input []byte) {
+		checkPQRun(t, slhdsaPrecompile, input)
+	})
+}

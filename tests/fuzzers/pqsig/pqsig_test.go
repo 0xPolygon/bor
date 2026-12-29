@@ -14,19 +14,23 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with the go-ethereum library. If not, see <http://www.gnu.org/licenses/>.
 
-// Package pqsig differentially fuzzes the post-quantum signature verifier
-// behind the ML-DSA-65 precompile against an independent implementation: Go's
-// crypto/mldsa vs circl.
+// Package pqsig differentially fuzzes the post-quantum signature verifiers
+// behind the ML-DSA-65 and SLH-DSA-SHA2-128s precompiles against independent
+// implementations: Go's crypto/mldsa vs circl, and circl's SLH-DSA vs
+// trailofbits/go-slh-dsa.
 package pqsig
 
 import (
 	"bytes"
 	"crypto"
 	"crypto/mldsa"
+	_ "embed"
 	"fmt"
 	"testing"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
+	"github.com/cloudflare/circl/sign/slhdsa"
+	tob "github.com/trailofbits/go-slh-dsa/slh_dsa"
 )
 
 // mutate applies byte edits (3 bytes each: big-endian position, xor value)
@@ -81,6 +85,45 @@ func fuzzMLDSA65(data []byte) {
 	}
 }
 
+// slhSeeds holds valid SLH-DSA-SHA2-128s inputs (pk || sig || msg) signed by
+// circl and by OpenSSL. Signing 128s takes ~100 ms, too slow per fuzz input.
+//
+//go:embed testdata/slhdsa_seeds.bin
+var slhSeedsRaw []byte
+
+const slhInputLen = 32 + 7856 + 32 // every seed signs a 32-byte message
+
+// fuzzSLHDSA mutates a valid SLH-DSA-SHA2-128s input and checks that circl
+// and trailofbits agree. Any change must be rejected by both.
+func fuzzSLHDSA(data []byte) {
+	if len(data) < 1 {
+		return
+	}
+	n := len(slhSeedsRaw) / slhInputLen
+	orig := slhSeedsRaw[int(data[0])%n*slhInputLen:][:slhInputLen]
+	in := mutate(orig, data[1:])
+	pk, sig, msg := in[:32], in[32:32+7856], in[32+7856:]
+
+	circlOK := false
+	key := slhdsa.PublicKey{ID: slhdsa.SHA2_128s}
+	if key.UnmarshalBinary(pk) == nil {
+		circlOK = slhdsa.Verify(&key, slhdsa.NewMessage(msg), sig, nil)
+	}
+	tobOK := false
+	params := tob.SlhDsaSha2_128s()
+	if tpk, err := tob.LoadPublicKey(params, pk); err == nil {
+		if tsig, err := tob.LoadSignature(params, sig); err == nil {
+			tobOK = tob.SLHVerify(msg, tsig, nil, tpk)
+		}
+	}
+	if circlOK != tobOK {
+		panic(fmt.Sprintf("SLH-DSA mismatch: circl %v trailofbits %v, input %x", circlOK, tobOK, in))
+	}
+	if changed := !bytes.Equal(in, orig); circlOK == changed {
+		panic(fmt.Sprintf("SLH-DSA verdict %v with changed=%v, input %x", circlOK, changed, in))
+	}
+}
+
 func concat(parts ...[]byte) []byte {
 	return bytes.Join(parts, nil)
 }
@@ -92,5 +135,16 @@ func FuzzMLDSA65(f *testing.F) {
 	f.Add(append(make([]byte, 33), 0x0c, 0xae, 0x01)) // hint area
 	f.Fuzz(func(t *testing.T, data []byte) {
 		fuzzMLDSA65(data)
+	})
+}
+
+func FuzzSLHDSA(f *testing.F) {
+	f.Add([]byte{}) // no seed index
+	for i := byte(0); i < 4; i++ {
+		f.Add([]byte{i})
+		f.Add([]byte{i, 0x00, 0x10, 0x01}) // R
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		fuzzSLHDSA(data)
 	})
 }
