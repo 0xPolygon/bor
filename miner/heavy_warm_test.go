@@ -2,6 +2,7 @@ package miner
 
 import (
 	"bytes"
+	"container/heap"
 	"crypto/ecdsa"
 	"math/big"
 	"sync"
@@ -35,6 +36,8 @@ func testWarmConfig() heavyWarmConfig {
 		queue:     8,
 		perSender: 8,
 		maxRun:    time.Second,
+		maxTotal:  time.Minute,
+		maxWait:   time.Minute,
 	}
 }
 
@@ -77,46 +80,233 @@ func queuedHashes(w *heavyWarmer) map[common.Hash]bool {
 	return out
 }
 
-func TestHeavyWarmShouldDefer(t *testing.T) {
+// readinessOf asks for the readiness of tx in a block with base fee 100.
+func readinessOf(w *heavyWarmer, tx *types.Transaction) readiness {
+	return w.readiness(tx, &types.Header{BaseFee: big.NewInt(100)}, types.LatestSigner(params.TestChainConfig), false)
+}
+
+func newReadinessWarmer(cfg heavyWarmConfig) *heavyWarmer {
+	return newHeavyWarmer(cfg, params.TestChainConfig, nil, nil, func() *uint256.Int { return uint256.NewInt(10) }, nil)
+}
+
+// startWarm moves the warm of tx from the queue to running, as workLoop does.
+func startWarm(w *heavyWarmer, tx *types.Transaction) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	it := w.queued[tx.Hash()]
+	heap.Remove(&w.queue, it.index)
+	delete(w.queued, tx.Hash())
+	w.running[tx.Hash()] = time.Now()
+}
+
+// endWarm ends a running warm of tx, as workLoop does.
+func endWarm(w *heavyWarmer, tx *types.Transaction, outcome warmOutcome, elapsed time.Duration) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.recordWarmLocked(tx.Hash(), outcome, elapsed)
+	delete(w.running, tx.Hash())
+	clear(w.senders)
+}
+
+func TestHeavyWarmReadiness(t *testing.T) {
 	t.Parallel()
 
 	key := newKey(t)
 	heavy := warmTestTx(t, key, 0, testHeavyGas, 200, 20)
-	light := warmTestTx(t, key, 1, params.TxGas, 200, 20)
+	light := warmTestTx(t, key, 1, testHeavyGas-1, 200, 20)
 
-	var disabled *heavyWarmer
-	require.False(t, disabled.shouldDefer(heavy), "nil warmer never defers")
-	disabled.stop() // nil-safe
+	t.Run("disabled", func(t *testing.T) {
+		var w *heavyWarmer
+		require.Equal(t, readyYes, readinessOf(w, heavy))
+		w.interrupted(heavy, time.Hour)
+		w.stop()
+	})
 
-	w := newHeavyWarmer(testWarmConfig(), params.TestChainConfig, nil, nil, nil, nil)
+	t.Run("light", func(t *testing.T) {
+		w := newReadinessWarmer(testWarmConfig())
+		w.interrupted(light, time.Hour)
+		w.interrupted(light, time.Hour)
+		require.Equal(t, readyYes, readinessOf(w, light))
+		require.Empty(t, queuedHashes(w))
+	})
 
-	require.False(t, w.shouldDefer(heavy), "no warm: apply now")
+	t.Run("only a finished warm makes it ready", func(t *testing.T) {
+		w := newReadinessWarmer(testWarmConfig())
 
-	offerTest(w, heavy)
-	require.True(t, queuedHashes(w)[heavy.Hash()])
-	require.True(t, w.shouldDefer(heavy), "queued warm: skip")
+		require.Equal(t, readyNot, readinessOf(w, heavy), "never warmed")
+		require.True(t, queuedHashes(w)[heavy.Hash()], "it has to be queued then")
+		require.Equal(t, readyNot, readinessOf(w, heavy), "queued")
 
-	// Move it from the queue to running, as workLoop does.
+		startWarm(w, heavy)
+		require.Equal(t, readyNot, readinessOf(w, heavy), "running")
+		require.Empty(t, queuedHashes(w), "one warm at a time")
+
+		endWarm(w, heavy, warmCancelled, time.Second)
+		require.Equal(t, readyNot, readinessOf(w, heavy), "stopped at maxRun")
+		require.True(t, queuedHashes(w)[heavy.Hash()], "it has to be queued again")
+
+		startWarm(w, heavy)
+		endWarm(w, heavy, warmDone, time.Second)
+		require.Equal(t, readyYes, readinessOf(w, heavy))
+		require.Empty(t, queuedHashes(w))
+	})
+
+	t.Run("prefetched in full", func(t *testing.T) {
+		w := newReadinessWarmer(testWarmConfig())
+		require.Equal(t, readyYes, w.readiness(heavy, &types.Header{BaseFee: big.NewInt(100)}, types.LatestSigner(params.TestChainConfig), true))
+		require.Equal(t, readyNot, readinessOf(w, heavy), "it only counts for that block")
+	})
+
+	t.Run("a warm expires", func(t *testing.T) {
+		w := newReadinessWarmer(testWarmConfig())
+		endWarm(w, heavy, warmDone, time.Second)
+		w.recordLocked(heavy.Hash()).warmedAt = time.Now().Add(-heavyWarmTTL)
+		require.Equal(t, readyNot, readinessOf(w, heavy))
+		require.True(t, queuedHashes(w)[heavy.Hash()])
+	})
+
+	t.Run("no room in the queue", func(t *testing.T) {
+		cfg := testWarmConfig()
+		cfg.queue = 1
+		w := newReadinessWarmer(cfg)
+		offerTest(w, warmTestTx(t, newKey(t), 0, testHeavyGas, 200, 50))
+		require.Equal(t, readyNot, readinessOf(w, heavy))
+		require.False(t, queuedHashes(w)[heavy.Hash()])
+	})
+
+	t.Run("warmed for too long", func(t *testing.T) {
+		cfg := testWarmConfig()
+		cfg.maxTotal = 3 * time.Second
+		w := newReadinessWarmer(cfg)
+		endWarm(w, heavy, warmCancelled, 2*time.Second)
+		require.Equal(t, readyNot, readinessOf(w, heavy))
+		endWarm(w, heavy, warmCancelled, time.Second)
+		require.Equal(t, readyLast, readinessOf(w, heavy))
+	})
+
+	t.Run("waited for too long", func(t *testing.T) {
+		w := newReadinessWarmer(testWarmConfig())
+		require.Equal(t, readyNot, readinessOf(w, heavy))
+		w.recordLocked(heavy.Hash()).firstSkip = time.Now().Add(-w.cfg.maxWait)
+		require.Equal(t, readyLast, readinessOf(w, heavy))
+	})
+
+	t.Run("can't be warmed", func(t *testing.T) {
+		w := newReadinessWarmer(testWarmConfig())
+		endWarm(w, heavy, warmError, 0)
+		require.Equal(t, readyLast, readinessOf(w, heavy))
+	})
+
+	t.Run("left the pool", func(t *testing.T) {
+		w := newReadinessWarmer(testWarmConfig())
+		endWarm(w, heavy, warmCancelled, time.Second)
+		endWarm(w, heavy, warmGone, time.Second)
+		require.Zero(t, w.records.Len())
+	})
+
+	t.Run("slow in the builder", func(t *testing.T) {
+		w := newReadinessWarmer(testWarmConfig())
+		for range 2 * heavyMaxSlowRuns { // started too late, says nothing about it
+			endWarm(w, heavy, warmDone, time.Second)
+			w.interrupted(heavy, heavySlowRun-1)
+			require.Equal(t, readyNot, readinessOf(w, heavy), "it has to be warmed again")
+		}
+		for i := range heavyMaxSlowRuns {
+			require.NotEqual(t, readyLast, readinessOf(w, heavy), "run %d", i)
+			endWarm(w, heavy, warmDone, time.Second)
+			w.interrupted(heavy, heavySlowRun)
+		}
+		require.Equal(t, readyLast, readinessOf(w, heavy))
+	})
+}
+
+// Transactions that were not warmed yet go before the ones that had their turn,
+// whatever these pay.
+func TestHeavyWarmFirstRunsGoFirst(t *testing.T) {
+	t.Parallel()
+
+	slow := warmTestTx(t, newKey(t), 0, testHeavyGas, 500, 90)
+	fresh := warmTestTx(t, newKey(t), 0, testHeavyGas, 200, 20)
+
+	pop := func(w *heavyWarmer) common.Hash {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+
+		return w.popLocked().tx.Hash()
+	}
+
+	w := newReadinessWarmer(testWarmConfig())
+	endWarm(w, slow, warmCancelled, time.Second)
+	offerTest(w, slow)
+	offerTest(w, fresh)
+	require.Equal(t, fresh.Hash(), pop(w))
+	require.Equal(t, slow.Hash(), pop(w))
+
+	cfg := testWarmConfig()
+	cfg.queue = 1
+	w = newReadinessWarmer(cfg)
+	endWarm(w, slow, warmCancelled, time.Second)
+	offerTest(w, slow)
+	offerTest(w, fresh)
+	require.Equal(t, map[common.Hash]bool{fresh.Hash(): true}, queuedHashes(w), "the slow one has to make room")
+	offerTest(w, slow)
+	require.Equal(t, map[common.Hash]bool{fresh.Hash(): true}, queuedHashes(w), "and must not push the other out")
+}
+
+// A warm that was stopped goes on by itself. The builder may only come by once
+// per block, and the workers would have nothing to do until then.
+func TestHeavyWarmGoesOnUntilFinished(t *testing.T) {
+	t.Parallel()
+
+	c := newStrictWarmChain(t, 0, func(*heavyWarmConfig) {})
+	cfg := testWarmConfig()
+	cfg.maxRun = 200 * time.Millisecond
+	w := newHeavyWarmer(cfg, c.chainConfig, c.chain, hasAllPool{}, func() *uint256.Int { return new(uint256.Int) }, nil)
+	w.start()
+	defer w.stop()
+
+	tx := c.slowTx(2000) // 0.9 s of reads
+	w.offerAll([]*types.Transaction{tx})
+
+	require.Eventually(t, func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+
+		record, ok := w.records.Peek(tx.Hash())
+		return ok && !record.warmedAt.IsZero()
+	}, 10*time.Second, 10*time.Millisecond)
+
 	w.mu.Lock()
-	delete(w.queued, heavy.Hash())
-	w.running[heavy.Hash()] = time.Now()
-	w.running[light.Hash()] = time.Now()
-	w.mu.Unlock()
-	require.True(t, w.shouldDefer(heavy), "running warm: skip")
-	require.False(t, w.shouldDefer(light), "light tx is never deferred")
+	defer w.mu.Unlock()
+	record, _ := w.records.Peek(tx.Hash())
+	require.GreaterOrEqual(t, record.spent, cfg.maxRun, "it was supposed to take several runs")
+	require.Empty(t, w.senders)
+}
 
-	// No time limit: a warm that has run for a long time still defers.
-	// Applying the tx cold here is what empties a block.
-	w.mu.Lock()
-	w.running[heavy.Hash()] = time.Now().Add(-10 * time.Second)
-	w.mu.Unlock()
-	require.True(t, w.shouldDefer(heavy), "long-running warm: still skip, never apply cold")
+// leavingPool has every transaction until it is told otherwise.
+type leavingPool struct {
+	hasAllPool
+	left atomic.Bool
+}
 
-	// Warm finished (or cancelled at maxRun): apply now.
-	w.mu.Lock()
-	delete(w.running, heavy.Hash())
-	w.mu.Unlock()
-	require.False(t, w.shouldDefer(heavy), "warm done: apply now")
+func (p *leavingPool) Has(common.Hash) bool { return !p.left.Load() }
+
+// A warm does not go on for a transaction that was replaced or included.
+func TestHeavyWarmStopsWhenTxLeavesPool(t *testing.T) {
+	t.Parallel()
+
+	c := newStrictWarmChain(t, 0, func(*heavyWarmConfig) {})
+	pool := new(leavingPool)
+	cfg := testWarmConfig()
+	cfg.maxRun = time.Minute
+	w := newHeavyWarmer(cfg, c.chainConfig, c.chain, pool, func() *uint256.Int { return new(uint256.Int) }, nil)
+
+	time.AfterFunc(200*time.Millisecond, func() { pool.left.Store(true) })
+	start := time.Now()
+	require.Equal(t, warmGone, w.warm(c.slowTx(10_000))) // 4.5 s of reads
+	require.Less(t, time.Since(start), 2*time.Second)
 }
 
 func TestHeavyWarmAdmission(t *testing.T) {
@@ -299,15 +489,19 @@ func TestCommitTransactionsDefersRunningHeavyWarm(t *testing.T) {
 		}
 	}
 
-	// One-shot fill (no sequencer): never skip, even while the warm runs,
-	// because a skip would cost the whole block.
+	endWarm(w.heavyWarm, txs[1], warmDone, 0) // this test is about the first one
+
+	// Snapshots of the pending block never skip, there is no later block for them.
 	setRunning(true)
-	require.Equal(t, 2, commit(5*time.Second), "one-shot fill: no deferral")
+	require.Equal(t, 2, commit(5*time.Second), "not producing: applied")
+
+	// One-shot fill (no sequencer): the tx runs in the next block.
+	w.running.Store(true)
+	defer w.running.Store(false)
+	require.Equal(t, 0, commit(5*time.Second), "one-shot fill: skipped")
 
 	// Continuous building: a refresh pass is still ahead, so skip.
 	w.sequencer = &recordingSequencer{refresh: 100 * time.Millisecond}
-	w.running.Store(true)
-	defer w.running.Store(false)
 	require.Equal(t, 0, commit(5*time.Second), "LLS: tx and its sender's next nonce skipped while the warm runs")
 
 	// Continuous building near the deadline: still skip (the tx moves to the
@@ -330,8 +524,14 @@ func TestCommitTransactionsDefersRunningHeavyWarm(t *testing.T) {
 	require.Equal(t, 2, commit(5*time.Second), "already in the block: sender's next nonce applied")
 	adopted = nil
 
-	// Warm finished: apply.
+	// The warm was stopped before it finished: still skipped.
 	setRunning(false)
+	require.Equal(t, 0, commit(5*time.Second), "warm not finished: skipped")
+	require.True(t, queuedHashes(w.heavyWarm)[txs[0].Hash()], "warm not finished: queued again")
+
+	// Warm finished: apply.
+	startWarm(w.heavyWarm, txs[0])
+	endWarm(w.heavyWarm, txs[0], warmDone, 0)
 	require.Equal(t, 2, commit(5*time.Second), "warm done: applied")
 }
 
@@ -484,6 +684,8 @@ func TestHeavyWarmConfigDefaults(t *testing.T) {
 		queue:     DefaultConfig.HeavyWarmQueue,
 		perSender: DefaultConfig.HeavyWarmPerSender,
 		maxRun:    heavyWarmMaxRun,
+		maxTotal:  heavyWarmMaxTotal,
+		maxWait:   heavyWarmMaxWait,
 	}
 	// Zero and negative values fall back to the defaults.
 	require.Equal(t, want, heavyWarmConfigFrom(&Config{}))
@@ -491,7 +693,7 @@ func TestHeavyWarmConfigDefaults(t *testing.T) {
 
 	// Set values are kept, including 1 (the smallest valid value).
 	got := heavyWarmConfigFrom(&Config{HeavyWarmGas: 7, HeavyWarmWorkers: 1, HeavyWarmQueue: 1, HeavyWarmPerSender: 1})
-	require.Equal(t, heavyWarmConfig{gas: 7, workers: 1, queue: 1, perSender: 1, maxRun: heavyWarmMaxRun}, got)
+	require.Equal(t, heavyWarmConfig{gas: 7, workers: 1, queue: 1, perSender: 1, maxRun: heavyWarmMaxRun, maxTotal: heavyWarmMaxTotal, maxWait: heavyWarmMaxWait}, got)
 }
 
 func TestHeavyWarmEqualTipsPopOldestFirst(t *testing.T) {

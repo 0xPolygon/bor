@@ -160,7 +160,7 @@ type Config struct {
 
 	// Heavy-tx warmer: execute heavy pool txs once on arrival so their state
 	// is cached before a build applies them (see heavy_warm.go).
-	HeavyWarm          bool   // Enable the heavy-tx warmer and the builder's late-tx rule
+	HeavyWarm          bool   // Warm heavy txs, and let the builder run one only once it is warm
 	HeavyWarmGas       uint64 // Minimum gas limit of a heavy tx
 	HeavyWarmWorkers   int    // Concurrent warm runs
 	HeavyWarmQueue     int    // Max queued warms (lowest fee evicted first)

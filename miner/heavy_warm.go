@@ -10,6 +10,7 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/lru"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/state"
@@ -32,35 +33,25 @@ import (
 // pebble and OS page cache) now hold the state the transaction reads, so
 // the builder's later apply is served from memory.
 //
-// The builder side is shouldDefer: while a transaction's warm is queued or
-// running, the builder skips it for the current pass and retries on a later
-// pass. There is no time limit on the skip: applying the tx cold while its
-// warm is still pending is exactly the case that empties a block. The skip
-// ends when the warm finishes, is cancelled at heavyWarmMaxRun, or the item
-// leaves the queue (evicted or gone). A transaction with no pending warm
-// (never queued, dropped, or already warmed) is applied normally. The
-// builder only defers under continuous building (a sequencer refreshing the
-// block from the pool, see worker.heavyDeferAllowed), so a deferred
-// transaction normally lands later in the same block; one deferred near the
-// end of the block moves to the next block, where it is applied warm.
-// Skipping a tx also skips its sender's later nonces for that pass, like any
-// other Pop.
+// The rule for the builder is strict: a heavy transaction runs only after a warm
+// of it finished (or the block prefetcher ran it in full). Anything else is
+// skipped, and queued if it is not queued yet, e.g. because there was no room when
+// it arrived. A warm that was stopped at heavyWarmMaxRun is queued again. It is
+// not lost: its reads are cached, so the next one gets further. Skipping a tx also
+// skips its sender's later nonces for that pass, like any other Pop.
 //
-// The queue serves the highest tip first, but an item that has waited longer
-// than heavyWarmMaxQueueWait goes first (oldest first). Because the builder
-// skips a tx while its warm is queued, a steady stream of higher-tip heavy txs
-// could otherwise keep a lower-tip tx out of blocks for as long as it lasts.
+//	readyNot --warm finished--> readyYes --slow in the builder--> readyNot
+//	   |                                                            |
+//	   +--warmed or waited too long, warm error, slow again---------+--> readyLast
 //
-// Aging bounds the order, not the wait. This is a deliberate trade-off: a
-// queued heavy tx is delayed, never applied cold. Under a backlog the builder,
-// which applies txs one by one, would be in a worse state than the parallel
-// warmer, and a cold heavy tx can run into the build deadline and be dropped
-// anyway (or empty the block when it is first). The worst-case wait is about
-// heavyWarmQueue * heavyWarmMaxRun / workers (256 * 2s / 4 = ~128s) and needs
-// a full queue of warms that each run to the cap. In that case a higher tip
-// does not jump aged items, and the sender's later nonces wait as well. It
-// costs late inclusion of some heavy txs, never empty blocks. Watch the
-// worker/heavywarm/queue gauge and the queuewait timer.
+// A transaction that can't be made ready is not refused. It is readyLast: tried
+// after everything else in the block, with the time that is left, so it can't
+// keep others out. See fillHeavyLast.
+//
+// The queue serves transactions that were not warmed yet first, then the highest
+// tip. An item that has waited longer than heavyWarmMaxQueueWait goes before
+// both, oldest first, so neither can be passed over forever. Short runs and this
+// order share the workers fairly between transactions.
 //
 // Warms only run while the worker is mining: when it stops, the workers drop
 // the queue. Right before each run the fee cap and the effective tip are
@@ -68,15 +59,40 @@ import (
 // the builder's pending filter.
 
 const (
-	// heavyWarmMaxRun cancels a warm run that takes longer than this, so
-	// one slow transaction cannot hold a worker (or its own deferral)
-	// forever. The reads done before the cancel still warmed the caches.
+	// heavyWarmMaxRun stops a warm run that takes longer than this, so that
+	// others get their turn. It is not the limit for the transaction: the next
+	// run continues from what this one cached.
 	heavyWarmMaxRun = 2 * time.Second
 
+	// heavyWarmMaxTotal is how long a transaction is warmed over all its runs.
+	// Reading the state of the largest transaction from a slow disk fits in it.
+	heavyWarmMaxTotal = 30 * time.Second
+
+	// heavyWarmMaxWait is how long the builder skips a transaction, for
+	// whatever reason, before it is tried last.
+	heavyWarmMaxWait = 60 * time.Second
+
+	// heavyWarmTTL is how long a finished warm counts. Its state may have been
+	// evicted from the caches later.
+	heavyWarmTTL = 2 * time.Minute
+
+	// heavySlowRun is the time from which a run that the build deadline
+	// stopped is held against the transaction. A warm one is far below it.
+	heavySlowRun = 200 * time.Millisecond
+
+	// heavyMaxSlowRuns is how many of those make a transaction readyLast.
+	heavyMaxSlowRuns = 2
+
+	// heavyWarmPoolCheck is how often a running warm checks that its
+	// transaction is still in the pool.
+	heavyWarmPoolCheck = 50 * time.Millisecond
+
+	// heavyWarmRecords bounds the memory of the warmer. The transaction that was
+	// used the longest time ago is forgotten first and starts over.
+	heavyWarmRecords = 8192
+
 	// heavyWarmMaxQueueWait is how long a queued warm can be passed over by
-	// higher tips. After it, the item is warmed before any newer one, so
-	// its deferral is bounded by this plus the older items ahead of it (see
-	// the trade-off note above).
+	// others. After it, the item is warmed before any newer one.
 	heavyWarmMaxQueueWait = 2 * time.Second
 
 	heavyWarmTxChanSize = 4096
@@ -98,6 +114,7 @@ var (
 	heavyWarmQueueWaitTimer  = metrics.NewRegisteredTimer("worker/heavywarm/queuewait", nil)
 	heavyWarmQueueGauge      = metrics.NewRegisteredGauge("worker/heavywarm/queue", nil)
 	heavyWarmDeferredMeter   = metrics.NewRegisteredMeter("worker/heavywarm/deferred", nil)
+	heavyWarmLastMeter       = metrics.NewRegisteredMeter("worker/heavywarm/last", nil)
 )
 
 // warmChain is the part of the blockchain the warmer reads.
@@ -120,6 +137,26 @@ type heavyWarmConfig struct {
 	queue     int           // max queued (not yet running) warms
 	perSender int           // max queued + running warms per sender
 	maxRun    time.Duration // a warm run is cancelled after this
+	maxTotal  time.Duration // max warm time of a tx over all runs
+	maxWait   time.Duration // max time the builder skips a tx
+}
+
+// readiness is what the builder does with a heavy transaction.
+type readiness uint8
+
+const (
+	readyNot  readiness = iota // skip it, its warm did not finish yet
+	readyYes                   // run it
+	readyLast                  // run it after everything else in the block
+)
+
+// warmRecord is what is remembered about a heavy transaction.
+type warmRecord struct {
+	firstSkip time.Time     // when the builder skipped it first
+	warmedAt  time.Time     // when its last warm finished, zero if it is not warm
+	spent     time.Duration // warm time over all runs
+	slowRuns  int           // runs in the builder that hit the deadline and were slow
+	last      bool          // readyLast, for good
 }
 
 func heavyWarmConfigFrom(c *Config) heavyWarmConfig {
@@ -129,6 +166,8 @@ func heavyWarmConfigFrom(c *Config) heavyWarmConfig {
 		queue:     c.HeavyWarmQueue,
 		perSender: c.HeavyWarmPerSender,
 		maxRun:    heavyWarmMaxRun,
+		maxTotal:  heavyWarmMaxTotal,
+		maxWait:   heavyWarmMaxWait,
 	}
 	if hc.gas == 0 {
 		hc.gas = DefaultConfig.HeavyWarmGas
@@ -152,15 +191,20 @@ type warmItem struct {
 	tip      *uint256.Int // effective tip at the next base fee: queue priority
 	seq      uint64       // arrival order, tie-break for equal tips
 	queuedAt time.Time
-	index    int // position in warmHeap
+	again    bool // it was warmed before, without finishing
+	index    int  // position in warmHeap
 }
 
-// warmHeap is a max-heap on (tip, -seq): highest tip first, then oldest.
+// warmHeap is a max-heap on (!again, tip, -seq): first runs before further ones,
+// then the highest tip, then the oldest.
 type warmHeap []*warmItem
 
 func (h warmHeap) Len() int { return len(h) }
 
 func (h warmHeap) Less(i, j int) bool {
+	if h[i].again != h[j].again {
+		return h[j].again
+	}
 	if c := h[i].tip.Cmp(h[j].tip); c != 0 {
 		return c > 0
 	}
@@ -190,7 +234,7 @@ func (h *warmHeap) Pop() any {
 }
 
 // heavyWarmer warms heavy pool transactions on arrival. A nil *heavyWarmer is
-// valid and disabled: shouldDefer always returns false.
+// valid and disabled: every transaction is ready.
 type heavyWarmer struct {
 	cfg         heavyWarmConfig
 	chainConfig *params.ChainConfig
@@ -206,6 +250,7 @@ type heavyWarmer struct {
 	queued  map[common.Hash]*warmItem
 	running map[common.Hash]time.Time
 	senders map[common.Address]int // queued + running per sender
+	records lru.BasicLRU[common.Hash, *warmRecord]
 	seq     uint64
 
 	txsCh chan core.NewTxsEvent
@@ -227,6 +272,7 @@ func newHeavyWarmer(cfg heavyWarmConfig, chainConfig *params.ChainConfig, chain 
 		queued:      make(map[common.Hash]*warmItem),
 		running:     make(map[common.Hash]time.Time),
 		senders:     make(map[common.Address]int),
+		records:     lru.NewBasicLRU[common.Hash, *warmRecord](heavyWarmRecords),
 		quit:        make(chan struct{}),
 	}
 	w.cond = sync.NewCond(&w.mu)
@@ -367,10 +413,12 @@ func (w *heavyWarmer) offer(tx *types.Transaction, baseFee *big.Int, signer type
 		heavyWarmDropSenderMeter.Mark(1)
 		return
 	}
+	record, known := w.records.Peek(hash)
+	again := known && record.spent > 0
 	if len(w.queue) >= w.cfg.queue {
-		// Full: evict the lowest-priority item only if tx pays more.
+		// Full: evict the lowest-priority item only if tx goes before it.
 		low := w.lowest()
-		if low == nil || low.tip.Cmp(tip) >= 0 {
+		if low == nil || (again && !low.again) || (again == low.again && low.tip.Cmp(tip) >= 0) {
 			heavyWarmDropFullMeter.Mark(1)
 			return
 		}
@@ -381,13 +429,31 @@ func (w *heavyWarmer) offer(tx *types.Transaction, baseFee *big.Int, signer type
 	}
 
 	w.seq++
-	it := &warmItem{tx: tx, from: from, tip: tip, seq: w.seq, queuedAt: time.Now()}
+	it := &warmItem{tx: tx, from: from, tip: tip, seq: w.seq, queuedAt: time.Now(), again: again}
 	heap.Push(&w.queue, it)
 	w.queued[hash] = it
 	w.senders[from]++
 	heavyWarmQueuedMeter.Mark(1)
 	heavyWarmQueueGauge.Update(int64(len(w.queue)))
 	w.cond.Signal()
+}
+
+// requeueLocked queues it again after its warm was stopped, and reports whether it
+// did. The item keeps its sender slot then. If the queue is full, the builder
+// offers the transaction again when it gets to it. Caller holds mu.
+func (w *heavyWarmer) requeueLocked(it *warmItem) bool {
+	hash := it.tx.Hash()
+	if w.closed || w.recordLocked(hash).last || len(w.queue) >= w.cfg.queue {
+		return false
+	}
+	w.seq++
+	it.seq, it.queuedAt, it.again = w.seq, time.Now(), true
+	heap.Push(&w.queue, it)
+	w.queued[hash] = it
+	heavyWarmQueueGauge.Update(int64(len(w.queue)))
+	w.cond.Signal()
+
+	return true
 }
 
 // lowest returns the queued item with the lowest priority. Linear scan over
@@ -470,11 +536,15 @@ func (w *heavyWarmer) workLoop() {
 		w.mu.Unlock()
 
 		heavyWarmQueueWaitTimer.UpdateSince(it.queuedAt)
-		w.warm(it.tx)
+		start := time.Now()
+		outcome := w.warm(it.tx)
 
 		w.mu.Lock()
+		w.recordWarmLocked(hash, outcome, time.Since(start))
 		delete(w.running, hash)
-		w.releaseSender(it.from)
+		if outcome != warmCancelled || !w.requeueLocked(it) {
+			w.releaseSender(it.from)
+		}
 		w.mu.Unlock()
 
 		if w.onWarmed != nil {
@@ -541,11 +611,16 @@ func (w *heavyWarmer) warm(tx *types.Transaction) (outcome warmOutcome) {
 	evm := vm.NewEVM(core.NewEVMBlockContext(header, w.chain, &header.Coinbase), st, w.chainConfig, vm.Config{NoBaseFee: true})
 	timer, stopped := cancelAfter(evm, w.cfg.maxRun)
 	defer timer.Stop()
+	gone := w.cancelWhenGone(evm, stopped, tx.Hash())
+	defer gone() // a panic must not leave the checks running
 
 	_, err = core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(header.GasLimit))
 	heavyWarmRunTimer.UpdateSince(start)
 
 	switch {
+	case gone():
+		heavyWarmGoneMeter.Mark(1)
+		return warmGone
 	case stopped.Load():
 		heavyWarmCancelledMeter.Mark(1)
 		return warmCancelled
@@ -572,6 +647,45 @@ func cancelAfter(evm *vm.EVM, d time.Duration) (*time.Timer, *atomic.Bool) {
 	return timer, stopped
 }
 
+// cancelWhenGone stops the run of evm, through the flag that cancelAfter
+// returned, once the transaction is not in the pool anymore, because it was
+// included or replaced. The returned function ends the checks and reports whether
+// that happened. It has to be called, and can be called again.
+func (w *heavyWarmer) cancelWhenGone(evm *vm.EVM, stopped *atomic.Bool, hash common.Hash) func() bool {
+	quit, done := make(chan struct{}), make(chan struct{})
+	stop := sync.OnceFunc(func() { close(quit) })
+	gone := false
+
+	go func() {
+		defer close(done)
+
+		ticker := time.NewTicker(heavyWarmPoolCheck)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-quit:
+				return
+			case <-ticker.C:
+				if !w.pool.Has(hash) {
+					gone = true
+					stopped.Store(true)
+					evm.Cancel()
+
+					return
+				}
+			}
+		}
+	}()
+
+	return func() bool {
+		stop()
+		<-done
+
+		return gone
+	}
+}
+
 // includable reports whether the block after the head could take tx: fee cap
 // at least the base fee and effective tip at least the miner tip (the
 // builder's pending filter).
@@ -592,28 +706,126 @@ func (w *heavyWarmer) includable(tx *types.Transaction, header *types.Header) bo
 	return overflow || !t.Lt(minTip)
 }
 
-// pending reports whether hash has a warm queued or running now.
-func (w *heavyWarmer) pending(hash common.Hash) bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+// recordLocked returns the record of hash and creates it if there is none.
+// Caller holds mu.
+func (w *heavyWarmer) recordLocked(hash common.Hash) *warmRecord {
+	record, ok := w.records.Get(hash)
+	if !ok {
+		record = new(warmRecord)
+		w.records.Add(hash, record)
+	}
 
+	return record
+}
+
+// makeLastLocked makes the transaction of record readyLast. Caller holds mu.
+func (w *heavyWarmer) makeLastLocked(record *warmRecord) {
+	if !record.last {
+		record.last = true
+		heavyWarmLastMeter.Mark(1)
+	}
+}
+
+// recordWarmLocked notes how a warm of hash ended. Caller holds mu.
+func (w *heavyWarmer) recordWarmLocked(hash common.Hash, outcome warmOutcome, elapsed time.Duration) {
+	if outcome == warmGone {
+		w.records.Remove(hash)
+		return
+	}
+	record := w.recordLocked(hash)
+
+	switch outcome {
+	case warmDone:
+		record.warmedAt = time.Now()
+	case warmCancelled:
+		record.spent += elapsed
+		if record.spent >= w.cfg.maxTotal {
+			w.makeLastLocked(record)
+		}
+	case warmError:
+		// It would fail again.
+		w.makeLastLocked(record)
+	}
+}
+
+// pendingLocked reports whether hash has a warm queued or running now. Caller
+// holds mu.
+func (w *heavyWarmer) pendingLocked(hash common.Hash) bool {
 	if _, ok := w.queued[hash]; ok {
 		return true
 	}
 	_, ok := w.running[hash]
+
 	return ok
 }
 
-// shouldDefer is the builder's late-tx rule: skip a heavy tx for this pass
-// while its warm is queued or running. A tx with no pending warm (never
-// queued, dropped, finished or cancelled) is never delayed.
-func (w *heavyWarmer) shouldDefer(tx *types.Transaction) bool {
+// pending is pendingLocked for callers that don't hold mu.
+func (w *heavyWarmer) pending(hash common.Hash) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return w.pendingLocked(hash)
+}
+
+// readiness reports what the builder should do with tx in the block with the
+// given header. prefetched tells that the block prefetcher ran it in full. If tx
+// is not ready and no warm is pending, it is queued for one.
+func (w *heavyWarmer) readiness(tx *types.Transaction, header *types.Header, signer types.Signer, prefetched bool) readiness {
 	if w == nil || tx.Gas() < w.cfg.gas {
-		return false
+		return readyYes
 	}
-	if !w.pending(tx.Hash()) {
-		return false
+	ready, pending := w.lookup(tx.Hash(), prefetched)
+	if ready == readyNot {
+		heavyWarmDeferredMeter.Mark(1)
+
+		if !pending {
+			w.offer(tx, header.BaseFee, signer, w.minTip())
+		}
 	}
-	heavyWarmDeferredMeter.Mark(1)
-	return true
+
+	return ready
+}
+
+// lookup returns the readiness of hash and whether a warm of it is pending.
+func (w *heavyWarmer) lookup(hash common.Hash, prefetched bool) (ready readiness, pending bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	record := w.recordLocked(hash)
+
+	switch {
+	case record.last:
+		return readyLast, false
+	case prefetched, !record.warmedAt.IsZero() && time.Since(record.warmedAt) < heavyWarmTTL:
+		return readyYes, false
+	case record.firstSkip.IsZero():
+		record.firstSkip = time.Now()
+	case time.Since(record.firstSkip) >= w.cfg.maxWait:
+		w.makeLastLocked(record)
+		return readyLast, false
+	}
+
+	return readyNot, w.pendingLocked(hash)
+}
+
+// interrupted notes that the build deadline stopped tx after it ran for the
+// given time. It has to be warmed again: either the warm read other state than
+// the builder, or that state was evicted. If it keeps being slow, a warm does
+// not help.
+func (w *heavyWarmer) interrupted(tx *types.Transaction, elapsed time.Duration) {
+	if w == nil || tx.Gas() < w.cfg.gas {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	record := w.recordLocked(tx.Hash())
+	record.warmedAt = time.Time{}
+
+	if elapsed >= heavySlowRun {
+		record.slowRuns++
+		if record.slowRuns >= heavyMaxSlowRuns {
+			w.makeLastLocked(record)
+		}
+	}
 }

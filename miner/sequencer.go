@@ -76,7 +76,11 @@ func (w *worker) fillBlock(interrupt *atomic.Int32, work *environment, genParams
 
 	poll := w.sequencerPoll(work.header.Number)
 	if poll <= 0 || work.sequencerMuted {
-		return w.fillTransactions(interrupt, work, genParams)
+		if err := w.fillTransactions(interrupt, work, genParams); err != nil {
+			return err
+		}
+
+		return w.fillHeavyLast(interrupt, work, genParams)
 	}
 
 	return w.fillUntilAnnounce(interrupt, work, genParams, poll)
@@ -254,6 +258,23 @@ func (w *worker) sequencerPoll(number *big.Int) time.Duration {
 	return w.sequencer.RefreshInterval()
 }
 
+// heavyLastWindow is how long before the end of a block that is filled in passes
+// the heavy transactions that can't be warmed are tried.
+const heavyLastWindow = 350 * time.Millisecond
+
+// fillHeavyLast tries the heavy transactions that can't be warmed, if the passes
+// before it left any. They may use up the time that is left, so everything else
+// that was waiting has to be in the block by now.
+func (w *worker) fillHeavyLast(interrupt *atomic.Int32, work *environment, genParams *generateParams) error {
+	if !work.heavyLast || work.inHeavyLast {
+		return nil
+	}
+	work.inHeavyLast = true
+	defer func() { work.inHeavyLast, work.heavyLast = false, false }()
+
+	return w.fillTransactions(interrupt, work, genParams)
+}
+
 // fillUntilAnnounce fills the block immediately, then keeps re-snapshotting
 // the txpool until sealMargin before the block's announce time.
 // Already-committed transactions are skipped by the nonce checks inside
@@ -264,14 +285,29 @@ func (w *worker) fillUntilAnnounce(interrupt *atomic.Int32, work *environment, g
 		return err
 	}
 
+	triedLast := false
+
 	for {
 		remaining := time.Until(work.header.GetActualTime()) - sealMargin
 		if remaining <= 0 {
 			return nil
 		}
 
+		wait := min(remaining, poll)
+		if work.heavyLast && !triedLast {
+			if remaining <= heavyLastWindow {
+				triedLast = true
+				if err := w.fillHeavyLast(interrupt, work, genParams); err != nil {
+					return err
+				}
+
+				continue
+			}
+			wait = min(wait, remaining-heavyLastWindow)
+		}
+
 		sleepStart := time.Now()
-		time.Sleep(min(remaining, poll))
+		time.Sleep(wait)
 		work.fill.idle += time.Since(sleepStart)
 
 		if err := w.haltFill(interrupt, work.header.Number); err != nil {

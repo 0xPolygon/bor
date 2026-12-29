@@ -297,6 +297,9 @@ type environment struct {
 	// snapshot.
 	sequencerMuted bool
 
+	heavyLast   bool // a heavy tx was left for the end of the block, see fillHeavyLast
+	inHeavyLast bool // the block is at that point
+
 	// Readers with stats tracking for metrics reporting
 	prefetchReader state.ReaderWithStats
 	processReader  state.ReaderWithStats
@@ -869,35 +872,27 @@ func (w *worker) close() {
 	w.heavyWarm.stop()
 }
 
-// heavyDeferAllowed reports whether the builder may skip a heavy tx whose
-// warm is running: only under continuous building, where later refresh
-// passes re-offer it. On the one-shot fill path a skip would cost the tx
-// (and its sender's later nonces) the whole block for no gain.
+// skipHeavyTx reports whether tx, sent by from, must not run now: it is heavy
+// and not warm yet, or it has to wait for the end of the block. A tx whose nonce
+// is already used in this block (e.g. seeded from an adopted window) must reach
+// the nonce check, which steps over it and keeps its sender's later txs.
 //
-// Under continuous building the skip is allowed up to the end of the block:
-// near the deadline a skipped tx moves to the next block (applied warm), while
-// applying it cold there gets it killed by the deadline after wasting the
-// tail of the fill window (measured on the shadow clone: all 17 kills with
-// the warmer on were such late cold applies).
-func (w *worker) heavyDeferAllowed(env *environment) bool {
-	if w.heavyWarm == nil || env.sequencerMuted {
+// This is only for blocks that this node seals. Snapshots of the pending block
+// have no later pass or block in which a skipped transaction could run.
+func (w *worker) skipHeavyTx(env *environment, tx *types.Transaction, from common.Address) bool {
+	if w.heavyWarm == nil || env.sequencerMuted || !w.IsRunning() || tx.Nonce() < env.state.GetNonce(from) {
 		return false
 	}
 
-	return w.sequencerPoll(env.header.Number) > 0
-}
-
-// deferHeavyTx reports whether tx, sent by from, must wait for its pending
-// warm. Two cases do not wait: a tx the block prefetcher already ran in full
-// is warm (an interrupted prefetch run is not recorded as a success), and a tx
-// whose nonce is already used in this block (e.g. seeded from an adopted
-// window) must reach the nonce check, which steps over it and keeps its
-// sender's later txs.
-func (w *worker) deferHeavyTx(env *environment, tx *types.Transaction, from common.Address) bool {
-	// shouldDefer goes last: it counts the skip in the deferred meter.
-	return !prefetchedInFull(env, tx.Hash()) &&
-		tx.Nonce() >= env.state.GetNonce(from) &&
-		w.heavyWarm.shouldDefer(tx)
+	switch w.heavyWarm.readiness(tx, env.header, env.signer, prefetchedInFull(env, tx.Hash())) {
+	case readyYes:
+		return false
+	case readyLast:
+		env.heavyLast = true
+		return !env.inHeavyLast
+	default:
+		return true
+	}
 }
 
 // prefetchedInFull reports whether the block prefetcher ran hash to the end
@@ -1985,14 +1980,11 @@ mainloop:
 			txs.Pop()
 			continue
 		}
-		// Late-tx rule: a heavy tx whose warm is queued or running is
-		// skipped for this pass (with the rest of its sender's txs, like any
-		// Pop) so a later pass applies it warm. A heavy tx is never applied
-		// cold while its own warm is pending: that cold apply is what runs
-		// into the deadline and empties the block. heavyDeferAllowed limits
-		// skipping to continuous building.
-		if w.heavyDeferAllowed(env) && w.deferHeavyTx(env, tx, from) {
-			log.Trace("Deferring heavy transaction while its warm is pending", "hash", ltx.Hash)
+		// A heavy tx only runs warm: cold, it can run into the deadline and
+		// empty the block. Skipping it skips the rest of its sender's txs for
+		// this pass too, like any Pop.
+		if w.skipHeavyTx(env, tx, from) {
+			log.Trace("Skipping heavy transaction, it is not ready", "hash", ltx.Hash)
 			txs.Pop()
 
 			continue
@@ -2074,6 +2066,7 @@ mainloop:
 				}
 			}
 			log.Debug("Transaction interrupted due to timeout", "hash", ltx.Hash, "err", err)
+			w.heavyWarm.interrupted(tx, txDuration)
 			txs.Pop()
 
 		default:
