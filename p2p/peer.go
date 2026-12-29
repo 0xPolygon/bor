@@ -105,12 +105,13 @@ type PeerEvent struct {
 
 // Peer represents a connected remote node.
 type Peer struct {
-	rw       *conn
-	running  map[string]*protoRW
-	log      log.Logger
-	created  mclock.AbsTime
-	clock    mclock.Clock
-	activity *peerpolicy.ConnectionActivity
+	rw         *conn
+	running    map[string]*protoRW
+	log        log.Logger
+	created    mclock.AbsTime
+	clock      mclock.Clock
+	activity   *peerpolicy.ConnectionActivity
+	activityMu sync.Mutex
 
 	wg       sync.WaitGroup
 	protoErr chan error
@@ -122,6 +123,12 @@ type Peer struct {
 	// events receives message send / receive events if set
 	events   *event.Feed
 	testPipe *MsgPipeRW // for testing
+
+	// Set before protocols start; nil for standalone peers.
+	bulkPool *bulkBufferPool
+
+	bulkBudget     *bulkBufferBudget
+	bulkBudgetOnce sync.Once
 }
 
 // NewPeer returns a peer for testing purposes.
@@ -215,6 +222,11 @@ func (p *Peer) Disconnect(reason DiscReason) {
 	case p.disc <- reason:
 	case <-p.closed:
 	}
+}
+
+// Done is closed when the peer connection is shutting down.
+func (p *Peer) Done() <-chan struct{} {
+	return p.closed
 }
 
 // String implements fmt.Stringer.
@@ -441,12 +453,7 @@ func (p *Peer) handle(msg Msg) error {
 		if err != nil {
 			return fmt.Errorf("msg code out of range: %v", msg.Code)
 		}
-		now := p.clock.Now()
-		if proto.canContribute(msg.Code) {
-			msg.ReceivedSequence = p.activity.ObserveData(now)
-		} else {
-			msg.ReceivedSequence = p.activity.Observe(now, proto.Name != "eth")
-		}
+		msg.ReceivedSequence = p.observeProtocol(proto, msg.Code-proto.offset)
 		if metrics.Enabled() {
 			m := fmt.Sprintf("%s/%s/%d/%#02x", ingressMeterName, proto.Name, proto.Version, msg.Code-proto.offset)
 			metrics.GetOrRegisterMeter(m, nil).Mark(int64(msg.meterSize))
@@ -520,9 +527,24 @@ outer:
 	return result
 }
 
+func (p *Peer) bulkBuffers() *bulkBufferBudget {
+	// Admission and protocol startup must use the same per-peer allowance.
+	p.bulkBudgetOnce.Do(func() {
+		if p.bulkPool != nil {
+			p.bulkBudget = p.bulkPool.newBudget()
+		} else {
+			p.bulkBudget = newBulkBufferBudget()
+		}
+	})
+	return p.bulkBudget
+}
+
 func (p *Peer) startProtocols(writeStart <-chan struct{}, writeErr chan<- error) {
 	p.wg.Add(len(p.running))
+	buffers := p.bulkBuffers()
 	for _, proto := range p.running {
+		proto.owner = p
+		proto.buffers = buffers
 		proto.closed = p.closed
 		proto.wstart = writeStart
 		proto.werr = writeErr
@@ -558,16 +580,39 @@ func (p *Peer) getProto(code uint64) (*protoRW, error) {
 
 type protoRW struct {
 	Protocol
-	in     chan Msg        // receives read messages
-	closed <-chan struct{} // receives when peer is shutting down
-	wstart <-chan struct{} // receives when write may start
-	werr   chan<- error    // for write results
-	offset uint64
-	w      MsgWriter
+	owner   *Peer
+	in      chan Msg        // receives read messages
+	closed  <-chan struct{} // receives when peer is shutting down
+	wstart  <-chan struct{} // receives when write may start
+	werr    chan<- error    // for write results
+	offset  uint64
+	w       MsgWriter
+	buffers *bulkBufferBudget
 }
 
-func (rw *protoRW) canContribute(code uint64) bool {
-	return rw.Name == "eth" && rw.CanContribute != nil && rw.CanContribute(code-rw.offset)
+// RLPx and the independent protocol lanes share one activity sequence. Keep
+// timestamps and contribution markers ordered with their sequence numbers.
+func (p *Peer) observeProtocol(proto *protoRW, code uint64) uint64 {
+	p.activityMu.Lock()
+	defer p.activityMu.Unlock()
+	now := p.clock.Now()
+	if proto.Name == "eth" && proto.CanContribute != nil && proto.CanContribute(code) {
+		return p.activity.ObserveData(now)
+	}
+	return p.activity.Observe(now, proto.Name != "eth")
+}
+
+func (rw *protoRW) bulkBuffers() *bulkBufferBudget { return rw.buffers }
+
+func (rw *protoRW) Done() <-chan struct{} {
+	return rw.closed
+}
+
+func (rw *protoRW) reportWriteError(err error) {
+	select {
+	case rw.werr <- err:
+	case <-rw.closed:
+	}
 }
 
 func (rw *protoRW) WriteMsg(msg Msg) (err error) {
@@ -586,7 +631,7 @@ func (rw *protoRW) WriteMsg(msg Msg) (err error) {
 		// shutdown if the error is non-nil and unblock the next write
 		// otherwise. The calling protocol code should exit for errors
 		// as well but we don't want to rely on that.
-		rw.werr <- err
+		rw.reportWriteError(err)
 	case <-rw.closed:
 		err = ErrShuttingDown
 	}

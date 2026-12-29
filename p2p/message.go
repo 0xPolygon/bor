@@ -305,15 +305,7 @@ func (ev *msgEventer) ReadMsg() (Msg, error) {
 		return msg, err
 	}
 
-	ev.feed.Send(&PeerEvent{
-		Type:          PeerEventTypeMsgRecv,
-		Peer:          ev.peerID,
-		Protocol:      ev.Protocol,
-		MsgCode:       &msg.Code,
-		MsgSize:       &msg.Size,
-		LocalAddress:  ev.localAddress,
-		RemoteAddress: ev.remoteAddress,
-	})
+	ev.emit(PeerEventTypeMsgRecv, msg)
 
 	return msg, nil
 }
@@ -326,8 +318,13 @@ func (ev *msgEventer) WriteMsg(msg Msg) error {
 		return err
 	}
 
+	ev.emit(PeerEventTypeMsgSend, msg)
+	return nil
+}
+
+func (ev *msgEventer) emit(kind PeerEventType, msg Msg) {
 	ev.feed.Send(&PeerEvent{
-		Type:          PeerEventTypeMsgSend,
+		Type:          kind,
 		Peer:          ev.peerID,
 		Protocol:      ev.Protocol,
 		MsgCode:       &msg.Code,
@@ -335,8 +332,6 @@ func (ev *msgEventer) WriteMsg(msg Msg) error {
 		LocalAddress:  ev.localAddress,
 		RemoteAddress: ev.remoteAddress,
 	})
-
-	return nil
 }
 
 // Close closes the underlying MsgReadWriter if it implements the io.Closer
@@ -347,4 +342,21 @@ func (ev *msgEventer) Close() error {
 	}
 
 	return nil
+}
+
+func (ev *msgEventer) Done() <-chan struct{} {
+	if rw, ok := ev.MsgReadWriter.(interface{ Done() <-chan struct{} }); ok {
+		return rw.Done()
+	}
+	return nil
+}
+
+func (ev *msgEventer) reportWriteError(err error) {
+	if rw, ok := ev.MsgReadWriter.(interface{ reportWriteError(error) }); ok {
+		rw.reportWriteError(err)
+	}
+}
+
+func (ev *msgEventer) bulkBuffers() *bulkBufferBudget {
+	return bulkBuffersFor(ev.MsgReadWriter)
 }

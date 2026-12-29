@@ -4,6 +4,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/eth/protocols/eth"
@@ -64,30 +66,21 @@ func TestBlockRangeUpdateWithUnreadPeer(t *testing.T) {
 		t.Fatal("chain import did not finish while the peer was not reading")
 	}
 
-	updates := make(chan uint64, len(blocks))
+	// The handshake starts the routed reader, which owns the message pipe.
+	// Resume reads through the peer so it can consume the queued update.
+	readErr := make(chan error, 1)
 	go func() {
-		for {
-			msg, err := p2pSrc.ReadMsg()
-			if err != nil {
-				return
-			}
-			var update eth.BlockRangeUpdatePacket
-			if msg.Code == eth.BlockRangeUpdateMsg && msg.Decode(&update) == nil {
-				updates <- update.LatestBlock
-			}
-			msg.Discard()
-		}
+		readErr <- eth.Handle((*ethHandler)(handler.handler), src)
 	}()
+
 	head := handler.chain.CurrentBlock().Number.Uint64()
-	for latest := uint64(0); head-latest >= 32; {
-		select {
-		case next := <-updates:
-			if next <= latest {
-				t.Fatalf("block range update went back from %d to %d", latest, next)
-			}
-			latest = next
-		case <-time.After(10 * time.Second):
-			t.Fatalf("no current block range update: latest %d, head %d", latest, head)
-		}
+	require.Eventually(t, func() bool {
+		update := src.BlockRange()
+		return update != nil && update.LatestBlock <= head && head-update.LatestBlock < 32
+	}, 10*time.Second, 10*time.Millisecond, "no current block range update at head %d", head)
+	select {
+	case err := <-readErr:
+		t.Fatalf("range reader stopped: %v", err)
+	default:
 	}
 }
