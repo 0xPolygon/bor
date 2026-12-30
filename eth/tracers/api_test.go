@@ -245,6 +245,15 @@ func (b *prunedTestBackend) StateAtTransaction(_ context.Context, _ *types.Block
 	return nil, vm.BlockContext{}, nil, nil, errStateNotFound
 }
 
+// uncappedTestBackend wraps testBackend and doesn't limit the gas of a call.
+type uncappedTestBackend struct {
+	*testBackend
+}
+
+func (b *uncappedTestBackend) RPCGasCap() uint64 {
+	return 0
+}
+
 type stateTracer struct {
 	Balance map[common.Address]*hexutil.Big
 	Nonce   map[common.Address]hexutil.Uint64
@@ -261,6 +270,7 @@ func newStateTracer(ctx *Context, cfg json.RawMessage, chainCfg *params.ChainCon
 		GetResult: func() (json.RawMessage, error) {
 			return json.Marshal(t)
 		},
+		Stop: func(error) {},
 		Hooks: &tracing.Hooks{
 			OnBalanceChange: func(addr common.Address, prev, new *big.Int, reason tracing.BalanceChangeReason) {
 				t.Balance[addr] = (*hexutil.Big)(new)
@@ -334,6 +344,36 @@ func TestStateHooks(t *testing.T) {
 	expected := `{"Balance":{"0x00000000000000000000000000000000deadbeef":"0x3e8","0x71562b71999873db5b286df957af199ec94617f7":"0xde0975924ed6f90"},"Nonce":{"0x71562b71999873db5b286df957af199ec94617f7":"0x3"},"Storage":{"0x00000000000000000000000000000000deadbeef":{"0x0000000000000000000000000000000000000000000000000000000000000000":"0x000000000000000000000000000000000000000000000000000000000000002a"}}}`
 	if expected != fmt.Sprintf("%s", res) {
 		t.Fatalf("unexpected trace result: have %s want %s", res, expected)
+	}
+}
+
+// TestTraceTimeout checks that a trace which exceeds its timeout is ended and returns
+// an error.
+func TestTraceTimeout(t *testing.T) {
+	loop := common.HexToAddress("0xc0de")
+	backend := newTestBackend(t, 0, &core.Genesis{
+		Alloc: types.GenesisAlloc{
+			loop: {Code: []byte{byte(vm.JUMPDEST), byte(vm.PUSH1), 0x0, byte(vm.JUMP)}},
+		},
+	}, nil)
+	defer backend.teardown()
+	api := NewAPI(&uncappedTestBackend{backend})
+
+	// Without the timeout, the loop would run for seconds with that much gas
+	gas, timeout := hexutil.Uint64(1_000_000_000), "10ms"
+	for _, tc := range []struct{ tracer, config string }{
+		{"keccak256PreimageTracer", ""},
+		{"muxTracer", `{"keccak256PreimageTracer":{}}`},
+	} {
+		config := &TraceCallConfig{TraceConfig: TraceConfig{
+			Tracer:       &tc.tracer,
+			TracerConfig: json.RawMessage(tc.config),
+			Timeout:      &timeout,
+		}}
+		_, err := api.TraceCall(t.Context(), ethapi.TransactionArgs{To: &loop, Gas: &gas}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber), config)
+		if err == nil || err.Error() != "execution timeout" {
+			t.Errorf("%s: error mismatch, want execution timeout, have %v", tc.tracer, err)
+		}
 	}
 }
 
