@@ -72,7 +72,9 @@ type TxPool struct {
 	subpools []SubPool // List of subpools for specialized transaction handling
 	chain    BlockChain
 
-	stateLock sync.RWMutex   // The lock for protecting state instance
+	// stateLock protects the state instance. Readers need it exclusively as well,
+	// because a StateDB caches the accounts it loads.
+	stateLock sync.Mutex
 	state     *state.StateDB // Current state at the blockchain head
 
 	subs event.SubscriptionScope // Subscription scope to unsubscribe all on shutdown
@@ -499,8 +501,8 @@ func (p *TxPool) Nonce(addr common.Address) uint64 {
 	if p == nil {
 		return 0
 	}
-	p.stateLock.RLock()
-	defer p.stateLock.RUnlock()
+	p.stateLock.Lock()
+	defer p.stateLock.Unlock()
 
 	return p.state.GetNonce(addr)
 }

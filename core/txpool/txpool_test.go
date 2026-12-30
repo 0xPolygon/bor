@@ -4,6 +4,7 @@ import (
 	"math/big"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
@@ -175,14 +176,72 @@ func TestSetSpeculativeState(t *testing.T) {
 
 	pool.SetSpeculativeState(header, statedb)
 
-	pool.stateLock.RLock()
+	pool.stateLock.Lock()
 	aggregatedState := pool.state
-	pool.stateLock.RUnlock()
+	pool.stateLock.Unlock()
 	if aggregatedState != statedb {
 		t.Fatal("aggregator did not retain speculative state")
 	}
 	if setter.head != header || setter.state != statedb {
 		t.Fatal("speculative state was not forwarded to supporting subpool")
+	}
+}
+
+// blockingTestReader holds every account read until the test releases it. The
+// nonce of an account is the first byte of its address.
+type blockingTestReader struct {
+	state.Reader
+	started chan struct{}
+	release chan struct{}
+}
+
+func (r *blockingTestReader) Account(addr common.Address) (*types.StateAccount, error) {
+	r.started <- struct{}{}
+	<-r.release
+
+	account := types.NewEmptyStateAccount()
+	account.Nonce = uint64(addr[0])
+	return account, nil
+}
+
+// TestNonceSerializesStateReads checks that concurrent Nonce calls take turns on
+// the pool's state. A StateDB caches the accounts it loads, so two reads at the
+// same time would write the same maps.
+func TestNonceSerializesStateReads(t *testing.T) {
+	reader := &blockingTestReader{started: make(chan struct{}), release: make(chan struct{})}
+	statedb, err := state.NewWithReader(types.EmptyRootHash, state.NewDatabaseForTesting(), reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := &TxPool{state: statedb}
+	nonce := func(addr common.Address) <-chan uint64 {
+		result := make(chan uint64, 1)
+		go func() { result <- pool.Nonce(addr) }()
+		return result
+	}
+
+	first := nonce(common.Address{1})
+	<-reader.started
+	second := nonce(common.Address{2})
+	select {
+	case <-reader.started:
+		t.Fatal("second state read started before the first one finished")
+	case <-time.After(100 * time.Millisecond):
+		// A slow machine can hide an overlap here, but not make the test fail.
+	}
+
+	reader.release <- struct{}{}
+	if got := <-first; got != 1 {
+		t.Fatalf("nonce of the first account = %d, want 1", got)
+	}
+	select {
+	case <-reader.started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("second state read did not start after the first one finished")
+	}
+	reader.release <- struct{}{}
+	if got := <-second; got != 2 {
+		t.Fatalf("nonce of the second account = %d, want 2", got)
 	}
 }
 
