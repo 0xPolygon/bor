@@ -11,6 +11,12 @@ import (
 	"github.com/ethereum/go-ethereum/log"
 )
 
+// snapshotTempPrefix prefixes the temporary directory that fastcache's
+// SaveToFileConcurrent writes a snapshot into before renaming it to the
+// snapshot path. fastcache does not export this name: it is the one used as of
+// fastcache v1.13.0, so recheck it when upgrading fastcache.
+const snapshotTempPrefix = "fastcache.tmp."
+
 func saveSnapshotConcurrent(cache *fastcache.Cache, path string) error {
 	return cache.SaveToFileConcurrent(path, 4)
 }
@@ -34,8 +40,9 @@ func removeSnapshots(journalDir string) error {
 
 // removeUnconfiguredSnapshots deletes the snapshots of addresses that are no
 // longer configured, so dropping an address does not leave its (possibly
-// multi-GB) snapshot behind forever. Only entries named exactly as
-// snapshotPath names them are considered; failures are logged.
+// multi-GB) snapshot behind forever. It also deletes the leftovers of
+// interrupted saves. Only entries named exactly as snapshotPath or fastcache
+// name them are considered; failures are logged.
 func removeUnconfiguredSnapshots(journalDir string, addressCacheSizes map[common.Address]int) {
 	dir := snapshotDir(journalDir)
 	entries, err := os.ReadDir(dir)
@@ -60,6 +67,26 @@ func removeUnconfiguredSnapshots(journalDir string, addressCacheSizes map[common
 			continue
 		}
 		log.Info("Removed unconfigured address cache snapshot", "path", path)
+	}
+	removeInterruptedSaves(dir, entries)
+}
+
+// removeInterruptedSaves deletes, among the entries of the snapshot directory
+// dir, the temporary directories of saves that were killed before their final
+// rename. fastcache never removes them, and each can be as large as an address
+// cache. No save can be in progress here: caches are only persisted when the
+// database closes.
+func removeInterruptedSaves(dir string, entries []os.DirEntry) {
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), snapshotTempPrefix) {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		if err := os.RemoveAll(path); err != nil {
+			log.Warn("Failed to remove interrupted address cache snapshot save", "path", path, "err", err)
+			continue
+		}
+		log.Info("Removed interrupted address cache snapshot save", "path", path)
 	}
 }
 
