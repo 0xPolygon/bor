@@ -178,9 +178,9 @@ func requestWitnessPage(peer WitnessPeer, hash common.Hash, page uint64) ([]byte
 			return nil, 0, false
 		}
 		// The wit dispatcher (see dispatchResponse in wit/dispatcher.go)
-		// blocks the peer's response-handling goroutine on res.Done until
-		// the recipient signals receipt. That goroutine is the same one
-		// draining the peer's per-protocol read channel — leaving it
+		// blocks the peer's response-handling goroutine until the recipient
+		// signals receipt on res.Done or closes the request. That goroutine
+		// is the same one draining the peer's per-protocol read channel — leaving it
 		// blocked here head-of-line-blocks the peer's whole connection
 		// (every subprotocol is demuxed off one shared TCP stream), not
 		// just this witness fetch. Matches the existing correct pattern in

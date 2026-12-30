@@ -136,7 +136,7 @@ func (p *Peer) dispatchResponse(res *Response, metadata func() interface{}) erro
 		fail: make(chan error),
 	}
 	res.recv = time.Now()
-	res.Done = make(chan error)
+	res.Done = make(chan error, 1) // buffered, the reader may have stopped waiting for it
 
 	select {
 	case p.resDispatch <- resOp:
@@ -163,9 +163,21 @@ func (p *Peer) dispatchResponse(res *Response, metadata func() interface{}) erro
 			// for fresh cancellations too
 			select {
 			case res.Req.sink <- res:
-				return <-res.Done // Response delivered, return any errors
+				// Response delivered, wait until it's handled. The receiver may also
+				// close the request without signalling Done, so don't wait for that
+				// alone. Nothing else is read from the peer in the meantime.
+				select {
+				case err := <-res.Done:
+					return err // Response handled, return any errors
+				case <-res.Req.cancel:
+					return nil // Request cancelled, response not needed anymore
+				case <-p.term:
+					return errDisconnected
+				}
 			case <-res.Req.cancel:
 				return nil // Request cancelled, silently discard response
+			case <-p.term:
+				return errDisconnected
 			}
 		}
 
