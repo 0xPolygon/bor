@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"sync"
 	"sync/atomic"
@@ -184,6 +185,7 @@ func TestRecoverMissingStatelessCodeHonorsCancel(t *testing.T) {
 type fakeStatelessChain struct {
 	BlockChain
 	results []error
+	index   int // returned along with every error
 	calls   int
 }
 
@@ -191,7 +193,7 @@ func (f *fakeStatelessChain) InsertChainStateless(types.Blocks, []*stateless.Wit
 	i := f.calls
 	f.calls++
 	if i < len(f.results) {
-		return 0, f.results[i]
+		return f.index, f.results[i]
 	}
 	return 0, nil
 }
@@ -495,6 +497,59 @@ func TestImportBlockResultsStateless(t *testing.T) {
 				}
 			case <-time.After(5 * time.Second):
 				t.Fatal("import did not return after the stop signal")
+			}
+		})
+	}
+}
+
+// importFailureLog keeps the attributes of the last logged stateless import failure.
+type importFailureLog struct {
+	slog.Handler
+	attrs map[string]any
+}
+
+func (h *importFailureLog) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *importFailureLog) Handle(_ context.Context, record slog.Record) error {
+	if record.Message == "Stateless block import failed" {
+		h.attrs = make(map[string]any)
+		record.Attrs(func(attr slog.Attr) bool { h.attrs[attr.Key] = attr.Value.Any(); return true })
+	}
+	return nil
+}
+
+// TestImportBlockResultsStatelessFailureIndex checks that a failed import is
+// reported as an invalid body whatever index the importer returns, and that the
+// log names the failing block only if the index is within the batch. It swaps
+// the global logger, so it must not run in parallel.
+func TestImportBlockResultsStatelessFailureIndex(t *testing.T) {
+	results := []*fetchResult{
+		{Header: &types.Header{Number: big.NewInt(1)}},
+		{Header: &types.Header{Number: big.NewInt(2)}},
+	}
+
+	for _, tc := range []struct {
+		index int
+		hash  any // logged block hash, nil if the index is outside the batch
+	}{
+		{-1, nil},
+		{0, results[0].Header.Hash()},
+		{1, results[1].Header.Hash()},
+		{2, nil},
+	} {
+		t.Run(fmt.Sprint(tc.index), func(t *testing.T) {
+			capture := &importFailureLog{Handler: log.DiscardHandler()}
+			previous := log.Root()
+			log.SetDefault(log.NewLogger(capture))
+			defer log.SetDefault(previous)
+
+			boom := errors.New("boom")
+			d, _ := newHealDownloader(t, &fakeStatelessChain{results: []error{boom}, index: tc.index}, false)
+			if err := d.importBlockResultsStateless(results); !errors.Is(err, errInvalidBody) {
+				t.Fatalf("expected errInvalidBody for a failed import, got %v", err)
+			}
+			if capture.attrs["index"] != int64(tc.index) || capture.attrs["hash"] != tc.hash || capture.attrs["err"] != boom {
+				t.Fatalf("unexpected log attributes %v, want index %d, hash %v", capture.attrs, tc.index, tc.hash)
 			}
 		})
 	}
