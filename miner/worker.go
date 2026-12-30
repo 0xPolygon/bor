@@ -297,6 +297,9 @@ type environment struct {
 	// snapshot.
 	sequencerMuted bool
 
+	heavyLast   bool // a heavy tx was left for the end of the block, see fillHeavyLast
+	inHeavyLast bool // the block is at that point
+
 	// Readers with stats tracking for metrics reporting
 	prefetchReader state.ReaderWithStats
 	processReader  state.ReaderWithStats
@@ -606,6 +609,8 @@ type worker struct {
 	speculativeWorkCh chan *speculativeWorkReq
 
 	stallWatch *producerStallWatch // Reports when this node, as the span producer, stops announcing blocks
+
+	heavyWarm *heavyWarmer // Warms heavy pool txs on arrival; nil when disabled
 }
 
 //nolint:staticcheck
@@ -677,6 +682,11 @@ func newWorker(config *Config, chainConfig *params.ChainConfig, engine consensus
 	}
 
 	worker.newpayloadTimeout = newpayloadTimeout
+
+	if config.HeavyWarm {
+		worker.heavyWarm = newHeavyWarmer(heavyWarmConfigFrom(config), chainConfig, worker.chain, eth.TxPool(), worker.minerTip, worker.IsRunning)
+		worker.heavyWarm.start()
+	}
 
 	worker.wg.Add(4)
 
@@ -859,6 +869,49 @@ func (w *worker) close() {
 	close(w.exitCh)
 	w.wg.Wait()
 	w.prefetchWg.Wait()
+	w.heavyWarm.stop()
+}
+
+// skipHeavyTx reports whether tx, sent by from, must not run now: it is heavy
+// and not warm yet, or it has to wait for the end of the block. A tx whose nonce
+// is already used in this block (e.g. seeded from an adopted window) must reach
+// the nonce check, which steps over it and keeps its sender's later txs.
+//
+// This is only for blocks that this node seals. Snapshots of the pending block
+// have no later pass or block in which a skipped transaction could run.
+func (w *worker) skipHeavyTx(env *environment, tx *types.Transaction, from common.Address) bool {
+	if w.heavyWarm == nil || env.sequencerMuted || !w.IsRunning() || tx.Nonce() < env.state.GetNonce(from) {
+		return false
+	}
+
+	switch w.heavyWarm.readiness(tx, env.header, env.signer, prefetchedInFull(env, tx.Hash())) {
+	case readyYes:
+		return false
+	case readyLast:
+		env.heavyLast = true
+		return !env.inHeavyLast
+	default:
+		return true
+	}
+}
+
+// prefetchedInFull reports whether the block prefetcher ran hash to the end
+// for this build, so its state is already warm.
+func prefetchedInFull(env *environment, hash common.Hash) bool {
+	if env.prefetchedTxHashes == nil {
+		return false
+	}
+	_, ok := env.prefetchedTxHashes.Load(hash)
+
+	return ok
+}
+
+// minerTip returns the current minimum miner tip.
+func (w *worker) minerTip() *uint256.Int {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+
+	return w.tip
 }
 
 // recalcRecommit recalculates the resubmitting interval upon feedback.
@@ -1927,6 +1980,15 @@ mainloop:
 			txs.Pop()
 			continue
 		}
+		// A heavy tx only runs warm: cold, it can run into the deadline and
+		// empty the block. Skipping it skips the rest of its sender's txs for
+		// this pass too, like any Pop.
+		if w.skipHeavyTx(env, tx, from) {
+			log.Trace("Skipping heavy transaction, it is not ready", "hash", ltx.Hash)
+			txs.Pop()
+
+			continue
+		}
 		// Start executing the transaction
 		lastCommitStart = time.Now()
 		lastTxHash = tx.Hash()
@@ -2004,6 +2066,7 @@ mainloop:
 				}
 			}
 			log.Debug("Transaction interrupted due to timeout", "hash", ltx.Hash, "err", err)
+			w.heavyWarm.interrupted(tx, txDuration)
 			txs.Pop()
 
 		default:

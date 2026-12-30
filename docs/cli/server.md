@@ -438,6 +438,16 @@ The ```bor server``` command runs the Bor client.
 
 - ```miner.gasprice```: Minimum gas price for mining a transaction (default: 25000000000)
 
+- ```miner.heavywarm```: Execute heavy pool transactions ahead of the block builder to cache their state, and only let the builder run one once that finished (one that can't be finished runs last in the block) (default: true)
+
+- ```miner.heavywarm.gas```: Minimum gas limit of a transaction warmed by miner.heavywarm (0 = default) (default: 2000000)
+
+- ```miner.heavywarm.persender```: Maximum number of queued and running heavy-transaction warms per sender (default: 4)
+
+- ```miner.heavywarm.queue```: Maximum number of queued heavy-transaction warms (lowest fee evicted first) (default: 256)
+
+- ```miner.heavywarm.workers```: Number of concurrent heavy-transaction warm runs (default: 4)
+
 - ```miner.interruptcommit```: Interrupt block commit when block creation time is passed (default: true)
 
 - ```miner.prefetch```: Enable transaction prefetching from the pool during block building (default: false)

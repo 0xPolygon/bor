@@ -222,6 +222,9 @@ type EVM struct {
 	// checks it on every opcode across all call depths (Call, DelegateCall,
 	// StaticCall, CallCode, Create). Use SetInterrupt to configure.
 	interrupt *atomic.Bool
+
+	// interrupted is set when any call frame was cut by interrupt.
+	interrupted bool
 }
 
 // SetInterrupt sets the block-building interrupt flag that is checked on every
@@ -229,6 +232,14 @@ type EVM struct {
 // transaction execution when the block building deadline is reached.
 func (evm *EVM) SetInterrupt(interrupt *atomic.Bool) {
 	evm.interrupt = interrupt
+}
+
+// Interrupted reports whether any call frame run by this EVM was cut by the
+// interrupt flag. The result of a run does not always show it: if the flag is
+// cleared while a nested call unwinds, the outer frame carries on. It stays
+// true for the life of the EVM and must be read from the goroutine running it.
+func (evm *EVM) Interrupted() bool {
+	return evm.interrupted
 }
 
 // NewEVM constructs an EVM instance with the supplied block context, state

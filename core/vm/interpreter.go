@@ -223,6 +223,7 @@ func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte
 	for {
 		// Check for the flag to interrupt block building on timeout.
 		if interrupt.Load() {
+			evm.interrupted = true
 			opcodeCommitInterruptCounter.Inc(1)
 			return nil, ErrInterrupt
 		}
