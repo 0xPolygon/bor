@@ -375,8 +375,10 @@ func (p *ethPeer) RequestWitnessesWithVerification(hashes []common.Hash, dlResCh
 
 		// Ensure all underlying wit requests are closed when the adapter exits.
 		// The concurrent fetcher only has *eth.Request and can't close wit requests.
+		// wrapperReq only holds the initial ones. Later pages and retries are added
+		// to witReqs while the download runs, but not after witReqResCh was closed.
 		defer func() {
-			for _, witReq := range wrapperReq.witReqs {
+			for _, witReq := range witReqs {
 				witReq.Close()
 			}
 		}()
@@ -757,6 +759,14 @@ func (p *ethPeer) doWitnessRequest(
 ) error {
 	p.witPeer.Peer.Log().Debug("RequestWitnesses building a wit request", "peer", p.ID(), "hash", hash, "page", page)
 	witReqSem <- 1
+	select {
+	case <-cancel:
+		// Cancelling the download frees the slots too. Don't request more pages
+		// then, the cleanup has to wait until all requests are sent.
+		<-witReqSem
+		return nil
+	default:
+	}
 	witResCh := make(chan *wit.Response)
 	request := []wit.WitnessPageRequest{{Hash: hash, Page: page}}
 	witReq, err := p.witPeer.Peer.RequestWitness(request, witResCh)

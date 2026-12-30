@@ -127,7 +127,7 @@ func (f *doneSignalingWitnessPeer) RequestWitness(reqs []wit.WitnessPageRequest,
 	page := reqs[0].Page
 	f.requested = append(f.requested, page)
 	data := f.pages[page]
-	done := make(chan error) // unbuffered, exactly like dispatchResponse's real one
+	done := make(chan error, 1) // buffered by one, exactly like dispatchResponse's real one
 	go func() {
 		select {
 		case <-done:
@@ -214,7 +214,7 @@ type malformedDoneSignalingWitnessPeer struct {
 func (f *malformedDoneSignalingWitnessPeer) RequestWitness(reqs []wit.WitnessPageRequest, sink chan *wit.Response) (*wit.Request, error) {
 	page := reqs[0].Page
 	f.requested = append(f.requested, page)
-	done := make(chan error) // unbuffered, exactly like dispatchResponse's real one
+	done := make(chan error, 1) // buffered by one, exactly like dispatchResponse's real one
 	go func() {
 		select {
 		case <-done:

@@ -2097,6 +2097,75 @@ func TestRequestWitnesses_LeakFixes(t *testing.T) {
 	})
 }
 
+// TestRequestWitnesses_CancelClosesAllRequests cancels a download, as callers also do
+// on a timeout, while an initial request and those for later pages are open. The peer
+// may still answer them, so all have to be closed: a response to an open request that
+// nobody takes keeps the peer from being read.
+func TestRequestWitnesses_CancelClosesAllRequests(t *testing.T) {
+	remote, local := p2p.MsgPipe()
+	defer remote.Close()
+	peer := wit.NewPeer(wit.WIT1, p2p.NewPeer(enode.ID{0x01}, "test-peer", nil), local, log.New())
+	defer peer.Close()
+
+	handled := make(chan error, 1)
+	go func() { handled <- wit.Handle(nil, peer) }()
+
+	// The remote side answers the first page of one witness only
+	unanswered, paged := common.Hash{0x01}, common.Hash{0x02}
+	open := make(chan uint64, 1+maxRelayFetchPages)
+	go func() {
+		for {
+			msg, err := remote.ReadMsg()
+			if err != nil {
+				return
+			}
+			var req wit.GetWitnessPacket
+			if err := msg.Decode(&req); err != nil {
+				return
+			}
+			if req.WitnessPages[0] != (wit.WitnessPageRequest{Hash: paged, Page: 0}) {
+				open <- req.RequestId
+				continue
+			}
+			p2p.Send(remote, wit.MsgWitness, &wit.WitnessPacketRLPPacket{
+				RequestId:             req.RequestId,
+				WitnessPacketResponse: []wit.WitnessPageResponse{{Hash: paged, Page: 0, TotalPages: maxRelayFetchPages, Data: []byte{0x01}}},
+			})
+		}
+	}()
+
+	p, _ := testPeer(t)
+	p.witPeer = &witPeer{Peer: peer}
+	req, err := p.RequestWitnesses([]common.Hash{unanswered, paged}, make(chan *eth.Response))
+	require.NoError(t, err)
+
+	timeout := time.After(10 * time.Second)
+	var late []uint64
+	for range DefaultConcurrentRequestsPerPeer {
+		select {
+		case id := <-open:
+			late = append(late, id)
+		case <-timeout:
+			t.Fatal("timed out waiting for the requests")
+		}
+	}
+	require.NoError(t, req.Close())
+
+	go func() {
+		for _, id := range late {
+			p2p.Send(remote, wit.MsgWitness, &wit.WitnessPacketRLPPacket{RequestId: id})
+		}
+		remote.Close()
+	}()
+	select {
+	case err := <-handled:
+		require.ErrorIs(t, err, p2p.ErrPipeClosed)
+	case <-timeout:
+		t.Fatal("a late response is still waiting for its receiver")
+	}
+	require.Empty(t, open, "pages were requested after the cancellation")
+}
+
 func TestWitnessPageWithinServeLimits(t *testing.T) {
 	tests := []struct {
 		name       string
