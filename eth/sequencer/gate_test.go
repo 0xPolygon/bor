@@ -615,7 +615,11 @@ func TestRejectedSealRefusesInsteadOfTimingOutToBroadcast(t *testing.T) {
 		t.Fatal("an unrelated rejection lost the gate")
 	}
 
-	p.markGateLost(journalItem{kind: entrySeal, height: 2})
+	// The harness store takes this seal, so the rejection injected here is
+	// one the gate could disprove by reading the height back. Fail that
+	// fetch: a seal that cannot be inspected keeps the refusal.
+	p.read.setClient(&unfetchableConsumer{ConsumerServiceClient: p.read.client()})
+	p.markGateLost(gatedSealItem(t, p))
 
 	start := time.Now()
 
@@ -830,7 +834,7 @@ func TestContestedGateWaitsPastTheUncontestedBudget(t *testing.T) {
 	}
 
 	// The seal's own STALE is the verdict.
-	p.markGateLost(journalItem{kind: entrySeal, height: 2})
+	p.markGateLost(gatedSealItem(t, p))
 
 	select {
 	case v := <-verdicts:
