@@ -7,6 +7,7 @@ package sequencer
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,6 +20,7 @@ import (
 	pb "github.com/0xPolygon/sequence-store-proto/sequencestore/v1"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/log"
@@ -273,10 +275,11 @@ const gateVerifyTimeout = 250 * time.Millisecond
 // will ever import its block, and honoring it wedged production on a devnet
 // (the elected producer discarded its own valid block against a rotated-out
 // producer's store seal while the chain sat frozen a height below). A
-// verification that cannot complete in time proves nothing: the seal is
-// treated as unverifiable and keeps whatever verdict stood without it. The
-// abandoned call finishes on its own goroutine when heimdall recovers; the
-// gate's refusal cap bounds how many can pile up.
+// verification that cannot complete in time, or ends in an error that does
+// not prove the header invalid (see sealProvenInvalid), proves nothing: the
+// seal is treated as unverifiable and keeps whatever verdict stood without
+// it. The abandoned call finishes on its own goroutine when heimdall
+// recovers; the gate's refusal cap bounds how many can pile up.
 func (p *Publisher) sealConsensusInvalid(header *types.Header) bool {
 	if p.verifySeal == nil {
 		return false
@@ -296,6 +299,13 @@ func (p *Publisher) sealConsensusInvalid(header *types.Header) bool {
 		return false
 	}
 
+	if err != nil && !sealProvenInvalid(err) {
+		log.Warn("Sequencer seal verification inconclusive, treating the store seal as unverifiable",
+			"number", header.Number, "store", header.Hash(), "err", err)
+
+		return false
+	}
+
 	if err != nil {
 		gateUnknownCount.Inc(1)
 		log.Warn("Sequencer ignoring a consensus-invalid store seal",
@@ -303,6 +313,17 @@ func (p *Publisher) sealConsensusInvalid(header *types.Header) bool {
 	}
 
 	return err != nil
+}
+
+// sealProvenInvalid reports whether a seal verification error proves the
+// header can never be canonical. Any other error — an ancestor this node
+// lacks, a validator source it cannot reach or has not caught up with, a
+// clock it disagrees with — says only that this node could not tell. So does
+// a malformed seal, which the engine's error does not let a caller tell
+// apart: it keeps the refusal, and the cap bounds it.
+func sealProvenInvalid(err error) bool {
+	return errors.Is(err, consensus.ErrUnauthorizedSigner) ||
+		errors.Is(err, consensus.ErrInvalidNumber)
 }
 
 // markReachable records that the store answered a read. It deliberately

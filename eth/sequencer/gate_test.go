@@ -2,13 +2,14 @@ package sequencer
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/0xPolygon/sequence-store-proto/commitment"
 	pb "github.com/0xPolygon/sequence-store-proto/sequencestore/v1"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/miner"
 	"github.com/ethereum/go-ethereum/rlp"
@@ -21,7 +22,7 @@ const sealGateBudget = contestedGateTimeout
 
 // errUnauthorizedTestSigner stands in for the engine's "signer is not a part
 // of the producer set" rejection in gate tests.
-var errUnauthorizedTestSigner = errors.New("signer is not a part of the producer set")
+var errUnauthorizedTestSigner = fmt.Errorf("signer is not a part of the producer set: %w", consensus.ErrUnauthorizedSigner)
 
 // gateBlock builds and seals a block through the publisher, returning it for
 // ConfirmSeal. The window drains first, as the pre-seal barrier guarantees
