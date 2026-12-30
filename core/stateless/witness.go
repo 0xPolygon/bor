@@ -223,8 +223,8 @@ func (w *Witness) Copy() *Witness {
 
 // Root returns the pre-state root from the first header.
 //
-// Note, this method will panic in case of a bad witness (but RLP decoding will
-// sanitize it and fail before that).
+// Note, this method will panic if the witness has no headers. Decoding does not
+// check for that, so callers have to.
 func (w *Witness) Root() common.Hash {
 	return w.Headers[0].Root
 }
