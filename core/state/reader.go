@@ -422,6 +422,12 @@ func (r *trieReader) Storage(addr common.Address, key common.Hash) (common.Hash,
 	if cached, ok := r.storageCache.Load(cacheKey); ok {
 		return cached.(common.Hash), nil
 	}
+	if !r.concurrentEnabled {
+		// GetStorage resolves nodes inside the trie, so the lock has to cover
+		// the read as well and not only the opening of the trie.
+		r.lock.Lock()
+		defer r.lock.Unlock()
+	}
 	tr, err := r.subTrieFor(addr)
 	if err != nil {
 		return common.Hash{}, err
@@ -437,13 +443,12 @@ func (r *trieReader) Storage(addr common.Address, key common.Hash) (common.Hash,
 }
 
 // subTrieFor returns a Trie suitable for reading storage of addr. It
-// dispatches to the concurrent or locked path based on configuration.
+// dispatches to the concurrent or locked path based on configuration. On the
+// locked path the caller must hold r.lock until it is done with the trie.
 func (r *trieReader) subTrieFor(addr common.Address) (Trie, error) {
 	if r.concurrentEnabled {
 		return r.subTrieConcurrent(addr)
 	}
-	r.lock.Lock()
-	defer r.lock.Unlock()
 	return r.subTrieLocked(addr)
 }
 
