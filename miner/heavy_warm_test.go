@@ -193,10 +193,15 @@ func TestHeavyWarmReadiness(t *testing.T) {
 		require.Equal(t, readyLast, readinessOf(w, heavy))
 	})
 
-	t.Run("can't be warmed", func(t *testing.T) {
+	t.Run("a failed warm is tried again", func(t *testing.T) {
 		w := newReadinessWarmer(testWarmConfig())
 		endWarm(w, heavy, warmError, 0)
-		require.Equal(t, readyLast, readinessOf(w, heavy))
+		require.Equal(t, readyNot, readinessOf(w, heavy))
+		require.True(t, queuedHashes(w)[heavy.Hash()])
+
+		startWarm(w, heavy)
+		endWarm(w, heavy, warmDone, time.Second)
+		require.Equal(t, readyYes, readinessOf(w, heavy))
 	})
 
 	t.Run("left the pool", func(t *testing.T) {
@@ -836,4 +841,10 @@ func TestHeavyWarmOutcomes(t *testing.T) {
 	})
 	stub := newHeavyWarmer(testWarmConfig(), ethashChainConfig, backend.chain, hasAllPool{}, zeroTip, nil)
 	require.Equal(t, warmError, stub.warm(other))
+
+	// The sender can't pay for the gas: it does not run, so nothing is warm.
+	broke := types.MustSignNewTx(newKey(t), types.LatestSigner(ethashChainConfig), &types.LegacyTx{
+		To: &testUserAddress, Gas: params.TxGas, GasPrice: big.NewInt(10 * params.InitialBaseFee),
+	})
+	require.Equal(t, warmError, stub.warm(broke))
 }

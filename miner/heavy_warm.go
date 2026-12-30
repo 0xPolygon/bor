@@ -36,13 +36,14 @@ import (
 // The rule for the builder is strict: a heavy transaction runs only after a warm
 // of it finished (or the block prefetcher ran it in full). Anything else is
 // skipped, and queued if it is not queued yet, e.g. because there was no room when
-// it arrived. A warm that was stopped at heavyWarmMaxRun is queued again. It is
-// not lost: its reads are cached, so the next one gets further. Skipping a tx also
-// skips its sender's later nonces for that pass, like any other Pop.
+// it arrived, or because its warm failed. A warm that was stopped at
+// heavyWarmMaxRun is queued again. It is not lost: its reads are cached, so the
+// next one gets further. Skipping a tx also skips its sender's later nonces for
+// that pass, like any other Pop.
 //
 //	readyNot --warm finished--> readyYes --slow in the builder--> readyNot
 //	   |                                                            |
-//	   +--warmed or waited too long, warm error, slow again---------+--> readyLast
+//	   +--warmed or waited too long, slow again---------------------+--> readyLast
 //
 // A transaction that can't be made ready is not refused. It is readyLast: tried
 // after everything else in the block, with the time that is left, so it can't
@@ -557,10 +558,10 @@ func (w *heavyWarmer) workLoop() {
 type warmOutcome int
 
 const (
-	warmDone      warmOutcome = iota // ran to the end (a consensus error still warmed what it read)
+	warmDone      warmOutcome = iota // ran to the end, reverted or not
 	warmGone                         // tx left the pool before its turn
 	warmDropFee                      // the next block could no longer take tx
-	warmError                        // no state, no message, or a panic
+	warmError                        // could not run, or panicked
 	warmCancelled                    // stopped at maxRun
 )
 
@@ -625,9 +626,10 @@ func (w *heavyWarmer) warm(tx *types.Transaction) (outcome warmOutcome) {
 		heavyWarmCancelledMeter.Mark(1)
 		return warmCancelled
 	case err != nil:
-		// Consensus-level failure (e.g. balance too low for the gas). The
-		// reads done before it still warmed the caches.
+		// It did not run (e.g. balance too low for the gas), so its state is
+		// not warm.
 		heavyWarmErrorMeter.Mark(1)
+		return warmError
 	}
 	return warmDone
 }
@@ -742,10 +744,8 @@ func (w *heavyWarmer) recordWarmLocked(hash common.Hash, outcome warmOutcome, el
 		if record.spent >= w.cfg.maxTotal {
 			w.makeLastLocked(record)
 		}
-	case warmError:
-		// It would fail again.
-		w.makeLastLocked(record)
 	}
+	// Anything else leaves it not ready. The builder queues it again then.
 }
 
 // pendingLocked reports whether hash has a warm queued or running now. Caller
