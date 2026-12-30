@@ -32,6 +32,8 @@ func TestInsertChainStatelessVerifiesBeforeExecution(t *testing.T) {
 	tests := []struct {
 		name   string
 		failAt uint64
+		// noHeadersAt is the number of the block whose witness has no headers.
+		noHeadersAt uint64
 		// prepare may store or replace blocks before the stateless import.
 		prepare func(t *testing.T, chain *BlockChain, key *ecdsa.PrivateKey, blocks types.Blocks)
 		wantErr string
@@ -56,6 +58,7 @@ func TestInsertChainStatelessVerifiesBeforeExecution(t *testing.T) {
 			wantErr: "invalid block body",
 			wantN:   2,
 		},
+		{name: "witness without headers", noHeadersAt: 3, wantErr: "witness has no headers", wantN: 2},
 	}
 	for _, tt := range tests {
 		for _, parallel := range []bool{false, true} {
@@ -100,9 +103,13 @@ func TestInsertChainStatelessVerifiesBeforeExecution(t *testing.T) {
 				if tt.prepare != nil {
 					tt.prepare(t, chain, key, blocks)
 				}
+				if tt.noHeadersAt > 0 {
+					witnesses[tt.noHeadersAt-1].Headers = nil
+				}
 
 				n, err := chain.InsertChainStateless(blocks, witnesses)
 				require.ErrorContains(t, err, tt.wantErr)
+				require.Equal(t, tt.noHeadersAt > 0, errors.Is(err, stateless.ErrInvalidWitness))
 				require.Equal(t, tt.wantN, n)
 				require.Equal(t, int32(tt.wantN), executed.Load())
 				require.Equal(t, uint64(tt.wantN), chain.CurrentBlock().Number.Uint64())
@@ -134,6 +141,29 @@ func TestAwaitHeaderResults(t *testing.T) {
 			errs, firstBad := awaitHeaderResults(chans)
 			require.Equal(t, tt.results, errs)
 			require.Equal(t, tt.wantFirstBad, firstBad)
+		})
+	}
+}
+
+func TestProcessBlockWithWitnessesNoHeaders(t *testing.T) {
+	t.Parallel()
+
+	for mode, parallel := range map[string]bool{"sequential": false, "parallel": true} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+
+			chain, block, witness := createTestBlockAndWitness(t)
+			defer chain.Stop()
+			if parallel {
+				chain.ParallelStatelessImportEnable()
+			}
+			noHeaders := witness.Copy()
+			noHeaders.Headers = nil
+
+			_, _, err := chain.ProcessBlockWithWitnesses(block, noHeaders)
+			require.ErrorIs(t, err, stateless.ErrInvalidWitness)
+			_, _, err = chain.ProcessBlockWithWitnesses(block, witness)
+			require.NoError(t, err)
 		})
 	}
 }

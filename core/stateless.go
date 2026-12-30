@@ -60,6 +60,11 @@ func ExecuteStateless(config *params.ChainConfig, vmconfig vm.Config, block *typ
 	if block.ReceiptHash() != (common.Hash{}) {
 		log.Error("stateless runner received receipt root it's expected to calculate (faulty consensus client)", "block", block.Number())
 	}
+	// The pre-state root comes from the first header, so there has to be one.
+	// Parallel stateless import validates the witness only after execution.
+	if len(witness.Headers) == 0 {
+		return common.Hash{}, common.Hash{}, nil, nil, fmt.Errorf("%w: no headers", stateless.ErrInvalidWitness)
+	}
 	// Create and populate the state database to serve as the stateless backend
 	memdb := witness.MakeHashDB(diskdb)
 	db, err := state.New(witness.Root(), state.NewDatabase(triedb.NewDatabase(memdb, triedb.HashDefaults), nil))

@@ -6755,6 +6755,7 @@ func TestStatelessInsertChainInvalidInputs(t *testing.T) {
 
 				var err error
 				if isParallel {
+					chain.ParallelStatelessImportEnable()
 					stopHeaders, errChans := chain.prepareHeaderVerification(headers)
 					defer stopHeaders()
 					_, err = chain.insertChainStatelessParallel(blocks, witnesses, errChans, stats, stopHeaders)
