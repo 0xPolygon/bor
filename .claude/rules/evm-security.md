@@ -30,9 +30,9 @@ The EVM executes arbitrary smart contract code. Bugs in opcode implementation, g
    - Be gated behind a hard fork in `params.Rules`
    - Have a corresponding entry in `ActivePrecompiles` for the fork
    - Be initialized via the `init()` function in `core/vm/contracts.go`
-   - Be mirrored in other Polygon clients (Erigon) to avoid cross-client consensus splits
+   - Be called out in the PR when it changes behavior that third-party clients or tooling following Bor must reproduce
    
-   This has been a repeated source of production incidents — precompile changes without proper fork management or without corresponding Erigon changes cause network-level consensus failures.
+   This has been a repeated source of production incidents — precompile changes without proper fork management cause network-level consensus failures.
 
 5. **Memory expansion cost must be enforced** — memory gas cost follows a quadratic formula. Ensure expansion checks happen before the memory access, not after.
 
@@ -48,7 +48,7 @@ The EVM executes arbitrary smart contract code. Bugs in opcode implementation, g
 | Precompile added/removed/changed without fork gate in `params.Rules` | CRITICAL | Self | Premature activation → chain fork. Has caused production incidents. Code-level error. |
 | Precompile missing from `ActivePrecompiles` for the target fork | CRITICAL | Self | Precompile not accessible despite code being present |
 | Precompile not initialized via `init()` in `core/vm/contracts.go` | CRITICAL | Self | Nil map entry → panic or silent miss |
-| Precompile change without corresponding Erigon client update | CRITICAL | Self | Cross-client consensus split on Polygon network |
+| Precompile change that third-party clients must follow, not called out in the PR | HIGH | Self | Divergence for operators of other clients |
 | New opcode without fork activation gate | CRITICAL | Self | Premature activation → chain fork |
 | `interpreter.evm.StateDB` modified without gas charge | CRITICAL | RPC User/Proposer | Free state mutation — any contract call can exploit |
 | Stack bounds check missing for new opcode | HIGH | RPC User/Proposer | Stack underflow/overflow — malicious contract can trigger |
@@ -85,5 +85,5 @@ When adding, removing, or modifying a precompile:
 - [ ] `ActivePrecompiles` updated for the target fork in `core/vm/contracts.go`
 - [ ] Gas costs match the EIP specification
 - [ ] Output matches go-ethereum reference implementation
-- [ ] Corresponding change tracked/implemented in Erigon client
+- [ ] PR calls out the change if third-party clients or tooling must follow it
 - [ ] Test vectors cover activation boundary (block N-1 without, block N with)
