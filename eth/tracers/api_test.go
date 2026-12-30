@@ -48,7 +48,9 @@ import (
 	"github.com/ethereum/go-ethereum/internal/ethapi"
 	"github.com/ethereum/go-ethereum/internal/ethapi/override"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/stretchr/testify/require"
 )
 
 var (
@@ -1816,6 +1818,139 @@ func TestTraceBlockWithBasefee(t *testing.T) {
 		if string(have) != want {
 			t.Errorf("test %d, result mismatch\nhave: %v\nwant: %v\n", i, string(have), want)
 		}
+	}
+}
+
+// newMissingBaseFeeAPIs creates a chain with one block and returns that block and
+// a copy of it without a base fee, which is also stored as a bad block. London is
+// active in the block for the first API and starts one block later for the second.
+func newMissingBaseFeeAPIs(t *testing.T) (london, preLondon *API, block, noBaseFee *types.Block) {
+	t.Helper()
+
+	accounts := newAccounts(1)
+	genesis := &core.Genesis{
+		Config: params.TestChainConfig,
+		Alloc:  types.GenesisAlloc{accounts[0].addr: {Balance: big.NewInt(params.Ether)}},
+	}
+	backend := newTestBackend(t, 1, genesis, func(i int, b *core.BlockGen) {
+		tx, _ := types.SignTx(types.NewTx(&types.LegacyTx{
+			To:       &accounts[0].addr,
+			Gas:      params.TxGas,
+			GasPrice: b.BaseFee(),
+		}), types.HomesteadSigner{}, accounts[0].key)
+		b.AddTx(tx)
+	})
+	t.Cleanup(backend.teardown)
+
+	config := *params.TestChainConfig
+	config.LondonBlock = big.NewInt(2)
+	preLondonBackend := *backend
+	preLondonBackend.chainConfig = &config
+
+	block = backend.chain.GetBlockByNumber(1)
+	header := block.Header()
+	header.BaseFee = nil
+	noBaseFee = types.NewBlockWithHeader(header).WithBody(*block.Body())
+	rawdb.WriteBadBlock(backend.chaindb, noBaseFee)
+
+	return NewAPI(backend), NewAPI(&preLondonBackend), block, noBaseFee
+}
+
+// TestTraceBlockMissingBaseFee checks that a London block without a base fee is
+// rejected, whatever the tracer, while a block before London is still traced.
+func TestTraceBlockMissingBaseFee(t *testing.T) {
+	t.Parallel()
+
+	london, preLondon, block, noBaseFee := newMissingBaseFeeAPIs(t)
+	callTracer := "callTracer"
+	jsTracer := `{step: function() {}, fault: function() {}, result: function() { return "ok" }}`
+
+	for _, tracer := range []struct {
+		name   string
+		config *TraceConfig
+	}{
+		{"struct logger", nil},
+		{"native tracer", &TraceConfig{Tracer: &callTracer}},
+		{"JavaScript tracer", &TraceConfig{Tracer: &jsTracer}},
+	} {
+		for _, tc := range []struct {
+			name    string
+			api     *API
+			block   *types.Block
+			wantErr bool
+		}{
+			{"with base fee", london, block, false},
+			{"without base fee before London", preLondon, noBaseFee, false},
+			{"without base fee", london, noBaseFee, true},
+		} {
+			t.Run(tracer.name+"/"+tc.name, func(t *testing.T) {
+				blob, err := rlp.EncodeToBytes(tc.block)
+				require.NoError(t, err)
+
+				results, err := tc.api.TraceBlock(t.Context(), blob, tracer.config)
+				if tc.wantErr {
+					require.EqualError(t, err, "header is missing baseFee")
+					return
+				}
+				require.NoError(t, err)
+				require.Len(t, results, 1)
+				require.Empty(t, results[0].Error)
+			})
+		}
+	}
+}
+
+// TestTraceBadBlockMissingBaseFee checks the same for the methods that execute a
+// bad block, which has no base fee if that is why its header was rejected.
+func TestTraceBadBlockMissingBaseFee(t *testing.T) {
+	t.Parallel()
+
+	london, preLondon, _, noBaseFee := newMissingBaseFeeAPIs(t)
+
+	// All of them return one result per transaction.
+	trace := func(api *API) (int, error) {
+		results, err := api.TraceBadBlock(t.Context(), noBaseFee.Hash(), nil)
+		return len(results), err
+	}
+	intermediateRoots := func(api *API) (int, error) {
+		roots, err := api.IntermediateRoots(t.Context(), noBaseFee.Hash(), nil)
+		return len(roots), err
+	}
+	standardTrace := func(londonOverride *big.Int) func(*API) (int, error) {
+		config := &StdTraceConfig{Config: logger.Config{Overrides: &params.ChainConfig{LondonBlock: londonOverride}}}
+		return func(api *API) (int, error) {
+			files, err := api.StandardTraceBadBlockToFile(t.Context(), noBaseFee.Hash(), config)
+			for _, file := range files {
+				_ = os.Remove(file)
+			}
+			return len(files), err
+		}
+	}
+
+	for _, tc := range []struct {
+		name    string
+		api     *API
+		method  func(*API) (int, error)
+		wantErr bool
+	}{
+		{"trace before London", preLondon, trace, false},
+		{"trace", london, trace, true},
+		{"intermediate roots before London", preLondon, intermediateRoots, false},
+		{"intermediate roots", london, intermediateRoots, true},
+		{"standard trace before London", preLondon, standardTrace(nil), false},
+		{"standard trace", london, standardTrace(nil), true},
+		{"standard trace with London postponed", london, standardTrace(big.NewInt(2)), false},
+		{"standard trace with London enabled", preLondon, standardTrace(big.NewInt(1)), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			results, err := tc.method(tc.api)
+			if tc.wantErr {
+				require.EqualError(t, err, "header is missing baseFee")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, 1, results)
+		})
 	}
 }
 
