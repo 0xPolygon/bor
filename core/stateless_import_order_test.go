@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"errors"
 	"math/big"
+	"slices"
 	"sync/atomic"
 	"testing"
 
@@ -108,6 +109,59 @@ func TestInsertChainStatelessVerifiesBeforeExecution(t *testing.T) {
 				require.Equal(t, uint64(tt.wantN), chain.CurrentBlock().Number.Uint64())
 			})
 		}
+	}
+}
+
+// TestInsertChainStatelessFailingWitnessIndex checks that an import stopped by a
+// witness that does not fit its block returns the index of that block.
+func TestInsertChainStatelessFailingWitnessIndex(t *testing.T) {
+	t.Parallel()
+
+	gspec := &Genesis{Config: params.TestChainConfig}
+	_, blocks, _ := GenerateChainWithGenesis(gspec, ethash.NewFaker(), 3, nil)
+
+	full, err := NewBlockChain(rawdb.NewMemoryDatabase(), gspec, ethash.NewFaker(), DefaultConfig())
+	require.NoError(t, err)
+	defer full.Stop()
+	witnesses := make([]*stateless.Witness, len(blocks))
+	for i, blk := range blocks {
+		witnesses[i], _, err = full.insertChain(types.Blocks{blk}, true, true)
+		require.NoError(t, err)
+	}
+
+	tests := []struct {
+		name     string
+		parallel bool
+		known    bool // the blocks are already in the chain
+	}{
+		{name: "new blocks/sequential"},
+		{name: "new blocks/parallel", parallel: true},
+		// The parallel import does not check the witnesses of known blocks.
+		{name: "known blocks/sequential", known: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.Stateless = true
+			chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), gspec, ethash.NewFaker(), cfg)
+			require.NoError(t, err)
+			defer chain.Stop()
+			if tt.parallel {
+				chain.ParallelStatelessImportEnable()
+			}
+			if tt.known {
+				n, err := chain.InsertChainStateless(blocks, witnesses)
+				require.NoError(t, err)
+				require.Equal(t, len(blocks), n)
+			}
+			for i := range blocks {
+				broken := slices.Clone(witnesses)
+				broken[i] = corruptWitnessHeaders(witnesses[i])
+				n, err := chain.InsertChainStateless(blocks, broken)
+				require.ErrorIs(t, err, stateless.ErrInvalidWitness)
+				require.Equal(t, i, n)
+			}
+		})
 	}
 }
 

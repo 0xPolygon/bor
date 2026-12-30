@@ -3608,6 +3608,10 @@ func (bc *BlockChain) insertChainStatelessParallel(chain types.Blocks, witnesses
 	return int(processed.Load()), nil
 }
 
+// InsertChainStateless imports the given blocks by executing them against their
+// witnesses. It returns the number of processed blocks or, together with an
+// error, the index of the failing block. The index is 0 if the batch is rejected
+// as a whole, before any of its blocks is processed.
 func (bc *BlockChain) InsertChainStateless(chain types.Blocks, witnesses []*stateless.Witness) (int, error) {
 	// Sanity check that we have something meaningful to import
 	if len(chain) == 0 {
@@ -3715,7 +3719,8 @@ func (bc *BlockChain) insertChainStatelessSequential(chain types.Blocks, witness
 				headerReader = witnesses[i].HeaderReader()
 			}
 			if err := stateless.ValidateWitnessPreState(witnesses[i], headerReader, block.Header()); err != nil {
-				return int(processed.Load()), fmt.Errorf("post-import witness validation failed for block %d: %w", block.NumberU64(), err)
+				// The whole batch is counted by now, so processed is not the index of this block.
+				return i, fmt.Errorf("post-import witness validation failed for block %d: %w", block.NumberU64(), err)
 			}
 		}
 	}

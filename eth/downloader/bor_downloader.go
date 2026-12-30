@@ -2412,7 +2412,12 @@ func (d *Downloader) importBlockResultsStateless(results []*fetchResult) error {
 			return errCanceled
 		default:
 		}
-		log.Warn("Stateless block import failed", "index", index, "hash", blocks[index].Hash(), "err", err)
+		// The index only names the block in the log, so don't rely on it being within the batch.
+		if index >= 0 && index < len(blocks) {
+			log.Warn("Stateless block import failed", "index", index, "hash", blocks[index].Hash(), "err", err)
+		} else {
+			log.Warn("Stateless block import failed", "index", index, "err", err)
+		}
 		if errors.Is(err, core.ErrStateSyncProcessing) && !witnessCausedStatelessFailure(err) {
 			return err
 		}
