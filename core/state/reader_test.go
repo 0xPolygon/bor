@@ -17,6 +17,7 @@
 package state
 
 import (
+	"errors"
 	"fmt"
 	"math/big"
 	"sync"
@@ -26,6 +27,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/triedb"
+	"github.com/ethereum/go-ethereum/triedb/pathdb"
 	"github.com/holiman/uint256"
 )
 
@@ -411,4 +413,150 @@ func TestReaderWithCache_ConcurrentAccess(t *testing.T) {
 	// 1. RWMutex locking works correctly
 	// 2. First-writer-wins semantics are thread-safe
 	// 3. Concurrent reads and writes to the cache are safe
+}
+
+// TestTrieReader_ConcurrentStorage reads the slots of one contract from many
+// goroutines through a single trie reader. A read resolves nodes inside the
+// storage trie, so the reads must not overlap unless the trie supports it.
+func TestTrieReader_ConcurrentStorage(t *testing.T) {
+	for _, scheme := range []string{rawdb.HashScheme, rawdb.PathScheme} {
+		for _, concurrent := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/concurrent=%t", scheme, concurrent), func(t *testing.T) {
+				testTrieReaderConcurrentStorage(t, scheme, concurrent)
+			})
+		}
+	}
+}
+
+func testTrieReaderConcurrentStorage(t *testing.T, scheme string, concurrent bool) {
+	config := triedb.HashDefaults
+	if scheme == rawdb.PathScheme {
+		config = &triedb.Config{PathDB: pathdb.Defaults}
+	}
+	tdb := triedb.NewDatabase(rawdb.NewMemoryDatabase(), config)
+	defer tdb.Close()
+
+	state, err := New(types.EmptyRootHash, NewDatabase(tdb, nil))
+	if err != nil {
+		t.Fatalf("Failed to create state: %v", err)
+	}
+
+	// Every slot holds its own key
+	addr := common.HexToAddress("0x1111111111111111111111111111111111111111")
+	slots := make([]common.Hash, 2048)
+	for i := range slots {
+		slots[i] = common.BigToHash(big.NewInt(int64(i + 1)))
+		state.SetState(addr, slots[i], slots[i])
+	}
+	root, err := state.Commit(0, false, false)
+	if err != nil {
+		t.Fatalf("Failed to commit state: %v", err)
+	}
+
+	// Overlapping reads don't return a wrong value every time, but the race
+	// detector reports them in the first round.
+	rounds := 30
+	if raceEnabled {
+		rounds = 1
+	}
+	for round := 0; round < rounds && !t.Failed(); round++ {
+		// A fresh reader has no resolved nodes. The goroutines read the slots
+		// in the same order: one that falls behind is served from the cache and
+		// catches up, so they keep meeting at nodes that are being resolved.
+		reader, err := newTrieReader(root, tdb, nil)
+		if err != nil {
+			t.Fatalf("Failed to create reader: %v", err)
+		}
+		if concurrent {
+			reader.EnableConcurrentReads()
+		}
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for _, slot := range slots {
+					if got, err := reader.Storage(addr, slot); err != nil || got != slot {
+						t.Errorf("Round %d: slot %x: got %x, err %v", round, slot, got, err)
+						return
+					}
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+	}
+}
+
+// stubStorageTrie is a storage trie that answers reads with a function.
+type stubStorageTrie struct {
+	Trie
+	read func() ([]byte, error)
+}
+
+func (s *stubStorageTrie) GetStorage(common.Address, []byte) ([]byte, error) {
+	return s.read()
+}
+
+// TestTrieReader_StorageLock checks that the reader holds its lock while it
+// reads the trie, unless concurrent reads are enabled, and that the lock is free
+// after every call. Errors of the trie are passed on, only values are cached.
+func TestTrieReader_StorageLock(t *testing.T) {
+	var (
+		addr    = common.HexToAddress("0x1111111111111111111111111111111111111111")
+		slot    = common.HexToHash("0x01")
+		value   = common.HexToHash("0xabcd")
+		errRead = errors.New("trie read failed")
+	)
+	for _, concurrent := range []bool{false, true} {
+		t.Run(fmt.Sprintf("concurrent=%t", concurrent), func(t *testing.T) {
+			reader, err := newTrieReader(types.EmptyRootHash, triedb.NewDatabase(rawdb.NewMemoryDatabase(), nil), nil)
+			if err != nil {
+				t.Fatalf("Failed to create reader: %v", err)
+			}
+			if concurrent {
+				reader.EnableConcurrentReads()
+			}
+			locked := func() bool {
+				if reader.lock.TryLock() {
+					reader.lock.Unlock()
+					return false
+				}
+				return true
+			}
+
+			reads := 0
+			reader.subTries.Store(addr, &stubStorageTrie{read: func() ([]byte, error) {
+				if got, want := locked(), !concurrent; got != want {
+					t.Errorf("Lock held during the trie read: %t, want %t", got, want)
+				}
+				reads++
+				if reads == 1 {
+					return nil, errRead
+				}
+				return value.Bytes(), nil
+			}})
+
+			for i, want := range []struct {
+				value common.Hash
+				err   error
+				reads int
+			}{
+				{err: errRead, reads: 1},
+				{value: value, reads: 2}, // the error was not cached
+				{value: value, reads: 2}, // the value was
+			} {
+				got, err := reader.Storage(addr, slot)
+				if got != want.value || !errors.Is(err, want.err) || reads != want.reads {
+					t.Errorf("Call %d: got %x, err %v after %d trie reads, want %x, err %v after %d",
+						i, got, err, reads, want.value, want.err, want.reads)
+				}
+				if locked() {
+					t.Fatalf("Call %d: lock still held", i)
+				}
+			}
+		})
+	}
 }
