@@ -642,6 +642,9 @@ func (api *API) IntermediateRoots(ctx context.Context, hash common.Hash, config 
 	if block.NumberU64() == 0 {
 		return nil, errors.New("genesis is not traceable")
 	}
+	if err := checkBaseFee(api.backend.ChainConfig(), block); err != nil {
+		return nil, err
+	}
 
 	parent, err := api.blockByNumberAndHash(ctx, rpc.BlockNumber(block.NumberU64()-1), block.ParentHash())
 	if err != nil {
@@ -725,6 +728,9 @@ func (api *API) traceBlock(ctx context.Context, block *types.Block, config *Trac
 	config = api.withVMTraceBudget(config)
 	if block.NumberU64() == 0 {
 		return nil, errors.New("genesis is not traceable")
+	}
+	if err := checkBaseFee(api.backend.ChainConfig(), block); err != nil {
+		return nil, err
 	}
 	// Prepare base state
 	parent, err := api.blockByNumberAndHash(ctx, rpc.BlockNumber(block.NumberU64()-1), block.ParentHash())
@@ -968,6 +974,10 @@ func (api *API) standardTraceBlockToFile(ctx context.Context, block *types.Block
 		// Note: This copies the config, to not screw up the main config
 		chainConfig, canon = overrideConfig(chainConfig, config.Overrides)
 	}
+	// The overrides can change the London block, so check with the final config.
+	if err := checkBaseFee(chainConfig, block); err != nil {
+		return nil, err
+	}
 
 	evm := vm.NewEVM(vmctx, statedb, chainConfig, vm.Config{})
 	if beaconRoot := block.BeaconRoot(); beaconRoot != nil {
@@ -1083,6 +1093,16 @@ func containsTx(block *types.Block, hash common.Hash) bool {
 		}
 	}
 	return false
+}
+
+// checkBaseFee returns an error if the block has no base fee although it is
+// executed with London rules. The EVM relies on header verification for this,
+// but a block can be traced without having passed it.
+func checkBaseFee(config *params.ChainConfig, block *types.Block) error {
+	if config.IsLondon(block.Number()) && block.BaseFee() == nil {
+		return errors.New("header is missing baseFee")
+	}
+	return nil
 }
 
 // TraceTransaction returns the structured logs created during the execution of EVM
