@@ -18,6 +18,7 @@ package native_test
 
 import (
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -75,6 +76,7 @@ func TestKeccak256PreimageTracerCreation(t *testing.T) {
 	require.NotNil(t, tracer.Hooks)
 	require.NotNil(t, tracer.Hooks.OnOpcode)
 	require.NotNil(t, tracer.GetResult)
+	require.NotNil(t, tracer.Stop)
 }
 
 func TestKeccak256PreimageTracerInitialResult(t *testing.T) {
@@ -439,4 +441,31 @@ func TestKeccak256PreimageTracerLargeData(t *testing.T) {
 	require.Len(t, hashes, 1)
 	require.Contains(t, hashes, expectedHash)
 	require.Equal(t, hexutil.Bytes(largeData), hashes[expectedHash])
+}
+
+func TestKeccak256PreimageTracerStop(t *testing.T) {
+	tracer, err := tracers.DefaultDirectory.New("keccak256PreimageTracer", &tracers.Context{}, nil, params.MainnetChainConfig)
+	require.NoError(t, err)
+
+	hash := func(data []byte) {
+		stack := []uint256.Int{
+			*uint256.NewInt(uint64(len(data))), // length
+			*uint256.NewInt(0),                 // offset
+		}
+		tracer.OnOpcode(0, byte(vm.KECCAK256), 0, 0, &mockOpContext{memory: data, stack: stack}, nil, 0, nil)
+	}
+	before, after := []byte("before stop"), []byte("after stop")
+	stopError := errors.New("stop error")
+
+	hash(before)
+	tracer.Stop(stopError)
+	hash(after)
+
+	// The preimages collected so far should be returned along with the reason
+	result, err := tracer.GetResult()
+	require.Equal(t, stopError, err)
+
+	var hashes map[common.Hash]hexutil.Bytes
+	require.NoError(t, json.Unmarshal(result, &hashes))
+	require.Equal(t, map[common.Hash]hexutil.Bytes{crypto.Keccak256Hash(before): before}, hashes)
 }

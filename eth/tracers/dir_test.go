@@ -19,6 +19,9 @@ package tracers
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
+	"math/big"
+	"slices"
 	"sync"
 	"testing"
 
@@ -79,4 +82,25 @@ func TestLiveDirectoryConcurrentRegisterAndLookup(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+// TestTracersProvideStop checks that all tracers which can be selected by name have a
+// Stop function, since a trace that exceeds its timeout calls it without a check.
+func TestTracersProvideStop(t *testing.T) {
+	t.Parallel()
+
+	DefaultDirectory.mu.RLock()
+	names := slices.Sorted(maps.Keys(DefaultDirectory.elems))
+	DefaultDirectory.mu.RUnlock()
+
+	for _, name := range names {
+		tracer, err := DefaultDirectory.New(name, &Context{BlockNumber: new(big.Int)}, nil, params.TestChainConfig)
+		if err != nil {
+			t.Errorf("failed to create %s: %v", name, err)
+			continue
+		}
+		if tracer.Stop == nil {
+			t.Errorf("%s has no Stop function", name)
+		}
+	}
 }
