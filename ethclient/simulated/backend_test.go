@@ -32,6 +32,8 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
+	"github.com/ethereum/go-ethereum/eth/ethconfig"
+	"github.com/ethereum/go-ethereum/node"
 	"github.com/ethereum/go-ethereum/params"
 )
 
@@ -174,6 +176,32 @@ func TestSendTransaction(t *testing.T) {
 
 	if signedTx.Hash() != block.Transactions()[0].Hash() {
 		t.Errorf("did not commit sent transaction. expected hash %v got hash %v", block.Transactions()[0].Hash(), signedTx.Hash())
+	}
+}
+
+// TestDevChainGasPriceNotEnforced checks that PIP-35 gas prices are not enforced on a dev chain.
+func TestDevChainGasPriceNotEnforced(t *testing.T) {
+	var conf *ethconfig.Config
+	sim := NewBackend(
+		types.GenesisAlloc{testAddr: {Balance: big.NewInt(10000000000000000)}},
+		func(_ *node.Config, ethConf *ethconfig.Config) {
+			ethConf.TxPool.PriceLimit = params.GWei
+			ethConf.Miner.GasPrice = big.NewInt(params.GWei)
+			conf = ethConf
+		},
+	)
+	defer sim.Close()
+
+	if have, want := conf.Miner.GasPrice, big.NewInt(params.GWei); have.Cmp(want) != 0 {
+		t.Fatalf("miner gas price incorrect: have %v, want %v", have, want)
+	}
+	// 1 gwei tip, below the 25 gwei PIP-35 limit
+	tx, err := newTx(sim, testKey, 0)
+	if err != nil {
+		t.Fatalf("could not create transaction: %v", err)
+	}
+	if err := sim.Client().SendTransaction(t.Context(), tx); err != nil {
+		t.Fatalf("transaction rejected by the pool: %v", err)
 	}
 }
 
