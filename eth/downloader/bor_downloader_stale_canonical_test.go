@@ -40,7 +40,7 @@ func newWhitelistedTester(t *testing.T) (*downloadTester, *whitelist.Service) {
 		peers:   make(map[string]*downloadTesterPeer),
 	}
 	//nolint: staticcheck
-	tester.downloader = New(db, new(event.TypeMux), chain, nil, tester.dropPeer, nil, service, 0, false)
+	tester.downloader = New(db, new(event.TypeMux), chain, nil, tester.dropPeer, nil, service, 0, false, 0)
 
 	return tester, service
 }

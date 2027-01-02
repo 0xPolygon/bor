@@ -1,3 +1,4 @@
+version: 2
 project_name: bor
 
 release:
@@ -21,7 +22,7 @@ builds:
     tags:
       - netgo
     ldflags:
-      -s -w
+      -s -w -X github.com/ethereum/go-ethereum/params.GitCommit={{.FullCommit}}
 
   - id: darwin-arm64
     main: ./cmd/cli
@@ -38,7 +39,7 @@ builds:
     tags:
       - netgo
     ldflags:
-      -s -w
+      -s -w -X github.com/ethereum/go-ethereum/params.GitCommit={{.FullCommit}}
 
   - id: linux-amd64
     main: ./cmd/cli
@@ -56,7 +57,7 @@ builds:
       - netgo
     ldflags:
       # We need to build a static binary because we are building in a glibc based system and running in a musl container
-      -s -w -extldflags "-static"
+      -s -w -X github.com/ethereum/go-ethereum/params.GitCommit={{.FullCommit}} -extldflags "-static"
 
   - id: linux-arm64
     main: ./cmd/cli
@@ -74,7 +75,7 @@ builds:
       - netgo
     ldflags:
       # We need to build a static binary because we are building in a glibc based system and running in a musl container
-      -s -w -extldflags "-static"
+      -s -w -X github.com/ethereum/go-ethereum/params.GitCommit={{.FullCommit}} -extldflags "-static"
 
 nfpms:
   - vendor: 0xPolygon
@@ -115,7 +116,7 @@ nfpms:
       postinstall: builder/files/bor-post-install.sh
 
 snapshot:
-  name_template: "{{ .Tag }}.next"
+  version_template: "{{ .Tag }}.next"
 
 dockers:
   - image_templates:

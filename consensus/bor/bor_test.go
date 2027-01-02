@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ethereum/go-ethereum/crypto"
@@ -571,6 +572,41 @@ func TestPerformSpanCheck(t *testing.T) {
 			}
 		})
 	}
+}
+
+// After a restart, the healthy producer's next block must not wait for a span change that isn't coming.
+// That holds past the 10s a node with few peers takes to start syncing, but not for good: a producer
+// that is slow after the restart still triggers the wait.
+func TestPerformSpanCheck_HeadLoadedAtStartup(t *testing.T) {
+	t.Parallel()
+
+	producer := common.HexToAddress("0x1")
+
+	synctest.Test(t, func(t *testing.T) {
+		sp := &fakeSpanner{vals: []*valset.Validator{{Address: producer, VotingPower: 1}}}
+		chain, b := newChainAndBorForTest(t, sp, defaultBorConfig(), false, common.Address{}, uint64(time.Now().Unix()))
+		defer chain.Stop()
+
+		head := &types.Header{Number: big.NewInt(112)}
+		target := &types.Header{Number: big.NewInt(113), ParentHash: head.Hash()}
+		b.signatures.Add(head.Hash(), producer)
+		b.signatures.Add(target.Hash(), producer)
+
+		spanCheckTime := func() time.Duration {
+			start := time.Now()
+			require.NoError(t, b.performSpanCheck(chain.HeaderChain(), target, []*types.Header{head}))
+			return time.Since(start)
+		}
+
+		b.MarkHeadVerified(head)
+		require.Zero(t, spanCheckTime())
+
+		time.Sleep(12 * time.Second)
+		require.Zero(t, spanCheckTime())
+
+		time.Sleep(5 * time.Second)
+		require.Equal(t, 2*veblopBlockTimeout, spanCheckTime())
+	})
 }
 
 func uint64Ptr(v uint64) *uint64 { return &v }

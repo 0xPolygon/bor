@@ -126,6 +126,7 @@ type witPeerInfo struct {
 	Version uint `json:"version"` // Witness protocol version negotiated
 }
 
+//go:generate mockgen -destination=./peer_mock.go -package=eth . WitnessPeer
 type WitnessPeer interface {
 	// the method ethPeer.RequestWitnesses invokes
 	AsyncSendNewWitness(witness *stateless.Witness)

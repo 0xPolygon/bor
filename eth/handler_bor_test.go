@@ -79,7 +79,7 @@ func TestFetchWhitelistCheckpointAndMilestone(t *testing.T) {
 
 	// create a downloader with the blockchain
 	mux := new(event.TypeMux)
-	mockDownloader := downloader.New(db, mux, chain, nil, func(string) {}, func() {}, whitelist.NewService(db, false, 0), 0, false)
+	mockDownloader := downloader.New(db, mux, chain, nil, func(string) {}, func() {}, whitelist.NewService(db, false, 0), 0, false, 0)
 
 	// create an ethHandler with the mock downloader
 	handler := &ethHandler{
@@ -280,7 +280,7 @@ func TestHandleMilestoneSetsFinalized(t *testing.T) {
 	mux := new(event.TypeMux)
 	handler := &ethHandler{
 		chain:      chain,
-		downloader: downloader.New(db, mux, chain, nil, func(string) {}, func() {}, whitelist.NewService(db, false, 0), 0, false),
+		downloader: downloader.New(db, mux, chain, nil, func(string) {}, func() {}, whitelist.NewService(db, false, 0), 0, false, 0),
 	}
 
 	var verifyErr error

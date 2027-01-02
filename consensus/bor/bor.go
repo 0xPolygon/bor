@@ -879,6 +879,14 @@ func (c *Bor) getVeBlopSnapshot(chain consensus.ChainHeaderReader, targetHeader 
 	return snap, nil
 }
 
+// MarkHeadVerified records the head loaded at start-up as verified just now. Nothing survives a
+// restart in recentVerifiedHeaders, and performSpanCheck would take that for a slow producer and
+// hold the next block until Heimdall rotates the producer. The entry outlives the usual TTL because
+// a node with few peers only starts its first sync 10s after start-up (forceSyncCycle in eth).
+func (c *Bor) MarkHeadVerified(head *types.Header) {
+	c.recentVerifiedHeaders.Set(head.Hash(), head, veblopBlockTimeout*2)
+}
+
 // Check if the node needs to wait for a new span
 func (c *Bor) performSpanCheck(chain consensus.ChainHeaderReader, targetHeader *types.Header, parents []*types.Header) error {
 	if targetHeader.Number.Uint64()-1 == 0 {

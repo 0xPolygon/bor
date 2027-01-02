@@ -86,3 +86,13 @@ func ExecutionSlotFromContext(ctx context.Context) *Slot {
 
 	return slot
 }
+
+// isHeld reports whether s currently holds a slot.
+func (s *Slot) isHeld() bool {
+	return s != nil && s.held
+}
+
+// releaseSlot hands the call's execution slot back, if it still holds one.
+func (cp *callProc) releaseSlot() {
+	ExecutionSlotFromContext(cp.ctx).Release()
+}
