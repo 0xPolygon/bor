@@ -194,6 +194,8 @@ type TxFetcher struct {
 	fetchTxs func(string, uint64, []common.Hash) error // Retrieves a set of txs from a remote peer
 	dropPeer func(string)                              // Drops a peer in case of announcement violation
 
+	txArrivalWait time.Duration // Time allowance for an announced transaction to arrive before it is explicitly requested
+
 	step       chan struct{}    // Notification channel when the fetcher loop iterates
 	clock      mclock.Clock     // Monotonic clock or simulated clock for tests
 	realTime   func() time.Time // Real system time or simulated time for tests
@@ -235,11 +237,25 @@ func NewTxFetcherForTests(
 		addTxs:      addTxs,
 		fetchTxs:    fetchTxs,
 		dropPeer:    dropPeer,
-		clock:       clock,
-		realTime:    realTime,
-		rand:        rand,
-		requestIDs:  requestIDs,
+
+		txArrivalWait: txArriveTimeout,
+
+		clock:      clock,
+		realTime:   realTime,
+		rand:       rand,
+		requestIDs: requestIDs,
 	}
+}
+
+// SetTxArrivalWait overrides how long an announced transaction may be waited on
+// before it is explicitly requested. It must be called before Start. Zero
+// requests announced transactions immediately, negative values are clamped to
+// zero.
+func (f *TxFetcher) SetTxArrivalWait(wait time.Duration) {
+	if wait < 0 {
+		wait = 0
+	}
+	f.txArrivalWait = wait
 }
 
 // Notify announces the fetcher of the potential availability of a new batch of
@@ -546,7 +562,7 @@ func (f *TxFetcher) loop() {
 			actives := make(map[string]struct{})
 
 			for hash, instance := range f.waittime {
-				if time.Duration(f.clock.Now()-instance)+txGatherSlack > txArriveTimeout {
+				if time.Duration(f.clock.Now()-instance)+txGatherSlack > f.txArrivalWait {
 					// Transaction expired without propagation, schedule for retrieval
 					if f.announced[hash] != nil {
 						panic("announce tracker already contains waitlist item")
@@ -920,13 +936,13 @@ func (f *TxFetcher) rescheduleWait(timer *mclock.Timer, trigger chan struct{}) {
 	for _, instance := range f.waittime {
 		if earliest > instance {
 			earliest = instance
-			if txArriveTimeout-time.Duration(now-earliest) < txGatherSlack {
+			if f.txArrivalWait-time.Duration(now-earliest) < txGatherSlack {
 				break
 			}
 		}
 	}
 
-	*timer = f.clock.AfterFunc(txArriveTimeout-time.Duration(now-earliest), func() {
+	*timer = f.clock.AfterFunc(f.txArrivalWait-time.Duration(now-earliest), func() {
 		trigger <- struct{}{}
 	})
 }

@@ -2248,6 +2248,103 @@ func TestTransactionProtocolViolation(t *testing.T) {
 	})
 }
 
+// Tests that a configured transaction arrival wait delays the explicit
+// retrieval of announced transactions accordingly.
+func TestTransactionFetcherCustomArrivalWait(t *testing.T) {
+	testTransactionFetcherParallel(t, txFetcherTest{
+		init: func() *TxFetcher {
+			f := NewTxFetcher(
+				func(common.Hash) bool { return false },
+				nil,
+				func(string, uint64, []common.Hash) error { return nil },
+				nil,
+			)
+			f.SetTxArrivalWait(time.Second)
+			return f
+		},
+		steps: []interface{}{
+			doTxNotify{peer: "A", hashes: []common.Hash{{0x01}}, types: []byte{types.LegacyTxType}, sizes: []uint32{111}},
+			isWaiting(map[string][]announce{
+				"A": {{common.Hash{0x01}, types.LegacyTxType, 111}},
+			}),
+			isScheduled{tracking: nil, fetching: nil},
+
+			// The default wait has passed, but the configured one second has
+			// not, so the transaction should still be waiting
+			doWait{time: txArriveTimeout, step: false},
+			isWaiting(map[string][]announce{
+				"A": {{common.Hash{0x01}, types.LegacyTxType, 111}},
+			}),
+			isScheduled{tracking: nil, fetching: nil},
+
+			// Wait out the remainder, the transaction should be scheduled for
+			// retrieval
+			doWait{time: time.Second - txArriveTimeout, step: true},
+			isWaiting(nil),
+			isScheduled{
+				tracking: map[string][]announce{
+					"A": {{common.Hash{0x01}, types.LegacyTxType, 111}},
+				},
+				fetching: map[string][]common.Hash{
+					"A": {{0x01}},
+				},
+			},
+		},
+	})
+}
+
+// Tests that a zero transaction arrival wait skips the waitlist grace period
+// and requests announced transactions immediately.
+func TestTransactionFetcherZeroArrivalWait(t *testing.T) {
+	testTransactionFetcherParallel(t, txFetcherTest{
+		init: func() *TxFetcher {
+			f := NewTxFetcher(
+				func(common.Hash) bool { return false },
+				nil,
+				func(string, uint64, []common.Hash) error { return nil },
+				nil,
+			)
+			f.SetTxArrivalWait(0)
+			return f
+		},
+		steps: []interface{}{
+			doTxNotify{peer: "A", hashes: []common.Hash{{0x01}, {0x02}}, types: []byte{types.LegacyTxType, types.LegacyTxType}, sizes: []uint32{111, 222}},
+			doWait{time: 0, step: true},
+			isWaiting(nil),
+			isScheduled{
+				tracking: map[string][]announce{
+					"A": {
+						{common.Hash{0x01}, types.LegacyTxType, 111},
+						{common.Hash{0x02}, types.LegacyTxType, 222},
+					},
+				},
+				fetching: map[string][]common.Hash{
+					"A": {{0x01}, {0x02}},
+				},
+			},
+		},
+	})
+}
+
+// Tests that a negative transaction arrival wait is clamped to zero.
+func TestTransactionFetcherNegativeArrivalWait(t *testing.T) {
+	t.Parallel()
+
+	f := NewTxFetcher(
+		func(common.Hash) bool { return false },
+		nil,
+		func(string, uint64, []common.Hash) error { return nil },
+		nil,
+	)
+	if f.txArrivalWait != txArriveTimeout {
+		t.Fatalf("default arrival wait changed: have %v, want %v", f.txArrivalWait, txArriveTimeout)
+	}
+	f.SetTxArrivalWait(-time.Second)
+	if f.txArrivalWait != 0 {
+		t.Fatalf("negative arrival wait not clamped: have %v, want %v", f.txArrivalWait, 0)
+	}
+}
+
 func testTransactionFetcherParallel(t *testing.T, tt txFetcherTest) {
 	t.Parallel()
 	testTransactionFetcher(t, tt)
